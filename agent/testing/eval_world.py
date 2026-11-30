@@ -827,3 +827,81 @@ def agent_startup_evidence(world: EvalWorld) -> dict:
             saw = saw or ln.strip()
     return {"found": False,
             "line": saw or f"(no planning-path line for {world.bot_name!r} in the last 4000 log lines)"}
+
+
+class WorldReadingError(RuntimeError):
+    """A world reading a criterion needs could not be taken.
+
+    Separate from a bot failure: a criterion that cannot be built from the
+    real world must stop the trial before an order is submitted, so the trial
+    never reports a pass or a miss against a coordinate nobody measured.
+    """
+
+
+def read_bot_position(world: EvalWorld, bot_name: str,
+                      timeout_s: int = 180, poll_s: int = 5) -> dict:
+    """The bot's live position, read through the product's own `api.status`.
+
+    Returns {"x","y","z","dimension"}. Raises WorldReadingError if it never
+    reports a position, rather than letting a caller assume a coordinate.
+
+    Polled, not read once: a freshly joined bot reports position late, and a
+    single early read returning None is indistinguishable from a bot that
+    never joined.
+    """
+    source = (
+        "import json, sys\n"
+        "sys.path.insert(0, '/opt/aibot-agent')\n"
+        "import api\n"
+        f"st = api.status({json.dumps(bot_name)})\n"
+        "p = (st or {}).get('position')\n"
+        "print(json.dumps({'position': p, 'dimension': (st or {}).get('dimension')}))\n"
+    )
+    deadline = time.time() + timeout_s
+    last = ""
+    while time.time() < deadline:
+        rc, out, err = _run_python_in_pod(world, source, timeout=60)
+        last = (out or err or "").strip()
+        if rc == 0:
+            lines = [ln for ln in (out or "").splitlines() if ln.strip()]
+            if lines:
+                try:
+                    got = json.loads(lines[-1])
+                except json.JSONDecodeError:
+                    got = {}
+                p = got.get("position")
+                if isinstance(p, dict) and all(
+                        k in p for k in ("x", "y", "z")):
+                    return {"x": p["x"], "y": p["y"], "z": p["z"],
+                            "dimension": got.get("dimension")}
+        time.sleep(poll_s)
+    raise WorldReadingError(
+        f"bot {bot_name!r} never reported a position within {timeout_s}s; a "
+        f"criterion naming a coordinate could not be built. Last output: "
+        f"{last[-200:]!r}")
+
+
+def read_block_at(world: EvalWorld, bot_name: str, x: int, y: int, z: int) -> str:
+    """The block id at (x,y,z) as the MOD reports it, e.g. "minecraft:air".
+
+    Used to prove a placed_block target does not ALREADY hold the wanted
+    block: (0,64,0) is likely spawn, and a crafting_table there would satisfy
+    the check before the bot acted.
+    """
+    source = (
+        "import json, sys\n"
+        "sys.path.insert(0, '/opt/aibot-agent')\n"
+        "import api\n"
+        f"print(json.dumps({{'block': api.block_at({json.dumps(bot_name)}, {x}, {y}, {z})}}))\n"
+    )
+    rc, out, err = _run_python_in_pod(world, source, timeout=60)
+    lines = [ln for ln in (out or "").splitlines() if ln.strip()]
+    if rc != 0 or not lines:
+        raise WorldReadingError(
+            f"could not read the block at ({x},{y},{z}) (rc={rc}): "
+            f"{(err or '')[-200:]!r}")
+    try:
+        return json.loads(lines[-1]).get("block") or ""
+    except json.JSONDecodeError:
+        raise WorldReadingError(
+            f"block read at ({x},{y},{z}) was not JSON: {lines[-1]!r}")

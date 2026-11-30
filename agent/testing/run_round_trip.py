@@ -184,6 +184,15 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     s = step("reset plan/trajectory roots")
     s["ok"] = report["reset"].get("clean", False)
 
+    # Coordinates a criterion names must be READ from this world. A guessed
+    # (0,64,0) is likely spawn, so a block already there would satisfy the
+    # check before the bot acted -- a pass the bot never earned.
+    task = TS.fill(task, RT.world_placeholders(world, task))
+    report["task_filled"] = {"order": task.order_text, "criteria": task.criteria}
+    s = step("fill world-derived placeholders")
+    s["detail"] = report["task_filled"]
+    s["ok"] = "{" not in task.order_text and "{" not in task.criteria
+
     t0 = time.time()
     rt = RT.run_one(world, task, trial=args.trial,
                     plan_timeout_s=args.plan_timeout,

@@ -23,6 +23,7 @@ import io
 import json
 import pathlib
 import sys
+import types
 import unittest
 from unittest import mock
 
@@ -364,3 +365,47 @@ class TestUndecidableIsRefusedBeforeAPod(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWorldPlaceholders(unittest.TestCase):
+    """Coordinates must come from the world and must require an ACTION.
+
+    A goto target equal to where the bot already stands is satisfied by doing
+    nothing: the criterion reads true against a bot that never moved. That is
+    the same class of pass as a pre-existing crafting_table at spawn.
+    """
+
+    def _run(self, task, pos):
+        import round_trip as RT
+        import task_suite as TS
+        import eval_world as EW
+        world = types.SimpleNamespace(bot_name="Evaluator")
+        with mock.patch.object(EW, "read_bot_position", return_value=pos):
+            return TS.fill(task, RT.world_placeholders(world, task))
+
+    def _task(self, name):
+        import task_suite as TS
+        return [t for t in TS.TASKS if t.name == name][0]
+
+    def test_goto_target_is_away_from_the_bot(self):
+        f = self._run(self._task("goto_coords"),
+                      {"x": 10, "y": 64, "z": -5, "dimension": "overworld"})
+        self.assertNotEqual(f.criteria,
+                            "bot at (10, 64, -5)",
+                            "goto target equals the bot's position: standing "
+                            "still would satisfy it")
+
+    def test_goto_placeholders_all_filled(self):
+        f = self._run(self._task("goto_coords"),
+                      {"x": 10, "y": 64, "z": -5, "dimension": "overworld"})
+        self.assertNotIn("{", f.order_text)
+        self.assertNotIn("{", f.criteria)
+
+    def test_no_placeholders_means_no_reads(self):
+        import round_trip as RT
+        import eval_world as EW
+        with mock.patch.object(EW, "read_bot_position") as m:
+            world = types.SimpleNamespace(bot_name="Evaluator")
+            self.assertEqual(
+                RT.world_placeholders(world, self._task("give_and_count")), {})
+            m.assert_not_called()

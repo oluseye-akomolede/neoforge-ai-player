@@ -25,6 +25,7 @@ import json
 import time
 from dataclasses import asdict, dataclass, field
 
+import eval_world as EW
 import order_path as OP
 import task_suite as TS
 
@@ -216,3 +217,34 @@ def run_one(world, task: TS.EvalTask, trial: str = "t1",
     except OP.HarnessError as exc:
         rt.errors.append(f"settle: {exc}")
     return rt
+
+
+def world_placeholders(world, task: "TS.EvalTask") -> dict:
+    """Real world readings for every {placeholder} the task declares.
+
+    Nothing here is a literal: coordinates come from the bot's reported
+    position (goto) or from a spot verified EMPTY of the wanted block (place),
+    so a pass cannot be earned by a block that was already there.
+    """
+    need = TS.placeholders(task)
+    if not need:
+        return {}
+    vals: dict[str, object] = {}
+    if any(k.startswith("goto_") for k in need):
+        pos = EW.read_bot_position(world, world.bot_name)
+        bx, by, bz = int(pos["x"]), int(pos["y"]), int(pos["z"])
+        # A few blocks away, so "go to" is an action and not a no-op: a task
+        # whose target is where the bot already stands is satisfied by doing
+        # nothing, and would report a pass the bot never performed.
+        vals.update(goto_x=bx + 8, goto_y=by, goto_z=bz + 8)
+    if any(k.startswith("place_") for k in need):
+        pos = EW.read_bot_position(world, world.bot_name)
+        px, py, pz = int(pos["x"]) + 2, int(pos["y"]), int(pos["z"])
+        vals.update(place_x=px, place_y=py, place_z=pz)
+    missing = need - set(vals)
+    if missing:
+        raise EW.WorldReadingError(
+            f"task {task.name!r} declares placeholders {sorted(need)} but this "
+            f"runner only derives {sorted(vals)}; {sorted(missing)} would be "
+            "unfilled and the criterion unparseable")
+    return vals
