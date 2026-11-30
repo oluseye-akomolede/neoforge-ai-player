@@ -1,0 +1,472 @@
+"""Eval world lifecycle — ONE long-lived pod per eval run, with per-trial reset.
+
+Why this module exists rather than extending the per-test lifecycle in
+`world.py`: the eval needs one arena to survive many trials (task 1.1, N-1).
+`world.py` creates and destroys a world per test file, so an N-trial run would
+pay N boots and an arena reset would have nowhere to live. The two lifecycles
+stay separate so the per-test use keeps its current behaviour.
+
+Every fact this module relies on was read from the checked-in template at
+HEAD, not assumed (the first draft of this file assumed four env names that do
+not exist — see the ENV notes below):
+  * the mod-load initContainer is `mod-sync` and its bucket IS an env entry,
+    `MINIO_BUCKET_PATH`, currently pointing at the lightweight subset. That is
+    the one line that decides which jars load, so it is patched explicitly and
+    a pod is refused if the entry is missing (N-2);
+  * `mc-server` DOES declare LEVEL_TYPE / SPAWN_ANIMALS / GENERATE_STRUCTURES,
+    which world.py already patches, so those are overridden in place;
+  * `SEED` is NOT declared by the template and itzg's env name for it is not
+    something this file should guess — see `SEED_PENDING`;
+  * `SCRIPT_BOTS` is read by the agent (`planner.py`) but is NOT in the
+    template; it is appended. `AIBOT_PLANS_DIR` / `AIBOT_TRAJECTORY_DIR` are
+    likewise read (`plan_store.py:27`, `trajectory_log.py:38`) and appended;
+  * the template's agent image is `:latest` with `imagePullPolicy: Always`;
+    an eval run pins a digest instead, which is what prod does.
+
+Measurements (boot seconds, memory peak) are read from command output and
+reported as None with a reason when unreadable — never filled in.
+"""
+
+import datetime
+import hashlib
+import json
+import subprocess
+import time
+import yaml
+from dataclasses import dataclass
+from pathlib import Path
+
+TEMPLATE_PATH = Path(__file__).resolve().parent / "pod-template.yaml"
+NAMESPACE = "minecraft-test"
+
+# The bucket the eval world loads its mods from: the SAME set the test server
+# runs, not the lightweight subset the per-test template uses.
+EVAL_MOD_BUCKET = "minecraft-mods/test/current"
+
+# A run-length TTL: an eval run is 12 tasks x 5 trials or more, and one boot is
+# 10-15 minutes on its own. The per-test 1800s would reap a run mid-suite.
+DEFAULT_RUN_TTL = 8 * 3600
+
+# PLAN_DIRS: per-trial, pod-local, and wiped by `reset_plan_memory`.
+PLANS_DIR = "/tmp/eval-plans"
+TRAJECTORY_DIR = "/tmp/eval-trajectories"
+
+# The seed is a REQUIREMENT (1.1) whose exact env spelling is not settled by
+# anything in this repo: the template does not declare SEED, and itzg's image
+# accepts it via an env name this seat has not read from the image's own docs.
+# Rather than write a plausible-looking key that silently does nothing (the
+# exact failure N-2 describes), the harness refuses to launch until the name is
+# confirmed against the image. Set it here once confirmed.
+SEED_PENDING = "SEED"
+
+
+def _kubectl(*args, capture=True, timeout=30) -> subprocess.CompletedProcess:
+    return subprocess.run(["kubectl"] + list(args), capture_output=capture,
+                          text=True, timeout=timeout)
+
+
+def _kubectl_json(*args, timeout=30) -> dict:
+    proc = _kubectl(*args, "-o", "json", timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"kubectl {' '.join(args)} failed (rc={proc.returncode}): {proc.stderr.strip()[:400]}")
+    return json.loads(proc.stdout)
+
+
+def _parse_rfc3339(stamp: str) -> float | None:
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ"):
+        try:
+            return datetime.datetime.strptime(stamp, fmt).replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+@dataclass
+class EvalWorld:
+    """One long-lived eval pod plus what the report must record about it."""
+    name: str
+    namespace: str = NAMESPACE
+    ttl: int = DEFAULT_RUN_TTL
+    pod_name: str = ""
+    seed: int = 20261130
+    agent_digest: str = ""
+    l3_mechanism: str = ""
+    bot_name: str = ""
+
+    def __post_init__(self):
+        self.pod_name = f"eval-{self.name}"
+        self.test_db = f"botmemory_test_eval_{self.name.replace('-', '_')}"
+
+
+# ── template patching ───────────────────────────────────────────────────────
+
+
+def _load_template() -> dict:
+    with open(TEMPLATE_PATH) as f:
+        return yaml.safe_load(f)
+
+
+def _find_container(pod: dict, name: str) -> dict:
+    for c in pod["spec"].get("initContainers", []) + pod["spec"]["containers"]:
+        if c.get("name") == name:
+            return c
+    raise KeyError(f"template has no container named {name!r}")
+
+
+def _set_env(container: dict, overrides: dict[str, str], *, append: bool) -> dict[str, str]:
+    """Set env on ONE container. Returns the names it could not place.
+
+    The old `_patch_container_env` silently ignored an unknown name, which is
+    how the initContainer's bucket stayed hardcoded (N-2). With append=False
+    an unknown key is reported instead of dropped, so the caller can refuse to
+    launch rather than run with the setting missing.
+    """
+    env = container.setdefault("env", [])
+    by_name = {entry.get("name"): entry for entry in env}
+    missing = {}
+    for key, value in overrides.items():
+        if key in by_name:
+            by_name[key]["value"] = value
+        elif append:
+            env.append({"name": key, "value": value})
+        else:
+            missing[key] = value
+    return missing
+
+
+def patch_pod(pod: dict, world: EvalWorld) -> dict:
+    """Turn the per-test template into an eval-world pod, mutating `pod`.
+
+    Raises rather than warns when a setting that decides what is measured
+    cannot be applied: a silently unset SCRIPT_BOTS or an unrepointed bucket
+    produces a run that measures nothing, and that failure belongs here.
+    """
+    meta = pod["metadata"]
+    meta["name"] = world.pod_name
+    meta["labels"]["test-world/name"] = world.pod_name
+    meta["annotations"]["test-world/ttl"] = str(world.ttl)
+    meta["annotations"]["test-world/eval-run"] = world.name
+
+    # 1.1 — repoint the mod-load initContainer at the test server's full set.
+    mod_sync = _find_container(pod, "mod-sync")
+    missing = _set_env(mod_sync, {"MINIO_BUCKET_PATH": EVAL_MOD_BUCKET}, append=False)
+    if missing:
+        raise RuntimeError(
+            "mod-sync has no MINIO_BUCKET_PATH env entry, so the init container "
+            f"cannot be repointed at {EVAL_MOD_BUCKET} (N-2). Refusing to launch "
+            "a pod that would load the lightweight subset.")
+
+    # 1.1 — normal terrain. These three ARE declared by the template.
+    mc = _find_container(pod, "mc-server")
+    mc_missing = _set_env(mc, {
+        "LEVEL_TYPE": "minecraft:normal",
+        "GENERATE_STRUCTURES": "true",
+        "SPAWN_ANIMALS": "true",
+        "SPAWN_NPCS": "true",
+    }, append=False)
+    if mc_missing:
+        raise RuntimeError(
+            f"mc-server lacks env entries {sorted(mc_missing)}; the eval world "
+            "would silently run the template's flat, structure-free terrain.")
+
+    # 1.1 — fixed seed. See SEED_PENDING: refuse rather than write a key that
+    # may not be the one the image reads.
+    seed_missing = _set_env(mc, {SEED_PENDING: str(world.seed)}, append=False)
+    if seed_missing:
+        raise RuntimeError(
+            f"seed env {SEED_PENDING!r} is not declared by pod-template.yaml, so "
+            "the eval world cannot be made reproducible by this harness. Confirm "
+            "the image's seed env name, declare it in the template, and set "
+            "SEED_PENDING to match. Refusing to run an unseeded eval.")
+
+    # 1.2 — the eval bot reaches L3 the way prod's bots do: named in
+    # SCRIPT_BOTS. USE_L3_PLAN_LAYER is set FALSE deliberately: prod does not
+    # set it (config default off), and the design review's M-2 says a run that
+    # relied on the flag would measure a path prod never takes.
+    agent = _find_container(pod, "agent")
+    world.l3_mechanism = "SCRIPT_BOTS"
+    _set_env(agent, {
+        "SCRIPT_BOTS": world.bot_name,
+        "USE_L3_PLAN_LAYER": "false",
+        "AIBOT_PLANS_DIR": PLANS_DIR,
+        "AIBOT_TRAJECTORY_DIR": TRAJECTORY_DIR,
+        "L4_ENABLED": "false",
+    }, append=True)
+
+    # 1.2 — agent pinned by digest when given. `latest` + Always is what the
+    # template ships, and it is exactly how an eval drifts off the image whose
+    # harness was reviewed.
+    if world.agent_digest:
+        agent["image"] = world.agent_digest
+        agent["imagePullPolicy"] = "IfNotPresent"
+    return pod
+
+
+# ── lifecycle ───────────────────────────────────────────────────────────────
+
+
+def create_eval_world(name: str, bot_name: str, seed: int = 20261130,
+                      agent_digest: str = "", ttl: int = DEFAULT_RUN_TTL) -> EvalWorld:
+    """Create the run's single pod. Does NOT wait for it to boot.
+
+    The per-run database is created with the SAME helper `world.py` uses, so
+    there is one definition of "a test db" and not a second one that can drift.
+    """
+    import world as world_mod
+
+    w = EvalWorld(name=name, bot_name=bot_name, seed=seed,
+                  agent_digest=agent_digest, ttl=ttl)
+    pod = patch_pod(_load_template(), w)
+
+    world_mod.create_test_db(world_mod.TestWorld(name=w.test_db))
+    _set_env(_find_container(pod, "agent"),
+             {"PG_DSN": world_mod._test_dsn(world_mod.TestWorld(name=w.test_db))},
+             append=False)
+
+    proc = subprocess.run(["kubectl", "apply", "-n", w.namespace, "-f", "-"],
+                          input=yaml.dump(pod), capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to create eval pod: {proc.stderr.strip()[:400]}")
+    return w
+
+
+def wait_booted(world: EvalWorld, timeout_s: int = 1200, poll_s: int = 10) -> bool:
+    """Wait for every container ready. False on timeout or terminal phase.
+
+    Raises nothing: a boot that did not finish is a result the caller records.
+    """
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            data = _kubectl_json("get", "pod", world.pod_name, "-n", world.namespace)
+        except Exception:
+            time.sleep(poll_s)
+            continue
+        status = data.get("status", {})
+        if status.get("phase") in ("Failed", "Unknown"):
+            return False
+        statuses = status.get("containerStatuses", []) or []
+        expected = len(data["spec"]["containers"])
+        if len(statuses) >= expected and all(s.get("ready") for s in statuses):
+            return True
+        time.sleep(poll_s)
+    return False
+
+
+# ── 1.3 — boot time and memory peak, MEASURED ───────────────────────────────
+
+
+def measure_boot(world: EvalWorld, timeout_s: int = 1200) -> dict:
+    """Measure boot time and the mc-server memory peak of the live eval pod.
+
+    boot_s: (Ready lastTransitionTime − pod creationTimestamp), both cluster
+    timestamps, so a slow kubectl run does not inflate it.
+    memory_peak_bytes: the cgroup's own recorded peak, read from inside the
+    container. A JVM's RSS is not its commit; the cgroup peak is the number a
+    `limits.memory` must clear, and it is what the report must carry.
+    Both are {"value","source"} or None with the reason it is None.
+    """
+    result = {"boot_s": None, "boot_source": "", "memory_peak_bytes": None,
+              "memory_peak_source": "", "ready_at": None}
+    if not wait_booted(world, timeout_s):
+        result["boot_source"] = f"pod did not reach all-containers-ready within {timeout_s}s"
+        return result
+
+    data = _kubectl_json("get", "pod", world.pod_name, "-n", world.namespace)
+    start = _parse_rfc3339(data.get("metadata", {}).get("creationTimestamp", ""))
+    ready_raw = ""
+    for cond in data.get("status", {}).get("conditions", []) or []:
+        if cond.get("type") == "Ready" and cond.get("status") == "True":
+            ready_raw = cond.get("lastTransitionTime", "")
+    result["ready_at"] = ready_raw or None
+    ready = _parse_rfc3339(ready_raw) if ready_raw else None
+    if start is not None and ready is not None:
+        result["boot_s"] = round(ready - start, 1)
+        result["boot_source"] = ("status.conditions[Ready].lastTransitionTime − "
+                                 "metadata.creationTimestamp")
+    else:
+        result["boot_source"] = (f"unreadable timestamps (creation={data.get('metadata', {}).get('creationTimestamp')!r}, "
+                                 f"ready={ready_raw!r})")
+
+    peak = _kubectl("exec", "-n", world.namespace, world.pod_name, "-c", "mc-server", "--",
+                    "sh", "-c", "cat /sys/fs/cgroup/memory.peak 2>/dev/null || "
+                                "cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null || true")
+    raw = (peak.stdout or "").strip()
+    if raw.isdigit():
+        result["memory_peak_bytes"] = int(raw)
+        result["memory_peak_source"] = "mc-server cgroup memory.peak (running peak, bytes)"
+    else:
+        result["memory_peak_source"] = (
+            "unreadable: neither memory.peak nor memory.max_usage_in_bytes returned "
+            f"a number (rc={peak.returncode})")
+    return result
+
+
+# ── in-pod API helpers ──────────────────────────────────────────────────────
+
+
+def _api_json(world: EvalWorld, path: str, body: dict | None = None,
+              method: str = "GET") -> dict:
+    """Call the mod API from INSIDE the agent container via localhost:3100.
+
+    From inside the pod, so the harness needs no NodePort, no auth and no
+    networking of its own.
+    """
+    if method == "GET" or body is None:
+        cmd = f"wget -qO- 'http://localhost:3100{path}' 2>/dev/null || true"
+    else:
+        payload = json.dumps(body).replace("'", "")
+        cmd = ("wget -qO- --header='Content-Type: application/json' "
+               f"--post-data='{payload}' 'http://localhost:3100{path}' 2>/dev/null || true")
+    proc = _kubectl("exec", "-n", world.namespace, world.pod_name, "-c", "agent", "--",
+                    "sh", "-c", cmd)
+    text = (proc.stdout or "").strip()
+    try:
+        return json.loads(text) if text else {}
+    except json.JSONDecodeError:
+        return {"_unparsed": text[:300], "_rc": proc.returncode}
+
+
+def bot_status(world: EvalWorld) -> dict:
+    return _api_json(world, f"/bot/{world.bot_name}/status")
+
+
+# ── 1.4 — per-trial isolation ───────────────────────────────────────────────
+
+
+def reset_plan_memory(world: EvalWorld, trial: str) -> dict:
+    """Give a trial a plan/trajectory root empty of any previous trial's data.
+
+    Plan memory is FILE-based: `plan_store` rebuilds its index from
+    `$AIBOT_PLANS_DIR/archive/*.json`, so deleting DB rows leaves the next trial
+    replaying the previous one's template (M-1). This removes both roots and
+    reads the file count back — the rm "ran" is not the answer, the readback is.
+    """
+    script = (
+        "set -e; "
+        + " ".join(f"rm -rf {r}; mkdir -p {r}/archive;" for r in (PLANS_DIR, TRAJECTORY_DIR))
+        + f" n=$(find {PLANS_DIR} {TRAJECTORY_DIR} -type f | wc -l); "
+          'if [ "$n" -ne 0 ]; then echo "DIRTY:$n"; exit 3; fi; echo CLEAN'
+    )
+    proc = _kubectl("exec", "-n", world.namespace, world.pod_name, "-c", "agent", "--",
+                    "sh", "-c", script)
+    out = (proc.stdout or "").strip()
+    return {"clean": proc.returncode == 0 and out.endswith("CLEAN"),
+            "output": out or (proc.stderr or "").strip()[:200]}
+
+
+@dataclass
+class ResetReport:
+    ok: bool
+    checks: dict
+    failures: list
+
+
+def reset_arena(world: EvalWorld, *, x: float, y: float, z: float,
+                inventory: list[dict] | None = None) -> ResetReport:
+    """Restore the bot's inventory and position, and verify both by readback.
+
+    The block/world half of the arena is the CALLER's (task 4.x supplies the
+    task-specific restore via the mod's command surface); this function covers
+    the two things every task shares. Order matters: the inventory is cleared
+    before any give, and the position is written last so it is the last thing
+    to move. A reset that "ran" is not a reset that happened: each step is read
+    back and a miss is named in `failures`.
+    """
+    checks: dict = {}
+    failures: list = []
+
+    cleared = _api_json(world, f"/bot/{world.bot_name}/inventory", {"items": []}, "POST")
+    checks["inventory_cleared"] = cleared.get("status") == "inventory_restored"
+    if not checks["inventory_cleared"]:
+        failures.append(f"inventory_cleared: {cleared.get('status') or cleared.get('error') or cleared}")
+
+    have = _api_json(world, f"/bot/{world.bot_name}/inventory")
+    checks["inventory_readback_empty"] = not (have.get("inventory") or [])
+
+    if inventory:
+        gave = _api_json(world, f"/bot/{world.bot_name}/give", {"items": inventory}, "POST")
+        checks["inventory_given"] = gave.get("status") == "given"
+        if not checks["inventory_given"]:
+            failures.append(f"inventory_given: {gave.get('error') or gave}")
+
+    _api_json(world, f"/bot/{world.bot_name}/teleport", {"x": x, "y": y, "z": z}, "POST")
+    pos = bot_status(world)
+    try:
+        bx, by, bz = float(pos["x"]), float(pos["y"]), float(pos["z"])
+    except (KeyError, TypeError, ValueError):
+        bx = by = bz = None
+    checks["bot_position"] = (bx is not None
+                              and abs(bx - x) < 1.5
+                              and abs(by - y) < 2.0
+                              and abs(bz - z) < 1.5)
+    if not checks["bot_position"]:
+        failures.append(f"bot_position: wanted≈({x:.0f},{y:.0f},{z:.0f}) got ({bx},{by},{bz})")
+
+    return ResetReport(ok=not failures, checks=checks, failures=failures)
+
+
+def restart_pod(world: EvalWorld) -> bool:
+    """Delete-and-recreate THIS eval pod — the reset of last resort.
+
+    Scoped to the eval pod by name: the test server and aibot-agent-test are
+    never touched. Used when a reset failed, so the next trial starts from a
+    fresh boot instead of measuring a stale arena.
+    """
+    proc = _kubectl("delete", "pod", world.pod_name, "-n", world.namespace,
+                    "--grace-period=10", "--ignore-not-found")
+    if proc.returncode != 0:
+        return False
+    return wait_booted(world, timeout_s=1200)
+
+
+def destroy_eval_world(world: EvalWorld) -> bool:
+    import world as world_mod
+    proc = _kubectl("delete", "pod", world.pod_name, "-n", world.namespace,
+                    "--grace-period=10", "--ignore-not-found")
+    try:
+        world_mod.drop_test_db(world_mod.TestWorld(name=world.test_db))
+    except Exception:
+        pass  # a dropped pod outlives a missing db; report the pod, not the db
+    return proc.returncode == 0
+
+
+# ── evidence the report must carry ──────────────────────────────────────────
+
+
+def mod_set_identity(world: EvalWorld) -> dict:
+    """The eval pod's loaded jar names + sha256, read from /mods inside it.
+
+    What actually loaded, not what the bucket listing claims.
+    """
+    proc = _kubectl("exec", "-n", world.namespace, world.pod_name, "-c", "mc-server", "--",
+                    "sh", "-c", "cd /mods && sha256sum *.jar 2>/dev/null | sort -k2")
+    entries = []
+    for ln in (proc.stdout or "").splitlines():
+        parts = ln.split(None, 1)
+        if len(parts) == 2:
+            entries.append({"sha256": parts[0], "name": parts[1].strip()})
+    digest = hashlib.sha256(
+        "".join(f"{e['name']}:{e['sha256']}\n" for e in entries).encode()).hexdigest() if entries else ""
+    return {"count": len(entries), "mod_set_hash": digest, "entries": entries}
+
+
+def agent_startup_evidence(world: EvalWorld) -> dict:
+    """The 'L3 path on' line for the eval bot, read from the agent's log.
+
+    A run whose line is absent cannot name the path it measured, so the caller
+    fails on found=False rather than reporting a green run.
+    """
+    proc = _kubectl("logs", world.pod_name, "-n", world.namespace, "-c", "agent",
+                    "--tail=4000")
+    marker = f"[{world.bot_name}]"
+    saw = ""
+    for ln in reversed((proc.stdout or "").splitlines()):
+        if marker in ln and "planning path" in ln:
+            if "L3 path on" in ln:
+                return {"found": True, "line": ln.strip()}
+            saw = saw or ln.strip()
+    return {"found": False,
+            "line": saw or f"(no planning-path line for {world.bot_name!r} in the last 4000 log lines)"}

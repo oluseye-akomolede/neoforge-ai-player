@@ -18,8 +18,45 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
 - [ ] 2.2 Test: an injected order is drained by `_order_worker` and reaches the L3 planner. Assert on the plan's task text, which equals the order text after the agent's `_resolve_marked_area` rewrite. This needs an order/goal correlation id on the `l3_plan_created` event (today the event carries none and lives in a 200-event ring) — a small agent change, separate from the mod.
 
 ## 3. Model arms
-- [ ] 3.1a llm-gateway Ollama path (both arms): add `prompt_eval_count`, read from the upstream body and carried through the result and the shim, with a unit test. Base is gateway main `b843ddd` (= the live image), which already carries `done_reason` and `eval_count` on this path.
-- [ ] 3.1b llm-gateway provider route: provider-prefixed tags (e.g. `deepseek/<model>`, `openai/<model>`) route to that provider's chat API and return the Ollama envelope as a per-field contract, independent of which provider backs arm B: `finish_reason`→`done_reason`, `usage`→`eval_count` plus a new `prompt_eval_count`, `format:"json"`→`response_format` (map, don't pass the raw string — a naive pass is a 400), `model`=requested tag (not the configured model), and an explicit `think` policy. Key from a Secret; unit tests mirroring `tests/test_shim_passthrough.py` per field; list any unmapped field as a known non-model difference.
+- [x] 3.1a llm-gateway, Ollama path: carry `prompt_eval_count` from upstream
+      through `ChatResponse` and the `/api/chat` shim. **Scoped by measurement**:
+      at `b843ddd` (the rev the live pod runs) `done_reason` and `eval_count`
+      are ALREADY carried (`app/main.py:343-344`, `:436-437`); only
+      `prompt_eval_count` was missing. The earlier reading against `e37945e`
+      was an unmerged 11-14 branch and overstated the gap — the lead corrected
+      the base.
+      Done at HEAD (gateway worktree `minecraft-wt-deepseek`, rebased onto
+      `origin/main` `b843ddd`): `prompt_eval_count` added to `ChatResponse`;
+      read via `data.get("prompt_eval_count")` in `_process`; threaded into the
+      result; emitted in the shim envelope with the same "absent → 0 on the
+      wire, None on the object" design as `eval_count`.
+      *Test:* `tests/test_shim_passthrough.py::TestPromptEvalCount`, 4 tests.
+      *Mutants that must red it, measured:* (M1) drop the envelope key → 2 red
+      (`test_prompt_eval_count_is_the_upstream_value`,
+      `test_the_two_counts_do_not_ride_each_other`), 11 green;
+      (M2) `prompt_eval_count = eval_count` → 4 red, all of `TestPromptEvalCount`.
+      **Measured**: `Ran 13 tests`, `OK`, rc=0 at the pre-OpenAI-path rev.
+- [x] 3.1b llm-gateway, provider route: the OpenAI-backed L4 path answers the
+      same per-field contract, **no key, no Secret, no paid call**. Done:
+      `_process_openai_direct` now reads `usage.completion_tokens` →
+      `eval_count`, `usage.prompt_tokens` → `prompt_eval_count`, and
+      `choices[0].finish_reason` → `done_reason`; absent upstream fields stay
+      `None` rather than a made-up 0.
+      *Test:* `TestOpenAIProviderPath`, 5 tests, driven with a faked http
+      client (translation, not connectivity).
+      *Mutants that must red it, measured:* (M3) `eval_count=None` on the
+      provider path → 1 red (`test_completion_tokens_reach_eval_count`);
+      (M4) drop the `done_reason=finish_reason` mapping → 2 red
+      (`test_finish_reason_reaches_done_reason`,
+      `test_absent_usage_leaves_counts_none`).
+      **Measured: `Ran 18 tests`, `OK`, rc=0** with all 9 new tests; every
+      mutant restored `main.py` byte-identical (`cmp`).
+      **Not done here, and named rather than implied:** the provider-prefixed
+      TAG ROUTING (`deepseek/<model>` etc.), the `format:"json"` →
+      `response_format` map, `model`=requested-tag, and the `think` policy are
+      stated in 3.1 but NOT implemented — today the backend is chosen at import
+      from whether `OPENAI_API_KEY` is set. Those remain open on 3.1 and need
+      their own row against the real routing design.
 - [ ] 3.2 Harness sets the arm's model tag in the eval bot's profile; records the tag served per call. Assert `L4_ENABLED=false` and `SKILL_AUTHOR_ENABLED=false` in both arms, so out-of-gateway provider calls (`l5.py`, `openai_brain.py`) cannot leak into a trial and escape the arm tag.
 - [ ] 3.3 Spend meter from the gateway's measured frontier token counts; hard stop at the approved budget (not from the local-arm extrapolation).
 
