@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Run ONE eval task end-to-end against a live eval pod and print the report.
+
+The 2.x review point, as a command:
+  python3 run_round_trip.py --task give_and_count --trial t1
+
+It creates the pod, waits for boot, resets the trial's plan/trajectory roots,
+submits one order, waits for the plan and the plan_close, settles it with the
+pod's own criteria_eval, and prints every observation plus the world/memory
+evidence the report must carry.
+
+Why `--model` is a parameter and not inherited: the agent loads EVERY
+`profiles/*.json` as a bot, and the image ships five bots already on
+`qwen3.8:27b-q4_K_M`. A pod created from the template alone would run this
+eval bot on the code's DEFAULT (`qwen3-coder:30b`). So the eval bot's model is
+written into its profile in the pod and read back before the order is sent —
+an arm asserted from the file the agent will read, not from an env assumption.
+
+Local model, by construction: `--model qwen3.8:27b-q4_K_M` with `L4_ENABLED`
+false, so the only model on the path is the cluster's own Ollama.
+"""
+
+import argparse
+import json
+import sys
+import time
+
+import eval_world as EW
+import metrics as M
+import order_path as OP
+import round_trip as RT
+import task_suite as TS
+
+
+def _set_bot_model(world, model: str) -> dict:
+    """Write the eval bot's profile and read it back from the agent's loader.
+
+    The readback is the proof: it runs the agent's OWN `load_profiles()` in the
+    pod, so a profile the loader cannot see (wrong directory, bad JSON) is
+    caught here rather than showing up as a mystery default at plan time.
+    """
+    source = (
+        "import json, os, sys, pathlib\n"
+        "sys.path.insert(0, '/opt/aibot-agent')\n"
+        "import agent\n"
+        "d = os.path.join(os.path.dirname(agent.__file__), 'profiles')\n"
+        f"profile = {{'name': {json.dumps(world.bot_name)}, 'model': {json.dumps(model)},"
+        " 'specializations': ['general'], 'modes': {'item_collecting': True},"
+        " 'goals': ['carry out the order you are given']}\n"
+        "with open(os.path.join(d, 'zz-eval.json'), 'w') as f:\n"
+        "    json.dump(profile, f)\n"
+        "names = {p.get('name'): p.get('model') for p in agent.load_profiles()}\n"
+        "print(json.dumps({'model': names.get(profile['name']),"
+        " 'bots': sorted(k for k in names if k)}))\n"
+    )
+    rc, out, err = OP._run_python_in_pod(world, source, timeout=120)
+    lines = [ln for ln in (out or "").strip().splitlines() if ln.strip()]
+    if rc != 0 or not lines:
+        raise OP.HarnessError(
+            f"could not write/verify the eval bot's profile (rc={rc}): "
+            f"{(err or '').strip()[-400:]}")
+    got = json.loads(lines[-1])
+    if got.get("model") != model:
+        raise OP.HarnessError(
+            f"eval bot {world.bot_name!r} would run model {got.get('model')!r}, "
+            f"not the arm's {model!r} — the profile write did not take")
+    return got
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--task", default="give_and_count")
+    ap.add_argument("--trial", default="t1")
+    ap.add_argument("--name", default="")
+    ap.add_argument("--model", default="qwen3.8:27b-q4_K_M",
+                    help="the local model the eval bot must run on")
+    ap.add_argument("--bot", default="Evaluator")
+    ap.add_argument("--seed", type=int, default=20261130)
+    ap.add_argument("--keep", action="store_true", help="leave the pod running")
+    ap.add_argument("--plan-timeout", type=int, default=900)
+    ap.add_argument("--close-timeout", type=int, default=900)
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+
+    task = next((t for t in TS.TASKS if t.name == args.task), None)
+    if task is None:
+        print(f"no task named {args.task!r}; known: "
+              f"{[t.name for t in TS.TASKS]}", file=sys.stderr)
+        return 2
+    if not task.needs_world:
+        print(f"task {task.name!r} needs_world=False; a round-trip is pointless "
+              "for it — run it with task_suite directly", file=sys.stderr)
+        return 2
+
+    name = args.name or f"o2-{task.name}-{args.trial}"
+    report: dict = {"task": task.name, "trial": args.trial, "run": name,
+                    "model_requested": args.model, "steps": []}
+
+    def step(label, value=None):
+        report["steps"].append({"step": label, "ok": None, "detail": value})
+        return report["steps"][-1]
+
+    world = EW.create_eval_world(name, args.bot, seed=args.seed)
+    report["pod"] = world.pod_name
+    report["db"] = world.test_db
+    s = step("create_eval_world")
+    s["ok"] = True
+
+    boot = EW.measure_boot(world, timeout_s=1800)
+    report["boot"] = boot
+    s = step("boot")
+    s["ok"] = boot.get("memory_peak_bytes") is not None
+    if not s["ok"]:
+        report["outcome"] = "boot failed"
+        print(json.dumps(report, indent=2) if args.json else report)
+        if not args.keep:
+            EW.destroy_eval_world(world)
+        return 1
+
+    oom = OP.assert_no_oom_kill(world)
+    report["oom"] = oom
+    s = step("oom guard")
+    s["ok"] = True
+
+    report["mods"] = {k: v for k, v in EW.mod_set_identity(world).items() if k != "entries"}
+    report["model_resolved"] = _set_bot_model(world, args.model)
+    s = step("model arm")
+    s["ok"] = True
+
+    report["reset"] = EW.reset_plan_memory(world, args.trial)
+    s = step("reset plan/trajectory roots")
+    s["ok"] = report["reset"].get("clean", False)
+
+    t0 = time.time()
+    rt = RT.run_one(world, task, trial=args.trial,
+                    plan_timeout_s=args.plan_timeout,
+                    close_timeout_s=args.close_timeout)
+    report["round_trip"] = rt.as_dict()
+
+    records = RT.read_trajectory(world)
+    report["trajectory"] = {
+        "records": len(records),
+        "types": sorted({r.get("type", "_unparsed") for r in records}),
+        "unparsed": sum(1 for r in records if "_unparsed" in r),
+    }
+    # Metrics run on the HOST copy of the log, so this writes the raw records
+    # out and leaves `metrics.compute` to a host-side pass over them. Calling
+    # it here over an in-pod path would read nothing and report zeros.
+    report["oom_after"] = OP.assert_no_oom_kill(world)
+    report["elapsed_s"] = round(time.time() - t0, 1)
+
+    s = step("round-trip")
+    s["ok"] = rt.complete
+    report["outcome"] = (
+        "complete" if rt.complete else
+        "incomplete: " + "; ".join(rt.errors or ["see steps"]))
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"run {name}  task {task.name}  trial {args.trial}")
+        print(f"  pod       {world.pod_name}")
+        print(f"  boot      {boot.get('boot_s')}s  peak {boot.get('memory_peak_bytes')} B")
+        print(f"  mods      {report['mods'].get('count')} jars  hash {report['mods'].get('mod_set_hash','')[:16]}")
+        print(f"  model     {report['model_resolved'].get('model')}")
+        print(f"  order     {rt.order_id}  accepted={rt.accepted}")
+        print(f"  plan      found={rt.plan_found} matched={rt.plan_matched} ({rt.plan_waited_s}s)")
+        print(f"  close     {json.dumps(rt.plan_close) if rt.plan_close else 'NONE'}")
+        print(f"  settle    satisfied={rt.settled} strategy={rt.strategy} "
+              f"expected={task.expects_strategy} matched={rt.strategy_matched}")
+        print(f"  reason    {rt.settle_reason}")
+        print(f"  oom       {report['oom']}")
+        print(f"  outcome   {report['outcome']}")
+        for e in rt.errors:
+            print(f"  error     {e}")
+
+    if not args.keep:
+        EW.destroy_eval_world(world)
+        print(f"  pod deleted")
+    return 0 if rt.complete else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
