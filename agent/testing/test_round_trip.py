@@ -205,6 +205,46 @@ class WaitForPlanTest(unittest.TestCase):
         self.assertFalse(r["matched"], "but it is not this order's text")
 
 
+class ModelArmTest(unittest.TestCase):
+    """The model the report names must be the one the server served.
+
+    The profile naming a tag is a request. Two independent facts are
+    required, and dropping EITHER must redden a test here:
+      * the agent's own loader resolves the arm's model (profile took), and
+      * /api/tags lists that tag at trial time (the server really serves it).
+    """
+
+    def _run(self, loader_model, server_names):
+        import run_round_trip as R
+        fake = mock.Mock(return_value=(0, json.dumps(
+            {"model": loader_model, "bots": ["Evaluator"]}) + "\n", ""))
+        with mock.patch.object(R.OP, "_run_python_in_pod", fake), \
+             mock.patch.object(R.EW, "model_tags",
+                               lambda w, timeout=30: {"names": server_names,
+                                                      "raw_count": len(server_names)}):
+            return R._set_bot_model(_World(), "qwen3.8:27b-q4_K_M")
+
+    def test_arm_names_the_tag_the_server_serves(self):
+        got = self._run("qwen3.8:27b-q4_K_M", ["qwen3.8:27b-q4_K_M", "other:1b"])
+        self.assertEqual(got["server_tags"]["names"],
+                         ["qwen3.8:27b-q4_K_M", "other:1b"],
+                         "the report must carry the tags read at trial time")
+        self.assertTrue(got["server_has_model"])
+
+    def test_a_tag_the_server_does_not_serve_is_a_harness_error(self):
+        """Mutant: drop the `model not in tags` check -> this passes silently."""
+        import run_round_trip as R
+        with self.assertRaises(R.OP.HarnessError) as ctx:
+            self._run("qwen3.8:27b-q4_K_M", ["some-other-model:7b"])
+        self.assertIn("api/tags", str(ctx.exception))
+
+    def test_a_loader_that_resolves_a_different_model_is_a_harness_error(self):
+        import run_round_trip as R
+        with self.assertRaises(R.OP.HarnessError) as ctx:
+            self._run("qwen3-coder:30b", ["qwen3.8:27b-q4_K_M"])
+        self.assertIn("did not take", str(ctx.exception))
+
+
 class TrajectoryReadTest(unittest.TestCase):
     def test_unparsed_trajectory_lines_are_counted_not_dropped(self):
         import subprocess

@@ -33,37 +33,47 @@ import task_suite as TS
 
 
 def _set_bot_model(world, model: str) -> dict:
-    """Write the eval bot's profile and read it back from the agent's loader.
+    """Prove the eval bot's model AND that the server really serves that tag.
 
-    The readback is the proof: it runs the agent's OWN `load_profiles()` in the
-    pod, so a profile the loader cannot see (wrong directory, bad JSON) is
-    caught here rather than showing up as a mystery default at plan time.
+    Two separate facts, both required:
+      * what the agent's OWN `load_profiles()` resolves for this bot — the
+        profile the ConfigMap mounted actually took effect (a wrong dir or
+        bad JSON would otherwise surface as a mystery default at plan time);
+      * what `/api/tags` lists RIGHT NOW. The profile naming a tag is a
+        request; only the tags endpoint is the fact. A renamed or removed
+        model would otherwise fail mid-plan and be read as a bot failure.
+
+    Both are read at trial time and both go in the report.
     """
     source = (
-        "import json, os, sys, pathlib\n"
+        "import json, os, sys\n"
         "sys.path.insert(0, '/opt/aibot-agent')\n"
         "import agent\n"
-        "d = os.path.join(os.path.dirname(agent.__file__), 'profiles')\n"
-        f"profile = {{'name': {json.dumps(world.bot_name)}, 'model': {json.dumps(model)},"
-        " 'specializations': ['general'], 'modes': {'item_collecting': True},"
-        " 'goals': ['carry out the order you are given']}\n"
-        "with open(os.path.join(d, 'zz-eval.json'), 'w') as f:\n"
-        "    json.dump(profile, f)\n"
         "names = {p.get('name'): p.get('model') for p in agent.load_profiles()}\n"
-        "print(json.dumps({'model': names.get(profile['name']),"
+        f"print(json.dumps({{'model': names.get({json.dumps(world.bot_name)!r}),"
         " 'bots': sorted(k for k in names if k)}))\n"
     )
     rc, out, err = OP._run_python_in_pod(world, source, timeout=120)
     lines = [ln for ln in (out or "").strip().splitlines() if ln.strip()]
     if rc != 0 or not lines:
         raise OP.HarnessError(
-            f"could not write/verify the eval bot's profile (rc={rc}): "
-            f"{(err or '').strip()[-400:]}")
+            f"could not read the eval bot's profile back through the agent's "
+            f"loader (rc={rc}): {(err or '').strip()[-400:]}")
     got = json.loads(lines[-1])
     if got.get("model") != model:
         raise OP.HarnessError(
             f"eval bot {world.bot_name!r} would run model {got.get('model')!r}, "
-            f"not the arm's {model!r} — the profile write did not take")
+            f"not the arm's {model!r} — the mounted profile did not take")
+
+    # Second fact, read now: the server's own tag list.
+    tags = EW.model_tags(world)
+    if model not in tags["names"]:
+        raise OP.HarnessError(
+            f"the arm asks for {model!r} but /api/tags lists {tags['names']!r}. "
+            "A tag the server does not serve is a harness fault, not a bot "
+            "failure — re-run against a tag in that list.")
+    got["server_tags"] = tags
+    got["server_has_model"] = True
     return got
 
 

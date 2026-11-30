@@ -43,12 +43,15 @@ NAMESPACE = "minecraft-test"
 
 # The model the eval bot runs on. Local by construction: it is served by the
 # in-cluster ollama at OLLAMA_URL, and L4_ENABLED is false, so no call leaves
-# the cluster. Pinned here rather than inherited from an image profile because
-# an image profile is the product's config, not the trial's.
+# the cluster. This is the DEFAULT the trial asks for; it is NOT trusted as
+# the answer — `model_tags()` reads `/api/tags` at trial time and the runner
+# refuses to start a trial whose model is not in that list. A tag written down
+# here is a request; the tags endpoint is the fact.
 EVAL_MODEL = "qwen3.8:27b-q4_K_M"
 # The ConfigMap the pod template mounts at /opt/aibot-agent/eval-profiles and
 # points PROFILES_DIR at (see _write_eval_profile).
 EVAL_PROFILE_CM = "eval-bot-profile"
+EVAL_PROFILES_MOUNT = "/opt/aibot-agent/eval-profiles"
 
 # The bucket the eval world loads its mods from: the SAME set the test server
 # runs, not the lightweight subset the per-test template uses.
@@ -327,6 +330,51 @@ def create_eval_world(name: str, bot_name: str, seed: int = 20261130,
     if proc.returncode != 0:
         raise RuntimeError(f"Failed to create eval pod: {proc.stderr.strip()[:400]}")
     return w
+
+
+def model_tags(world: EvalWorld, timeout: int = 30) -> dict:
+    """The tags the in-cluster ollama actually serves, read at trial time.
+
+    Why inside the pod: this VM has no route to the cluster Service, and the
+    agent container already reaches OLLAMA_URL for every completion. Reading
+    the LIST rather than trusting EVAL_MODEL is the point — a model named in
+    a profile is a request, and a tag that was renamed or removed on the
+    server would otherwise show up as a mystery failure mid-plan.
+
+    Returns {"names": [...], "raw_count": N}. Raises HarnessError if the
+    endpoint cannot be read: an unreadable tags list is not "no models".
+    """
+    # order_path does not import eval_world, so this cannot cycle. Both the
+    # error type and the in-pod runner are already defined there; a second
+    # copy here would drift from the one the order path reports with.
+    from order_path import HarnessError, _run_python_in_pod
+
+    source = (
+        "import json, os, requests\n"
+        "u = (os.getenv('OLLAMA_URL') or '').rstrip('/') + '/api/tags'\n"
+        "r = requests.get(u, timeout=20)\n"
+        "body = r.json()\n"
+        "print(json.dumps({'status': r.status_code, 'models': body}))\n"
+    )
+    rc, out, err = _run_python_in_pod(world, source, timeout=timeout)
+    lines = [ln for ln in (out or "").strip().splitlines() if ln.strip()]
+    if rc != 0 or not lines:
+        raise HarnessError(
+            "could not read /api/tags from the pod, so the trial cannot name "
+            f"the model it ran (rc={rc}): {(err or '').strip()[-400:]}")
+    reply = json.loads(lines[-1])
+    if int(reply.get("status", 0)) != 200:
+        raise HarnessError(
+            f"/api/tags returned HTTP {reply.get('status')}: "
+            f"{str(reply.get('models'))[:300]}")
+    models = (reply.get("models") or {}).get("models") or []
+    names = [m.get("name") or m.get("model") for m in models if isinstance(m, dict)]
+    names = [n for n in names if n]
+    if not names:
+        raise HarnessError(
+            "/api/tags returned no model names — this is reported as a "
+            "harness fault, not as 'the model is unavailable'")
+    return {"names": names, "raw_count": len(models)}
 
 
 def _write_eval_profile(world: EvalWorld, pod: dict) -> None:
