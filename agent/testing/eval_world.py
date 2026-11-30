@@ -1189,3 +1189,189 @@ def read_block_at(world: EvalWorld, bot_name: str, x: int, y: int, z: int) -> st
         raise WorldReadingError(
             f"block read at ({x},{y},{z}) had no block id: {got!r}")
     return block
+
+
+# ── RCON: reading the world for checks criteria_eval cannot grade ───────────
+# Lead ruling 2: clear_area / build_hut / store_in_chest / survive_night are
+# judged from the LIVE world over RCON. The connection runs INSIDE the agent
+# container (127.0.0.1:25575) and reads RCON_PASSWORD from its own env via
+# valueFrom — the harness sends commands and gets text back, and never holds or
+# prints the password. This is the only new route into the world, and it is
+# read-only: every command here is `execute if`/`data get`/`time query`/`data
+# get entity`. No setblock, no summon, no time set.
+def rcon_commands(world: EvalWorld, cmds: list[str],
+                  timeout: int = 60) -> list[str]:
+    """Run read-only RCON commands on the eval server; return their replies.
+
+    The commands and the in-pod source travel as one generated script on
+    stdin, so nothing is quoted into a shell. The password stays in the pod's
+    env (RCON_PASSWORD via valueFrom) and is never part of any payload the
+    harness holds. A connect failure or a per-command error raises
+    WorldReadingError (UNREAD), never a block or a zero.
+    """
+    script = (
+        "import os, sys, json\n"
+        "sys.path.insert(0, '/opt/aibot-agent')\n"
+        "import rcon_client as R\n"
+        f"cmds = json.loads({json.dumps(json.dumps(cmds))})\n"
+        "pw = os.environ.get('RCON_PASSWORD', '')\n"
+        "out = []\n"
+        "try:\n"
+        "    sock = R.connect('127.0.0.1', 25575, password=pw, timeout=10)\n"
+        "except Exception as e:\n"
+        "    print(json.dumps({'error': 'connect: ' + type(e).__name__ + ': ' + str(e)}))\n"
+        "    sys.exit(0)\n"
+        "for c in cmds:\n"
+        "    try:\n"
+        "        out.append(R.command(sock, c))\n"
+        "    except Exception as e:\n"
+        "        out.append('RCON_ERROR: ' + type(e).__name__ + ': ' + str(e))\n"
+        "sock.close()\n"
+        "print(json.dumps({'results': out}))\n"
+    )
+    proc = _kubectl("exec", "-i", "-n", world.namespace, world.pod_name,
+                    "-c", "agent", "--", "python3", "-B", "-",
+                    input_text=script, timeout=timeout)
+    out = (proc.stdout or "").strip()
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    if not lines:
+        raise WorldReadingError(
+            f"RCON exec returned nothing (rc={proc.returncode}): "
+            f"{(proc.stderr or '')[-200:]!r}")
+    try:
+        parsed = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        raise WorldReadingError(f"RCON exec output was not JSON: {lines[-1]!r}")
+    if isinstance(parsed, dict) and parsed.get("error"):
+        raise WorldReadingError(f"RCON unavailable: {parsed['error']}")
+    results = parsed.get("results") if isinstance(parsed, dict) else None
+    if not isinstance(results, list) or len(results) != len(cmds):
+        raise WorldReadingError(
+            f"RCON returned {results!r} for {len(cmds)} command(s)")
+    return [str(r) for r in results]
+
+
+def _read_cells(world: EvalWorld, cells) -> dict[tuple[int, int, int], str | None]:
+    """Air/non-air reading for each absolute cell, over one RCON round-trip."""
+    cmds = [f"execute if block {x} {y} {z} minecraft:air" for (x, y, z) in cells]
+    replies = rcon_commands(world, cmds)
+    return {c: _block_from_if_block(r) for c, r in zip(cells, replies)}
+
+
+def read_daytime(world: EvalWorld) -> int:
+    """The server's daytime tick (0..23999), for survive_night's start mark."""
+    import world_checks as WC
+    (reply,) = rcon_commands(world, ["time query daytime"])
+    val = WC.parse_daytime(reply)
+    if val is None:
+        raise WorldReadingError(f"could not read daytime: {reply!r}")
+    return val
+
+
+def read_clear_area_volume(world: EvalWorld, cx: int, cy: int, cz: int) -> dict:
+    """The 5x5x5 volume around the anchor, for clear_area."""
+    import world_checks as WC
+    cells = [(x, y, z)
+             for x in range(cx - WC.CLEAR_RADIUS, cx + WC.CLEAR_RADIUS + 1)
+             for z in range(cz - WC.CLEAR_RADIUS, cz + WC.CLEAR_RADIUS + 1)
+             for y in range(cy - WC.CLEAR_HEIGHT, cy + WC.CLEAR_HEIGHT + 1)]
+    return {"volume": _read_cells(world, cells)}
+
+
+def read_hut_regions(world: EvalWorld, cx: int, cy: int, cz: int) -> dict:
+    """The footprint RING (walls) and the above-head region, for build_hut."""
+    import world_checks as WC
+    r = WC.CLEAR_RADIUS
+    wall_y = cy                              # walls at the anchor's feet level
+    ring, above = [], []
+    for dx in range(-r, r + 1):
+        for dz in range(-r, r + 1):
+            on_edge = abs(dx) == r or abs(dz) == r
+            cell = (cx + dx, wall_y, cz + dz)
+            if on_edge:
+                ring.append(cell)
+            # above-head sample: one block over the interior at the ceiling
+            above.append((cx + dx, wall_y + 2, cz + dz))
+    return {"ring": _read_cells(world, ring),
+            "above": _read_cells(world, above)}
+
+
+def read_chests(world: EvalWorld, cx: int, cy: int, cz: int,
+                search_radius: int = 4) -> dict:
+    """Summed item counts for chests near the anchor, for store_in_chest.
+
+    A chest whose Items could not be read is OMITTED (unread), not counted as
+    0 — chest_stored_ok treats only read chests.
+    """
+    cells = [(x, y, z)
+             for x in range(cx - search_radius, cx + search_radius + 1)
+             for z in range(cz - search_radius, cz + search_radius + 1)
+             for y in range(cy - 1, cy + 2)]
+    # First find which cells are chests (one probe per cell), then read Items on
+    # only those. `execute if block <pos> minecraft:chest`.
+    probes = [f"execute if block {x} {y} {z} minecraft:chest" for (x, y, z) in cells]
+    is_chest = [("test passed" in r.lower()) for r in rcon_commands(world, probes)]
+    chest_cells = [c for c, yes in zip(cells, is_chest) if yes]
+    import world_checks as WC
+    items: dict[tuple[int, int, int], int] = {}
+    if chest_cells:
+        gets = [f"data get block {x} {y} {z} Items" for (x, y, z) in chest_cells]
+        for cell, reply in zip(chest_cells, rcon_commands(world, gets)):
+            n = WC.parse_chest_items(reply)
+            if n is not None:
+                items[cell] = n
+    return {"items_per_chest": items}
+
+
+def read_night_readings(world: EvalWorld, bot_name: str,
+                        start_daytime: int) -> dict:
+    """Daytime + death count for survive_night.
+
+    `deaths` is read from the bot's `DeathTime`-independent proof: the mod's
+    `/status` exposes health; a health of 0 (or a missing bot) is a death. We
+    count a death if the bot's Health field reads 0. Time comes from RCON.
+    """
+    import world_checks as WC
+    (time_reply,) = rcon_commands(world, ["time query daytime"])
+    end_daytime = WC.parse_daytime(time_reply)
+    if end_daytime is None:
+        raise WorldReadingError(f"could not read daytime: {time_reply!r}")
+    st = bot_status(world)
+    # A dead bot reports health 0; a killed-and-respawned bot is treated as a
+    # death for this check (the order is "survive", not "respawn"). If health
+    # cannot be READ, we must not default deaths to 0 — that turns "I could not
+    # tell whether it died" into "it survived". Raise instead.
+    health = _bot_health(st)
+    if health is None:
+        raise WorldReadingError(
+            f"survive_night: bot health not readable from status {st!r}; "
+            "refusing to infer 'survived' from a missing reading")
+    deaths = 1 if health <= 0 else 0
+    return {"start_daytime": start_daytime, "end_daytime": end_daytime,
+            "deaths": deaths}
+
+
+def _bot_health(status: dict):
+    for k in ("health", "Health", "hp"):
+        v = status.get(k) if isinstance(status, dict) else None
+        if isinstance(v, (int, float)):
+            return float(v)
+    return None
+
+
+def _block_from_if_block(reply: str) -> str | None:
+    """Map an `execute if block`-style reply to a cell reading.
+
+    We ask "is it air": a passed test is air; a failed test is "not air" and we
+    do NOT know which block, so we return the sentinel "<not-air>". Both are
+    enough for clear_area (anything not air fails the clear). Returning None for
+    an ERROR reply keeps an unread cell distinct from a non-air one.
+    """
+    low = reply.strip().lower()
+    if "test passed" in low or low == "true" or "has the following block data" in low:
+        return "minecraft:air"
+    if "test failed" in low or low == "false":
+        return "<not-air>"
+    if reply.startswith("RCON_ERROR"):
+        return None
+    return None

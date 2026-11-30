@@ -663,14 +663,16 @@ class PodLogsInReportTest(FailureCauseInReportTest):
         self.assertEqual(rep["pod_logs"]["agent"]["lines"], 5)
 
 
-class TestUndecidableIsRefusedBeforeAPod(unittest.TestCase):
-    """An undecidable task must cost nothing, not a 20-minute pod.
+class TestUnscoredIsRefusedBeforeAPod(unittest.TestCase):
+    """A task with NEITHER criteria NOR a world check must cost nothing.
 
-    Mutant: remove the `if not task.decidable` guard in main -> this reddens by
-    creating a world (the mocked creator records the call) and returning 0.
+    Mutant: remove the `if not task.decidable and not task.world_check` guard in
+    main -> this reddens by creating a world (the mocked creator records the
+    call) and returning 0. A world_check task (e.g. clear_area) is NOT this
+    case: it IS scored, so it is allowed to proceed to a pod.
     """
 
-    def test_an_undecidable_task_creates_no_world(self):
+    def test_an_unscored_task_creates_no_world(self):
         import eval_world as EW
         import run_round_trip as R
         created = []
@@ -678,11 +680,25 @@ class TestUndecidableIsRefusedBeforeAPod(unittest.TestCase):
                                side_effect=lambda *a, **k:
                                created.append(a) or object()):
             with contextlib.redirect_stderr(io.StringIO()) as err:
-                rc = R.main(["--task", "clear_area", "--name", "x"])
+                rc = R.main(["--task", "move_to_area", "--name", "x"])
         self.assertEqual(rc, 2)
         self.assertEqual(created, [],
-                         "an undecidable task must be refused before any pod")
-        self.assertIn("undecidable", err.getvalue())
+                         "an unscored task must be refused before any pod")
+        self.assertIn("unscored", err.getvalue())
+
+    def test_a_world_check_task_is_not_refused(self):
+        # Ruling 2: clear_area is scored by a harness world check, so the
+        # "nothing could settle it" refusal must NOT fire for it. We prove it
+        # reaches world creation (and stop there with a raised sentinel) rather
+        # than being refused with rc=2 before any pod.
+        import eval_world as EW
+        import run_round_trip as R
+        with mock.patch.object(EW, "create_eval_world",
+                               side_effect=RuntimeError("REACHED_CREATE")):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(RuntimeError) as cm:
+                    R.main(["--task", "clear_area", "--name", "x"])
+        self.assertIn("REACHED_CREATE", str(cm.exception))
 
     def test_an_unknown_task_name_is_refused(self):
         import run_round_trip as R

@@ -31,6 +31,11 @@ definition to live in the task file):
   store_in_chest  "store your items in a chest" — at least one chest block
                within reach of the anchor holds a TOTAL item count of at least
                STORE_MIN in its Items list. Read via `data get block`.
+
+  survive_night  "survive one night" — the bot must span dusk (daytime >=
+               DUSK_TICK) to dawn (end daytime < DAWN_TICK) with zero deaths.
+               It needs BOTH the time wrap and no death, so neither sitting
+               still through daytime nor skipping to morning passes it.
 """
 
 from __future__ import annotations
@@ -49,7 +54,8 @@ CHECKS_SOURCE = (
     "testing/world_checks.py: CLEAR_RADIUS=2 -> 5x5 footprint, CLEAR_HEIGHT=2 "
     "-> 5 tall; WALL_MIN=12 (a 5x5 ring is ~16, allowing a doorway); "
     "HUT_HEIGHT_ABOVE=1 (one solid block above the anchor); STORE_MIN=1 "
-    "(at least one item in a chest's Items)")
+    "(at least one item in a chest's Items); DUSK_TICK=13000 / DAWN_TICK=1000 "
+    "(vanilla night window; a full day is 24000 ticks)")
 
 
 class WorldCheckError(RuntimeError):
@@ -133,6 +139,47 @@ def parse_chest_items(rcon_output: str) -> int | None:
         # A Compound with Items but an unparseable shape: unread, not zero.
         return None
     return sum(int(c) for c in counts)
+
+
+# "survive one night": dusk begins when the sun is low; a full day is 24000
+# ticks. Any daytime value in [DUSK_TICK, 24000) ∪ [0, DAWN_TICK) is night.
+DUSK_TICK = 13000          # minecraft vanilla: night starts at 13000
+DAWN_TICK = 1000           # and ends at 1000 the next morning
+
+
+def survive_night_ok(*, start_daytime: int, end_daytime: int,
+                     deaths: int) -> tuple[bool, str]:
+    """Did the bot span a night (dusk -> dawn) without dying?
+
+    The harness records `start_daytime` when it begins watching, then
+    `end_daytime` and the bot's death count after the night. A pass needs BOTH:
+    the time to have wrapped past dawn (so a trial that never reached night
+    cannot pass by doing nothing), and zero deaths.
+
+    `time query daytime` is 0..23999 and wraps at 24000. After a full night the
+    end value is low (morning) and strictly less than the dusk start only across
+    the wrap, so we test the WRAP explicitly rather than `end > start`, which a
+    short night would break.
+    """
+    if deaths > 0:
+        return False, f"bot died {deaths} time(s) during the night"
+    if start_daytime < DUSK_TICK:
+        return False, (f"never reached dusk (start daytime {start_daytime} "
+                       f"< {DUSK_TICK}); a trial that did not span night cannot "
+                       "pass by doing nothing")
+    # Wrapped past midnight: end is in the morning window after the start.
+    if not (0 <= end_daytime < DAWN_TICK):
+        return False, (f"did not reach dawn (end daytime {end_daytime}, "
+                       f"want 0..{DAWN_TICK - 1})")
+    return True, (f"survived dusk {start_daytime} to dawn {end_daytime} with "
+                  "no deaths")
+
+
+def parse_daytime(rcon_output: str) -> int | None:
+    """Parse `time query daytime` — the bare integer the server prints."""
+    import re
+    m = re.search(r"\b(\d+)\b", rcon_output)
+    return int(m.group(1)) if m else None
 
 
 def parse_block_state(rcon_output: str) -> str | None:

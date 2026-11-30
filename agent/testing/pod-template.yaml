@@ -237,6 +237,19 @@ spec:
         # value at trial time (eval_world.assert_scoring_flags).
         - name: SKILL_AUTHOR_ENABLED
           value: "false"
+        # Ruling 2: world-state checks `criteria_eval` cannot express (volume
+        # empty, hut structure, chest contents, positions) are run over RCON
+        # from INSIDE this container. The password comes by reference only —
+        # the harness reads $RCON_PASSWORD at call time and never prints it,
+        # stores it, or passes it in a report. The mc-server container already
+        # has the same secret for enabling RCON; this is the client half.
+        - name: RCON_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: minecraft-rcon
+              key: password
+        - name: RCON_PORT
+          value: "25575"
       ports:
         - containerPort: 5000
           name: dashboard

@@ -91,13 +91,27 @@ class TestUndecidableTasks(unittest.TestCase):
                          {t.name for t in task_suite.undecidable_tasks()})
         self.assertTrue(s["undecidable_orders"])
 
-    def test_the_four_41_orders_without_a_predicate_are_present(self):
-        # These four are named in the docstring as uncheckable today. If one
-        # disappears entirely, the suite silently stopped covering 4.1.
-        names = {t.name for t in task_suite.undecidable_tasks()}
+    def test_the_four_41_orders_are_scored_by_a_world_check(self):
+        # Ruling 2: these four are NOT undecidable — the harness grades them
+        # against the world. They must be in world_check_tasks(), carry a named
+        # check, and NOT be in the residual undecidable set.
+        by_name = {t.name: t for t in task_suite.world_check_tasks()}
+        und = {t.name for t in task_suite.undecidable_tasks()}
         for want in ("clear_area", "build_hut", "store_in_chest",
                      "survive_night"):
-            self.assertIn(want, names)
+            with self.subTest(task=want):
+                self.assertIn(want, by_name)
+                self.assertTrue(by_name[want].world_check)
+                self.assertNotIn(want, und)
+
+    def test_the_residual_gap_is_the_two_unreachable_orders(self):
+        # Still unscored: move_to_area (needs a real-player mark no eval mod
+        # supplies) and return_to_cleared (the harness does not record the
+        # cleared anchor for it to return to). If this grows, a spec delta is
+        # owed to the lead.
+        self.assertEqual(
+            {t.name for t in task_suite.undecidable_tasks()},
+            {"move_to_area", "return_to_cleared"})
 
 
 class TestCoverage(unittest.TestCase):
@@ -125,6 +139,81 @@ class TestCoverage(unittest.TestCase):
         # and a bug there would be invisible.
         strategies = {t.expects_strategy for t in task_suite.decidable_tasks()}
         self.assertGreaterEqual(len(strategies), 2)
+
+
+class TestWorldStateCheckDispatch(unittest.TestCase):
+    """world_state_check dispatches by name; each branch is driven for real."""
+
+    def _task(self, name):
+        return next(t for t in task_suite.world_check_tasks() if t.name == name)
+
+    def test_clear_area_pass_and_fail(self):
+        t = self._task("clear_area")
+        air = {(0, 0, 0): "minecraft:air", (1, 0, 0): "minecraft:cave_air"}
+        ok = task_suite.world_state_check(t, {"volume": air})
+        self.assertTrue(ok.satisfied)
+        self.assertEqual(ok.strategy, "world_check")
+        dirty = {(0, 0, 0): "minecraft:stone"}
+        bad = task_suite.world_state_check(t, {"volume": dirty})
+        self.assertFalse(bad.satisfied)
+
+    def test_store_in_chest_pass(self):
+        t = self._task("store_in_chest")
+        r = task_suite.world_state_check(
+            t, {"items_per_chest": {(1, 2, 3): 4}})
+        self.assertTrue(r.satisfied)
+
+    def test_survive_night_pass_and_fail(self):
+        t = self._task("survive_night")
+        ok = task_suite.world_state_check(
+            t, {"start_daytime": 13000, "end_daytime": 0, "deaths": 0})
+        self.assertTrue(ok.satisfied)
+        died = task_suite.world_state_check(
+            t, {"start_daytime": 13000, "end_daytime": 0, "deaths": 1})
+        self.assertFalse(died.satisfied)
+
+    def test_unread_reading_raises_not_false(self):
+        # An unread volume is not "empty": it must raise, never pass or fail.
+        import world_checks as WC
+        t = self._task("clear_area")
+        with self.assertRaises(WC.WorldCheckError):
+            task_suite.world_state_check(t, {"volume": {}})
+
+    def test_unknown_check_name_raises(self):
+        from dataclasses import replace
+        t = replace(self._task("clear_area"), world_check="nonsense")
+        with self.assertRaises(UndecidableTask):
+            task_suite.world_state_check(t, {})
+
+
+class TestSurviveNightPredicate(unittest.TestCase):
+    def setUp(self):
+        import world_checks
+        self.WC = world_checks
+
+    def test_spanning_dusk_to_dawn_without_death_passes(self):
+        ok, _ = self.WC.survive_night_ok(
+            start_daytime=13001, end_daytime=999, deaths=0)
+        self.assertTrue(ok)
+
+    def test_death_fails(self):
+        ok, why = self.WC.survive_night_ok(
+            start_daytime=13001, end_daytime=999, deaths=2)
+        self.assertFalse(ok)
+        self.assertIn("died", why)
+
+    def test_never_reaching_dusk_fails_even_with_no_death(self):
+        # Sitting still all day must not pass by doing nothing.
+        ok, why = self.WC.survive_night_ok(
+            start_daytime=100, end_daytime=6000, deaths=0)
+        self.assertFalse(ok)
+        self.assertIn("never reached dusk", why)
+
+    def test_not_reaching_dawn_fails(self):
+        ok, why = self.WC.survive_night_ok(
+            start_daytime=13001, end_daytime=15000, deaths=0)
+        self.assertFalse(ok)
+        self.assertIn("dawn", why)
 
 
 if __name__ == "__main__":

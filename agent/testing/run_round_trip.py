@@ -119,12 +119,14 @@ def main(argv=None) -> int:
         print(f"task {task.name!r} needs_world=False; a round-trip is pointless "
               "for it — run it with task_suite directly", file=sys.stderr)
         return 2
-    if not task.decidable:
-        # Refuse before spending a 10Gi pod and ~20 minutes: the task has no
-        # criterion, so `settle` would raise UndecidableTask only after the
-        # order had run.
-        print(f"task {task.name!r} is undecidable (no criterion in "
-              "criteria_eval's grammar) — nothing could settle it, so a "
+    if not task.decidable and not task.world_check:
+        # Refuse before spending a 10Gi pod and ~20 minutes: the task has
+        # neither a criterion nor a harness world check, so nothing could settle
+        # it and a round-trip would measure nothing. A world_check task IS
+        # scored (decidable=False only keeps it out of criteria_eval.settle), so
+        # it is NOT refused here.
+        print(f"task {task.name!r} is unscored (no criteria_eval criterion and "
+              "no harness world check) — nothing would settle it, so a "
               "round-trip would measure nothing", file=sys.stderr)
         return 2
 
@@ -245,6 +247,33 @@ def _print_report(report, task, args, name) -> None:
     print(f"  pod deleted" if report.get("destroyed") else "  pod KEPT (--keep)")
 
 
+def _gather_world_readings(world, task, anchor, night_start) -> dict:
+    """Collect, over RCON, whatever `task.world_check` needs to decide.
+
+    Every read raises WorldReadingError if the world cannot be read; that
+    propagates as a harness fault, never a False verdict. `anchor` is the
+    spawn coordinate the task filled from the world, so the scan is centred on
+    where the bot actually is, not an assumed origin.
+    """
+    x, y, z = anchor.get("x"), anchor.get("y"), anchor.get("z")
+    if x is None:
+        raise OP.HarnessError(
+            f"world_check {task.world_check!r} needs an anchor coordinate, "
+            "but the task filled no spawn placeholder")
+    if task.world_check == "clear_area":
+        return EW.read_clear_area_volume(world, x, y, z)
+    if task.world_check == "build_hut":
+        return EW.read_hut_regions(world, x, y, z)
+    if task.world_check == "store_in_chest":
+        return EW.read_chests(world, x, y, z)
+    if task.world_check == "survive_night":
+        if night_start is None:
+            raise OP.HarnessError(
+                "survive_night: no start daytime was captured before the plan ran")
+        return EW.read_night_readings(world, world.bot_name, night_start)
+    raise OP.HarnessError(f"unknown world_check {task.world_check!r}")
+
+
 def _run_against_world(world, task, args, report, step, name) -> int:
     """The body of `main` once the world exists. Kept separate so the whole
     thing can sit inside one try/finally without re-indenting the report code.
@@ -338,11 +367,40 @@ def _run_against_world(world, task, args, report, step, name) -> int:
                 "arena reset did not take: " + "; ".join(arena.failures))
 
     t0 = time.time()
+    # For a world_check task the plan is still run (so the bot really attempts
+    # the order), but its verdict is NOT criteria_eval: the harness reads the
+    # world over RCON and decides. We capture the daytime BEFORE for
+    # survive_night, run the plan, then read and settle.
+    night_start = None
+    if task.world_check == "survive_night":
+        night_start = EW.read_daytime(world)
     rt = RT.run_one(world, task, trial=args.trial,
                     plan_timeout_s=args.plan_timeout,
                     close_timeout_s=args.close_timeout,
                     model=(report.get("model_resolved") or {}).get("model"))
     report["round_trip"] = rt.as_dict()
+
+    if task.world_check:
+        s = step(f"world-check: {task.world_check}")
+        anchor = RT.world_placeholders(world, task).get("spawn") or {}
+        readings = _gather_world_readings(world, task, anchor, night_start)
+        wc = TS.world_state_check(task, readings)
+        report["world_check"] = {
+            "kind": task.world_check, "satisfied": wc.satisfied,
+            "reason": wc.reason,
+        }
+        # Fold the harness verdict into the round-trip result so the rest of the
+        # report (passed/outcome/cause) speaks one language. `passed` is a
+        # computed property: set the fields it reads, not `passed` itself.
+        rt.settled = wc.satisfied
+        rt.strategy = "world_check"
+        rt.strategy_matched = True       # the task WAS built for world_check
+        rt.settle_reason = wc.reason
+        if not wc.satisfied:
+            rt.errors = list(rt.errors or []) + [f"world_check: {wc.reason}"]
+        report["round_trip"] = rt.as_dict()
+        s["detail"] = report["world_check"]
+        s["ok"] = wc.satisfied
 
     records = RT.read_trajectory(world)
     report["trajectory"] = {

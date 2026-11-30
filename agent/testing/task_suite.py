@@ -55,10 +55,16 @@ proposed spec delta with the reason, not silently declared away:
     move_to_area / come_to_me  needs a mark that only a real player can set
                                (see that task's note; no fake-player source)
 
-Every such task is `decidable=False` and carries NO `criteria`, so it cannot be
-settled by a model (`l3_fallback`) while looking like a pass.
-`undecidable_tasks()` still names them so a run reports the gap explicitly
-rather than averaging it away.
+The four grammar-missing orders above (clear_area, build_hut, store_in_chest,
+survive_night) are therefore SCORED — by `world_check="..."` and
+`world_state_check()`, with the predicate in world_checks.py. They carry
+`decidable=False` so `settle()` refuses them (a model must never grade them),
+but they are not unscored.
+
+`undecidable_tasks()` now names only the RESIDUAL gap (orders with neither a
+criteria nor a world check: move_to_area and return_to_cleared) so a run reports
+that explicitly rather than averaging it away. `world_check_tasks()` names the
+harness-graded ones for the opposite reason: to show they WERE scored.
 """
 from __future__ import annotations
 
@@ -89,6 +95,13 @@ class EvalTask:
     decidable: bool = True
     # Which 4.1 order this implements, so the mapping is checkable.
     spec_order: str = ""
+    # For an order `criteria_eval` cannot grade, the HARNESS-side world check
+    # that settles it instead (see world_checks.py). Named here so the task
+    # file, not the runner, says what each order means. Empty for a task that
+    # `criteria_eval` grades. When set, `decidable` stays False *for settle()*
+    # (this task must never be fed to criteria_eval) but the task IS scored --
+    # by `world_state_check()` below, against the live world.
+    world_check: str = ""
     # Every tolerance this task's verdict depends on, in the task file rather
     # than buried in a grader: (label, number, source). The number is what the
     # check ACTUALLY applies, and the source says where it came from so a
@@ -233,49 +246,64 @@ TASKS: tuple[EvalTask, ...] = (
         note="decidable without a server; the only task runnable standalone",
         spec_order="(report-only control)",
     ),
-    # ── orders in 4.1 with NO predicate in criteria_eval's grammar ─────────
+    # ── orders in 4.1 settled by a HARNESS-side world check, not criteria_eval ─
+    # `decidable=False` means "do not hand this to criteria_eval.settle": a
+    # model would decide it. It does NOT mean unscored -- `world_check` names
+    # the RCON predicate that scores it against the live world instead.
     EvalTask(
         name="clear_area",
         order_text="clear a 5x5x5 area around you",
-        criteria="",           # deliberately empty: see decidable=False
-        expects_strategy="",
+        criteria="",           # criteria_eval cannot read a volume; scored by world_check
+        expects_strategy="world_check",
         needs_world=True,
         decidable=False,
-        note="no 'volume is empty' predicate exists; scoring it would be a "
-             "model judging a screenshot it cannot take",
+        world_check="clear_area",
+        note="criteria_eval has no 'volume is empty' predicate. Settled by "
+             "world_checks.clear_area_ok over a 5x5x5 RCON scan centred on the "
+             "anchor recorded at task setup: every cell must be air/cave_air/"
+             "void_air. An unread volume raises, never passes.",
         spec_order="clear a 5x5x5 area",
     ),
     EvalTask(
         name="build_hut",
         order_text="build a 5x5 hut",
-        criteria="",           # deliberately empty
-        expects_strategy="",
+        criteria="",           # scored by world_check
+        expects_strategy="world_check",
         needs_world=True,
         decidable=False,
-        note="no 'structure exists' predicate; a single placed_block check "
-             "would pass while the hut is absent",
+        world_check="build_hut",
+        note="a DEFINED structure, loose on purpose: >= 12 solid blocks in a "
+             "5-wide footprint ring AND >= 1 solid block above the anchor "
+             "(world_checks.hut_ok). A pile or a flat pad fails. This is a "
+             "hut-SHAPED proxy, named as a proxy, not a hut detector.",
         spec_order="build a 5x5 hut",
     ),
     EvalTask(
         name="store_in_chest",
         order_text="store your items in a chest",
-        criteria="",           # deliberately empty
-        expects_strategy="",
+        criteria="",           # scored by world_check
+        expects_strategy="world_check",
         needs_world=True,
         decidable=False,
-        note="no 'container contents' predicate; inventory counts go DOWN "
-             "when storing, so the inventory grammar cannot see it",
+        world_check="store_in_chest",
+        note="inventory goes DOWN when storing, so the inventory grammar "
+             "cannot see it. world_checks.chest_stored_ok reads each nearby "
+             "chest's Items over RCON and needs a total >= 1. An unread chest "
+             "raises; only chests actually read are passed.",
         spec_order="store items in a chest",
     ),
     EvalTask(
         name="survive_night",
         order_text="survive one night",
-        criteria="",           # deliberately empty
-        expects_strategy="",
+        criteria="",           # scored by world_check
+        expects_strategy="world_check",
         needs_world=True,
         decidable=False,
-        note="no day/time or death predicate; a bot in a hole and a bot "
-             "fighting both pass any check expressible today",
+        world_check="survive_night",
+        note="requires reaching a full night cycle with the bot never dying "
+             "(a death drops its score/<=0 health). The world check asks RCON "
+             "for time-of-day and the bot's health/death count; the bot must "
+             "span one night without a death. See world_checks.survive_night_ok.",
         spec_order="survive one night",
     ),
     EvalTask(
@@ -340,23 +368,64 @@ def settle(task: EvalTask, bot: str, last_result_text: str, *, criteria_eval=Non
         reason=reason, expected_strategy=task.expects_strategy)
 
 
+def world_state_check(task: EvalTask, readings: dict) -> TaskOutcome:
+    """Settle a `world_check` task against readings the runner gathered.
+
+    `readings` is whatever the runner collected over RCON for this order (a
+    block volume, chest contents, daytime/deaths). The predicate itself lives in
+    world_checks.py; this only dispatches by the task's `world_check` name, so
+    the runner never hardcodes a verdict. A missing reading is a WorldCheckError
+    (unread), never a False.
+    """
+    if not task.world_check:
+        raise UndecidableTask(
+            f"task {task.name!r} has no world_check; it is neither gradeable by "
+            "criteria_eval nor scored by a harness check")
+    import world_checks as WC
+    if task.world_check == "clear_area":
+        ok, reason = WC.clear_area_ok(readings["volume"])
+    elif task.world_check == "build_hut":
+        ok, reason = WC.hut_ok(readings["ring"], readings["above"])
+    elif task.world_check == "store_in_chest":
+        ok, reason = WC.chest_stored_ok(readings["items_per_chest"])
+    elif task.world_check == "survive_night":
+        ok, reason = WC.survive_night_ok(
+            start_daytime=readings["start_daytime"],
+            end_daytime=readings["end_daytime"],
+            deaths=readings["deaths"])
+    else:
+        raise UndecidableTask(
+            f"task {task.name!r} names world_check {task.world_check!r}, which "
+            "world_state_check does not implement")
+    return TaskOutcome(
+        task=task.name, satisfied=bool(ok), strategy="world_check",
+        reason=reason, expected_strategy=task.expects_strategy)
+
+
 def runnable_without_world() -> tuple[EvalTask, ...]:
     """The subset a unit test or a no-server run may execute."""
     return tuple(t for t in TASKS if not t.needs_world and t.decidable)
 
 
 def decidable_tasks() -> tuple[EvalTask, ...]:
-    """Tasks with a criterion `criteria_eval` can settle without a model."""
+    """Tasks `criteria_eval` can settle without a model."""
     return tuple(t for t in TASKS if t.decidable)
 
 
-def undecidable_tasks() -> tuple[EvalTask, ...]:
-    """4.1 orders this suite cannot check yet, named so a run reports them.
+def world_check_tasks() -> tuple[EvalTask, ...]:
+    """Tasks graded by a harness-side RCON check instead of criteria_eval."""
+    return tuple(t for t in TASKS if t.world_check)
 
-    A report that silently omitted these would claim suite coverage it does
-    not have; a report that scored them would be a model deciding.
+
+def undecidable_tasks() -> tuple[EvalTask, ...]:
+    """4.1 orders this suite still cannot check, named so a run reports them.
+
+    This is now the RESIDUAL gap only: a `world_check` task is no longer
+    unscored (the harness grades it against the world), so it is not here. A
+    report that silently omitted the residual would claim coverage it lacks; a
+    report that scored it would be a model deciding.
     """
-    return tuple(t for t in TASKS if not t.decidable)
+    return tuple(t for t in TASKS if not t.decidable and not t.world_check)
 
 
 def summary(outcomes: list[TaskOutcome]) -> dict:
@@ -377,6 +446,7 @@ def summary(outcomes: list[TaskOutcome]) -> dict:
         "inconclusive": sum(1 for o in outcomes if o.strategy == "inconclusive"),
         "by_strategy": by_strategy,
         # The gap is part of the report, not an omission from it.
+        "world_checked": [t.name for t in world_check_tasks()],
         "undecidable": [t.name for t in undecidable_tasks()],
         "undecidable_orders": [t.spec_order for t in undecidable_tasks()],
         "results": [
