@@ -459,6 +459,117 @@ class FailureCauseInReportTest(unittest.TestCase):
                        "action_failed", "stuck", "timeout", "harness_error"))
 
 
+class PodLogsInReportTest(FailureCauseInReportTest):
+    """The container tail must reach the REPORT, not just the disk.
+
+    Measured (mine_stone s1): the plan was created and then nothing happened
+    for 15 minutes; the pod was torn down and its only explanation went with
+    it. Capturing the logs but printing the report before the capture (the
+    ordering this runner used to have) leaves the same hole.
+
+    KILLS:
+      * not calling capture_pod_logs in the finally -> test_logs_are_captured
+      * printing the report inside the body, before the finally ->
+        test_the_printed_report_carries_them
+    """
+
+    def _run_with_logs(self, captured_logs):
+        import run_round_trip as R
+        import eval_world as EW
+        records = [{"type": "call", "phase": "plan", "parsed": {"task": "x"}}]
+
+        class _RT:
+            plan_found = True
+            plan_close = None
+            accepted = True
+            settled = False
+            strategy = "world_state"
+            strategy_matched = True
+            settle_reason = "holdings 0/16"
+            passed = False
+            observed = True
+            errors = ["no plan_close observed"]
+            order_id = "o1"
+
+            def as_dict(self):
+                return {"plan_found": True, "plan_close": None,
+                        "accepted": True, "settled": False, "errors": self.errors}
+
+        world = _World()
+        seen = {"order": []}
+
+        def _cap(w, name):
+            seen["order"].append("capture")
+            return captured_logs
+
+        def _destroy(w):
+            seen["order"].append("destroy")
+
+        with mock.patch.object(EW, "create_eval_world", lambda *a, **k: world), \
+             mock.patch.object(EW, "sweep_leftovers", return_value={
+                 "pods_found": [], "pods_deleted": [], "dbs_found": [],
+                 "dbs_deleted": [], "errors": []}), \
+             mock.patch.object(EW, "destroy_eval_world", _destroy), \
+             mock.patch.object(EW, "capture_pod_logs", _cap), \
+             mock.patch.object(EW, "measure_boot", lambda w, timeout_s=0: {
+                 "memory_peak_bytes": 1, "memory_anon_bytes": 1,
+                 "memory_inactive_file_bytes": 1, "boot_s": 1.0}), \
+             mock.patch.object(R.OP, "assert_no_oom_kill", lambda w, limit_bytes=None: {
+                 "memory.max": "1", "oom": 0, "oom_kill": 0}), \
+             mock.patch.object(EW, "mod_set_identity", lambda w: {"count": 1}), \
+             mock.patch.object(EW, "assert_scoring_flags",
+                               lambda w: {"L4_ENABLED": False}), \
+             mock.patch.object(R, "_set_bot_model", lambda w, m: {"model": m}), \
+             mock.patch.object(EW, "agent_startup_evidence",
+                               lambda w: {"found": True, "line": "x"}), \
+             mock.patch.object(EW, "reset_plan_memory", lambda w, t: {"clean": True}), \
+             mock.patch.object(R.RT, "world_placeholders", lambda w, t: {}), \
+             mock.patch.object(R.RT, "run_one", lambda *a, **k: _RT()), \
+             mock.patch.object(R.RT, "read_trajectory", lambda w: records):
+            R.main(["--task", "give_and_count", "--trial", "t1", "--json"])
+        return seen
+
+    def test_logs_are_captured(self):
+        seen = self._run_with_logs({"agent": {"ok": True, "lines": 5}})
+        self.assertIn("capture", seen["order"],
+                      "the containers' logs must be captured during the trial")
+
+    def test_capture_happens_BEFORE_destroy(self):
+        # Order is the whole point: once the pod is gone `kubectl logs` has
+        # nothing to read. destroy-then-capture is the same as no capture.
+        seen = self._run_with_logs({"agent": {"ok": True, "lines": 5}})
+        self.assertEqual(seen["order"], ["capture", "destroy"],
+                         "logs must be captured BEFORE the pod is destroyed; "
+                         f"saw {seen['order']}")
+
+    def test_the_printed_report_carries_them(self):
+        captured_logs = {"agent": {"ok": True, "lines": 5, "path": "/tmp/x/agent.log"},
+                         "mc-server": {"ok": False, "reason": "not started"}}
+        import json as _json
+        with mock.patch("builtins.print") as p:
+            # _run_with_logs drives main, which prints the report.
+            self._run_with_logs(captured_logs)
+        printed = []
+        for call in p.call_args_list:
+            if not call[0]:
+                continue
+            try:
+                cand = _json.loads(call[0][0])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(cand, dict) and "trajectory" in cand:
+                printed.append(cand)
+        self.assertTrue(printed, "no JSON report was printed")
+        # The LAST report is the one a caller reads. An earlier print (inside
+        # the body, before the finally captured the logs) would lack pod_logs
+        # while a later one had it -- so only the last print proves ordering.
+        rep = printed[-1]
+        self.assertIn("pod_logs", rep,
+                      "the LAST report printed must carry the log paths, not only "
+                      "write them to disk")
+        self.assertEqual(rep["pod_logs"]["agent"]["lines"], 5)
+
+
 class TestUndecidableIsRefusedBeforeAPod(unittest.TestCase):
     """An undecidable task must cost nothing, not a 20-minute pod.
 

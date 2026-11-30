@@ -146,9 +146,18 @@ def main(argv=None) -> int:
     # Reaching here means create_eval_world returned a world and did not raise,
     # so the step really did succeed.
     s["ok"] = True
+    rc = 1
     try:
-        return _run_against_world(world, task, args, report, step, name)
+        rc = _run_against_world(world, task, args, report, step, name)
     finally:
+        # Logs FIRST, then destroy: the containers' own lines are the only
+        # record of WHY a stall stalled, and they die with the pod. Captured on
+        # every exit path (including an exception this function never returns
+        # from), because the interesting failures are the ones that raise.
+        try:
+            report["pod_logs"] = EW.capture_pod_logs(world, name)
+        except Exception as exc:  # log capture must never block teardown
+            report["pod_logs"] = {"error": f"capture raised: {exc}"}
         # Everything after create_eval_world is inside this. Before it, an OOM
         # raise, a rejected order or a crashed boot left a 10Gi pod and its
         # database behind -- measured twice (t8, t9), both requiring a manual
@@ -157,6 +166,56 @@ def main(argv=None) -> int:
         if not args.keep:
             EW.destroy_eval_world(world)
             report["destroyed"] = True
+
+    # Printed HERE, after the finally, so pod_logs and destroyed are in the
+    # output. Printing inside the body (where the steps are built) would omit
+    # both -- a report that silently lacks the evidence it was added to carry.
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        _print_report(report, task, args, name)
+    return rc
+
+
+def _print_report(report, task, args, name) -> None:
+    rt = report.get("round_trip") or {}
+    boot = report.get("boot") or {}
+    mr = report.get("model_resolved") or {}
+
+    def g(key, default=None):
+        return rt.get(key, default)
+
+    print(f"run {name}  task {task.name}  trial {args.trial}")
+    print(f"  pod       {report.get('pod')}")
+    print(f"  boot      {boot.get('boot_s')}s  peak {boot.get('memory_peak_bytes')} B  "
+          f"anon {boot.get('memory_anon_bytes')} B  "
+          f"inactive_file {boot.get('memory_inactive_file_bytes')} B")
+    print(f"  mods      {(report.get('mods') or {}).get('count')} jars  "
+          f"hash {((report.get('mods') or {}).get('mod_set_hash') or '')[:16]}")
+    print(f"  model     {mr.get('model')}")
+    l3 = report.get("l3_path") or {}
+    print(f"  l3 path   {l3.get('found')}  {(l3.get('line') or '')[:90]}")
+    print(f"  order     {g('order_id')}  accepted={g('accepted')}")
+    print(f"  plan      found={g('plan_found')} matched={g('plan_matched')} ({g('plan_waited_s')}s)")
+    print(f"  close     {json.dumps(g('plan_close')) if g('plan_close') else 'NONE'}")
+    print(f"  settle    satisfied={g('settled')} strategy={g('strategy')} "
+          f"expected={task.expects_strategy} matched={g('strategy_matched')}")
+    print(f"  reason    {g('settle_reason')}")
+    cause = (report.get("trajectory") or {}).get("cause") or {}
+    print(f"  cause     {cause.get('reason')}  {cause.get('detail') or ''}")
+    print(f"  oom       {report.get('oom')}")
+    print(f"  outcome   {report.get('outcome')}")
+    for e in (g("errors") or []):
+        print(f"  error     {e}")
+    logs = report.get("pod_logs") or {}
+    for container, info in logs.items():
+        if isinstance(info, dict) and info.get("ok"):
+            print(f"  logs      {container}: {info.get('lines')} lines -> {info.get('path')}"
+                  f"{'  (TAIL-CAPPED)' if info.get('truncated') else ''}")
+        else:
+            print(f"  logs      {container}: NOT CAPTURED ({info})" if isinstance(info, dict)
+                  else f"  logs      {container}: NOT CAPTURED ({info})")
+    print(f"  pod deleted" if report.get("destroyed") else "  pod KEPT (--keep)")
 
 
 def _run_against_world(world, task, args, report, step, name) -> int:
@@ -169,7 +228,6 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     s["ok"] = boot.get("memory_peak_bytes") is not None
     if not s["ok"]:
         report["outcome"] = "boot failed"
-        print(json.dumps(report, indent=2) if args.json else report)
         return 1
 
     oom = OP.assert_no_oom_kill(world)
@@ -257,30 +315,6 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         report["outcome"] = ("incomplete: " + "; ".join(
             rt.errors or ["see steps"]))
 
-    if args.json:
-        print(json.dumps(report, indent=2))
-    else:
-        print(f"run {name}  task {task.name}  trial {args.trial}")
-        print(f"  pod       {world.pod_name}")
-        print(f"  boot      {boot.get('boot_s')}s  peak {boot.get('memory_peak_bytes')} B  "
-              f"anon {boot.get('memory_anon_bytes')} B  "
-              f"inactive_file {boot.get('memory_inactive_file_bytes')} B")
-        print(f"  mods      {report['mods'].get('count')} jars  hash {report['mods'].get('mod_set_hash','')[:16]}")
-        print(f"  model     {report['model_resolved'].get('model')}")
-        print(f"  l3 path   {report['l3_path'].get('found')}  {report['l3_path'].get('line','')[:90]}")
-        print(f"  order     {rt.order_id}  accepted={rt.accepted}")
-        print(f"  plan      found={rt.plan_found} matched={rt.plan_matched} ({rt.plan_waited_s}s)")
-        print(f"  close     {json.dumps(rt.plan_close) if rt.plan_close else 'NONE'}")
-        print(f"  settle    satisfied={rt.settled} strategy={rt.strategy} "
-              f"expected={task.expects_strategy} matched={rt.strategy_matched}")
-        print(f"  reason    {rt.settle_reason}")
-        print(f"  oom       {report['oom']}")
-        print(f"  outcome   {report['outcome']}")
-        for e in rt.errors:
-            print(f"  error     {e}")
-
-    if not args.keep:
-        print(f"  pod deleted")
     return 0 if rt.passed else 1
 
 

@@ -457,5 +457,91 @@ class SweepTest(unittest.TestCase):
         self.assertEqual([c for c in self.calls if "psql" in c], [])
 
 
+class CapturePodLogsTest(unittest.TestCase):
+    """The container tail must be on disk before teardown, and must say what
+    it actually got.
+
+    KILLS:
+      * dropping `--tail` (an uncapped log fills the disk) ->
+        test_it_tail_caps_each_container
+      * writing a file for a container whose log RAISED (an empty file reads
+        like a quiet run) -> test_a_container_with_no_log_is_reported_missing
+      * reporting ok without a path/line count -> test_it_records_what_it_got
+    """
+
+    def setUp(self):
+        self.orig = EW._kubectl
+        self.orig_dir = EW.TRIAL_LOG_DIR
+        self.tmp = pathlib.Path(self._tmpdir())
+        EW.TRIAL_LOG_DIR = self.tmp
+        self.calls = []
+
+    def tearDown(self):
+        EW._kubectl = self.orig
+        EW.TRIAL_LOG_DIR = self.orig_dir
+
+    def _tmpdir(self):
+        import tempfile
+        d = tempfile.mkdtemp(prefix="evallogs-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        return d
+
+    def _fake(self, behaviour=None):
+        behaviour = behaviour or {}
+        def run(*args, **kw):
+            a = list(args)
+            self.calls.append(a)
+            class P:
+                returncode = 0
+                stderr = ""
+                stdout = ""
+            p = P()
+            if a[:1] == ["logs"]:
+                c = a[a.index("-c") + 1]
+                if c in behaviour:
+                    rc, out, err = behaviour[c]
+                    p.returncode, p.stdout, p.stderr = rc, out, err
+                else:
+                    p.stdout = f"line1-{c}\nline2-{c}\n"
+            return p
+        return run
+
+    class _W:
+        namespace = "minecraft-test"
+        pod_name = "eval-o2-x"
+
+    def test_it_tail_caps_each_container(self):
+        EW._kubectl = self._fake()
+        EW.capture_pod_logs(self._W(), "run1")
+        log_calls = [c for c in self.calls if c[:1] == ["logs"]]
+        self.assertEqual(len(log_calls), 2)
+        for c in log_calls:
+            self.assertIn("--tail", c)
+            self.assertEqual(c[c.index("--tail") + 1], str(EW.LOG_TAIL_LINES))
+
+    def test_a_container_with_no_log_is_reported_missing(self):
+        EW._kubectl = self._fake({"agent": (1, "", "container not started")})
+        got = EW.capture_pod_logs(self._W(), "run2")
+        self.assertFalse(got["agent"]["ok"])
+        self.assertIn("not started", got["agent"]["reason"])
+        # No empty file was written in its place.
+        self.assertFalse((self.tmp / "run2" / "agent.log").exists())
+        self.assertNotIn("path", got["agent"])
+
+    def test_it_records_what_it_got(self):
+        EW._kubectl = self._fake()
+        got = EW.capture_pod_logs(self._W(), "run3")
+        self.assertTrue(got["mc-server"]["ok"])
+        self.assertEqual(got["mc-server"]["lines"], 2)
+        self.assertTrue(pathlib.Path(got["mc-server"]["path"]).exists())
+        self.assertFalse(got["mc-server"]["truncated"])
+
+    def test_a_full_tail_is_marked_truncated(self):
+        many = "\n".join(f"l{i}" for i in range(EW.LOG_TAIL_LINES))
+        EW._kubectl = self._fake({"agent": (0, many, ""), "mc-server": (0, "x\n", "")})
+        got = EW.capture_pod_logs(self._W(), "run4")
+        self.assertTrue(got["agent"]["truncated"])
+
+
 if __name__ == "__main__":
     unittest.main()

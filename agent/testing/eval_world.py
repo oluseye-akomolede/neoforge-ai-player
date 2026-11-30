@@ -104,6 +104,57 @@ def _kubectl_json(*args, timeout=30) -> dict:
     return json.loads(proc.stdout)
 
 
+# Pod logs die with the pod. A stall like mine_stone (plan created, then
+# nothing for 15 min) is only diagnosable from the agent's own lines, so the
+# tail is copied out BEFORE teardown. 2000 lines each is the cap the review
+# asked for: enough to hold a stall's start plus its last heartbeat, small
+# enough to keep out of git and to read.
+LOG_TAIL_LINES = 2000
+
+# Where the copies land on the host. Untracked (see .git/info/exclude): these
+# are evidence for one run, not source.
+TRIAL_LOG_DIR = Path("/tmp/eval-trial-logs")
+
+
+def capture_pod_logs(world, run_name: str, containers=("agent", "mc-server")) -> dict:
+    """Copy each container's last LOG_TAIL_LINES into TRIAL_LOG_DIR/<run_name>/.
+
+    Returns {container: {...}} describing EXACTLY what was written, so a caller
+    can tell "captured 2000 lines" from "captured 0, because the container
+    never started" — those are different facts and must not both read as
+    `captured`. A missing log is recorded with its rc and reason, never an
+    empty file that looks like a quiet run.
+    """
+    out_dir = TRIAL_LOG_DIR / run_name
+    got: dict = {}
+    for container in containers:
+        # No -f: `kubectl logs` exits when the buffer is drained. --tail caps
+        # the size at the source, so a chatty container cannot fill the disk.
+        proc = _kubectl("logs", "-n", world.namespace, world.pod_name,
+                        "-c", container, "--tail", str(LOG_TAIL_LINES),
+                        timeout=60)
+        entry: dict = {"container": container, "tail_lines": LOG_TAIL_LINES}
+        if proc.returncode != 0:
+            # A container that never started has no log; that is information,
+            # not a failure to hide.
+            entry["ok"] = False
+            entry["rc"] = proc.returncode
+            entry["reason"] = (proc.stderr or "").strip()[:300]
+            got[container] = entry
+            continue
+        text = proc.stdout or ""
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"{container}.log"
+        path.write_text(text)
+        entry["ok"] = True
+        entry["path"] = str(path)
+        entry["lines"] = len(text.splitlines())
+        entry["bytes"] = len(text.encode())
+        entry["truncated"] = entry["lines"] >= LOG_TAIL_LINES
+        got[container] = entry
+    return got
+
+
 def _parse_rfc3339(stamp: str) -> float | None:
     for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ"):
         try:
