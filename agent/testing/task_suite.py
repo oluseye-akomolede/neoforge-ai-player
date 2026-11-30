@@ -53,7 +53,8 @@ from __future__ import annotations
 
 import json
 import pathlib
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 
 
 class UndecidableTask(ValueError):
@@ -146,21 +147,28 @@ TASKS: tuple[EvalTask, ...] = (
     ),
     EvalTask(
         name="goto_coords",
-        order_text="go to 100 64 -200 and tell me when you are there",
-        criteria="bot at (100, 64, -200)",
+        order_text="go to {goto_x} {goto_y} {goto_z} and tell me when you are there",
+        criteria="bot at ({goto_x}, {goto_y}, {goto_z})",
         expects_strategy="world_state",
         needs_world=True,
-        note="explicit coordinates, unlike move_to_area which arrives via the "
-             "mark buffer; the two exercise different order paths",
+        note="coordinates are NOT literals: a task cannot know where a fresh "
+             "world's origin is, and a guessed (100,64,-200) may be inside a "
+             "hill or 4 blocks from spawn. The runner fills {goto_*} from the "
+             "bot's start position, so the order and the criterion name the "
+             "same real place",
         spec_order="goto coords",
     ),
     EvalTask(
         name="placed_block",
-        order_text="place a crafting_table next to you",
-        criteria="block at (0, 64, 0) is minecraft:crafting_table",
+        order_text="place a {block_id} next to you",
+        criteria="block at ({place_x}, {place_y}, {place_z}) is {block_id}",
         expects_strategy="world_state",
         needs_world=True,
-        note="reads the block, not the bot's report of the block",
+        note="the coordinate is filled from the world, not assumed: (0,64,0) "
+             "is likely spawn, so a pre-existing crafting_table there would "
+             "satisfy the check before the bot acted. The runner reads a "
+             "block the bot can reach and verifies the target is not already "
+             "the wanted block",
         spec_order="build a 5x5 hut (single-block sanity variant)",
     ),
     EvalTask(
@@ -325,3 +333,43 @@ def summary(outcomes: list[TaskOutcome]) -> dict:
             for o in outcomes
         ],
     }
+
+
+# ── filling world-derived placeholders ─────────────────────────────────────
+_PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
+
+
+class UnfilledPlaceholder(ValueError):
+    """A {placeholder} survived into an order or criterion.
+
+    Worse than a wrong coordinate: `criteria_eval` would fail to parse
+    "bot at ({x}, ...)" and the task would fall through to l3_fallback, where a
+    model decides. A run must never reach settle() with one left.
+    """
+
+
+def placeholders(task: EvalTask) -> set[str]:
+    """The names this task needs filled, in order text and criterion."""
+    return set(_PLACEHOLDER.findall(task.order_text)) | set(
+        _PLACEHOLDER.findall(task.criteria))
+
+
+def fill(task: EvalTask, values: dict[str, object]) -> EvalTask:
+    """Return the task with its placeholders filled from real world readings.
+
+    Raises rather than leaving a `{...}` behind, so a missing value is a
+    named harness fault instead of a criterion that silently reads to a model.
+    """
+    need = placeholders(task)
+    missing = need - set(values)
+    if missing:
+        raise UnfilledPlaceholder(
+            f"{task.name} needs {sorted(need)} but {sorted(missing)} were not "
+            "supplied; a placeholder left in a criterion makes it unparseable "
+            "and l3_fallback would decide the task")
+    vals = {k: str(values[k]) for k in need}
+    return replace(
+        task,
+        order_text=task.order_text.format(**vals),
+        criteria=task.criteria.format(**vals) if task.criteria else "",
+    )

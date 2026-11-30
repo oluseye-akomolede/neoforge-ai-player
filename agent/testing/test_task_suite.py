@@ -31,7 +31,11 @@ class TestEveryCriterionParses(unittest.TestCase):
             if t.expects_strategy == "result_text":
                 continue      # decided by the result token, not the criterion
             with self.subTest(task=t.name):
-                c = t.criteria
+                # Fill any world-derived placeholders first: the criterion the
+                # eval actually settles is the filled one. Checking the raw
+                # template would test a string no run ever passes to evaluate.
+                c = task_suite.fill(t, {k: 0 for k in
+                                        task_suite.placeholders(t)}).criteria
                 matched = (
                     criteria_eval._BLOCK_PATTERN.search(c)
                     or criteria_eval._INVENTORY_PATTERN.search(c)
@@ -124,3 +128,56 @@ class TestCoverage(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWorldDerivedPlaceholders(unittest.TestCase):
+    """A criterion must never be decided by a guessed or missing coordinate.
+
+    (100,64,-200) and (0,64,0) were once literals here, invented rather than
+    measured. (0,64,0) is likely spawn, so a pre-existing crafting_table could
+    satisfy `placed_block` before the bot acted — a pass the bot never earned.
+    """
+
+    def test_coordinate_tasks_have_placeholders_not_literals(self):
+        import task_suite as T
+        for name in ("goto_coords", "placed_block"):
+            t = [x for x in T.TASKS if x.name == name][0]
+            self.assertTrue(T.placeholders(t),
+                            f"{name} has no placeholder; its coordinate is a "
+                            "literal nobody measured")
+
+    def test_fill_substitutes_every_placeholder(self):
+        import task_suite as T
+        t = [x for x in T.TASKS if x.name == "goto_coords"][0]
+        f = T.fill(t, {"goto_x": 212, "goto_y": 71, "goto_z": -88})
+        self.assertEqual(f.criteria, "bot at (212, 71, -88)")
+        self.assertNotIn("{", f.criteria)
+        self.assertNotIn("{", f.order_text)
+
+    def test_fill_raises_when_a_value_is_missing(self):
+        import task_suite as T
+        t = [x for x in T.TASKS if x.name == "goto_coords"][0]
+        with self.assertRaises(T.UnfilledPlaceholder):
+            T.fill(t, {"goto_x": 1})
+
+    def test_a_filled_criterion_reaches_the_production_evaluator(self):
+        # settle() must hand the FILLED criterion to criteria_eval, not the
+        # {placeholder} template. A template reaching evaluate parses as
+        # nothing and settles by l3_fallback (a model), silently.
+        import task_suite as T
+
+        class FakeCE:
+            def __init__(self):
+                self.seen = []
+
+            def evaluate(self, bot, subtask, last_result_text=""):
+                self.seen.append(subtask.criteria)
+                return True, "world_state", "ok"
+
+        fake = FakeCE()
+        t = [x for x in T.TASKS if x.name == "goto_coords"][0]
+        f = T.fill(t, {"goto_x": 212, "goto_y": 71, "goto_z": -88})
+        T.settle(f, "Evaluator", "", criteria_eval=fake)
+        self.assertEqual(fake.seen, ["bot at (212, 71, -88)"])
+        self.assertNotIn("{", fake.seen[0])
+
