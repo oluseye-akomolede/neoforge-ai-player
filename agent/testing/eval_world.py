@@ -73,7 +73,7 @@ TRAJECTORY_DIR = "/tmp/eval-trajectories"
 SEED_ENV = "SEED"
 
 
-def _kubectl(*args, capture=True, timeout=30) -> subprocess.CompletedProcess:
+def _kubectl(*args, capture=True, timeout=30, input_text=None) -> subprocess.CompletedProcess:
     """Bare `kubectl`, matching condition-for-condition with world.py:51.
 
     NOT verified that a kubectl binary is on PATH wherever this runs: this dev
@@ -86,8 +86,8 @@ def _kubectl(*args, capture=True, timeout=30) -> subprocess.CompletedProcess:
     the same invocation change; changing only this one would make the two
     disagree.
     """
-    return subprocess.run(["kubectl"] + list(args), capture_output=capture,
-                          text=True, timeout=timeout)
+    return subprocess.run(["kubectl", *args], capture_output=capture,
+                          input=input_text, text=True, timeout=timeout)
 
 
 def _kubectl_json(*args, timeout=30) -> dict:
@@ -427,30 +427,49 @@ def _write_eval_profile(world: EvalWorld, pod: dict) -> None:
 
 
 
-def wait_profile_readable(world: EvalWorld, timeout_s: int = 120, poll_s: int = 5) -> bool:
-    """Wait until the mounted eval profile is actually a readable JSON file.
+def read_profiles_in_pod(world: EvalWorld, timeout_s: int = 120,
+                         poll_s: int = 5) -> dict:
+    """Return ``{bot_name: model}`` as the agent's OWN loader resolves it.
 
-    A ConfigMap volume is populated by the kubelet's atomic writer AFTER the
-    mount is created: for a moment the directory exists and does not yet hold
-    `eval.json`. `load_profiles()` then returns [], the harness reads model
-    None, and the trial dies naming the profile as the culprit when the
-    profile was simply not there yet (observed: run t6 on 2026-11-30).
+    Why this does not wait on the file: a ConfigMap volume is populated by the
+    kubelet's atomic writer AFTER the mount exists, and `eval.json` is a
+    symlink through `..data`. Waiting on `cat eval.json` observed the file
+    readable while `agent.load_profiles()` — a DIFFERENT process, run a moment
+    later — still returned [] and reported model None (runs t6, t8, t9,
+    2026-11-30). Two probes for one fact can disagree in the window between
+    them, so this reads the SAME call the harness is about to trust, and polls
+    it until it resolves non-empty.
 
-    This waits on the FILE, not on the pod being Ready — the containers run
-    long before anything else reads the profile, so "the pod is up" does not
-    imply "the profile is readable".
+    This waits on the loader, not on the pod being Ready: the containers run
+    long before anything reads the profile, so "pod is up" does not imply
+    "profile took". Returns {} if it never resolves within the timeout.
     """
+    source = (
+        "import json, sys\n"
+        "sys.path.insert(0, '/opt/aibot-agent')\n"
+        "import agent\n"
+        "print(json.dumps({p.get('name'): p.get('model')\n"
+        "                  for p in agent.load_profiles() if p.get('name')}))\n"
+    )
     deadline = time.time() + timeout_s
-    path = EVAL_PROFILES_MOUNT + "/eval.json"
-    while time.time() < deadline:
-        # `cat` exits non-zero while the symlink target is still absent, so a
-        # zero exit is the signal that the atomic-writer swap has landed.
-        proc = _kubectl("exec", "-n", world.namespace, world.pod_name,
-                        "-c", "agent", "--", "cat", path)
-        if proc.returncode == 0 and (proc.stdout or "").strip().startswith("{"):
-            return True
+    while True:
+        proc = _kubectl("exec", "-i", "-n", world.namespace, world.pod_name,
+                        "-c", "agent", "--", "python3", "-B", "-",
+                        input_text=source)
+        if proc.returncode == 0 and (proc.stdout or "").strip():
+            try:
+                got = json.loads(proc.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                got = {}
+            if got:
+                return got
+        if time.time() >= deadline:
+            return {}
         time.sleep(poll_s)
-    return False
+
+
+# Kept as the old name so existing callers/tests keep one definition.
+wait_profile_readable = read_profiles_in_pod
 
 
 def wait_booted(world: EvalWorld, timeout_s: int = 1200, poll_s: int = 10) -> bool:

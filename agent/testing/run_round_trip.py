@@ -45,28 +45,16 @@ def _set_bot_model(world, model: str) -> dict:
 
     Both are read at trial time and both go in the report.
     """
-    # The ConfigMap's files land in the mount a moment after the mount exists.
-    # Read the profile only once it is there, or a fast read reports None and
-    # blames the profile for not taking (observed: run t6).
-    if not EW.wait_profile_readable(world):
+    # The ConfigMap's files land in the mount a moment after the mount exists,
+    # and the loader can lag the file: read the loader itself until it
+    # resolves, so the wait and the read are the same call (runs t6/t8/t9).
+    names = EW.read_profiles_in_pod(world)
+    if not names:
         raise OP.HarnessError(
-            f"the eval profile was never readable at {EW.EVAL_PROFILES_MOUNT}/eval.json "
-            "within 120s — the ConfigMap did not mount where PROFILES_DIR points")
-    source = (
-        "import json, os, sys\n"
-        "sys.path.insert(0, '/opt/aibot-agent')\n"
-        "import agent\n"
-        "names = {p.get('name'): p.get('model') for p in agent.load_profiles()}\n"
-        f"print(json.dumps({{'model': names.get({json.dumps(world.bot_name)!r}),"
-        " 'bots': sorted(k for k in names if k)}))\n"
-    )
-    rc, out, err = OP._run_python_in_pod(world, source, timeout=120)
-    lines = [ln for ln in (out or "").strip().splitlines() if ln.strip()]
-    if rc != 0 or not lines:
-        raise OP.HarnessError(
-            f"could not read the eval bot's profile back through the agent's "
-            f"loader (rc={rc}): {(err or '').strip()[-400:]}")
-    got = json.loads(lines[-1])
+            f"the agent's loader never resolved any profile from "
+            f"{EW.EVAL_PROFILES_MOUNT} within 120s — the ConfigMap did not "
+            "mount where PROFILES_DIR points, or the JSON was rejected")
+    got = {"model": names.get(world.bot_name), "bots": sorted(names)}
     if got.get("model") != model:
         raise OP.HarnessError(
             f"eval bot {world.bot_name!r} would run model {got.get('model')!r}, "

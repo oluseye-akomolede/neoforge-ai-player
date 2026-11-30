@@ -249,21 +249,45 @@ class ProfileReadinessTest(unittest.TestCase):
         EW._kubectl = fake_kubectl
         EW.time.sleep = lambda s: None
         try:
-            return EW.wait_profile_readable(world, timeout_s=1, poll_s=0), calls
+            return EW.read_profiles_in_pod(world, timeout_s=1, poll_s=0), calls
         finally:
             EW._kubectl, EW.time.sleep = orig_k, orig_s
 
-    def test_waits_until_the_file_appears(self):
-        # The stub returns one entry per poll; the empty reads must NOT be
-        # accepted as the answer, so a correct wait keeps polling to the
-        # third entry.
-        ok, calls = self._wait(["", '{"name": "Evaluator"}'])
-        self.assertTrue(ok)
+    def test_waits_until_the_loader_resolves(self):
+        # The stub returns one entry per poll; an empty read must NOT be
+        # accepted as the answer, so a correct wait keeps polling.
+        got, calls = self._wait(
+            ["", '{"Evaluator": "qwen3.8:27b-q4_K_M"}'])
+        self.assertEqual(got, {"Evaluator": "qwen3.8:27b-q4_K_M"},
+                         "the wait must return the loader's map, not a bool")
         self.assertEqual(len(calls), 2)
 
-    def test_never_ready_is_false_not_an_empty_success(self):
-        ok, _ = self._wait([""] * 50)
-        self.assertFalse(ok)
+    def test_never_resolving_is_empty_not_a_silent_success(self):
+        got, _ = self._wait([""] * 50)
+        self.assertEqual(got, {}, "an unresolved loader must read as {}")
+
+    def test_it_reads_the_loader_not_the_file(self):
+        """The whole point: the source run in the pod calls load_profiles().
+        A version that `cat`s eval.json would not see the loader lag that
+        produced model None on runs t6/t8/t9."""
+        sources = []
+
+        def fake_kubectl(*a, **k):
+            sources.append(k.get("input_text") or "")
+            return types.SimpleNamespace(
+                stdout='{"Evaluator": "qwen3.8:27b-q4_K_M"}', returncode=0)
+
+        orig = EW._kubectl
+        EW._kubectl = fake_kubectl
+        try:
+            EW.read_profiles_in_pod(
+                types.SimpleNamespace(namespace="ns", pod_name="pod"),
+                timeout_s=1, poll_s=0)
+        finally:
+            EW._kubectl = orig
+        joined = " ".join(sources)
+        self.assertIn("load_profiles", joined)
+        self.assertNotIn("cat /opt", joined)
 
 
 if __name__ == "__main__":
