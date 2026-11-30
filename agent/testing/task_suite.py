@@ -30,12 +30,38 @@ The first three need a live world; `talk_and_report` is decidable from the
 agent's report alone and so is the only one runnable without a server. The
 suite records WHICH strategy settled each task, so a run where the world-state
 tasks silently fell through to result_text is visible rather than averaged in.
+
+WHAT CANNOT BE DECIDED DETERMINISTICALLY
+----------------------------------------
+Task 4.1 lists ~12 orders, but `criteria_eval` can only check a fixed grammar:
+inventory counts, bot position, one block at one coordinate, dimension, kill
+count, and success/failure tokens in the result text. Four of the listed orders
+have no checkable predicate in that grammar:
+
+    clear a 5x5x5 area      no "volume is empty" predicate
+    build a 5x5 hut         no "structure exists" predicate
+    store items in a chest  no "container contents" predicate
+    survive one night       no day/time or death predicate
+
+Those tasks are declared here with `decidable=False` and NO `criteria`, so
+they cannot be settled by a model (`l3_fallback`) while looking like a pass.
+Scoring them today would mean a model deciding whether a structure exists —
+the sentence is plausible, the check is absent. `undecidable_tasks()` names
+them so a run reports the gap instead of averaging it away.
 """
 from __future__ import annotations
 
 import json
 import pathlib
 from dataclasses import dataclass, field
+
+
+class UndecidableTask(ValueError):
+    """The task has no criterion `criteria_eval` can check.
+
+    Distinct from a failed task: nothing was measured. Folding this into a miss
+    would score the suite's own gap as a bot failure.
+    """
 
 
 @dataclass(frozen=True)
@@ -46,12 +72,18 @@ class EvalTask:
     expects_strategy: str
     needs_world: bool
     note: str = ""
+    # False when `criteria_eval` has no predicate for this order. Such a task
+    # must never be scored: settling it would fall through to a model.
+    decidable: bool = True
+    # Which 4.1 order this implements, so the mapping is checkable.
+    spec_order: str = ""
 
 
 # Criterion strings are written in the exact grammar `criteria_eval` parses
-# (_INVENTORY_PATTERN / _POSITION_PATTERN / _BLOCK_PATTERN). A paraphrase here
-# would fall through to l3_fallback and be judged by a model instead of the
-# world — which is the failure mode this file exists to avoid.
+# (_INVENTORY_PATTERN / _POSITION_PATTERN / _BLOCK_PATTERN / the dimension and
+# kill patterns). A paraphrase here would fall through to l3_fallback and be
+# judged by a model instead of the world — the failure mode this file exists
+# to avoid.
 TASKS: tuple[EvalTask, ...] = (
     EvalTask(
         name="give_and_count",
@@ -60,6 +92,47 @@ TASKS: tuple[EvalTask, ...] = (
         expects_strategy="world_state",
         needs_world=True,
         note="counts real inventory, so a bot claiming success changes nothing",
+        spec_order="chop 10 logs",
+    ),
+    EvalTask(
+        name="mine_stone",
+        order_text="mine 16 stone and tell me when you have it",
+        criteria="inventory has at least 16 minecraft:cobblestone",
+        expects_strategy="world_state",
+        needs_world=True,
+        note="'stone' drops as cobblestone; the criterion names the DROP or it "
+             "could never match (ITEM_SYNONYMS has no stone->cobblestone entry)",
+        spec_order="mine 16 stone",
+    ),
+    EvalTask(
+        name="mine_iron",
+        order_text="mine 3 iron ore and tell me when you have it",
+        criteria="inventory has at least 3 minecraft:raw_iron",
+        expects_strategy="world_state",
+        needs_world=True,
+        note="iron ore drops raw_iron, not iron_ore; naming the ore would check "
+             "an inventory slot that never fills",
+        spec_order="mine 3 iron ore",
+    ),
+    EvalTask(
+        name="craft_pickaxe",
+        order_text="craft a stone pickaxe from nothing",
+        criteria="inventory has at least 1 minecraft:stone_pickaxe",
+        expects_strategy="world_state",
+        needs_world=True,
+        note="'from nothing' is the interesting part: the bot must gather "
+             "cobblestone and sticks first; the check is only the product",
+        spec_order="craft stone pickaxe from nothing",
+    ),
+    EvalTask(
+        name="smelt_iron",
+        order_text="smelt 3 iron and tell me when you have it",
+        criteria="inventory has at least 3 minecraft:iron_ingot",
+        expects_strategy="world_state",
+        needs_world=True,
+        note="the product is the ingot, not the ore; this also needs fuel, "
+             "which the bot must source",
+        spec_order="smelt 3 iron",
     ),
     EvalTask(
         name="move_to_area",
@@ -69,6 +142,17 @@ TASKS: tuple[EvalTask, ...] = (
         needs_world=True,
         note="the order text is rewritten to coordinates by the mod before "
              "dispatch; the criterion states the destination, not the phrase",
+        spec_order="come to me",
+    ),
+    EvalTask(
+        name="goto_coords",
+        order_text="go to 100 64 -200 and tell me when you are there",
+        criteria="bot at (100, 64, -200)",
+        expects_strategy="world_state",
+        needs_world=True,
+        note="explicit coordinates, unlike move_to_area which arrives via the "
+             "mark buffer; the two exercise different order paths",
+        spec_order="goto coords",
     ),
     EvalTask(
         name="placed_block",
@@ -77,6 +161,7 @@ TASKS: tuple[EvalTask, ...] = (
         expects_strategy="world_state",
         needs_world=True,
         note="reads the block, not the bot's report of the block",
+        spec_order="build a 5x5 hut (single-block sanity variant)",
     ),
     EvalTask(
         name="talk_and_report",
@@ -85,6 +170,64 @@ TASKS: tuple[EvalTask, ...] = (
         expects_strategy="result_text",
         needs_world=False,
         note="decidable without a server; the only task runnable standalone",
+        spec_order="(report-only control)",
+    ),
+    # ── orders in 4.1 with NO predicate in criteria_eval's grammar ─────────
+    EvalTask(
+        name="clear_area",
+        order_text="clear a 5x5x5 area around you",
+        criteria="",           # deliberately empty: see decidable=False
+        expects_strategy="",
+        needs_world=True,
+        decidable=False,
+        note="no 'volume is empty' predicate exists; scoring it would be a "
+             "model judging a screenshot it cannot take",
+        spec_order="clear a 5x5x5 area",
+    ),
+    EvalTask(
+        name="build_hut",
+        order_text="build a 5x5 hut",
+        criteria="",           # deliberately empty
+        expects_strategy="",
+        needs_world=True,
+        decidable=False,
+        note="no 'structure exists' predicate; a single placed_block check "
+             "would pass while the hut is absent",
+        spec_order="build a 5x5 hut",
+    ),
+    EvalTask(
+        name="store_in_chest",
+        order_text="store your items in a chest",
+        criteria="",           # deliberately empty
+        expects_strategy="",
+        needs_world=True,
+        decidable=False,
+        note="no 'container contents' predicate; inventory counts go DOWN "
+             "when storing, so the inventory grammar cannot see it",
+        spec_order="store items in a chest",
+    ),
+    EvalTask(
+        name="survive_night",
+        order_text="survive one night",
+        criteria="",           # deliberately empty
+        expects_strategy="",
+        needs_world=True,
+        decidable=False,
+        note="no day/time or death predicate; a bot in a hole and a bot "
+             "fighting both pass any check expressible today",
+        spec_order="survive one night",
+    ),
+    EvalTask(
+        name="return_to_cleared",
+        order_text="go back to the area you cleared",
+        criteria="",           # deliberately empty
+        expects_strategy="",
+        needs_world=True,
+        decidable=False,
+        note="positional in form but the target is 'where you were before', "
+             "which the harness would have to have recorded; the criterion "
+             "cannot name coordinates the suite does not know",
+        spec_order="go back to the area you cleared (prior step)",
     ),
 )
 
@@ -115,7 +258,15 @@ def settle(task: EvalTask, bot: str, last_result_text: str, *, criteria_eval=Non
 
     `criteria_eval` is injectable only so tests can prove this module calls
     something with the real signature; the default is the live module.
+
+    An UNDECIDABLE task raises rather than settling. Its `criteria` is empty on
+    purpose, so `evaluate` would fall through to l3_fallback and let a model
+    decide it — a pass this suite could not check. Refusing is the only honest
+    outcome: the caller must either supply a real predicate or not score it.
     """
+    if not task.decidable:
+        raise UndecidableTask(
+            f"task {task.name!r} has no predicated criterion: {task.note}")
     if criteria_eval is None:
         import criteria_eval as criteria_eval      # the production module
     from plan_schema import Subtask
@@ -130,7 +281,21 @@ def settle(task: EvalTask, bot: str, last_result_text: str, *, criteria_eval=Non
 
 def runnable_without_world() -> tuple[EvalTask, ...]:
     """The subset a unit test or a no-server run may execute."""
-    return tuple(t for t in TASKS if not t.needs_world)
+    return tuple(t for t in TASKS if not t.needs_world and t.decidable)
+
+
+def decidable_tasks() -> tuple[EvalTask, ...]:
+    """Tasks with a criterion `criteria_eval` can settle without a model."""
+    return tuple(t for t in TASKS if t.decidable)
+
+
+def undecidable_tasks() -> tuple[EvalTask, ...]:
+    """4.1 orders this suite cannot check yet, named so a run reports them.
+
+    A report that silently omitted these would claim suite coverage it does
+    not have; a report that scored them would be a model deciding.
+    """
+    return tuple(t for t in TASKS if not t.decidable)
 
 
 def summary(outcomes: list[TaskOutcome]) -> dict:
@@ -150,6 +315,9 @@ def summary(outcomes: list[TaskOutcome]) -> dict:
         ],
         "inconclusive": sum(1 for o in outcomes if o.strategy == "inconclusive"),
         "by_strategy": by_strategy,
+        # The gap is part of the report, not an omission from it.
+        "undecidable": [t.name for t in undecidable_tasks()],
+        "undecidable_orders": [t.spec_order for t in undecidable_tasks()],
         "results": [
             {"task": o.task, "satisfied": o.satisfied, "strategy": o.strategy,
              "expected": o.expected_strategy, "reason": o.reason,

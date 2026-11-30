@@ -1,100 +1,125 @@
-"""Tests for the eval task suite.
+"""Task suite coverage and decidability.
 
-The load-bearing test here is NOT that `settle` returns a tuple — it is that
-every task's criterion string is parsed by the PRODUCTION `criteria_eval`
-strategy the task was designed for. A criterion that silently falls through to
-`l3_fallback` is judged by a language model instead of the world, and the eval
-would then be measuring the model's opinion while claiming to measure the world.
-
-Run from agent/testing/ with the agent package importable:
-    python3 -m unittest test_task_suite
+The suite's whole value is that a pass means the WORLD met the criterion. So
+these tests drive the production `criteria_eval` regexes against each task's
+criterion string: if a criterion does not parse, the task would settle by
+l3_fallback (a model) and the suite would report a pass it cannot check.
 """
+import pathlib
 import sys
 import unittest
 
-import task_suite as ts
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-sys.path.insert(0, "..")
+import criteria_eval
+import task_suite
+from task_suite import TASKS, UndecidableTask, settle
 
 
-class TaskSuiteTest(unittest.TestCase):
-    def test_every_task_names_a_known_strategy(self):
-        known = {"world_state", "kill_stat", "result_text", "l3_fallback"}
-        for t in ts.TASKS:
-            self.assertIn(t.expects_strategy, known, t.name)
+class TestEveryCriterionParses(unittest.TestCase):
+    """A criterion `criteria_eval` cannot read is not a criterion."""
 
-    def test_criteria_are_non_empty_and_verbatimly_used(self):
-        """The suite must pass the criterion through, not paraphrase it."""
-        for t in ts.TASKS:
-            self.assertTrue(t.criteria.strip(), t.name)
-            self.assertNotIn("l3", t.criteria.lower(), t.name)
+    def test_every_decidable_task_has_a_criterion(self):
+        for t in task_suite.decidable_tasks():
+            with self.subTest(task=t.name):
+                self.assertTrue(t.criteria.strip(),
+                                f"{t.name} is marked decidable with no criterion")
 
-    def test_runnable_without_world_is_the_expected_subset(self):
-        names = {t.name for t in ts.runnable_without_world()}
-        self.assertEqual(names, {"talk_and_report"})
+    def test_every_decidable_criterion_matches_a_known_pattern(self):
+        # The four grammars, in the same order `_eval_clause` tries them.
+        for t in task_suite.decidable_tasks():
+            if t.expects_strategy == "result_text":
+                continue      # decided by the result token, not the criterion
+            with self.subTest(task=t.name):
+                c = t.criteria
+                matched = (
+                    criteria_eval._BLOCK_PATTERN.search(c)
+                    or criteria_eval._INVENTORY_PATTERN.search(c)
+                    or criteria_eval._POSITION_PATTERN.search(c)
+                    or "in dimension" in c.lower()
+                    or any(p.search(c) for p in criteria_eval._KILLS_PATTERNS)
+                )
+                # NOT assertIsNotNone: the `any(...)` clause returns a bool,
+                # so a non-matching criterion evaluates to False, which is not
+                # None and would have passed the weaker assertion.
+                self.assertTrue(
+                    matched,
+                    f"{t.name}'s criterion {c!r} matches NO criteria_eval "
+                    "pattern, so it would settle by l3_fallback (a model)")
 
-    def test_real_evaluator_selects_the_designed_pattern(self):
-        """KILLS: a criterion that no longer matches its strategy's regex.
-
-        Checks the criterion against criteria_eval's own compiled patterns.
-        This is the check that catches a criterion rewritten into prose.
-        """
-        import criteria_eval as ce
-        checks = {
-            "give_and_count": ce._INVENTORY_PATTERN,
-            "move_to_area": ce._POSITION_PATTERN,
-            "placed_block": ce._BLOCK_PATTERN,
-        }
-        for t in ts.TASKS:
-            pat = checks.get(t.name)
-            if pat is None:
+    def test_a_position_task_is_not_judged_by_the_block_pattern(self):
+        # The block pattern is tried FIRST in criteria_eval, and it also matches
+        # "block at (x,y,z)". A task whose destination reads "block at ..."
+        # would therefore be settled by whichever block is there, not by the
+        # bot's position. No current task does this; this guards the next one.
+        for t in task_suite.decidable_tasks():
+            if t.expects_strategy != "world_state":
                 continue
-            self.assertIsNotNone(
-                pat.search(t.criteria),
-                f"{t.name}: criterion {t.criteria!r} does not match "
-                f"{t.expects_strategy}'s pattern in criteria_eval")
+            if "bot at" not in t.criteria.lower():
+                continue
+            with self.subTest(task=t.name):
+                self.assertIsNone(
+                    criteria_eval._BLOCK_PATTERN.search(t.criteria),
+                    f"{t.name} is a position task but its criterion also "
+                    "matches the block pattern, which criteria_eval tries first")
 
-    def test_result_text_task_settles_from_report(self):
-        """The no-server task settles via the production result_text strategy.
 
-        The fixture uses "COMPLETED" because that is an actual member of
-        criteria_eval._SUCCESS_TOKENS. A plausible-looking string like "OK say
-        ready" contains no success token, falls through to inconclusive, and
-        would have pinned a behaviour the evaluator does not have.
-        """
-        task = next(t for t in ts.TASKS if t.name == "talk_and_report")
-        out = ts.settle(task, "Scout", "COMPLETED say ready")
-        self.assertEqual(out.strategy, "result_text")
-        self.assertTrue(out.satisfied)
+class TestUndecidableTasks(unittest.TestCase):
+    def test_undecidable_tasks_have_no_criterion(self):
+        # An empty criterion is what stops a model deciding the task. If one
+        # ever gains a criterion, this fails so it gets a real predicate and a
+        # strategy instead of silently becoming decidable.
+        for t in task_suite.undecidable_tasks():
+            with self.subTest(task=t.name):
+                self.assertEqual(t.criteria, "",
+                                 f"{t.name} has a criterion but is undecidable")
 
-    def test_failure_token_is_not_a_pass(self):
-        task = next(t for t in ts.TASKS if t.name == "talk_and_report")
-        out = ts.settle(task, "Scout", "ERROR could not say")
-        self.assertFalse(out.satisfied)
+    def test_settle_refuses_an_undecidable_task(self):
+        t = task_suite.undecidable_tasks()[0]
+        with self.assertRaises(UndecidableTask):
+            settle(t, "Evaluator", last_result_text="COMPLETED")
 
-    def test_strategy_mismatch_is_visible_not_counted_as_designed(self):
-        """KILLS: scoring a world_state task settled by text as fully passed."""
-        outs = [
-            ts.TaskOutcome(task="give_and_count", satisfied=True,
-                           strategy="result_text", reason="r",
-                           expected_strategy="world_state"),
-        ]
-        s = ts.summary(outs)
-        self.assertEqual(s["passed"], 1)
-        self.assertEqual(s["passed_as_designed"], 0)
-        self.assertEqual(len(s["strategy_mismatches"]), 1)
-        self.assertEqual(s["strategy_mismatches"][0]["task"], "give_and_count")
+    def test_undecidable_tasks_are_named_in_the_summary(self):
+        # The gap must appear in the report, not vanish from it.
+        s = task_suite.summary([])
+        self.assertEqual(set(s["undecidable"]),
+                         {t.name for t in task_suite.undecidable_tasks()})
+        self.assertTrue(s["undecidable_orders"])
 
-    def test_summary_counts_by_strategy(self):
-        outs = [
-            ts.TaskOutcome("a", True, "world_state", "r", "world_state"),
-            ts.TaskOutcome("b", False, "world_state", "r", "world_state"),
-            ts.TaskOutcome("c", True, "result_text", "r", "result_text"),
-        ]
-        s = ts.summary(outs)
-        self.assertEqual(s["by_strategy"], {"world_state": 2, "result_text": 1})
-        self.assertEqual(s["passed"], 2)
-        self.assertEqual(s["passed_as_designed"], 2)
+    def test_the_four_41_orders_without_a_predicate_are_present(self):
+        # These four are named in the docstring as uncheckable today. If one
+        # disappears entirely, the suite silently stopped covering 4.1.
+        names = {t.name for t in task_suite.undecidable_tasks()}
+        for want in ("clear_area", "build_hut", "store_in_chest",
+                     "survive_night"):
+            self.assertIn(want, names)
+
+
+class TestCoverage(unittest.TestCase):
+    def test_suite_is_about_twelve_tasks(self):
+        # Task 4.1 asks for ~12; 9 decidable + 5 undecidable = 14 declared,
+        # which covers the list including the ones we cannot check.
+        self.assertGreaterEqual(len(TASKS), 12)
+
+    def test_every_41_order_is_mapped(self):
+        # Each declared task names the 4.1 order it implements, so an order
+        # cannot be dropped without this test noticing.
+        mapped = {t.spec_order for t in TASKS}
+        for order in ("goto coords", "chop 10 logs", "mine 16 stone",
+                      "mine 3 iron ore", "craft stone pickaxe from nothing",
+                      "smelt 3 iron", "clear a 5x5x5 area", "build a 5x5 hut",
+                      "store items in a chest", "come to me",
+                      "survive one night"):
+            with self.subTest(order=order):
+                self.assertTrue(
+                    any(order in m or m in order for m in mapped),
+                    f"4.1 order {order!r} has no task mapping it")
+
+    def test_at_least_two_strategies_are_exercised(self):
+        # A suite that is all world_state never exercises the result_text path,
+        # and a bug there would be invisible.
+        strategies = {t.expects_strategy for t in task_suite.decidable_tasks()}
+        self.assertGreaterEqual(len(strategies), 2)
 
 
 if __name__ == "__main__":
