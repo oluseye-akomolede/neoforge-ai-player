@@ -45,12 +45,12 @@ class TestEveryTaskPassesPerfectBot(unittest.TestCase):
             with self.subTest(task=rec.task):
                 self.assertTrue(rec.ok, f"{rec.task}: {rec}")
 
-    def test_the_residual_gap_is_named_not_skipped(self):
-        # A run must be able to report which orders it could NOT perfect-bot
-        # check, so the gap is explicit rather than a quiet omission.
+    def test_no_task_is_left_as_an_unchecked_gap(self):
+        # After ruling 2 every 4.1 order is perfect-bot checkable, so the gap
+        # set is empty. A task with no check would mean a model deciding it.
         self.assertEqual({t.name for t in PB.gaps()},
                          {t.name for t in TS.undecidable_tasks()})
-        self.assertIn("move_to_area", {t.name for t in PB.gaps()})
+        self.assertEqual({t.name for t in PB.gaps()}, set())
 
 
 class TestTheCheckersBite(unittest.TestCase):

@@ -1268,6 +1268,76 @@ def read_daytime(world: EvalWorld) -> int:
     return val
 
 
+# ── stand-in player for come_to_me (lead ruling 2026-11-30, 22:43Z) ─────────
+#
+# "come to me" resolves to the ORDER'S SENDER, not a mark: the planner prompt
+# says `use their exact name "{sender}"` (planner.py:511) and the "come to me"
+# rule is `Follow <sender_name>` / `goto_player` (planner.py:606,621).
+# `goto_player` looks the name up with api.entities(bot, 64.0) (agent.py:4920)
+# and falls back to follow. A spawned bot is a BotServerPlayer extends
+# ServerPlayer (BotServerPlayer.java:10), so a SECOND spawned bot is a real
+# player entity the agent bot can travel to — no mark, no fake-player mod. The
+# harness sends the order with sender=that bot's name and grades by the
+# distance between the two live entities over RCON.
+
+def spawn_standin(world: EvalWorld, name: str) -> dict:
+    """Spawn a second, agent-less bot to be the 'me' in come_to_me.
+
+    Agent-less: `BotManager.spawn(name)` (BotManager.java:34) creates the
+    BotServerPlayer and nothing tells it to act, so it stands where it spawned.
+    The endpoint is `POST /bots {"name": ...}` (HttpApiServer.java:346).
+    """
+    out = _api_json(world, "/bots", body={"name": name}, method="POST")
+    if not (out.get("status") == "spawned" or out.get("name") == name):
+        raise WorldReadingError(
+            f"could not spawn stand-in {name!r}: {out}")
+    return out
+
+
+def despawn_standin(world: EvalWorld, name: str) -> dict:
+    """Remove the stand-in so it cannot leak into a later trial or check."""
+    return _api_json(world, "/bots", body={"name": name}, method="DELETE")
+
+
+def move_entity(world: EvalWorld, name: str, x: float, y: float, z: float) -> dict:
+    """Teleport a spawned entity so it is NOT at the bot's own position.
+
+    Placing the stand-in a few blocks off spawn matters: if it stood where the
+    bot already was, "come to me" would be satisfied before the bot moved, and
+    near_ok would pass a bot that never travelled. RCON `tp` moves the real
+    entity; we read the result back and refuse if it did not land.
+    """
+    rcon_commands(world, [f"tp {name} {x} {y} {z}"])
+    after = read_entity_pos(world, name)
+    # Read the position back and require it to be the one we asked for. A
+    # silently-refused `tp` (no such entity, bad coords) would otherwise leave
+    # the stand-in at spawn, where the "come to me" distance check is beside
+    # the bot rather than off from it — a check that measures the wrong place.
+    if (round(after["x"]), round(after["y"]), round(after["z"])) != (
+            round(x), round(y), round(z)):
+        raise WorldReadingError(
+            f"stand-in {name!r} is at {after} after tp to ({x}, {y}, {z})")
+    return after
+
+
+def read_entity_pos(world: EvalWorld, name: str) -> dict:
+    """A live entity's position via RCON, for grading come_to_me.
+
+    `data get entity <name> Pos` returns something like
+    "Evaluator has the following entity data: [12.5d, 64.0d, -3.2d]".
+    Parsing to three floats is world_checks.parse_entity_pos's job; here we
+    only issue the command and refuse if the target has no such entity (a
+    stand-in that failed to spawn must not read as position 0,0,0).
+    """
+    import world_checks as WC
+    (reply,) = rcon_commands(world, [f"data get entity {name} Pos"])
+    parsed = WC.parse_entity_pos(reply)
+    if parsed is None:
+        raise WorldReadingError(
+            f"no position for entity {name!r} (is it spawned?): {reply!r}")
+    return parsed
+
+
 def read_clear_area_volume(world: EvalWorld, cx: int, cy: int, cz: int) -> dict:
     """The 5x5x5 volume around the anchor, for clear_area."""
     import world_checks as WC

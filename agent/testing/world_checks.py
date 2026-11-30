@@ -49,12 +49,20 @@ AIRBLOCKS = ("minecraft:air", "minecraft:cave_air", "minecraft:void_air")
 WALL_MIN = 12             # a 5x5 ring is ~16; 12 allows a doorway and a gap
 HUT_HEIGHT_ABOVE = 1      # at least one solid block above the anchor's head
 STORE_MIN = 1             # "your items": at least one item moved into a chest
+# come_to_me: the agent bot must end up CLOSE to the stand-in player. The
+# order FIRST moves the stand-in several blocks away from spawn (see the task),
+# so a bot that does nothing stays at spawn and is far — the far bound alone
+# then distinguishes "came" from "did nothing", with no no-op-pass loophole.
+COME_MAX_DIST = 3.0       # arrival radius in blocks (a step up on a ledge fits)
 
 CHECKS_SOURCE = (
     "testing/world_checks.py: CLEAR_RADIUS=2 -> 5x5 footprint, CLEAR_HEIGHT=2 "
     "-> 5 tall; WALL_MIN=12 (a 5x5 ring is ~16, allowing a doorway); "
     "HUT_HEIGHT_ABOVE=1 (one solid block above the anchor); STORE_MIN=1 "
-    "(at least one item in a chest's Items); DUSK_TICK=13000 / DAWN_TICK=1000 "
+    "(at least one item in a chest's Items); COME_MAX_DIST=3.0 blocks "
+    "(come_to_me arrival radius; the stand-in is moved away from spawn first, "
+    "so the far bound alone distinguishes came from did-nothing); "
+    "DUSK_TICK=13000 / DAWN_TICK=1000 "
     "(vanilla night window; a full day is 24000 ticks)")
 
 
@@ -198,3 +206,69 @@ def parse_block_state(rcon_output: str) -> str | None:
     if m:
         return m.group(1)
     return None
+
+
+def parse_entity_pos(rcon_output: str) -> dict | None:
+    """Parse `data get entity <name> Pos` into {x,y,z}.
+
+    The server prints "[12.5d, 64.0d, -3.2d]" (each component tagged `d`).
+    Returns None when no triple is found — a missing entity must read as
+    unreadable, not as position (0,0,0), which would make every come_to_me
+    distance a wrong number instead of a hard failure.
+    """
+    import re
+    # three floats, each optionally suffixed with the `d`/`f` type tag.
+    m = re.search(
+        r"\[\s*(-?\d+(?:\.\d+)?)d?\s*,\s*(-?\d+(?:\.\d+)?)d?\s*,\s*"
+        r"(-?\d+(?:\.\d+)?)d?\s*\]", rcon_output)
+    if not m:
+        return None
+    return {"x": float(m.group(1)), "y": float(m.group(2)), "z": float(m.group(3))}
+
+
+def _dist(a: dict, b: dict) -> float:
+    """Euclidean distance in the horizontal plane plus a softer vertical term.
+
+    Horizontal distance is the honest 'did you come to me' measure; a bot one
+    block up on a ledge has arrived, so Y is included but the caller's radius
+    is generous enough to absorb a step up.
+    """
+    dx = a["x"] - b["x"]
+    dy = a["y"] - b["y"]
+    dz = a["z"] - b["z"]
+    return (dx * dx + dy * dy + dz * dz) ** 0.5
+
+
+def near_ok(bot_pos: dict, standin_pos: dict) -> tuple[bool, str]:
+    """come_to_me verdict: the agent bot arrived near the stand-in player.
+
+    Both are live entity positions (RCON `data get entity ... Pos`). Only the
+    far bound rejects: the task moves the stand-in several blocks away from
+    spawn before the order, so a bot that does nothing stays at spawn and
+    reads as far, while a bot that came reads as near.
+    """
+    d = _dist(bot_pos, standin_pos)
+    if d > COME_MAX_DIST:
+        return False, (f"bot is {d:.1f} blocks from the sender; come_to_me "
+                       f"needs <= {COME_MAX_DIST}")
+    return True, f"bot reached within {d:.1f} blocks of the sender"
+
+
+def in_box_ok(bot_pos: dict, box: dict) -> tuple[bool, str]:
+    """return_to_cleared verdict: the bot is back inside the cleared box.
+
+    `box` has the six bounds the clear_area order named (box_x0/y0/z0 ..
+    box_x1/y1/z1). The bot's live position must lie within them, with one
+    block of forgiveness on Y so standing on the cleared floor (feet at
+    box_y0) counts as inside rather than one block below it.
+    """
+    x, y, z = bot_pos["x"], bot_pos["y"], bot_pos["z"]
+    inside = (box["box_x0"] <= x <= box["box_x1"] + 1
+              and box["box_z0"] <= z <= box["box_z1"] + 1
+              and box["box_y0"] - 1 <= y <= box["box_y1"])
+    if not inside:
+        return False, (f"bot at ({x:.1f}, {y:.1f}, {z:.1f}) is not back in the "
+                       f"cleared box x[{box['box_x0']},{box['box_x1']}] "
+                       f"y[{box['box_y0']},{box['box_y1']}] "
+                       f"z[{box['box_z0']},{box['box_z1']}]")
+    return True, f"bot back inside the cleared box at ({x:.1f}, {y:.1f}, {z:.1f})"

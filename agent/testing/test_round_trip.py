@@ -675,12 +675,19 @@ class TestUnscoredIsRefusedBeforeAPod(unittest.TestCase):
     def test_an_unscored_task_creates_no_world(self):
         import eval_world as EW
         import run_round_trip as R
+        import task_suite as TS
+        # Every real 4.1 task is now scored, so synthesise the unscored shape
+        # the guard exists for: no criteria and no world check.
+        bogus = TS.EvalTask(name="bogus_unscored", order_text="do a thing",
+                            criteria="", expects_strategy="", needs_world=True,
+                            decidable=False)
         created = []
-        with mock.patch.object(EW, "create_eval_world",
+        with mock.patch.object(TS, "TASKS", TS.TASKS + (bogus,)), \
+             mock.patch.object(EW, "create_eval_world",
                                side_effect=lambda *a, **k:
                                created.append(a) or object()):
             with contextlib.redirect_stderr(io.StringIO()) as err:
-                rc = R.main(["--task", "move_to_area", "--name", "x"])
+                rc = R.main(["--task", "bogus_unscored", "--name", "x"])
         self.assertEqual(rc, 2)
         self.assertEqual(created, [],
                          "an unscored task must be refused before any pod")
@@ -869,3 +876,69 @@ class FailureCauseOnlyForFailuresTest(unittest.TestCase):
                             classify=lambda *a, **k: seen.update(k) or Why())
         self.assertTrue(seen.get("timed_out"),
                         "a seen plan with no close is a timeout to the classifier")
+
+
+class TestStandinIsAlwaysDespawned(unittest.TestCase):
+    """come_to_me spawns a stand-in bot; a failed trial must not leak it.
+
+    The stand-in is despawned in a `finally`, so a `run_one` that raises must
+    still clean it up. Mutant: remove the try/finally and let despawn run only
+    on success -> this test's despawned list stays empty and it reddens.
+    """
+
+    def test_standin_despawned_when_run_raises(self):
+        import types
+        import eval_world as EW
+        import run_round_trip as R
+        import round_trip as RT
+        import task_suite as TS
+        import order_path as OP
+
+        despawned = []
+        spawned = []
+        args = types.SimpleNamespace(trial="t1", plan_timeout=1,
+                                     close_timeout=1, model=None)
+        task = [t for t in TS.TASKS if t.name == "come_to_me"][0]
+        report = {"steps": []}
+
+        def step(label, value=None):
+            d = {"step": label}
+            report["steps"].append(d)
+            return d
+
+        world = types.SimpleNamespace(bot_name="Evaluator")
+        holder = {"err": None}
+
+        def boom(*a, **k):
+            raise RuntimeError("plan crashed")
+
+        with mock.patch.object(EW, "measure_boot",
+                               return_value={"memory_peak_bytes": 1}), \
+             mock.patch.object(OP, "assert_no_oom_kill",
+                               return_value={"memory.max": "1"}), \
+             mock.patch.object(EW, "mod_set_identity", return_value={}), \
+             mock.patch.object(EW, "assert_db_reachable", return_value={}), \
+             mock.patch.object(EW, "assert_scoring_flags", return_value={}), \
+             mock.patch.object(R, "_set_bot_model", return_value={"model": "m"}), \
+             mock.patch.object(EW, "agent_startup_evidence",
+                               return_value={"found": True}), \
+             mock.patch.object(EW, "reset_plan_memory",
+                               return_value={"clean": True}), \
+             mock.patch.object(RT, "world_placeholders",
+                               return_value={"spawn": {"x": 0, "y": 64, "z": 0}}), \
+             mock.patch.object(EW, "reset_arena",
+                               return_value=types.SimpleNamespace(
+                                   ok=True, failures=[],
+                                   __dict__={"ok": True, "failures": []})), \
+             mock.patch.object(EW, "spawn_standin",
+                               side_effect=lambda w, n: spawned.append(n) or {}), \
+             mock.patch.object(EW, "move_entity", return_value={}), \
+             mock.patch.object(EW, "despawn_standin",
+                               side_effect=lambda w, n: despawned.append(n) or {}), \
+             mock.patch.object(RT, "run_one", side_effect=boom):
+            with self.assertRaises(RuntimeError):
+                R._run_against_world(world, task, args, report, step, "x")
+
+        self.assertEqual(spawned, ["EvalStandin"])
+        self.assertEqual(despawned, ["EvalStandin"],
+                         "a crashed come_to_me trial leaked its stand-in bot")

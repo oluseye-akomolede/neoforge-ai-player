@@ -88,6 +88,15 @@ _PERFECT_READINGS = {
     # A full dusk->dawn span with no death.
     "survive_night": lambda wc: {
         "start_daytime": wc.DUSK_TICK, "end_daytime": 0, "deaths": 0},
+    # The bot came to the sender: both live entities, within the radius.
+    "come_to_me": lambda wc: {
+        "bot_pos": {"x": 0.5, "y": 64.0, "z": 0.5},
+        "standin_pos": {"x": 0.5 + wc.COME_MAX_DIST - 1.0, "y": 64.0, "z": 0.5}},
+    # The bot is back inside the cleared box.
+    "return_to_box": lambda wc: {
+        "bot_pos": {"x": 0.5, "y": 64.0, "z": 0.5},
+        "box": {"box_x0": -2, "box_y0": 62, "box_z0": -2,
+                "box_x1": 2, "box_y1": 66, "box_z1": 2}},
 }
 
 
@@ -106,6 +115,13 @@ def _wrong_reading(world_check: str) -> dict:
         "store_in_chest": {"items_per_chest": {(0, 0, 0): 0}},
         "survive_night": {"start_daytime": 13000, "end_daytime": 0,
                           "deaths": 1},   # died
+        # Did nothing: still at spawn, the stand-in moved several blocks away.
+        "come_to_me": {"bot_pos": {"x": 0.5, "y": 64.0, "z": 0.5},
+                       "standin_pos": {"x": 3.5, "y": 64.0, "z": 3.5}},
+        # Wandered off: outside the cleared box.
+        "return_to_box": {"bot_pos": {"x": 40.5, "y": 64.0, "z": 40.5},
+                          "box": {"box_x0": -2, "box_y0": 62, "box_z0": -2,
+                                  "box_x1": 2, "box_y1": 66, "box_z1": 2}},
     }[world_check]
 
 

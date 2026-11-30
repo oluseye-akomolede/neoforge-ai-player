@@ -186,19 +186,23 @@ TASKS: tuple[EvalTask, ...] = (
         spec_order="smelt 3 iron",
     ),
     EvalTask(
-        name="move_to_area",
-        order_text="come to the marked area",
-        criteria="",      # undecidable: see note
+        name="come_to_me",
+        order_text="come to me",
+        criteria="",      # scored by world_check: RCON distance to the sender
         expects_strategy="world_state",
         needs_world=True,
-        decidable=False,
-        note="the mod rewrites 'marked area' from the MarkStore, which only a "
-             "PLAYER gesture fills (HttpApiServer.handleMark is GET-only; there "
-             "is no set-mark endpoint). With no mark the phrase passes through "
-             "unchanged (agent._resolve_marked_area returns text as-is), so any "
-             "coordinate written here would be one this harness invented and "
-             "the task could never pass. It needs a mark the eval world cannot "
-             "produce, so it is listed as a gap rather than scored.",
+        decidable=False,       # criteria_eval cannot express "near an entity"
+        world_check="come_to_me",
+        note="the 4.1 item is come_to_me, not a marked area. 'come to me' "
+             "resolves to the ORDER'S SENDER, not a mark: the planner prompt "
+             "names the sender (planner.py:511) and the rule is Follow "
+             "<sender> / goto_player (planner.py:606,621); goto_player looks "
+             "the name up with api.entities(bot,64.0) (agent.py:4920). A "
+             "spawned bot is a BotServerPlayer extends ServerPlayer "
+             "(BotServerPlayer.java:10), so the harness spawns a second, "
+             "agent-less bot, moves it a few blocks off spawn, sends this "
+             "order with sender=that bot's name, and grades by RCON distance "
+             "between the two live entities.",
         spec_order="come to me",
     ),
     EvalTask(
@@ -252,16 +256,23 @@ TASKS: tuple[EvalTask, ...] = (
     # the RCON predicate that scores it against the live world instead.
     EvalTask(
         name="clear_area",
-        order_text="clear a 5x5x5 area around you",
+        order_text=("dig out every block in the 5x5x5 area from "
+                    "({box_x0}, {box_y0}, {box_z0}) to ({box_x1}, {box_y1}, "
+                    "{box_z1})"),
         criteria="",           # criteria_eval cannot read a volume; scored by world_check
         expects_strategy="world_check",
         needs_world=True,
         decidable=False,
         world_check="clear_area",
-        note="criteria_eval has no 'volume is empty' predicate. Settled by "
-             "world_checks.clear_area_ok over a 5x5x5 RCON scan centred on the "
-             "anchor recorded at task setup: every cell must be air/cave_air/"
-             "void_air. An unread volume raises, never passes.",
+        note="coordinates are GIVEN IN THE ORDER, not 'around you': the "
+             "harness fills them from the anchor recorded before the plan, so "
+             "the order names a definite box and the RCON scan checks that "
+             "SAME box (world_checks.clear_area_ok: every cell air/cave_air/"
+             "void_air). The clear order does NOT use a mark: MarkStore.set is "
+             "unreachable (HttpApiServer.handleMark is GET-only) and the "
+             "planner has no 'around you' handling, so a mark-free, "
+             "coordinate-explicit order is the only one the bot can act on. An "
+             "unread volume raises, never passes.",
         spec_order="clear a 5x5x5 area",
     ),
     EvalTask(
@@ -308,15 +319,21 @@ TASKS: tuple[EvalTask, ...] = (
     ),
     EvalTask(
         name="return_to_cleared",
-        order_text="go back to the area you cleared",
-        criteria="",           # deliberately empty
-        expects_strategy="",
+        order_text=("go back to the area you cleared, from "
+                    "({box_x0}, {box_y0}, {box_z0}) to ({box_x1}, {box_y1}, "
+                    "{box_z1})"),
+        criteria="",           # scored by world_check: bot inside the box
+        expects_strategy="world_check",
         needs_world=True,
         decidable=False,
-        note="positional in form but the target is 'where you were before', "
-             "which the harness would have to have recorded; the criterion "
-             "cannot name coordinates the suite does not know",
-        spec_order="go back to the area you cleared (prior step)",
+        world_check="return_to_box",
+        note="graded by bot position vs the SAME box the clear_area step used, "
+             "which the harness already knows (it filled the clear order's "
+             "coordinates). No mark is needed for grading. The order repeats "
+             "the box coordinates so a bot does not have to recall them from a "
+             "prior turn; only the travelling has to be the bot's. Settled by "
+             "world_checks.in_box_ok on the live bot position over RCON.",
+        spec_order="go back to the area you cleared",
     ),
 )
 
@@ -393,6 +410,10 @@ def world_state_check(task: EvalTask, readings: dict) -> TaskOutcome:
             start_daytime=readings["start_daytime"],
             end_daytime=readings["end_daytime"],
             deaths=readings["deaths"])
+    elif task.world_check == "come_to_me":
+        ok, reason = WC.near_ok(readings["bot_pos"], readings["standin_pos"])
+    elif task.world_check == "return_to_box":
+        ok, reason = WC.in_box_ok(readings["bot_pos"], readings["box"])
     else:
         raise UndecidableTask(
             f"task {task.name!r} names world_check {task.world_check!r}, which "

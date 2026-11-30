@@ -79,17 +79,22 @@ class TestUndecidableTasks(unittest.TestCase):
                 self.assertEqual(t.criteria, "",
                                  f"{t.name} has a criterion but is undecidable")
 
-    def test_settle_refuses_an_undecidable_task(self):
-        t = task_suite.undecidable_tasks()[0]
+    def test_settle_refuses_a_world_check_task(self):
+        # A world_check task carries no criteria_eval grammar (criteria is
+        # empty on purpose), so settle() must refuse it rather than fall
+        # through to l3_fallback and let a model decide. Its verdict is the
+        # harness RCON check, not settle().
+        t = task_suite.world_check_tasks()[0]
         with self.assertRaises(UndecidableTask):
             settle(t, "Evaluator", last_result_text="COMPLETED")
 
-    def test_undecidable_tasks_are_named_in_the_summary(self):
-        # The gap must appear in the report, not vanish from it.
-        s = task_suite.summary([])
-        self.assertEqual(set(s["undecidable"]),
-                         {t.name for t in task_suite.undecidable_tasks()})
-        self.assertTrue(s["undecidable_orders"])
+    def test_no_41_order_is_left_as_an_undecidable_gap(self):
+        # After ruling 2 the residual gap is EMPTY: every 4.1 order is either
+        # settled by criteria_eval or scored by a named world check. A new
+        # undecidable task appearing here means an order regressed to a model
+        # deciding it, so this guard must fail.
+        self.assertEqual({t.name for t in task_suite.undecidable_tasks()},
+                         set())
 
     def test_the_four_41_orders_are_scored_by_a_world_check(self):
         # Ruling 2: these four are NOT undecidable — the harness grades them
@@ -104,14 +109,16 @@ class TestUndecidableTasks(unittest.TestCase):
                 self.assertTrue(by_name[want].world_check)
                 self.assertNotIn(want, und)
 
-    def test_the_residual_gap_is_the_two_unreachable_orders(self):
-        # Still unscored: move_to_area (needs a real-player mark no eval mod
-        # supplies) and return_to_cleared (the harness does not record the
-        # cleared anchor for it to return to). If this grows, a spec delta is
-        # owed to the lead.
-        self.assertEqual(
-            {t.name for t in task_suite.undecidable_tasks()},
-            {"move_to_area", "return_to_cleared"})
+    def test_every_41_order_is_scored(self):
+        # Ruling 2 in full: none of the 4.1 orders is declared impossible. Each
+        # is either settled by criteria_eval or scored by a named world check,
+        # so a task that is neither would be a model deciding it — a regression.
+        for t in TASKS:
+            with self.subTest(task=t.name):
+                self.assertTrue(
+                    t.decidable or bool(t.world_check),
+                    f"{t.name} is neither decidable nor world-checked: it would "
+                    "be settled by a model")
 
 
 class TestCoverage(unittest.TestCase):
