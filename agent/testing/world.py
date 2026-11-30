@@ -43,8 +43,19 @@ class TestWorld:
     nodeport: int = 0
 
     def __post_init__(self):
-        self.pod_name = f"test-world-{self.name}"
-        self.test_db = f"botmemory_test_{self.name.replace('-', '_')}"
+        # A k8s object name must be an RFC 1123 subdomain: no underscores. An
+        # eval task name like "give_and_count" produced a pod that the API
+        # server rejected ("Invalid value ... give_and_count") after the DB had
+        # already been created. Sanitising HERE keeps every object derived from
+        # one name consistent; sanitising only in the runner would leave any
+        # other caller of TestWorld with the same failing pod name.
+        safe = self.name.replace("_", "-").lower()
+        self.pod_name = f"test-world-{safe}"
+        # The DB is still an SQL IDENTIFIER, not a k8s object: the harness
+        # issues `CREATE DATABASE {db}` unquoted, so '_' stays legal there and
+        # a '.' would break it. Only '-', which is illegal in a bare
+        # identifier, becomes '_'.
+        self.test_db = f"botmemory_test_{safe.replace('-', '_')}"
 
 
 def _kubectl(*args, capture=True) -> subprocess.CompletedProcess:

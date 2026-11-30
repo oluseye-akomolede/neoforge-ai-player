@@ -6,6 +6,8 @@ KILLS:
   * re-wrapping w.test_db in TestWorld (create_eval_world's old body) ->
     test_created_db_name_is_single_prefixed
   * dropping the credential-free assertion -> test_patch_refuses_a_key
+  * dropping the RFC 1123 sanitising of the object name ->
+    test_an_underscored_name_still_creates_a_valid_pod
 """
 import pathlib
 import sys
@@ -35,6 +37,24 @@ class DbNameTest(unittest.TestCase):
             tw.test_db.startswith("botmemory_test_botmemory_test_"),
             f"double prefix in {tw.test_db!r}",
         )
+
+    def test_an_underscored_name_still_creates_a_valid_pod(self):
+        """A k8s object name may not contain '_' (RFC 1123 subdomain).
+
+        MEASURED: task give_and_count ran create_eval_world("o2-give_and_count-t1")
+        and the API server rejected the pod AFTER create_test_db had already
+        made the database — an orphaned DB and no world. The DB stays an SQL
+        identifier (bare, unquoted), so '_' must remain legal there; only the
+        object name loses it.
+        """
+        import re
+        tw = W.TestWorld(name="eval-o2-give_and_count-t1")
+        rfc1123 = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+        for obj in (tw.pod_name,):
+            self.assertRegex(obj, rfc1123,
+                             f"{obj!r} is not a valid k8s object name")
+        self.assertEqual(tw.test_db, "botmemory_test_eval_o2_give_and_count_t1",
+                         "the db name must stay a legal bare SQL identifier")
 
     def test_evalworld_test_db_matches_what_create_uses(self):
         """Drive create_eval_world itself and read the db it really creates.
