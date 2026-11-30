@@ -290,5 +290,69 @@ class ProfileReadinessTest(unittest.TestCase):
         self.assertNotIn("cat /opt", joined)
 
 
+class ReadBlockAtTest(unittest.TestCase):
+    """read_block_at must return the block ID, and must not read a failure as air.
+
+    api.block_at returns the mod's whole map {block, x, y, z}, and the handler
+    answers 200 with {"error": ...} when the read throws. One in-pod wrapper
+    that passed the map through produced a dict where the signature promises a
+    string: `goto` and `place` staging crashed on .endswith inside the first
+    real goto trial (t13). Nothing called this function under test, so it had
+    shipped and been reviewed without ever running.
+
+    KILLS:
+      * returning the nested map (the t13 crash) -> test_returns_the_id_not_the_map
+      * turning {"error": ...} into "" (an unknown spot reads as open air, and
+        goto/place would stage into it) -> test_a_mod_error_raises_not_air
+    """
+
+    def _read(self, payload):
+        world = types.SimpleNamespace(namespace="ns", pod_name="pod")
+        sources = []
+
+        def fake_kubectl(*a, **k):
+            sources.append(k.get("input_text") or "")
+            return types.SimpleNamespace(
+                stdout=json.dumps(payload) + "\n", returncode=0, stderr="")
+
+        orig = EW._kubectl
+        EW._kubectl = fake_kubectl
+        try:
+            return EW.read_block_at(world, "Evaluator", 10, 64, -5), sources
+        finally:
+            EW._kubectl = orig
+
+    def test_returns_the_id_not_the_map(self):
+        # The stub answers what the IN-POD source actually prints for a real
+        # reply: the id, already unwrapped. This pins the in-pod extraction by
+        # asserting on the source, and the host unwrapping by asserting the type.
+        got, sources = self._read({"block": "minecraft:oak_log"})
+        self.assertEqual(got, "minecraft:oak_log")
+        joined = " ".join(sources)
+        self.assertIn("api.block_at", joined)
+        # The source must pull the id out of the mod's map, not json.dumps the
+        # map itself under a 'block' key (the t13 defect).
+        self.assertIn("r.get('block')", joined)
+
+    def test_a_mod_error_raises_not_air(self):
+        with self.assertRaises(EW.WorldReadingError):
+            self._read({"block": None, "error": "null level"})
+
+    def test_a_missing_id_raises_not_empty_string(self):
+        with self.assertRaises(EW.WorldReadingError):
+            self._read({"block": None, "error": None})
+
+    def test_nonzero_rc_raises(self):
+        world = types.SimpleNamespace(namespace="ns", pod_name="pod")
+        orig = EW._kubectl
+        EW._kubectl = lambda *a, **k: types.SimpleNamespace(
+            stdout="", returncode=1, stderr="pod not found")
+        try:
+            with self.assertRaises(EW.WorldReadingError):
+                EW.read_block_at(world, "Evaluator", 0, 64, 0)
+        finally:
+            EW._kubectl = orig
+
+
 if __name__ == "__main__":
     unittest.main()

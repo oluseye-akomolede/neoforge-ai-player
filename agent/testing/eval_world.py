@@ -891,11 +891,17 @@ def read_block_at(world: EvalWorld, bot_name: str, x: int, y: int, z: int) -> st
     block: (0,64,0) is likely spawn, and a crafting_table there would satisfy
     the check before the bot acted.
     """
+    # api.block_at returns the mod's WHOLE map ({block, x, y, z}), not the id.
+    # Passing it straight through json.dumps made this reader return a dict
+    # where it promises a string, and the two callers in round_trip crashed on
+    # .endswith (goto, t13). Extract the id here, at the one place that knows
+    # the mod's shape, so callers get what the signature says.
     source = (
         "import json, sys\n"
         "sys.path.insert(0, '/opt/aibot-agent')\n"
         "import api\n"
-        f"print(json.dumps({{'block': api.block_at({json.dumps(bot_name)}, {x}, {y}, {z})}}))\n"
+        f"r = api.block_at({json.dumps(bot_name)}, {x}, {y}, {z})\n"
+        "print(json.dumps(r if not isinstance(r, dict) else {'block': r.get('block'), 'error': r.get('error')}))\n"
     )
     proc = _kubectl("exec", "-i", "-n", world.namespace, world.pod_name,
                     "-c", "agent", "--", "python3", "-B", "-",
@@ -907,7 +913,18 @@ def read_block_at(world: EvalWorld, bot_name: str, x: int, y: int, z: int) -> st
             f"could not read the block at ({x},{y},{z}) (rc={rc}): "
             f"{(err or '')[-200:]!r}")
     try:
-        return json.loads(lines[-1]).get("block") or ""
+        got = json.loads(lines[-1])
     except json.JSONDecodeError:
         raise WorldReadingError(
             f"block read at ({x},{y},{z}) was not JSON: {lines[-1]!r}")
+    # The handler answers 200 with {"error": ...} when the read throws. That is
+    # a failed read, not a block: returning "" would make it indistinguishable
+    # from air and let a caller stage a goto or a place into an unknown spot.
+    if isinstance(got, dict) and got.get("error"):
+        raise WorldReadingError(
+            f"block read at ({x},{y},{z}) failed in the mod: {got['error']!r}")
+    block = got.get("block") if isinstance(got, dict) else None
+    if not isinstance(block, str) or not block:
+        raise WorldReadingError(
+            f"block read at ({x},{y},{z}) had no block id: {got!r}")
+    return block
