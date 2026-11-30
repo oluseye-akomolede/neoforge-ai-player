@@ -18,6 +18,8 @@ KILLS:
   * accepting a plan whose text is not this order's ->
     test_a_plan_for_another_task_is_found_but_not_matched
 """
+import contextlib
+import io
 import json
 import pathlib
 import sys
@@ -328,6 +330,36 @@ class DestroyOnFailureTest(unittest.TestCase):
     def test_keep_leaves_the_pod_alone_even_on_failure(self):
         destroyed, _ = self._main_with_submit_raising(keep=True)
         self.assertEqual(destroyed, [], "--keep must suppress the destroy")
+
+
+class TestUndecidableIsRefusedBeforeAPod(unittest.TestCase):
+    """An undecidable task must cost nothing, not a 20-minute pod.
+
+    Mutant: remove the `if not task.decidable` guard in main -> this reddens by
+    creating a world (the mocked creator records the call) and returning 0.
+    """
+
+    def test_an_undecidable_task_creates_no_world(self):
+        import eval_world as EW
+        import run_round_trip as R
+        created = []
+        with mock.patch.object(EW, "create_eval_world",
+                               side_effect=lambda *a, **k:
+                               created.append(a) or object()):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = R.main(["--task", "clear_area", "--name", "x"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(created, [],
+                         "an undecidable task must be refused before any pod")
+        self.assertIn("undecidable", err.getvalue())
+
+    def test_an_unknown_task_name_is_refused(self):
+        import run_round_trip as R
+        # The nearest-guess failure: a typo'd --task must not silently run the
+        # default task and look like a result for the one that was named.
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = R.main(["--task", "give_and_cout", "--name", "x"])
+        self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":

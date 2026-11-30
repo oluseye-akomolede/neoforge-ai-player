@@ -96,6 +96,14 @@ def main(argv=None) -> int:
         print(f"task {task.name!r} needs_world=False; a round-trip is pointless "
               "for it — run it with task_suite directly", file=sys.stderr)
         return 2
+    if not task.decidable:
+        # Refuse before spending a 10Gi pod and ~20 minutes: the task has no
+        # criterion, so `settle` would raise UndecidableTask only after the
+        # order had run.
+        print(f"task {task.name!r} is undecidable (no criterion in "
+              "criteria_eval's grammar) — nothing could settle it, so a "
+              "round-trip would measure nothing", file=sys.stderr)
+        return 2
 
     name = args.name or f"o2-{task.name}-{args.trial}"
     report: dict = {"task": task.name, "trial": args.trial, "run": name,
