@@ -138,11 +138,17 @@ TASKS: tuple[EvalTask, ...] = (
     EvalTask(
         name="move_to_area",
         order_text="come to the marked area",
-        criteria="bot at (-1446, 55, -646)",
+        criteria="",      # undecidable: see note
         expects_strategy="world_state",
         needs_world=True,
-        note="the order text is rewritten to coordinates by the mod before "
-             "dispatch; the criterion states the destination, not the phrase",
+        decidable=False,
+        note="the mod rewrites 'marked area' from the MarkStore, which only a "
+             "PLAYER gesture fills (HttpApiServer.handleMark is GET-only; there "
+             "is no set-mark endpoint). With no mark the phrase passes through "
+             "unchanged (agent._resolve_marked_area returns text as-is), so any "
+             "coordinate written here would be one this harness invented and "
+             "the task could never pass. It needs a mark the eval world cannot "
+             "produce, so it is listed as a gap rather than scored.",
         spec_order="come to me",
     ),
     EvalTask(
