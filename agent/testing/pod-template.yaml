@@ -74,6 +74,12 @@ spec:
               key: password
         - name: LEVEL_TYPE
           value: "minecraft:flat"
+        - name: SEED
+          # itzg maps this to level-seed: /image/property-definitions.json has
+          # `"level-seed": {"env": "SEED"}`, read from the running test-server
+          # image, not from memory. Declared here so a seeder can set it; the
+          # per-test worlds leave it empty (an unset seed is still random).
+          value: ""
         - name: GENERATE_STRUCTURES
           value: "false"
         - name: SPAWN_MONSTERS

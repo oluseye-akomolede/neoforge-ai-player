@@ -15,8 +15,9 @@ not exist — see the ENV notes below):
     a pod is refused if the entry is missing (N-2);
   * `mc-server` DOES declare LEVEL_TYPE / SPAWN_ANIMALS / GENERATE_STRUCTURES,
     which world.py already patches, so those are overridden in place;
-  * `SEED` is NOT declared by the template and itzg's env name for it is not
-    something this file should guess — see `SEED_PENDING`;
+  * `SEED` IS now declared by the template, after the name was read from the
+    running image's `/image/property-definitions.json` (`"level-seed":
+    {"env": "SEED"}`) rather than guessed;
   * `SCRIPT_BOTS` is read by the agent (`planner.py`) but is NOT in the
     template; it is appended. `AIBOT_PLANS_DIR` / `AIBOT_TRAJECTORY_DIR` are
     likewise read (`plan_store.py:27`, `trajectory_log.py:38`) and appended;
@@ -51,16 +52,27 @@ DEFAULT_RUN_TTL = 8 * 3600
 PLANS_DIR = "/tmp/eval-plans"
 TRAJECTORY_DIR = "/tmp/eval-trajectories"
 
-# The seed is a REQUIREMENT (1.1) whose exact env spelling is not settled by
-# anything in this repo: the template does not declare SEED, and itzg's image
-# accepts it via an env name this seat has not read from the image's own docs.
-# Rather than write a plausible-looking key that silently does nothing (the
-# exact failure N-2 describes), the harness refuses to launch until the name is
-# confirmed against the image. Set it here once confirmed.
-SEED_PENDING = "SEED"
+# The seed's env name is MEASURED, not assumed: the running test-server image's
+# own /image/property-definitions.json maps `"level-seed": {"env": "SEED"}`, and
+# SEED is declared in pod-template.yaml. The harness still refuses to launch if
+# that declaration goes missing, because an unseeded "fixed seed" run is
+# reproducible-looking and is not reproducible.
+SEED_ENV = "SEED"
 
 
 def _kubectl(*args, capture=True, timeout=30) -> subprocess.CompletedProcess:
+    """Bare `kubectl`, matching condition-for-condition with world.py:51.
+
+    NOT verified that a kubectl binary is on PATH wherever this runs: this dev
+    VM has none (the cluster is reached as `ssh controlplane "kubectl ..."`),
+    while world.py — the harness this one extends — also calls bare `kubectl`
+    and works wherever the existing per-test harness is run. TESTING.md covers
+    only the Java suite and says nothing about the cluster harness, so the
+    runtime host is an assumption inherited from world.py, not a fact either
+    file establishes. If the harness is ever run on this VM, BOTH modules need
+    the same invocation change; changing only this one would make the two
+    disagree.
+    """
     return subprocess.run(["kubectl"] + list(args), capture_output=capture,
                           text=True, timeout=timeout)
 
@@ -171,15 +183,16 @@ def patch_pod(pod: dict, world: EvalWorld) -> dict:
             f"mc-server lacks env entries {sorted(mc_missing)}; the eval world "
             "would silently run the template's flat, structure-free terrain.")
 
-    # 1.1 — fixed seed. See SEED_PENDING: refuse rather than write a key that
-    # may not be the one the image reads.
-    seed_missing = _set_env(mc, {SEED_PENDING: str(world.seed)}, append=False)
+    # 1.1 — fixed seed. The env name is measured (see SEED_ENV); a missing
+    # declaration is still refused, because an unseeded run looks reproducible
+    # and is not.
+    seed_missing = _set_env(mc, {SEED_ENV: str(world.seed)}, append=False)
     if seed_missing:
         raise RuntimeError(
-            f"seed env {SEED_PENDING!r} is not declared by pod-template.yaml, so "
-            "the eval world cannot be made reproducible by this harness. Confirm "
-            "the image's seed env name, declare it in the template, and set "
-            "SEED_PENDING to match. Refusing to run an unseeded eval.")
+            f"seed env {SEED_ENV!r} is not declared by pod-template.yaml, so the "
+            "eval world cannot be made reproducible by this harness. Declare it "
+            "in the template (mapped from `level-seed` in the image's "
+            "property-definitions.json). Refusing to run an unseeded eval.")
 
     # 1.2 — the eval bot reaches L3 the way prod's bots do: named in
     # SCRIPT_BOTS. USE_L3_PLAN_LAYER is set FALSE deliberately: prod does not
