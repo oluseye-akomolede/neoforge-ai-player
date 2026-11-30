@@ -18,7 +18,8 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
 - [ ] 2.2 Test: an injected order is drained by `_order_worker` and reaches the L3 planner. Assert on the plan's task text, which equals the order text after the agent's `_resolve_marked_area` rewrite. This needs an order/goal correlation id on the `l3_plan_created` event (today the event carries none and lives in a 200-event ring) — a small agent change, separate from the mod.
 
 ## 3. Model arms
-- [ ] 3.1 llm-gateway: provider-prefixed tags (e.g. `deepseek/<model>`, `openai/<model>`) route to that provider's chat API and return the Ollama envelope as a per-field contract, independent of which provider backs arm B: `finish_reason`→`done_reason`, `usage`→`eval_count` plus a new `prompt_eval_count`, `format:"json"`→`response_format` (map, don't pass the raw string — a naive pass is a 400), `model`=requested tag (not the configured model), and an explicit `think` policy. Key from a Secret; unit tests mirroring `tests/test_shim_passthrough.py` per field; list any unmapped field as a known non-model difference.
+- [ ] 3.1a llm-gateway Ollama path (both arms): add `prompt_eval_count`, read from the upstream body and carried through the result and the shim, with a unit test. Base is gateway main `b843ddd` (= the live image), which already carries `done_reason` and `eval_count` on this path.
+- [ ] 3.1b llm-gateway provider route: provider-prefixed tags (e.g. `deepseek/<model>`, `openai/<model>`) route to that provider's chat API and return the Ollama envelope as a per-field contract, independent of which provider backs arm B: `finish_reason`→`done_reason`, `usage`→`eval_count` plus a new `prompt_eval_count`, `format:"json"`→`response_format` (map, don't pass the raw string — a naive pass is a 400), `model`=requested tag (not the configured model), and an explicit `think` policy. Key from a Secret; unit tests mirroring `tests/test_shim_passthrough.py` per field; list any unmapped field as a known non-model difference.
 - [ ] 3.2 Harness sets the arm's model tag in the eval bot's profile; records the tag served per call. Assert `L4_ENABLED=false` and `SKILL_AUTHOR_ENABLED=false` in both arms, so out-of-gateway provider calls (`l5.py`, `openai_brain.py`) cannot leak into a trial and escape the arm tag.
 - [ ] 3.3 Spend meter from the gateway's measured frontier token counts; hard stop at the approved budget (not from the local-arm extrapolation).
 
@@ -28,7 +29,7 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
 - [ ] 4.3 Each task passes on a scripted "perfect bot" check (setup + success check sanity) before any model trial.
 
 ## 5. Metrics, reasons, report
-- [ ] 5.1 Per-trial record (spec: Trial Metrics and Failure Reasons); failure reason classified from agent log markers, not by an LLM.
+- [ ] 5.1 Per-trial record (spec: Trial Metrics and Failure Reasons; tokens in/out depend on 3.1a); failure reason classified from agent log markers, not by an LLM.
 - [ ] 5.2 Report generator: per task x arm table, Wilson 95% interval, cost per arm, playtest mapping.
 
 ## 6. Runs
