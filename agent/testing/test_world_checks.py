@@ -1,0 +1,130 @@
+"""World-state predicates: the verdict each one reaches, and its failure modes.
+
+The predicates are pure, so these tests feed them readings directly. Each test
+that asserts a PASS is paired with one asserting the near-miss FAILS, because a
+check that passes everything is the same as no check -- and for these orders a
+model deciding is exactly what the harness exists to avoid.
+"""
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import world_checks as W
+
+AIR = "minecraft:air"
+STONE = "minecraft:stone"
+
+
+def volume(radius=2, height=2, fill="air"):
+    """A full 5x5x5 (or sized) coord->block map, all air unless filled."""
+    d = {}
+    for x in range(-radius, radius + 1):
+        for y in range(-height, height + 1):
+            for z in range(-radius, radius + 1):
+                d[(x, y, z)] = AIR if fill == "air" else fill
+    return d
+
+
+class TestClearArea(unittest.TestCase):
+    def test_all_air_passes(self):
+        ok, why = W.clear_area_ok(volume())
+        self.assertTrue(ok, why)
+
+    def test_one_solid_block_fails_and_names_it(self):
+        v = volume()
+        v[(1, 0, 0)] = STONE
+        ok, why = W.clear_area_ok(v)
+        self.assertFalse(ok)
+        self.assertIn("(1,0,0)", why)
+        self.assertIn(STONE, why)
+
+    def test_cave_air_and_void_air_count_as_clear(self):
+        v = volume()
+        v[(0, 0, 0)] = "minecraft:cave_air"
+        v[(1, 1, 1)] = "minecraft:void_air"
+        ok, why = W.clear_area_ok(v)
+        self.assertTrue(ok, why)
+
+    def test_empty_reading_raises_not_passes(self):
+        # A volume that was never read must not look like an empty one.
+        with self.assertRaises(W.WorldCheckError):
+            W.clear_area_ok({})
+
+
+class TestHut(unittest.TestCase):
+    def _ring(self, n_solid):
+        """A footprint ring with exactly n_solid solid cells (rest air)."""
+        ring = {}
+        cells = [(x, 0, z) for x in range(5) for z in range(5)
+                 if x in (0, 4) or z in (0, 4)]
+        for i, c in enumerate(cells):
+            ring[c] = STONE if i < n_solid else AIR
+        return ring
+
+    def _above(self, n_solid):
+        above = {}
+        for i, c in enumerate([(x, 3, z) for x in range(5) for z in range(5)]):
+            above[c] = STONE if i < n_solid else AIR
+        return above
+
+    def test_ring_and_roof_passes(self):
+        ok, why = W.hut_ok(self._ring(16), self._above(4))
+        self.assertTrue(ok, why)
+
+    def test_sparse_ring_fails(self):
+        ok, why = W.hut_ok(self._ring(6), self._above(4))
+        self.assertFalse(ok)
+        self.assertIn("wall", why)
+
+    def test_flat_pad_without_height_fails(self):
+        ok, why = W.hut_ok(self._ring(16), self._above(0))
+        self.assertFalse(ok)
+        self.assertIn("above", why)
+
+    def test_missing_region_raises(self):
+        with self.assertRaises(W.WorldCheckError):
+            W.hut_ok({}, self._above(4))
+        with self.assertRaises(W.WorldCheckError):
+            W.hut_ok(self._ring(16), {})
+
+
+class TestChest(unittest.TestCase):
+    def test_one_chest_with_items_passes(self):
+        ok, why = W.chest_stored_ok({(1, 2, 3): 7})
+        self.assertTrue(ok, why)
+        self.assertIn("(1,2,3)", why)
+
+    def test_all_empty_chests_fail(self):
+        ok, why = W.chest_stored_ok({(1, 2, 3): 0})
+        self.assertFalse(ok)
+
+    def test_no_chest_read_raises_not_fails(self):
+        # "no chest read" is a harness fault, not a bot failure.
+        with self.assertRaises(W.WorldCheckError):
+            W.chest_stored_ok({})
+
+
+class TestParsers(unittest.TestCase):
+    def test_chest_counts_sum(self):
+        out = ('Cheh has the following block data: {Items: [{Count: 3b, id: '
+               '"minecraft:oak_log"}, {Count: 5b, id: "minecraft:stone"}]}')
+        self.assertEqual(W.parse_chest_items(out), 8)
+
+    def test_chest_no_nbt_is_zero(self):
+        self.assertEqual(W.parse_chest_items("That block has no NBT data"), 0)
+
+    def test_chest_unparseable_is_none_not_zero(self):
+        self.assertIsNone(W.parse_chest_items("some unrelated text"))
+
+    def test_block_state_from_named(self):
+        self.assertEqual(
+            W.parse_block_state('has the following block data: {Name: "minecraft:dirt"}'),
+            "minecraft:dirt")
+
+    def test_block_state_unreadable_is_none(self):
+        self.assertIsNone(W.parse_block_state("not a block response"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -806,3 +806,50 @@ class TestWorldPlaceholders(unittest.TestCase):
             self.assertEqual(got, {"spawn": {"x": 1, "y": 1, "z": 1}})
             m.assert_called_once()
             mb.assert_not_called()
+
+
+class FailureCauseOnlyForFailuresTest(unittest.TestCase):
+    """A PASSING trial has no failure cause, and the classifier is never asked.
+
+    KILLS: asking failure_reasons.classify about a pass. It answers "why did
+    this fail" and has no success exit, so a clean world_state pass came back
+    as `action_failed` (measured on v1b). A pass must record cause=None.
+    """
+
+    P = types.SimpleNamespace(passed=True, plan_found=True, plan_close={"x": 1})
+    F = types.SimpleNamespace(passed=False, plan_found=True, plan_close={"x": 1})
+
+    def _task(self):
+        return TS.TASKS[0]  # any task; only its order_text is read
+
+    def test_a_pass_has_no_cause_and_never_calls_the_classifier(self):
+        import run_round_trip as R
+        calls = []
+        out = R.failure_cause_for(self.P, [], self._task(),
+                                  classify=lambda *a, **k: calls.append(1))
+        self.assertIsNone(out)
+        self.assertEqual(calls, [], "the classifier must not run for a pass")
+
+    def test_a_failure_is_classified(self):
+        import run_round_trip as R
+
+        class Why:
+            reason, detail, measured = "action_failed", "because", True
+
+        out = R.failure_cause_for(self.F, [], self._task(),
+                                  classify=lambda *a, **k: Why())
+        self.assertEqual(out, {"reason": "action_failed", "detail": "because",
+                               "measured": True})
+
+    def test_timeout_flag_is_derived_from_plan_found_without_close(self):
+        import run_round_trip as R
+        seen = {}
+        rt = types.SimpleNamespace(passed=False, plan_found=True, plan_close=None)
+
+        class Why:
+            reason = detail = "x"; measured = True
+
+        R.failure_cause_for(rt, [], self._task(),
+                            classify=lambda *a, **k: seen.update(k) or Why())
+        self.assertTrue(seen.get("timed_out"),
+                        "a seen plan with no close is a timeout to the classifier")

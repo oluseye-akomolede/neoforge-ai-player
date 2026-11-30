@@ -39,6 +39,22 @@ def _why(w) -> dict:
     return {"reason": w.reason, "detail": w.detail, "measured": w.measured}
 
 
+def failure_cause_for(rt, records, task, *, classify) -> dict | None:
+    """The classifier's verdict, or None for a PASSING trial.
+
+    `failure_reasons.classify` answers "why did this fail" and has no success
+    exit: a passing trial falls to its last branch and comes back as
+    `action_failed`. Asking it about a pass is how a clean world_state pass
+    (v1b) was labelled an action failure. A pass has no failure reason, so this
+    returns None for one and never calls the classifier at all. `classify` is
+    injected so a test drives the real decision without the module.
+    """
+    if rt.passed:
+        return None
+    return _why(classify(records, order_text=task.order_text,
+                         timed_out=bool(rt.plan_found and not rt.plan_close)))
+
+
 def _set_bot_model(world, model: str) -> dict:
     """Prove the eval bot's model AND that the server really serves that tag.
 
@@ -333,15 +349,16 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         "records": len(records),
         "types": sorted({r.get("type", "_unparsed") for r in records}),
         "unparsed": sum(1 for r in records if "_unparsed" in r),
-        # The reason, from 5.1's classifier over the records themselves. Without
-        # it a failed trial says "0/16 of cobblestone" and nothing about WHY --
-        # the model refused, the planner rejected it, a skill failed, or the run
-        # timed out. That is 5.1's whole job and it cannot be done from the
-        # settle reason alone. `timed_out` is "a plan was seen but no close
-        # followed", which is what a never-closing plan looks like from here.
-        "cause": _why(FR.classify(records, order_text=task.order_text,
-                                  timed_out=bool(rt.plan_found and not rt.plan_close))),
     }
+    # The cause is 5.1's FAILURE classifier: it answers "why did this trial
+    # fail", and has no success exit -- a passing trial falls through to its
+    # last branch and is labelled `action_failed`. So it is run ONLY for a
+    # trial that did not pass. Running it unconditionally labelled v1b (a
+    # world_state PASS) `action_failed`, which would have made every pass look
+    # like a failure in the report. A pass records no failure reason, by
+    # construction, rather than a "not really a failure" reason we then ignore.
+    report["trajectory"]["cause"] = failure_cause_for(
+        rt, records, task, classify=FR.classify)
     report["oom_after"] = OP.assert_no_oom_kill(world)
     report["elapsed_s"] = round(time.time() - t0, 1)
 

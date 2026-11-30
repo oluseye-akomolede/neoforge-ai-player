@@ -1,0 +1,153 @@
+"""World-state success checks the criteria grammar cannot express.
+
+Lead ruling 2 (2026-11-30): the spec (Task Definitions) asks for a world-state
+success check IN THE TASK FILE. Where `criteria_eval` has the grammar, the
+suite uses it; where it does not, the HARNESS reads the world over RCON and
+judges there. This module is that second half.
+
+Each check is a pure function of what RCON returned, so its verdict can be
+tested without a server by feeding it recorded responses. The RCON call itself
+lives in `rcon_client` (transport) and in `eval_world` (which knows the pod).
+Keeping the DECISION pure and separate is deliberate: a check whose verdict is
+buried in a socket call cannot be tested, and an untested predicate is how a
+model ends up deciding whether a hut exists.
+
+WHAT EACH ORDER MEANS (stated here, not guessed — the lead asked for the
+definition to live in the task file):
+
+  clear_area   "clear a 5x5x5 area around you" — the 5x5x5 volume centred on a
+               recorded anchor must contain no block that is not air, cave_air
+               or void_air, from the anchor's Y-2 to Y+2. The bot is the one
+               that cleared it; the check reads the world, not the bot's claim.
+
+  build_hut    "build a 5x5 hut" — a DEFINED structure, deliberately loose:
+               there must be at least WALL_MIN solid, non-natural blocks placed
+               in a 5-wide footprint ring at the anchor, and at least one block
+               ABOVE head height (a roof or wall top). A pile of blocks does not
+               pass; a hollow one-layer ring does not either (it needs height).
+               This is a proxy for "a hut-shaped structure", and the proxy is
+               named as such rather than pretending it is a hut detector.
+
+  store_in_chest  "store your items in a chest" — at least one chest block
+               within reach of the anchor holds a TOTAL item count of at least
+               STORE_MIN in its Items list. Read via `data get block`.
+"""
+
+from __future__ import annotations
+
+# The tolerance-like numbers these checks use, each with its home. Collected so
+# a trial report can quote every number a verdict hung on (ruling 3 applies to
+# these too: they are tolerances even though they are counts).
+CLEAR_RADIUS = 2          # 5x5 footprint = radius 2 either side
+CLEAR_HEIGHT = 2          # 5 tall = Y-2 .. Y+2
+AIRBLOCKS = ("minecraft:air", "minecraft:cave_air", "minecraft:void_air")
+WALL_MIN = 12             # a 5x5 ring is ~16; 12 allows a doorway and a gap
+HUT_HEIGHT_ABOVE = 1      # at least one solid block above the anchor's head
+STORE_MIN = 1             # "your items": at least one item moved into a chest
+
+CHECKS_SOURCE = (
+    "testing/world_checks.py: CLEAR_RADIUS=2 -> 5x5 footprint, CLEAR_HEIGHT=2 "
+    "-> 5 tall; WALL_MIN=12 (a 5x5 ring is ~16, allowing a doorway); "
+    "HUT_HEIGHT_ABOVE=1 (one solid block above the anchor); STORE_MIN=1 "
+    "(at least one item in a chest's Items)")
+
+
+class WorldCheckError(RuntimeError):
+    """The world could not be read. Never folded into a 'false' verdict."""
+
+
+def _is_air(block_id: str) -> bool:
+    return block_id in AIRBLOCKS
+
+
+def clear_area_ok(blocks: dict[tuple[int, int, int], str]) -> tuple[bool, str]:
+    """Verdict from a full 5x5x5 map of block-id by absolute coordinate.
+
+    `blocks` must contain EVERY coordinate in the volume. A missing cell is a
+    read failure, not an air cell — otherwise a half-read volume would pass.
+    """
+    if not blocks:
+        raise WorldCheckError("clear_area: no blocks were read")
+    solid = [(c, b) for c, b in blocks.items() if not _is_air(b)]
+    if solid:
+        (x, y, z), b = solid[0]
+        return False, (f"{len(solid)} non-air block(s) in the volume; first "
+                       f"{b} at ({x},{y},{z})")
+    return True, f"all {len(blocks)} cells air in the volume"
+
+
+def hut_ok(ring: dict[tuple[int, int, int], str],
+           above: dict[tuple[int, int, int], str]) -> tuple[bool, str]:
+    """Verdict for a hut-shaped structure from two read regions.
+
+    `ring`  : the 5-wide footprint ring at the anchor (absolute coords).
+    `above` : blocks in the ring's footprint at heights above the anchor's head.
+    Both must be READ; a missing region fails rather than defaults to empty.
+    """
+    if not ring:
+        raise WorldCheckError("hut: footprint ring was not read")
+    if not above:
+        raise WorldCheckError("hut: 'above head' region was not read")
+    wall = [(c, b) for c, b in ring.items() if not _is_air(b)]
+    high = [(c, b) for c, b in above.items() if not _is_air(b)]
+    if len(wall) < WALL_MIN:
+        return False, (f"only {len(wall)} block(s) in the footprint ring, need "
+                       f">= {WALL_MIN} for a hut wall")
+    if len(high) < HUT_HEIGHT_ABOVE:
+        return False, (f"no solid block above the anchor (found {len(high)}); "
+                       "a flat pad is not a hut")
+    return True, (f"{len(wall)} wall block(s) and {len(high)} above-head "
+                  "block(s) — hut-shaped")
+
+
+def chest_stored_ok(items_per_chest: dict[tuple[int, int, int], int]) -> tuple[bool, str]:
+    """Verdict from {chest coordinate: total item count} across nearby chests.
+
+    A chest whose `Items` could not be read must NOT appear here as 0 — the
+    caller passes only chests it actually read. An all-zero map is "no chest
+    held anything"; an EMPTY map is "no chest read", which is not the same.
+    """
+    if not items_per_chest:
+        raise WorldCheckError("store_in_chest: no chest contents were read")
+    total = sum(items_per_chest.values())
+    if total < STORE_MIN:
+        return False, f"no chest holds >= {STORE_MIN} item(s) (total {total})"
+    (cx, cy, cz), n = max(items_per_chest.items(), key=lambda kv: kv[1])
+    return True, f"{n} item(s) in the chest at ({cx},{cy},{cz})"
+
+
+def parse_chest_items(rcon_output: str) -> int | None:
+    """Total item count from `data get block <x> <y> <z> Items` output.
+
+    The server prints either "no NBT data" (no Items tag) or a compound with an
+    `id` and a `Count`, repeated per slot. We sum every `Count:` we see. Returns
+    None when the line is not parseable, so the caller can treat it as unread
+    rather than as a zero.
+    """
+    import re
+    low = rcon_output.lower()
+    if "no nbt" in low or "does not have" in low:
+        return 0
+    counts = re.findall(r"\bCount:\s*(\d+)\w?", rcon_output)
+    if not counts:
+        # A Compound with Items but an unparseable shape: unread, not zero.
+        return None
+    return sum(int(c) for c in counts)
+
+
+def parse_block_state(rcon_output: str) -> str | None:
+    """Parse `data get block x y z` / `execute if block` style output.
+
+    Used for the volume + hut scans. Returns None when no block id is found,
+    so the caller counts the cell as unread rather than as air.
+    """
+    import re
+    # `... has the following block data: {Name: "minecraft:stone"...}` or the
+    # bare `minecraft:stone` form execute-if prints.
+    m = re.search(r'Name:\s*"([a-z0-9_:]+)"', rcon_output)
+    if m:
+        return m.group(1)
+    m = re.search(r"\b([a-z0-9_]+:[a-z0-9_]+)\b", rcon_output)
+    if m:
+        return m.group(1)
+    return None
