@@ -372,6 +372,93 @@ class DestroyOnFailureTest(unittest.TestCase):
         self.assertEqual(destroyed, [], "--keep must suppress the destroy")
 
 
+class FailureCauseInReportTest(unittest.TestCase):
+    """Every trial's report must say WHY it failed, not only that it did.
+
+    Measured: mine_stone settled `holdings 0/16 of cobblestone` and the report
+    carried nothing about the cause. The lead's question -- was that the model,
+    the planner, a skill, a timeout, or the harness -- could not be answered
+    from the report at all. 5.1 already classifies this deterministically from
+    the records; the runner simply never called it.
+
+    Mutant: drop the "cause" key from the report -> this reddens.
+    """
+
+    def _run_with_records(self, records, close=None):
+        import run_round_trip as R
+        import eval_world as EW
+
+        captured = {}
+
+        class _RT:
+            plan_found = True
+            plan_close = close
+            accepted = True
+            settled = False
+            strategy = "world_state"
+            strategy_matched = True
+            settle_reason = "holdings 0/16"
+            passed = False
+            observed = True
+            errors = ["no plan_close observed"]
+            order_id = "o1"
+
+            def as_dict(self):
+                return {"plan_found": True, "plan_close": close,
+                        "accepted": True, "settled": False,
+                        "errors": self.errors}
+
+        world = _World()
+        with mock.patch.object(EW, "create_eval_world", lambda *a, **k: world), \
+             mock.patch.object(EW, "sweep_leftovers", return_value={
+                 "pods_found": [], "pods_deleted": [], "dbs_found": [],
+                 "dbs_deleted": [], "errors": []}), \
+             mock.patch.object(EW, "destroy_eval_world", lambda w: None), \
+             mock.patch.object(EW, "measure_boot", lambda w, timeout_s=0: {
+                 "memory_peak_bytes": 1, "memory_anon_bytes": 1,
+                 "memory_inactive_file_bytes": 1, "boot_s": 1.0}), \
+             mock.patch.object(R.OP, "assert_no_oom_kill", lambda w, limit_bytes=None: {
+                 "memory.max": "1", "oom": 0, "oom_kill": 0}), \
+             mock.patch.object(EW, "mod_set_identity", lambda w: {"count": 1}), \
+             mock.patch.object(EW, "assert_scoring_flags",
+                               lambda w: {"L4_ENABLED": False}), \
+             mock.patch.object(R, "_set_bot_model", lambda w, m: {"model": m}), \
+             mock.patch.object(EW, "agent_startup_evidence",
+                               lambda w: {"found": True, "line": "x"}), \
+             mock.patch.object(EW, "reset_plan_memory", lambda w, t: {"clean": True}), \
+             mock.patch.object(R.RT, "world_placeholders", lambda w, t: {}), \
+             mock.patch.object(R.RT, "run_one", lambda *a, **k: _RT()), \
+             mock.patch.object(R.RT, "read_trajectory", lambda w: records):
+            captured["rc"] = R.main(["--task", "give_and_count", "--trial", "t1",
+                                     "--json"])
+        return captured
+
+    def test_a_failed_trial_reports_its_cause(self):
+        records = [
+            {"type": "call", "phase": "plan", "parsed": {"task": "take 5 oak_log"}},
+            {"type": "outcome", "ok": False, "reason": "no_logs_found"},
+        ]
+        with mock.patch("builtins.print") as p:
+            self._run_with_records(records)
+        import json as _json
+        rep = None
+        for call in p.call_args_list:
+            if not call[0]:
+                continue
+            try:
+                cand = _json.loads(call[0][0])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(cand, dict) and "trajectory" in cand:
+                rep = cand
+        self.assertIsNotNone(rep, "no JSON report with a trajectory was printed")
+        self.assertIn("cause", rep["trajectory"],
+                      "a failed trial must say why, only that it failed is not enough")
+        self.assertIn(rep["trajectory"]["cause"]["reason"],
+                      ("misread_order", "asked_to_clarify", "bad_plan",
+                       "action_failed", "stuck", "timeout", "harness_error"))
+
+
 class TestUndecidableIsRefusedBeforeAPod(unittest.TestCase):
     """An undecidable task must cost nothing, not a 20-minute pod.
 

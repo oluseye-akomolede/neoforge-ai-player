@@ -26,10 +26,17 @@ import sys
 import time
 
 import eval_world as EW
+import failure_reasons as FR
 import metrics as M
 import order_path as OP
 import round_trip as RT
 import task_suite as TS
+
+
+def _why(w) -> dict:
+    """A `failure_reasons.Why` as plain fields. `Why` is a frozen dataclass
+    with no as_dict, and a tuple would put an unnamed reason in the report."""
+    return {"reason": w.reason, "detail": w.detail, "measured": w.measured}
 
 
 def _set_bot_model(world, model: str) -> dict:
@@ -224,10 +231,15 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         "records": len(records),
         "types": sorted({r.get("type", "_unparsed") for r in records}),
         "unparsed": sum(1 for r in records if "_unparsed" in r),
+        # The reason, from 5.1's classifier over the records themselves. Without
+        # it a failed trial says "0/16 of cobblestone" and nothing about WHY --
+        # the model refused, the planner rejected it, a skill failed, or the run
+        # timed out. That is 5.1's whole job and it cannot be done from the
+        # settle reason alone. `timed_out` is "a plan was seen but no close
+        # followed", which is what a never-closing plan looks like from here.
+        "cause": _why(FR.classify(records, order_text=task.order_text,
+                                  timed_out=bool(rt.plan_found and not rt.plan_close))),
     }
-    # Metrics run on the HOST copy of the log, so this writes the raw records
-    # out and leaves `metrics.compute` to a host-side pass over them. Calling
-    # it here over an in-pod path would read nothing and report zeros.
     report["oom_after"] = OP.assert_no_oom_kill(world)
     report["elapsed_s"] = round(time.time() - t0, 1)
 
