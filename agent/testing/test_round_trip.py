@@ -11,6 +11,12 @@ KILLS:
     test_strategy_mismatch_is_reported_not_swallowed
   * dropping unparseable trajectory lines instead of surfacing them ->
     test_unparsed_trajectory_lines_are_counted_not_dropped
+  * finding the plan by grepping the LOG instead of the event stream ->
+    test_plan_is_read_from_the_event_stream_not_the_log
+  * not filtering the event stream on bot ->
+    test_another_bots_plan_does_not_match
+  * accepting a plan whose text is not this order's ->
+    test_a_plan_for_another_task_is_found_but_not_matched
 """
 import json
 import pathlib
@@ -79,19 +85,124 @@ class CompletenessTest(unittest.TestCase):
     def test_incomplete_when_close_missing(self):
         rt = self._run_one(close=None)
         self.assertTrue(rt.accepted)
-        self.assertFalse(rt.complete)
+        self.assertFalse(rt.observed)
+        self.assertFalse(rt.passed)
         self.assertTrue(any("plan_close" in e for e in rt.errors))
 
-    def test_complete_when_every_step_observed(self):
-        rt = self._run_one(close={"type": "plan_close", "bot": "Evaluator"})
-        self.assertTrue(rt.complete)
+    def test_passed_when_every_step_observed_and_designed(self):
+        rt = self._run_one(close={"type": "plan_close", "bot": "Evaluator",
+                                  "status": "complete"})
+        self.assertTrue(rt.observed)
+        self.assertTrue(rt.passed)
 
     def test_strategy_mismatch_is_reported_not_swallowed(self):
         """Settled by result_text when the task wanted world_state."""
-        rt = self._run_one(close={"type": "plan_close"}, strategy="result_text")
+        rt = self._run_one(close={"type": "plan_close", "status": "complete"},
+                           strategy="result_text")
         self.assertTrue(rt.settled)
         self.assertFalse(rt.strategy_matched,
                          "a result_text settlement is NOT world coverage")
+        self.assertFalse(rt.passed,
+                         "observed and satisfied, but not by the designed path")
+
+    def test_a_failed_close_is_observed_but_not_passed(self):
+        """plan.status can be failed/cancelled: a close carrying it is not success."""
+        for bad in ("failed", "cancelled", "handed_over", "executing"):
+            with self.subTest(status=bad):
+                rt = self._run_one(close={"type": "plan_close", "status": bad})
+                self.assertTrue(rt.observed, "the step WAS seen")
+                self.assertFalse(rt.passed, f"a {bad} close is not a pass")
+                self.assertEqual(rt.close_status, bad)
+                self.assertTrue(any("not 'complete'" in e for e in rt.errors))
+
+    def test_an_unmatched_plan_is_not_a_pass(self):
+        """A plan found for another bot / a stale event must not pass the run."""
+        task = next(t for t in TS.TASKS if t.name == "give_and_count")
+
+        class _Order:
+            order_id = "42"
+            text_expected = "take 5 oak_log and tell me when you have them"
+
+        with mock.patch.object(RT.OP, "submit_order", lambda *a, **k: _Order()), \
+             mock.patch.object(RT.OP, "wait_for_plan",
+                               lambda *a, **k: {"found": True, "matched": False,
+                                                "line": "", "waited_s": 1.0}), \
+             mock.patch.object(RT, "wait_for_plan_close",
+                               lambda *a, **k: {"type": "plan_close",
+                                                "status": "complete"}), \
+             mock.patch.object(RT, "settle_in_pod",
+                               lambda *a, **k: (True, "world_state", "ok")):
+            rt = RT.run_one(_World(), task, "t1", plan_timeout_s=1, close_timeout_s=1)
+        self.assertTrue(rt.observed)
+        self.assertFalse(rt.passed, "a plan that is not this order's is not a pass")
+
+    def test_a_failed_settlement_is_not_a_pass(self):
+        rt = self._run_one(close={"type": "plan_close", "status": "complete"},
+                           settled=False)
+        self.assertTrue(rt.observed)
+        self.assertFalse(rt.passed)
+
+
+class WaitForPlanTest(unittest.TestCase):
+    """wait_for_plan must read the EVENT STREAM, filtered on bot AND text.
+
+    `l3_plan_created` is pushed to shared state (agent.py:2062) and served at
+    GET /api/events; nothing prints it. A version that greps `kubectl logs` for
+    the string returns found=False for every successful order.
+    """
+
+    def _run(self, events, bot="Evaluator", text="take 5 oak_log"):
+        import order_path as OP
+
+        class _Order:
+            text_expected = text
+
+        _Order.bot = bot
+        out = json.dumps({"events": events})
+        with mock.patch.object(OP, "_run_python_in_pod",
+                               lambda *a, **k: (0, out + "\n", "")):
+            return OP.wait_for_plan(_World(), _Order(), timeout_s=1, poll_s=0)
+
+    def test_plan_is_read_from_the_event_stream_not_the_log(self):
+        ev = {"type": "l3_plan_created", "bot": "Evaluator",
+              "task": "take 5 oak_log and tell me"}
+        seen = {}
+
+        def _cap(_w, source, *a, **k):
+            seen["source"] = source
+            return (0, json.dumps({"events": [ev]}) + "\n", "")
+
+        import order_path as OP
+
+        class _Order:
+            text_expected = "take 5 oak_log"
+            bot = "Evaluator"
+
+        with mock.patch.object(OP, "_run_python_in_pod", _cap):
+            r = OP.wait_for_plan(_World(), _Order(), timeout_s=1, poll_s=0)
+        self.assertTrue(r["found"], "the event stream carries the plan")
+        self.assertTrue(r["matched"])
+        # The route itself must be the one the product serves events on. A
+        # version that greps kubectl logs can return the same stub events in
+        # this test, so assert the pod-side code names the endpoint.
+        self.assertIn("/api/events", seen["source"],
+                      "the plan must be read from the dashboard EVENT endpoint")
+        self.assertNotIn("kubectl", seen["source"])
+
+    def test_another_bots_plan_does_not_match(self):
+        ev = {"type": "l3_plan_created", "bot": "Scout",
+              "task": "take 5 oak_log and tell me"}
+        r = self._run([ev])
+        self.assertFalse(r["found"],
+                         "the pod runs five bots; another bot's plan is not this order's")
+        self.assertFalse(r["matched"])
+
+    def test_a_plan_for_another_task_is_found_but_not_matched(self):
+        ev = {"type": "l3_plan_created", "bot": "Evaluator",
+              "task": "come to the marked area"}
+        r = self._run([ev])
+        self.assertTrue(r["found"], "a plan for this bot WAS seen")
+        self.assertFalse(r["matched"], "but it is not this order's text")
 
 
 class TrajectoryReadTest(unittest.TestCase):

@@ -167,7 +167,10 @@ def submit_order(world, bot: str, text: str, player: str = "eval-harness") -> Or
     rc, out, err = _run_python_in_pod(world, source)
     lines = [ln for ln in out.strip().splitlines() if ln.strip()]
     if rc != 0 or not lines:
-        raise OrderRejected(
+        # The pod could not be reached or the call crashed: that is the
+        # harness, not a refusal of the order. OrderRejected is reserved for an
+        # actual 429 from a reachable queue.
+        raise HarnessError(
             f"could not reach the mod API from the pod (rc={rc}): {err.strip()[-300:]}")
     reply = json.loads(lines[-1])
     status = int(reply["status"])
@@ -232,8 +235,10 @@ def _expect_after_rewrite(world, text: str) -> str:
     lines = [ln for ln in out.strip().splitlines() if ln.strip()]
     if rc != 0 or not lines:
         # Falling back to the unrewritten text would let the later comparison
-        # pass vacuously whenever a rewrite did happen. Raise instead.
-        raise RuntimeError(
+        # pass vacuously whenever a rewrite did happen. Raise instead — and as
+        # a HarnessError, because not being able to ask the pod is the
+        # harness's fault, not the bot's.
+        raise HarnessError(
             "could not evaluate _resolve_marked_area in the pod, so the expected "
             f"plan text is unknown (rc={rc}): {err.strip()[-300:]}")
     return json.loads(lines[-1])
@@ -243,43 +248,70 @@ def wait_for_plan(world, order: OrderResult, timeout_s: int = 180,
                   poll_s: int = 5) -> dict:
     """Wait for the plan this order produced, and return what was observed.
 
-    Reads the agent's own log for an `l3_plan_created` event. The event lives in
-    a bounded ring, so this polls from the moment the order is accepted rather
-    than after a delay.
+    READS THE EVENT STREAM, not the log: `l3_plan_created` is pushed to the
+    dashboard's shared state (agent.py:2062) and served at GET /api/events.
+    Nothing prints it to stdout, so grepping `kubectl logs` for that string can
+    never match — an earlier version of this function did exactly that and
+    would have reported "no plan" for every successful order.
 
-    Returns {"found": bool, "line": str, "matched": bool, "waited_s": float}.
+    The event carries `bot` and `task`, so it is filtered on BOTH: the pod runs
+    five bots and the event ring is shared, and matching on text alone would
+    let another bot's plan (or a stale event before the reset) satisfy this
+    order.
+
+    Returns {"found", "line", "matched", "waited_s", "events_seen"}.
     """
     deadline = time.time() + timeout_s
     t0 = time.time()
-    needle = order.text_expected.lower()[:60]
-    seen_lines = []
+    needle = order.text_expected.strip().lower()[:60]
+    seen: list[dict] = []
+    source = (
+        "import json, urllib.request\n"
+        "url = 'http://localhost:5000/api/events?since=0'\n"
+        "r = urllib.request.urlopen(url, timeout=10)\n"
+        "print(json.dumps(json.loads(r.read().decode())))\n"
+    )
     while time.time() < deadline:
-        proc = subprocess.run(
-            ["kubectl", "logs", world.pod_name, "-n", world.namespace, "-c", "agent",
-             "--since=10m"], capture_output=True, text=True, timeout=60)
-        for line in (proc.stdout or "").splitlines():
-            if "l3_plan_created" in line:
-                seen_lines.append(line.strip())
-                if needle and needle in line.lower():
-                    return {"found": True, "line": line.strip(), "matched": True,
-                            "waited_s": round(time.time() - t0, 1)}
-                # An event for this bot that lacks the text is still evidence a
-                # plan was built — keep it, but do not call it a match.
+        try:
+            rc, out, _err = _run_python_in_pod(world, source, timeout=30)
+        except subprocess.SubprocessError:
+            rc, out = 1, ""
+        if rc == 0:
+            for ln in out.strip().splitlines():
+                if not ln.strip():
+                    continue
+                try:
+                    payload = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                for ev in payload.get("events", []):
+                    if ev.get("type") != "l3_plan_created":
+                        continue
+                    if str(ev.get("bot", "")).lower() != order.bot.lower():
+                        continue
+                    seen.append(ev)
+                    task = str(ev.get("task", "")).lower()
+                    if needle and needle in task:
+                        return {"found": True, "matched": True,
+                                "line": json.dumps(ev)[:400],
+                                "waited_s": round(time.time() - t0, 1),
+                                "events_seen": len(seen)}
         time.sleep(poll_s)
-    return {"found": bool(seen_lines),
-            "line": seen_lines[-1] if seen_lines else "",
-            "matched": False,
-            "waited_s": round(time.time() - t0, 1)}
+    return {"found": bool(seen), "matched": False,
+            "line": json.dumps(seen[-1])[:400] if seen else "",
+            "waited_s": round(time.time() - t0, 1),
+            "events_seen": len(seen)}
 
 
 def order_correlation_gap() -> str:
     """What task 2.2 says is missing, stated so it is not mistaken for done.
 
     `l3_plan_created` carries no order id and lives in a 200-event ring. So
-    `wait_for_plan` above correlates by TEXT, which is weaker: two orders with
-    the same text in one run are indistinguishable. Closing that needs an
-    order id on the event — a separate agent change, not something the harness
-    can supply.
+    `wait_for_plan` above correlates by BOT plus TEXT, which is weaker: two
+    orders with the same text to the same bot in one run are
+    indistinguishable. Closing that needs an order id on the event — a separate
+    agent change, not something the harness can supply.
     """
-    return ("l3_plan_created carries no order id; the harness correlates by plan "
-            "text, so identical texts in one run cannot be told apart")
+    return ("l3_plan_created carries no order id; the harness correlates by bot "
+            "plus plan text, so two identical texts to one bot in a run cannot "
+            "be told apart")

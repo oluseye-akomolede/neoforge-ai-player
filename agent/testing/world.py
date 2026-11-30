@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import re
 import subprocess
 import time
 import yaml
@@ -43,13 +44,17 @@ class TestWorld:
     nodeport: int = 0
 
     def __post_init__(self):
-        # A k8s object name must be an RFC 1123 subdomain: no underscores. An
-        # eval task name like "give_and_count" produced a pod that the API
-        # server rejected ("Invalid value ... give_and_count") after the DB had
-        # already been created. Sanitising HERE keeps every object derived from
-        # one name consistent; sanitising only in the runner would leave any
-        # other caller of TestWorld with the same failing pod name.
-        safe = self.name.replace("_", "-").lower()
+        # A k8s object name must be an RFC 1123 *label*: lowercase alphanumerics
+        # and '-', with a '.' ALSO illegal in a pod name (a dot is legal in a
+        # subdomain but pods are labels). An eval task name like
+        # "give_and_count" produced a pod the API server rejected ("Invalid
+        # value ... give_and_count") after the DB had already been created, and
+        # a dotted name would fail the same way. Sanitising HERE keeps every
+        # object derived from one name consistent; sanitising only in the
+        # runner would leave any other caller of TestWorld with the same
+        # failing name.
+        safe = re.sub(r"[^a-z0-9-]", "-", self.name.replace("_", "-").lower())
+        safe = re.sub(r"-+", "-", safe).strip("-")
         self.pod_name = f"test-world-{safe}"
         # The DB is still an SQL IDENTIFIER, not a k8s object: the harness
         # issues `CREATE DATABASE {db}` unquoted, so '_' stays legal there and

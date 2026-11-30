@@ -104,6 +104,8 @@ def main(argv=None) -> int:
     report["pod"] = world.pod_name
     report["db"] = world.test_db
     s = step("create_eval_world")
+    # Reaching here means create_eval_world returned a world and did not raise,
+    # so the step really did succeed.
     s["ok"] = True
 
     boot = EW.measure_boot(world, timeout_s=1800)
@@ -120,12 +122,18 @@ def main(argv=None) -> int:
     oom = OP.assert_no_oom_kill(world)
     report["oom"] = oom
     s = step("oom guard")
-    s["ok"] = True
+    # assert_no_oom_kill RAISES on an OOM, so returning means no kill; but a
+    # missing memory.max (unreadable cgroup) must not read as a clean pass.
+    s["ok"] = bool(str(oom.get("memory.max", "")).isdigit())
 
     report["mods"] = {k: v for k, v in EW.mod_set_identity(world).items() if k != "entries"}
     report["model_resolved"] = _set_bot_model(world, args.model)
     s = step("model arm")
-    s["ok"] = True
+    # The arm is proven by reading the model back through the agent's OWN
+    # profile loader; ok only if that readback exists and is the requested one.
+    mr = report["model_resolved"] or {}
+    s["ok"] = bool(mr.get("model")) and (
+        args.model is None or mr.get("model") == args.model)
 
     # 1.2: the eval bot must reach L3 the way prod's bots do. The agent prints
     # one "planning path:" line per bot from planner.l3_path_enabled, so this
@@ -141,7 +149,8 @@ def main(argv=None) -> int:
     t0 = time.time()
     rt = RT.run_one(world, task, trial=args.trial,
                     plan_timeout_s=args.plan_timeout,
-                    close_timeout_s=args.close_timeout)
+                    close_timeout_s=args.close_timeout,
+                    model=(report.get("model_resolved") or {}).get("model"))
     report["round_trip"] = rt.as_dict()
 
     records = RT.read_trajectory(world)
@@ -157,10 +166,18 @@ def main(argv=None) -> int:
     report["elapsed_s"] = round(time.time() - t0, 1)
 
     s = step("round-trip")
-    s["ok"] = rt.complete
-    report["outcome"] = (
-        "complete" if rt.complete else
-        "incomplete: " + "; ".join(rt.errors or ["see steps"]))
+    # ok is PASSED, not merely observed: a run that reached every step but
+    # failed the task, or settled by a strategy the task was not built for, is
+    # not a success. `observed` is kept separately so the distinction shows.
+    s["ok"] = rt.passed
+    if rt.passed:
+        report["outcome"] = "passed"
+    elif rt.observed:
+        report["outcome"] = ("observed but NOT passed: " + "; ".join(
+            rt.errors or ["plan/settlement did not meet the designed path"]))
+    else:
+        report["outcome"] = ("incomplete: " + "; ".join(
+            rt.errors or ["see steps"]))
 
     if args.json:
         print(json.dumps(report, indent=2))
@@ -185,7 +202,7 @@ def main(argv=None) -> int:
     if not args.keep:
         EW.destroy_eval_world(world)
         print(f"  pod deleted")
-    return 0 if rt.complete else 1
+    return 0 if rt.passed else 1
 
 
 if __name__ == "__main__":

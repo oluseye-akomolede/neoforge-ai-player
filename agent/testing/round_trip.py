@@ -42,6 +42,7 @@ class RoundTrip:
     plan_line: str = ""
     plan_waited_s: float | None = None
     plan_close: dict | None = None
+    close_status: str = ""
     settled: bool | None = None
     strategy: str | None = None
     strategy_matched: bool | None = None
@@ -52,10 +53,31 @@ class RoundTrip:
         return asdict(self)
 
     @property
-    def complete(self) -> bool:
-        """Every step of the 2.x path was observed. Not the same as 'passed'."""
+    def observed(self) -> bool:
+        """Every step of the 2.x path was SEEN. Not the same as 'passed'."""
         return bool(self.accepted and self.plan_found and self.plan_close
                     and self.settled is not None)
+
+    @property
+    def passed(self) -> bool:
+        """The round-trip succeeded AND the settlement is the designed one.
+
+        Four things can each make a green run a lie, so each is required
+        separately rather than folded into "a settlement exists":
+          * the plan is THIS order's plan, not another bot's or a stale one
+            (plan_matched),
+          * the plan closed COMPLETE — `plan.status` may also be failed,
+            cancelled, handed_over or still executing, and a close carrying
+            any of those is not a bot that did the task,
+          * criteria_eval judged it satisfied,
+          * it settled by the strategy the task was built for. A world_state
+            task settled by result_text did not verify the world.
+        """
+        return bool(self.observed
+                    and self.plan_matched
+                    and (self.plan_close or {}).get("status") == "complete"
+                    and self.settled is True
+                    and self.strategy_matched is True)
 
 
 def read_trajectory(world) -> list[dict]:
@@ -106,15 +128,28 @@ def wait_for_plan_close(world, bot: str, task_substring: str,
     return None
 
 
-def settle_in_pod(world, task: TS.EvalTask, bot: str) -> tuple[bool, str, str]:
+def settle_in_pod(world, task: TS.EvalTask, bot: str,
+                  model: str | None = None) -> tuple[bool, str, str]:
     """Run the PRODUCTION criteria_eval.evaluate inside the pod.
 
     In-pod because `criteria_eval` imports `api`, `brain` and `config` and
     asks the MOD live questions about the world (inventory, blocks). Calling a
     copy of it here would measure this file.
 
-    `last_result_text` is read from the plan_close record's status, not
-    invented: the evaluator only consults it for `result_text` criteria.
+    `last_result_text`: production passes the last DISPATCHED DIRECTIVE's result
+    (plan_orchestrator.py:800, `last_result`). That value lives only in the
+    agent's process while it is executing; it is not written to the trajectory
+    log (an `outcome` record carries the evaluator's verdict, not the text that
+    produced it). Re-running the settlement after the plan closed therefore
+    cannot recover it, and INVENTING a value here would be the harness judging
+    its own round-trip. So it is passed empty — exactly what an agent gets when
+    no directive result reached the evaluator — and `result_text` is thereby
+    unreachable, which is REPORTED by `strategy_matched` being false for a
+    result_text task rather than hidden.
+
+    `model` is passed when known so `l3_fallback` is a live path rather than a
+    dead branch; without it that strategy is skipped, and again the mismatch
+    shows up in `strategy_matched`.
     """
     source = (
         "import sys, json\n"
@@ -123,7 +158,8 @@ def settle_in_pod(world, task: TS.EvalTask, bot: str) -> tuple[bool, str, str]:
         "import criteria_eval\n"
         f"t = Subtask(id=1, description={json.dumps(task.order_text)},"
         f" criteria={json.dumps(task.criteria)})\n"
-        f"r = criteria_eval.evaluate({json.dumps(bot)}, t, last_result_text='')\n"
+        "r = criteria_eval.evaluate("
+        f"{json.dumps(bot)}, t, last_result_text='', model={json.dumps(model)})\n"
         "print(json.dumps({'satisfied': bool(r[0]), 'strategy': str(r[1]),"
         " 'reason': str(r[2])}))\n"
     )
@@ -138,7 +174,8 @@ def settle_in_pod(world, task: TS.EvalTask, bot: str) -> tuple[bool, str, str]:
 
 
 def run_one(world, task: TS.EvalTask, trial: str = "t1",
-            plan_timeout_s: int = 900, close_timeout_s: int = 900) -> RoundTrip:
+            plan_timeout_s: int = 900, close_timeout_s: int = 900,
+            model: str | None = None) -> RoundTrip:
     """Drive one task through the whole 2.x path and report every observation."""
     rt = RoundTrip(task=task.name, trial=trial, bot=world.bot_name,
                    order_text=task.order_text)
@@ -162,9 +199,16 @@ def run_one(world, task: TS.EvalTask, trial: str = "t1",
         world, world.bot_name, order.text_expected, timeout_s=close_timeout_s)
     if rt.plan_close is None:
         rt.errors.append("no plan_close observed for this order's task text")
+    else:
+        rt.close_status = str(rt.plan_close.get("status", ""))
+        if rt.close_status != "complete":
+            rt.errors.append(
+                f"plan_close status is {rt.close_status!r}, not 'complete' — "
+                "the plan did not run to completion")
 
     try:
-        satisfied, strategy, reason = settle_in_pod(world, task, world.bot_name)
+        satisfied, strategy, reason = settle_in_pod(
+            world, task, world.bot_name, model=model)
         rt.settled = satisfied
         rt.strategy = strategy
         rt.strategy_matched = (strategy == task.expects_strategy)

@@ -31,6 +31,7 @@ reported as None with a reason when unreadable — never filled in.
 import datetime
 import hashlib
 import json
+import re
 import subprocess
 import time
 import yaml
@@ -113,7 +114,8 @@ class EvalWorld:
         # server rejected AFTER the database had been created. Sanitising here
         # too is not redundant — the eval pod name comes from THIS class, and
         # `_set_bot_model`/`bot_status` look the pod up by it.
-        safe = self.name.replace("_", "-").lower()
+        safe = re.sub(r"[^a-z0-9-]", "-", self.name.replace("_", "-").lower())
+        safe = re.sub(r"-+", "-", safe).strip("-")
         self.pod_name = f"eval-{safe}"
         # test_db must stay a bare SQL identifier: world._psql issues an
         # UNQUOTED `CREATE DATABASE {db}`. Only '-' is illegal there.
