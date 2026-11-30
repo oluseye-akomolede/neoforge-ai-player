@@ -194,7 +194,9 @@ def main(argv=None) -> int:
     else:
         print(f"run {name}  task {task.name}  trial {args.trial}")
         print(f"  pod       {world.pod_name}")
-        print(f"  boot      {boot.get('boot_s')}s  peak {boot.get('memory_peak_bytes')} B")
+        print(f"  boot      {boot.get('boot_s')}s  peak {boot.get('memory_peak_bytes')} B  "
+              f"anon {boot.get('memory_anon_bytes')} B  "
+              f"inactive_file {boot.get('memory_inactive_file_bytes')} B")
         print(f"  mods      {report['mods'].get('count')} jars  hash {report['mods'].get('mod_set_hash','')[:16]}")
         print(f"  model     {report['model_resolved'].get('model')}")
         print(f"  l3 path   {report['l3_path'].get('found')}  {report['l3_path'].get('line','')[:90]}")

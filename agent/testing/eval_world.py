@@ -464,7 +464,9 @@ def measure_boot(world: EvalWorld, timeout_s: int = 1200) -> dict:
     Both are {"value","source"} or None with the reason it is None.
     """
     result = {"boot_s": None, "boot_source": "", "memory_peak_bytes": None,
-              "memory_peak_source": "", "ready_at": None}
+              "memory_peak_source": "", "ready_at": None,
+              "memory_anon_bytes": None, "memory_anon_source": "",
+              "memory_inactive_file_bytes": None}
     if not wait_booted(world, timeout_s):
         result["boot_source"] = f"pod did not reach all-containers-ready within {timeout_s}s"
         return result
@@ -496,6 +498,31 @@ def measure_boot(world: EvalWorld, timeout_s: int = 1200) -> dict:
         result["memory_peak_source"] = (
             "unreadable: neither memory.peak nor memory.max_usage_in_bytes returned "
             f"a number (rc={peak.returncode})")
+
+    # `anon` is the part a limit must actually clear: page cache is reclaimable,
+    # anonymous memory is not. A peak at 100% of the limit is normal when the
+    # excess is `inactive_file`; the same peak with `anon` at the limit is an
+    # OOM waiting for the next allocation. Peak alone cannot tell those apart,
+    # which is why the report carries both.
+    stat = _kubectl("exec", "-n", world.namespace, world.pod_name, "-c", "mc-server", "--",
+                    "sh", "-c", "cat /sys/fs/cgroup/memory.stat 2>/dev/null || "
+                                "cat /sys/fs/cgroup/memory/memory.stat 2>/dev/null || true")
+    fields = {}
+    for line in (stat.stdout or "").splitlines():
+        key, _, val = line.partition(" ")
+        if val.strip().isdigit():
+            fields[key] = int(val.strip())
+    if "anon" in fields:
+        result["memory_anon_bytes"] = fields["anon"]
+        result["memory_anon_source"] = "mc-server cgroup memory.stat anon (bytes, at read time)"
+        # Kept separately so a reader can see WHY the kernel was not forced to
+        # kill: reclaimable page cache under the same limit.
+        result["memory_inactive_file_bytes"] = fields.get("inactive_file")
+    else:
+        result["memory_anon_bytes"] = None
+        result["memory_anon_source"] = (
+            "unreadable: memory.stat carried no `anon` key "
+            f"(rc={stat.returncode}, keys={sorted(fields)[:8]})")
     return result
 
 

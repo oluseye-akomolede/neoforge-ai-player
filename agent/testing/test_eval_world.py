@@ -15,6 +15,7 @@ KILLS:
 import json
 import pathlib
 import sys
+import types
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -171,6 +172,55 @@ class CredentialFreeTest(unittest.TestCase):
                 {"name": key, "value": "placeholder"})
             with self.assertRaises(Exception, msg=f"{key} on {cname} not refused"):
                 EW.patch_pod(pod, w)
+
+
+class MeasureBootMemoryTest(unittest.TestCase):
+    """measure_boot must report anon next to peak, or say why it could not.
+
+    KILLS: dropping the memory.stat read from measure_boot ->
+    test_anon_is_read_beside_peak. A peak-only report cannot tell "100% of the
+    limit because of reclaimable page cache" from "100% of the limit in
+    unreclaimable anon", and the 10Gi limit was raised on exactly that
+    distinction.
+    """
+
+    def _run(self, stat_text, stat_rc=0, peak_text="8589991936"):
+        world = types.SimpleNamespace(namespace="ns", pod_name="pod")
+        calls = []
+
+        def fake_kubectl(*a, **k):
+            calls.append(a)
+            if "memory.peak" in " ".join(a):
+                return types.SimpleNamespace(stdout=peak_text + "\n", returncode=0)
+            return types.SimpleNamespace(stdout=stat_text, returncode=stat_rc)
+
+        orig_wait, orig_json, orig_k = EW.wait_booted, EW._kubectl_json, EW._kubectl
+        EW.wait_booted = lambda w, t: True
+        EW._kubectl_json = lambda *a, **k: {
+            "metadata": {"creationTimestamp": "2026-11-30T20:00:00Z"},
+            "status": {"conditions": [{"type": "Ready", "status": "True",
+                                       "lastTransitionTime": "2026-11-30T20:10:00Z"}]}}
+        EW._kubectl = fake_kubectl
+        try:
+            return EW.measure_boot(world), calls
+        finally:
+            EW.wait_booted, EW._kubectl_json, EW._kubectl = orig_wait, orig_json, orig_k
+
+    def test_anon_is_read_beside_peak(self):
+        res, calls = self._run("anon 7712345678\nfile 900000000\ninactive_file 2095000000\n")
+        self.assertEqual(res["memory_peak_bytes"], 8589991936)
+        self.assertEqual(res["memory_anon_bytes"], 7712345678)
+        self.assertEqual(res["memory_inactive_file_bytes"], 2095000000)
+        self.assertIn("memory.stat", res["memory_anon_source"])
+        # The read must happen; a report built without it is the mutant.
+        self.assertTrue(any("memory.stat" in " ".join(c) for c in calls))
+
+    def test_an_unreadable_stat_says_so_instead_of_reading_zero(self):
+        res, _ = self._run("", stat_rc=1)
+        self.assertIsNone(res["memory_anon_bytes"])
+        self.assertIn("unreadable", res["memory_anon_source"])
+        # A missing number must never be recorded as a memory of 0 bytes.
+        self.assertNotEqual(res["memory_anon_bytes"], 0)
 
 
 if __name__ == "__main__":
