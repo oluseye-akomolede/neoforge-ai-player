@@ -672,3 +672,140 @@ class CreateTestDbOwnerTest(unittest.TestCase):
     def test_owner_used_when_set(self):
         create = self._run({"PG_EVAL_OWNER": "some_eval_role"})
         self.assertIn("OWNER some_eval_role", create)
+
+
+class ApiJsonBodyTest(unittest.TestCase):
+    """The POST body must reach the server as JSON fields.
+
+    Measured bug this pins: `_api_json` built `json=json.loads('"{\\"a\\":1}"')`,
+    which evaluates to the STRING '{"a":1}'. `requests` then posted a string, no
+    endpoint ever saw a field, and the inventory POST answered "restore requires
+    items" while the teleport POST moved nothing. Every POST in the harness was
+    inert and every readback said so to nobody.
+
+    Drives the real generated source against a stub `requests`, so it fails for
+    the sender's reason, not a copy of it.
+    """
+
+    def _sent(self, body):
+        captured = {}
+
+        class _Resp:
+            text = '{"status":"ok"}'
+
+        def _post(url, **kw):
+            captured.update(kw)
+            return _Resp()
+
+        source = EW._render_api_source("/bot/B/inventory", body, "POST")
+        mod = types.ModuleType("requests")
+        mod.post = _post
+        mod.get = lambda url, **kw: _Resp()
+        saved = sys.modules.get("requests")
+        sys.modules["requests"] = mod
+        try:
+            exec(compile(source, "<api>", "exec"), {"__name__": "__api__"})
+        finally:
+            if saved is None:
+                sys.modules.pop("requests", None)
+            else:
+                sys.modules["requests"] = saved
+        return captured
+
+    def test_post_body_is_a_json_object(self):
+        sent = self._sent({"items": []})
+        raw = sent.get("data")
+        self.assertIsNotNone(raw, "POST must send a body")
+        # Bytes that parse to the caller's dict -- not a string of JSON.
+        self.assertEqual(json.loads(raw), {"items": []})
+
+    def test_fields_reach_the_server(self):
+        sent = self._sent({"x": 1.0, "y": 2.0, "z": 3.0})
+        parsed = json.loads(sent["data"])
+        self.assertIsInstance(parsed, dict)
+        self.assertEqual(parsed["y"], 2.0)
+
+    def test_get_sends_no_body(self):
+        captured = {}
+
+        class _Resp:
+            text = "{}"
+
+        class _Mod:
+            @staticmethod
+            def get(url, **kw):
+                captured.update(kw)
+                return _Resp()
+
+            @staticmethod
+            def post(url, **kw):
+                captured.update(kw)
+                return _Resp()
+
+        source = EW._render_api_source("/bot/B/status", None, "GET")
+        saved = sys.modules.get("requests")
+        sys.modules["requests"] = _Mod
+        try:
+            exec(compile(source, "<api>", "exec"), {"__name__": "__api__"})
+        finally:
+            if saved is None:
+                sys.modules.pop("requests", None)
+            else:
+                sys.modules["requests"] = saved
+        self.assertNotIn("data", captured)
+
+
+class ResetArenaTest(unittest.TestCase):
+    """reset_arena must pass when the teleport lands.
+
+    Measured bug this pins: the position check read `bot_status`, whose cached
+    map does not promise x/y/z at the top level, so a teleport that HAD landed
+    read back (None,None,None) and the reset failed the trial as a harness
+    error. The fix reads through `read_bot_position`, the tested reader every
+    other caller uses.
+    """
+
+    def _reset(self, landed, bot_status_pos=None):
+        world = types.SimpleNamespace(namespace="ns", pod_name="pod",
+                                      bot_name="B")
+        calls = []
+
+        def _api(w, path, body=None, method="GET"):
+            calls.append((path, body, method))
+            if path.endswith("/inventory") and method == "POST":
+                return {"status": "inventory_restored"}
+            if path.endswith("/inventory"):
+                return {"inventory": []}
+            if path.endswith("/teleport"):
+                return {"status": "teleported"}
+            return {}
+
+        saved = (EW._api_json, EW.read_bot_position, EW.bot_status)
+        EW._api_json = _api
+        EW.read_bot_position = lambda *a, **k: landed
+        if bot_status_pos is not None:
+            EW.bot_status = lambda w: bot_status_pos
+        try:
+            return EW.reset_arena(world, x=1.0, y=64.0, z=2.0)
+        finally:
+            EW._api_json, EW.read_bot_position, EW.bot_status = saved
+
+    def test_landed_teleport_passes_position_check(self):
+        rep = self._reset({"x": 1.0, "y": 64.0, "z": 2.0, "dimension": "o"})
+        self.assertTrue(rep.checks["bot_position"], rep.failures)
+        self.assertTrue(rep.ok, rep.failures)
+
+    def test_position_compared_against_the_live_reader(self):
+        rep = self._reset({"x": 40.0, "y": 64.0, "z": 2.0, "dimension": "o"})
+        self.assertFalse(rep.checks["bot_position"])
+
+    def test_unreadable_position_fails_loudly(self):
+        def _raise(*a, **k):
+            raise EW.WorldReadingError("never reported")
+        saved = EW.read_bot_position
+        EW.read_bot_position = _raise
+        try:
+            rep = self._reset({"x": 0, "y": 0, "z": 0})
+        finally:
+            EW.read_bot_position = saved
+        self.assertFalse(rep.checks["bot_position"])

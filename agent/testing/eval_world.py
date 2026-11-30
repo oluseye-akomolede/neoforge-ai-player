@@ -869,6 +869,29 @@ def measure_boot(world: EvalWorld, timeout_s: int = 1200) -> dict:
 # ── in-pod API helpers ──────────────────────────────────────────────────────
 
 
+def _render_api_source(path: str, body: dict | None, method: str) -> str:
+    """The in-pod program that performs one mod-API call.
+
+    Split out from `_api_json` so a test can execute the REAL generated source
+    against a stub `requests` and assert what is sent (see ApiJsonBodyTest).
+    """
+    return (
+        "import json, os, sys, requests\n"
+        "h = {'Content-Type': 'application/json'}\n"
+        "k = os.getenv('MOD_API_KEY')\n"
+        "if k:\n    h['X-API-Key'] = k\n"
+        f"r = requests.{method.lower()}('http://localhost:3100{path}',"
+        # The body is embedded as its JSON source, evaluated by the remote
+        # interpreter. A `json.dumps(json.dumps(...))` round-trip yields the
+        # STRING '{"items": []}' rather than a dict, so `requests` posts a
+        # string and every endpoint sees no fields at all (measured: the
+        # inventory POST answered "restore requires items", never restored).
+        + (f" data={json.dumps(body)!r}.encode()," if body is not None else "")
+        + " headers=h, timeout=15)\n"
+        "print(r.text)\n"
+    )
+
+
 def _api_json(world: EvalWorld, path: str, body: dict | None = None,
               method: str = "GET") -> dict:
     """Call the mod API from INSIDE the agent container via localhost:3100.
@@ -877,16 +900,7 @@ def _api_json(world: EvalWorld, path: str, body: dict | None = None,
     image has neither (measured — `wget: not found`, no curl on PATH), and a
     shell one-liner would add quoting layers on top of a missing binary.
     """
-    source = (
-        "import json, os, sys, requests\n"
-        "h = {'Content-Type': 'application/json'}\n"
-        "k = os.getenv('MOD_API_KEY')\n"
-        "if k:\n    h['X-API-Key'] = k\n"
-        f"r = requests.{method.lower()}('http://localhost:3100{path}',"
-        + (f" json=json.loads({json.dumps(json.dumps(body))!r})," if body is not None else "")
-        + " headers=h, timeout=15)\n"
-        "print(r.text)\n"
-    )
+    source = _render_api_source(path, body, method)
     proc = subprocess.run(
         ["kubectl", "exec", "-i", "-n", world.namespace, world.pod_name,
          "-c", "agent", "--", "python3", "-B", "-"],
@@ -963,10 +977,14 @@ def reset_arena(world: EvalWorld, *, x: float, y: float, z: float,
             failures.append(f"inventory_given: {gave.get('error') or gave}")
 
     _api_json(world, f"/bot/{world.bot_name}/teleport", {"x": x, "y": y, "z": z}, "POST")
-    pos = bot_status(world)
+    # Read the position through the SAME tested reader every other caller uses.
+    # `bot_status` is the raw cached map and does not promise x/y/z at the top
+    # level; reading it here reported (None,None,None) for a teleport that had
+    # actually landed, and the reset then failed a trial for a phantom miss.
     try:
+        pos = read_bot_position(world, world.bot_name, timeout_s=30, poll_s=1)
         bx, by, bz = float(pos["x"]), float(pos["y"]), float(pos["z"])
-    except (KeyError, TypeError, ValueError):
+    except (WorldReadingError, KeyError, TypeError, ValueError):
         bx = by = bz = None
     checks["bot_position"] = (bx is not None
                               and abs(bx - x) < 1.5
