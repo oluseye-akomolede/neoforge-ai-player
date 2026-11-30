@@ -259,20 +259,20 @@ def patch_pod(pod: dict, world: EvalWorld) -> dict:
             "in the template (mapped from `level-seed` in the image's "
             "property-definitions.json). Refusing to run an unseeded eval.")
 
-    # 1.2 — the eval bot reaches L3 the way prod's bots do: named in
-    # SCRIPT_BOTS. The USE_L3_PLAN_LAYER flag is optional here and set false:
-    # MEASURED on the live test agent (2026-11-30, `kubectl -n minecraft-test
-    # get deploy aibot-agent-test -o go-template`, key names only) it DOES
-    # carry that key, so the earlier claim "prod does not set it" was wrong.
-    # It does not change the plan prompt -- both mechanisms reach the same
-    # call_plan with the same script_mode -- and SCRIPT_BOTS is the mechanism
-    # that decides prompt content, so this run pins the flag off and measures
-    # the path production's SCRIPT_BOTS bots take.
+    # 1.2 — the eval bot reaches L3 the way prod's bots do. MEASURED on the
+    # live test agent (2026-11-30, `kubectl -n minecraft-test get deploy
+    # aibot-agent-test -o jsonpath`, non-secret values only): its bots reach L3
+    # through USE_L3_PLAN_LAYER, and SCRIPT_BOTS is what decides whether the
+    # plan prompt carries the script section. So this run sets BOTH, exactly as
+    # the live deployment does. An earlier version pinned the flag false and
+    # cited "prod does not set it"; that was never measured and was wrong.
+    # Parity matters because the eval's job is to measure production's planner
+    # on production's prompt, not a reduced one.
     agent = _find_container(pod, "agent")
     world.l3_mechanism = "SCRIPT_BOTS"
     _set_env(agent, {
         "SCRIPT_BOTS": world.bot_name,
-        "USE_L3_PLAN_LAYER": "false",
+        "USE_L3_PLAN_LAYER": "true",
         "AIBOT_PLANS_DIR": PLANS_DIR,
         "AIBOT_TRAJECTORY_DIR": TRAJECTORY_DIR,
         "L4_ENABLED": "false",
