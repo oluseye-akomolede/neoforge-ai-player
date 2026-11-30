@@ -477,6 +477,75 @@ def read_profiles_in_pod(world: EvalWorld, timeout_s: int = 120,
 wait_profile_readable = read_profiles_in_pod
 
 
+# The two switches that decide whether a trial can reach a provider the gateway
+# does not route. Both are read from the production `config` module inside the
+# pod, not from the env string, so the value asserted is the value the agent's
+# own parser produced (config.py:89,98 use a ("true","1","yes") membership
+# test; a harness that grepped the string would accept "TRUE " that the agent
+# reads as false).
+SCORING_FLAGS = ("L4_ENABLED", "SKILL_AUTHOR_ENABLED")
+
+
+def read_scoring_flags_in_pod(world: EvalWorld, timeout_s: int = 60,
+                              poll_s: int = 5) -> dict:
+    """Return ``{flag: bool}`` as the agent's own ``config`` resolves it.
+
+    Task 3.2 requires the harness to assert these are false in every arm. The
+    assertion belongs here, not in the template, because the template is what we
+    MEANT to run and the pod is what we ran: `USE_L3_PLAN_LAYER` sat at "true"
+    in the template while `patch_pod` set "false" into the pod, and reading the
+    template would have reported the opposite of the truth.
+
+    Returns {} if the values cannot be read; the caller must treat that as a
+    harness fault, never as "the flags are false".
+    """
+    names = ", ".join(repr(n) for n in SCORING_FLAGS)
+    source = (
+        "import json, sys\n"
+        "sys.path.insert(0, '/opt/aibot-agent')\n"
+        "import config\n"
+        f"names = [{names}]\n"
+        "print(json.dumps({n: bool(getattr(config, n, None)) for n in names}))\n"
+    )
+    deadline = time.time() + timeout_s
+    while True:
+        proc = _kubectl("exec", "-i", "-n", world.namespace, world.pod_name,
+                        "-c", "agent", "--", "python3", "-B", "-",
+                        input_text=source)
+        if proc.returncode == 0 and (proc.stdout or "").strip():
+            try:
+                got = json.loads(proc.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                got = {}
+            if got:
+                return got
+        if time.time() >= deadline:
+            return {}
+        time.sleep(poll_s)
+
+
+def assert_scoring_flags(world: EvalWorld) -> dict:
+    """Raise unless both gateway-bypass switches are off in the live pod.
+
+    A trial with either switch on can spend a provider call outside the
+    gateway, which would escape the arm's model tag and quietly measure a
+    different model than the report names. That is a harness fault, so it
+    raises rather than scoring the trial.
+    """
+    got = read_scoring_flags_in_pod(world)
+    if not got:
+        raise RuntimeError(
+            "could not read L4_ENABLED/SKILL_AUTHOR_ENABLED from the agent "
+            "config; cannot prove the trial stayed on the arm's model tag")
+    on = {k: v for k, v in got.items() if v}
+    if on:
+        raise RuntimeError(
+            f"gateway-bypass switch(es) enabled in the eval pod: {on}. A "
+            "trial with these on can call a provider outside the gateway and "
+            "escape the arm's model tag; refusing to score it.")
+    return got
+
+
 def wait_booted(world: EvalWorld, timeout_s: int = 1200, poll_s: int = 10) -> bool:
     """Wait for every container ready. False on timeout or terminal phase.
 

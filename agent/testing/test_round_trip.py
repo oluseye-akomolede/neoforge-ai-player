@@ -304,6 +304,9 @@ class DestroyOnFailureTest(unittest.TestCase):
                                lambda w, limit_bytes=None: {
                                    "memory.max": "1", "oom": 0, "oom_kill": 0}), \
              mock.patch.object(EW, "mod_set_identity", lambda w: {"count": 1}), \
+             mock.patch.object(EW, "assert_scoring_flags",
+                               lambda w: {"L4_ENABLED": False,
+                                          "SKILL_AUTHOR_ENABLED": False}), \
              mock.patch.object(R, "_set_bot_model",
                                lambda w, m: {"model": m}), \
              mock.patch.object(EW, "agent_startup_evidence",

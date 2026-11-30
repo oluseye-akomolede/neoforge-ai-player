@@ -146,6 +146,17 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     s["ok"] = bool(str(oom.get("memory.max", "")).isdigit())
 
     report["mods"] = {k: v for k, v in EW.mod_set_identity(world).items() if k != "entries"}
+
+    # 3.2: a provider call outside the gateway would escape the arm's model
+    # tag, so the two switches that allow one are asserted off BEFORE any
+    # order is submitted. Read from the running agent's config, not the
+    # template (see read_scoring_flags_in_pod).
+    flags = EW.assert_scoring_flags(world)
+    report["scoring_flags"] = flags
+    s = step("gateway-bypass flags off")
+    s["detail"] = flags
+    s["ok"] = True
+
     report["model_resolved"] = _set_bot_model(world, args.model)
     s = step("model arm")
     # The arm is proven by reading the model back through the agent's OWN

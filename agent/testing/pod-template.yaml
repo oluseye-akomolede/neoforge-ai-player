@@ -217,6 +217,12 @@ spec:
           value: "/opt/aibot-agent/profiles/default.json"
         - name: L4_ENABLED
           value: "false"
+        # 3.2: the other out-of-gateway provider call (`skill_author.py:64`).
+        # Stated explicitly rather than left to the code default so the pod
+        # spec is legible on its own; the harness asserts the agent's parsed
+        # value at trial time (eval_world.assert_scoring_flags).
+        - name: SKILL_AUTHOR_ENABLED
+          value: "false"
       ports:
         - containerPort: 5000
           name: dashboard
