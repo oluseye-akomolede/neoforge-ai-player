@@ -223,5 +223,48 @@ class MeasureBootMemoryTest(unittest.TestCase):
         self.assertNotEqual(res["memory_anon_bytes"], 0)
 
 
+class ProfileReadinessTest(unittest.TestCase):
+    """The profile read must wait for the file, not merely the pod.
+
+    KILLS: reading the profile as soon as the pod is up (the t6 failure: the
+    kubelet atomic-writer had not linked eval.json yet, load_profiles()
+    returned [], and the trial reported model None as if the profile had not
+    taken) -> test_waits_until_the_file_appears.
+    """
+
+    def _wait(self, outputs):
+        world = types.SimpleNamespace(namespace="ns", pod_name="pod")
+        seq = iter(outputs)
+        calls = []
+
+        def fake_kubectl(*a, **k):
+            calls.append(a)
+            try:
+                out = next(seq)
+            except StopIteration:
+                out = ""
+            return types.SimpleNamespace(stdout=out, returncode=0 if out else 1)
+
+        orig_k, orig_s = EW._kubectl, EW.time.sleep
+        EW._kubectl = fake_kubectl
+        EW.time.sleep = lambda s: None
+        try:
+            return EW.wait_profile_readable(world, timeout_s=1, poll_s=0), calls
+        finally:
+            EW._kubectl, EW.time.sleep = orig_k, orig_s
+
+    def test_waits_until_the_file_appears(self):
+        # The stub returns one entry per poll; the empty reads must NOT be
+        # accepted as the answer, so a correct wait keeps polling to the
+        # third entry.
+        ok, calls = self._wait(["", '{"name": "Evaluator"}'])
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 2)
+
+    def test_never_ready_is_false_not_an_empty_success(self):
+        ok, _ = self._wait([""] * 50)
+        self.assertFalse(ok)
+
+
 if __name__ == "__main__":
     unittest.main()

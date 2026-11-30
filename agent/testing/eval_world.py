@@ -427,6 +427,32 @@ def _write_eval_profile(world: EvalWorld, pod: dict) -> None:
 
 
 
+def wait_profile_readable(world: EvalWorld, timeout_s: int = 120, poll_s: int = 5) -> bool:
+    """Wait until the mounted eval profile is actually a readable JSON file.
+
+    A ConfigMap volume is populated by the kubelet's atomic writer AFTER the
+    mount is created: for a moment the directory exists and does not yet hold
+    `eval.json`. `load_profiles()` then returns [], the harness reads model
+    None, and the trial dies naming the profile as the culprit when the
+    profile was simply not there yet (observed: run t6 on 2026-11-30).
+
+    This waits on the FILE, not on the pod being Ready — the containers run
+    long before anything else reads the profile, so "the pod is up" does not
+    imply "the profile is readable".
+    """
+    deadline = time.time() + timeout_s
+    path = EVAL_PROFILES_MOUNT + "/eval.json"
+    while time.time() < deadline:
+        # `cat` exits non-zero while the symlink target is still absent, so a
+        # zero exit is the signal that the atomic-writer swap has landed.
+        proc = _kubectl("exec", "-n", world.namespace, world.pod_name,
+                        "-c", "agent", "--", "cat", path)
+        if proc.returncode == 0 and (proc.stdout or "").strip().startswith("{"):
+            return True
+        time.sleep(poll_s)
+    return False
+
+
 def wait_booted(world: EvalWorld, timeout_s: int = 1200, poll_s: int = 10) -> bool:
     """Wait for every container ready. False on timeout or terminal phase.
 

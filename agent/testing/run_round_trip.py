@@ -45,6 +45,13 @@ def _set_bot_model(world, model: str) -> dict:
 
     Both are read at trial time and both go in the report.
     """
+    # The ConfigMap's files land in the mount a moment after the mount exists.
+    # Read the profile only once it is there, or a fast read reports None and
+    # blames the profile for not taking (observed: run t6).
+    if not EW.wait_profile_readable(world):
+        raise OP.HarnessError(
+            f"the eval profile was never readable at {EW.EVAL_PROFILES_MOUNT}/eval.json "
+            "within 120s — the ConfigMap did not mount where PROFILES_DIR points")
     source = (
         "import json, os, sys\n"
         "sys.path.insert(0, '/opt/aibot-agent')\n"

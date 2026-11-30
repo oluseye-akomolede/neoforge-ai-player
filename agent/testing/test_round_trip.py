@@ -219,10 +219,20 @@ class ModelArmTest(unittest.TestCase):
         fake = mock.Mock(return_value=(0, json.dumps(
             {"model": loader_model, "bots": ["Evaluator"]}) + "\n", ""))
         with mock.patch.object(R.OP, "_run_python_in_pod", fake), \
+             mock.patch.object(R.EW, "wait_profile_readable", lambda w, timeout_s=120: True), \
              mock.patch.object(R.EW, "model_tags",
                                lambda w, timeout=30: {"names": server_names,
                                                       "raw_count": len(server_names)}):
             return R._set_bot_model(_World(), "qwen3.8:27b-q4_K_M")
+
+    def test_the_profile_never_becoming_readable_is_a_harness_error(self):
+        """Mutant: drop the wait_profile_readable gate -> a missing ConfigMap
+        read as model None, i.e. blamed on the profile (run t6)."""
+        import run_round_trip as R
+        with mock.patch.object(R.EW, "wait_profile_readable", lambda w, timeout_s=120: False):
+            with self.assertRaises(R.OP.HarnessError) as ctx:
+                R._set_bot_model(_World(), "qwen3.8:27b-q4_K_M")
+        self.assertIn("never readable", str(ctx.exception))
 
     def test_arm_names_the_tag_the_server_serves(self):
         got = self._run("qwen3.8:27b-q4_K_M", ["qwen3.8:27b-q4_K_M", "other:1b"])
