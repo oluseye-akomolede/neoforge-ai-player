@@ -48,6 +48,22 @@ class TestWorld:
 
 
 def _kubectl(*args, capture=True) -> subprocess.CompletedProcess:
+    """Run kubectl for this harness.
+
+    PRECONDITION, measured on the openrig VM 2026-11-30: there is NO `kubectl`
+    binary here — it exists only on the controlplane host. This function calls
+    a bare `kubectl` on purpose, so a caller must have one of these on PATH:
+
+      - a host that has kubectl installed, or
+      - a forwarding shim that routes to `ssh controlplane kubectl ...`
+        (stdin must be inherited so `apply -f -` and `exec -i` work).
+
+    Without one, create_world dies in create_test_db with
+    FileNotFoundError('kubectl') BEFORE any resource is made, so a missing
+    shim is loud rather than half-creating a world. Kept as a precondition
+    rather than auto-detected: silently switching to ssh would change which
+    cluster a run targets.
+    """
     cmd = ["kubectl"] + list(args)
     return subprocess.run(cmd, capture_output=capture, text=True, timeout=30)
 
