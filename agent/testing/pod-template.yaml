@@ -16,17 +16,17 @@ spec:
     - name: harbor-creds
   initContainers:
     - name: mod-sync
-      image: minio/mc:latest
+      image: harbor.arcadia-ecs.local/aiplayermod/minio-mc@sha256:eff00d7d1d412ca3a4f0162bf76c7531d4e1bdd684d06da86a979d285f14ba22
       env:
         - name: MINIO_ACCESS_KEY
           valueFrom:
             secretKeyRef:
-              name: minio-creds
+              name: mod-sync-minio
               key: MINIO_ACCESS_KEY
         - name: MINIO_SECRET_KEY
           valueFrom:
             secretKeyRef:
-              name: minio-creds
+              name: mod-sync-minio
               key: MINIO_SECRET_KEY
         - name: MINIO_ENDPOINT
           value: "http://minio.minio.svc.cluster.local:9000"
