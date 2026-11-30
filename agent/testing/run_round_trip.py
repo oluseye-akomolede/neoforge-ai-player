@@ -127,6 +127,13 @@ def main(argv=None) -> int:
     s = step("model arm")
     s["ok"] = True
 
+    # 1.2: the eval bot must reach L3 the way prod's bots do. The agent prints
+    # one "planning path:" line per bot from planner.l3_path_enabled, so this
+    # is a readback of the product's own decision, not an env assumption.
+    report["l3_path"] = EW.agent_startup_evidence(world)
+    s = step("L3 path for the eval bot")
+    s["ok"] = bool(report["l3_path"].get("found"))
+
     report["reset"] = EW.reset_plan_memory(world, args.trial)
     s = step("reset plan/trajectory roots")
     s["ok"] = report["reset"].get("clean", False)
@@ -163,6 +170,7 @@ def main(argv=None) -> int:
         print(f"  boot      {boot.get('boot_s')}s  peak {boot.get('memory_peak_bytes')} B")
         print(f"  mods      {report['mods'].get('count')} jars  hash {report['mods'].get('mod_set_hash','')[:16]}")
         print(f"  model     {report['model_resolved'].get('model')}")
+        print(f"  l3 path   {report['l3_path'].get('found')}  {report['l3_path'].get('line','')[:90]}")
         print(f"  order     {rt.order_id}  accepted={rt.accepted}")
         print(f"  plan      found={rt.plan_found} matched={rt.plan_matched} ({rt.plan_waited_s}s)")
         print(f"  close     {json.dumps(rt.plan_close) if rt.plan_close else 'NONE'}")
