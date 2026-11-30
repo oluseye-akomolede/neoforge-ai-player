@@ -62,7 +62,12 @@ spec:
         - name: VERSION
           value: "1.21.1"
         - name: NEOFORGE_VERSION
-          value: "LATEST"
+          # Pinned to the version the live minecraft-test-server runs, read
+          # from its env (21.1.235). "LATEST" resolved to 21.1.268, which fails
+          # this pack at load time with an unbound
+          # ResourceKey[integrateddynamics:menril_torch_stone]. The pack is
+          # built against 21.1.235; do not float it.
+          value: "21.1.235"
         - name: MEMORY
           value: "2G"
         - name: ENABLE_RCON
@@ -127,11 +132,17 @@ spec:
         - name: world-data
           mountPath: /data
       resources:
+        # Measured on the failed smoke: mc-server sat at 2226m against a
+        # cpu:"2" limit (throttled) while using only 563Mi of memory. The CPU
+        # limit was the binding constraint during mod loading, not memory, so
+        # raise CPU and leave the memory limit where it was. The live server
+        # runs MEMORY=16G; that is not needed for an eval world and would be a
+        # careless claim on a shared node.
         requests:
-          cpu: 500m
+          cpu: "2"
           memory: 2560Mi
         limits:
-          cpu: "2"
+          cpu: "4"
           memory: 3Gi
       readinessProbe:
         # Must read a body, not just dial: a tcpSocket probe goes Ready as soon
