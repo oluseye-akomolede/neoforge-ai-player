@@ -115,6 +115,21 @@ LOG_TAIL_LINES = 2000
 # are evidence for one run, not source.
 TRIAL_LOG_DIR = Path("/tmp/eval-trial-logs")
 
+# The two ways a dead database shows up in the agent's log. The first is libpq
+# refusing the password (that is what every pre-2026-11-30 trial logged); the
+# second is the agent's own handler after a failed connect (agent.py:619 and
+# the equivalent for terrain / container / transmute). Matched against the
+# agent log before the trial is scored (assert_db_reachable).
+_DB_FAILURE_PATTERN = re.compile(
+    r"password authentication failed"
+    r"|Semantic memory unavailable"
+    r"|(?:terrain|container|transmute)\s+DB\s+unavailable"
+    r"|DB unavailable",
+    re.IGNORECASE)
+# The healthy path always logs this at connect (agent.py:617). Its presence is
+# the positive evidence that a database was actually reached.
+_DB_HEALTHY_PATTERN = re.compile(r"Semantic memory:\s*\d+\s+memories")
+
 
 def capture_pod_logs(world, run_name: str, containers=("agent", "mc-server")) -> dict:
     """Copy each container's last LOG_TAIL_LINES into TRIAL_LOG_DIR/<run_name>/.
@@ -688,6 +703,46 @@ def read_scoring_flags_in_pod(world: EvalWorld, timeout_s: int = 60,
         if time.time() >= deadline:
             return {}
         time.sleep(poll_s)
+
+
+def assert_db_reachable(world: EvalWorld) -> dict:
+    """Raise HarnessError unless the agent's own log shows its DBs reachable.
+
+    Every trial before 2026-11-30 ran against dead databases and still looked
+    like a bot failure: the agent logs `password authentication failed` and
+    carries on with no semantic memory and no terrain data, so a stall reads
+    as a planner/skill miss. This turns that into a harness error instead.
+
+    Reads the log only — no file is written, because this runs before the
+    trial's log dir exists. A trial whose agent never printed a DB line is
+    NOT a pass: the healthy path prints one `Semantic memory: N memories`
+    line at connect (agent.py:617), so its absence is itself suspicious and
+    is reported, not silently accepted.
+    """
+    proc = _kubectl("logs", "-n", world.namespace, world.pod_name,
+                    "-c", "agent", "--tail", "4000", timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"could not read the agent log to check DB reachability "
+            f"(kubectl rc={proc.returncode}): {(proc.stderr or '').strip()[:300]}")
+    text = proc.stdout or ""
+    bad = [ln for ln in text.splitlines()
+           if _DB_FAILURE_PATTERN.search(ln)]
+    if bad:
+        raise RuntimeError(
+            "the eval pod cannot reach its databases — this trial would "
+            "measure a bot running without semantic memory or terrain data, "
+            f"not the planned behaviour. Lines ({len(bad)}): "
+            + " | ".join(ln.strip()[:200] for ln in bad[:4]))
+    healthy = [ln for ln in text.splitlines()
+               if _DB_HEALTHY_PATTERN.search(ln)]
+    if not healthy:
+        raise RuntimeError(
+            "no 'Semantic memory:' connect line in the agent log, so DB "
+            "reachability was never demonstrated; refusing to score a trial "
+            "whose databases may be dead")
+    return {"db_failures": 0, "healthy_lines": len(healthy),
+            "sample": healthy[-1].strip()[:200]}
 
 
 def assert_scoring_flags(world: EvalWorld) -> dict:

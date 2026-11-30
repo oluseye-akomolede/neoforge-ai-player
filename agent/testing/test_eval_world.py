@@ -13,6 +13,7 @@ KILLS:
     test_evalworld_test_db_matches_what_create_uses
 """
 import json
+import os
 import pathlib
 import sys
 import types
@@ -545,3 +546,125 @@ class CapturePodLogsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class AssertDbReachableTest(unittest.TestCase):
+    """A trial on dead databases must fail as a harness error, not a bot miss.
+
+    Every trial before 2026-11-30 ran with a password the DB had long rejected;
+    the agent logged `password authentication failed`, carried on with no
+    semantic memory and no terrain data, and the stall read as a planner/skill
+    failure. assert_db_reachable turns that into a refusal to score.
+
+    KILLS:
+      * not raising on an auth-failure line -> test_an_auth_failure_raises
+      * not raising on the agent's own 'unavailable' line -> test_an_unavailable_line_raises
+      * accepting a log that never showed a connect (a dead DB can be silent)
+        -> test_no_healthy_line_raises
+    """
+
+    def _run(self, text, rc=0):
+        world = types.SimpleNamespace(namespace="ns", pod_name="pod")
+
+        def fake_kubectl(*a, **k):
+            return types.SimpleNamespace(stdout=text, returncode=rc, stderr="")
+
+        orig = EW._kubectl
+        EW._kubectl = fake_kubectl
+        try:
+            return EW.assert_db_reachable(world)
+        finally:
+            EW._kubectl = orig
+
+    _HEALTHY = ("[Evaluator] Semantic memory: 42 memories (7 cached)\n")
+
+    def test_a_healthy_log_passes(self):
+        got = self._run(self._HEALTHY)
+        self.assertEqual(got["db_failures"], 0)
+        self.assertEqual(got["healthy_lines"], 1)
+
+    def test_an_auth_failure_raises(self):
+        text = self._HEALTHY + (
+            'connection to server at "pgvector..." failed: FATAL:  '
+            'password authentication failed for user "eval_role"\n')
+        with self.assertRaises(RuntimeError) as cm:
+            self._run(text)
+        self.assertIn("cannot reach its databases", str(cm.exception))
+
+    def test_an_unavailable_line_raises(self):
+        text = self._HEALTHY + "[Evaluator] Semantic memory unavailable: boom\n"
+        with self.assertRaises(RuntimeError) as cm:
+            self._run(text)
+        self.assertIn("cannot reach its databases", str(cm.exception))
+
+    def test_no_healthy_line_raises(self):
+        # Nothing wrong is printed, but nothing proves a DB was reached either.
+        with self.assertRaises(RuntimeError) as cm:
+            self._run("[Evaluator] starting up\n")
+        self.assertIn("never demonstrated", str(cm.exception))
+
+    def test_an_unreadable_log_raises(self):
+        with self.assertRaises(RuntimeError) as cm:
+            self._run("", rc=1)
+        self.assertIn("could not read the agent log", str(cm.exception))
+
+
+class TestDsnCarriesNoSecretTest(unittest.TestCase):
+    """The pod's PG_DSN must name no user and no password.
+
+    This is the whole point of the eval-role change: the password lives only
+    in the pod's env (PGPASSWORD via secretKeyRef) and the role name only in
+    the secret. A DSN built here that carried either would put them in this
+    process, in reports and in error messages again.
+    """
+
+    def _dsn(self):
+        tw = W.TestWorld(name="eval-dsn")
+        return W._test_dsn(tw)
+
+    def test_dsn_has_no_password(self):
+        dsn = self._dsn()
+        self.assertNotIn("@", dsn.split("://", 1)[1],
+                         f"DSN carries credentials: {dsn!r}")
+
+    def test_dsn_names_no_user(self):
+        dsn = self._dsn()
+        host_part = dsn.split("://", 1)[1]
+        self.assertTrue(host_part.startswith(W.PG_HOST),
+                        f"DSN names a user before the host: {dsn!r}")
+
+    def test_dsn_still_names_the_database(self):
+        tw = W.TestWorld(name="eval-dsn")
+        self.assertTrue(W._test_dsn(tw).endswith("/" + tw.test_db))
+
+
+class CreateTestDbOwnerTest(unittest.TestCase):
+    """OWNER follows PG_EVAL_OWNER, and is omitted when unset.
+
+    A hardcoded owner that differs from the lead's grant produces databases
+    the eval pod cannot log into; the failure then surfaces minutes later as
+    an auth error inside the agent, far from the cause.
+    """
+
+    def _run(self, env):
+        calls = []
+
+        def fake_psql(sql, db=None):
+            calls.append(sql)
+            return types.SimpleNamespace(returncode=0, stderr="")
+
+        tw = W.TestWorld(name="eval-owner")
+        from unittest import mock as _mock
+        with _mock.patch.object(W, "_psql", fake_psql), \
+             _mock.patch.dict(os.environ, env, clear=False):
+            if not env:
+                os.environ.pop("PG_EVAL_OWNER", None)
+            W.create_test_db(tw)
+        return [c for c in calls if "CREATE DATABASE" in c][0]
+
+    def test_owner_omitted_when_unset(self):
+        create = self._run({})
+        self.assertNotIn("OWNER", create, create)
+
+    def test_owner_used_when_set(self):
+        create = self._run({"PG_EVAL_OWNER": "some_eval_role"})
+        self.assertIn("OWNER some_eval_role", create)

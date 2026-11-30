@@ -239,6 +239,15 @@ def _run_against_world(world, task, args, report, step, name) -> int:
 
     report["mods"] = {k: v for k, v in EW.mod_set_identity(world).items() if k != "entries"}
 
+    # A trial whose agent cannot reach its databases measures a bot without
+    # semantic memory or terrain data. That is a harness fault, not a bot
+    # failure, so it raises here — before an order is submitted — instead of
+    # being scored and misread. Every pre-2026-11-30 trial was in that state.
+    report["db_reachable"] = EW.assert_db_reachable(world)
+    s = step("eval DBs reachable")
+    s["detail"] = report["db_reachable"]
+    s["ok"] = True
+
     # 3.2: a provider call outside the gateway would escape the arm's model
     # tag, so the two switches that allow one are asserted off BEFORE any
     # order is submitted. Read from the running agent's config, not the

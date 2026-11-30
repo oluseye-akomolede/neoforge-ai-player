@@ -324,6 +324,8 @@ class DestroyOnFailureTest(unittest.TestCase):
              mock.patch.object(EW, "assert_scoring_flags",
                                lambda w: {"L4_ENABLED": False,
                                           "SKILL_AUTHOR_ENABLED": False}), \
+             mock.patch.object(EW, "assert_db_reachable",
+                               lambda w: {"db_failures": 0, "healthy_lines": 1}), \
              mock.patch.object(R, "_set_bot_model",
                                lambda w, m: {"model": m}), \
              mock.patch.object(EW, "agent_startup_evidence",
@@ -422,6 +424,8 @@ class FailureCauseInReportTest(unittest.TestCase):
              mock.patch.object(EW, "mod_set_identity", lambda w: {"count": 1}), \
              mock.patch.object(EW, "assert_scoring_flags",
                                lambda w: {"L4_ENABLED": False}), \
+             mock.patch.object(EW, "assert_db_reachable",
+                               lambda w: {"db_failures": 0, "healthy_lines": 1}), \
              mock.patch.object(R, "_set_bot_model", lambda w, m: {"model": m}), \
              mock.patch.object(EW, "agent_startup_evidence",
                                lambda w: {"found": True, "line": "x"}), \
@@ -519,6 +523,8 @@ class PodLogsInReportTest(FailureCauseInReportTest):
              mock.patch.object(EW, "mod_set_identity", lambda w: {"count": 1}), \
              mock.patch.object(EW, "assert_scoring_flags",
                                lambda w: {"L4_ENABLED": False}), \
+             mock.patch.object(EW, "assert_db_reachable",
+                               lambda w: {"db_failures": 0, "healthy_lines": 1}), \
              mock.patch.object(R, "_set_bot_model", lambda w, m: {"model": m}), \
              mock.patch.object(EW, "agent_startup_evidence",
                                lambda w: {"found": True, "line": "x"}), \

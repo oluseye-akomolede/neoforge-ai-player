@@ -1,6 +1,5 @@
 """Test world lifecycle — create, wait, and tear down ephemeral NeoForge pods."""
 
-import base64
 import json
 import os
 import re
@@ -18,9 +17,12 @@ DEFAULT_TTL = 1800
 
 PG_HOST = "pgvector.minecraft-test.svc.cluster.local"
 PG_PORT = "5432"
+# The identity `_psql` runs as: psql is executed INSIDE the pgvector pod
+# (`kubectl exec deploy/pgvector -- psql`), so this is a local-socket login and
+# the pod's own trust/peer rule decides it. Creation and DROP stay on that
+# path; only the eval pod's own connections log in over TCP, as the
+# role its secret names.
 PG_USER = "aibot"
-PG_SECRET_NAME = "pgvector-secret"
-PG_SECRET_KEY = "POSTGRES_PASSWORD"
 
 WORLD_TYPE_ENV: dict[str, dict[str, str]] = {
     "flat": {},
@@ -120,10 +122,19 @@ def _patch_container_env(pod: dict, container_name: str, overrides: dict[str, st
 
 
 def create_test_db(world: "TestWorld"):
-    """Create an isolated temporary database for a test world."""
+    """Create an isolated temporary database for a test world.
+
+    The owner is `PG_EVAL_OWNER` if set, else the role running this psql.
+    The lead owns the eval role's name and grants, so the name is never
+    hardcoded here: a hardcoded owner that differed from the grant would
+    create databases nobody can log into, and the failure would surface
+    minutes later as an auth error inside the agent.
+    """
     db = world.test_db
     _psql(f"DROP DATABASE IF EXISTS {db};")
-    result = _psql(f"CREATE DATABASE {db} OWNER {PG_USER};")
+    owner = os.environ.get("PG_EVAL_OWNER", "").strip()
+    owner_clause = f" OWNER {owner}" if owner else ""
+    result = _psql(f"CREATE DATABASE {db}{owner_clause};")
     if result.returncode != 0:
         raise RuntimeError(f"Failed to create test DB {db}: {result.stderr}")
     _psql("CREATE EXTENSION IF NOT EXISTS vector;", db=db)
@@ -141,56 +152,16 @@ def drop_test_db(world: "TestWorld"):
         print(f"[test-world] Warning: failed to drop {db}: {result.stderr}")
 
 
-def _resolve_pg_password() -> str:
-    """Resolve the aibot DB password lazily, without ever logging its value.
-
-    Prefers $PG_PASSWORD when set, else reads the POSTGRES_PASSWORD key from the
-    pgvector Secret in the cluster. Raises a clear error naming the variable and
-    secret when neither is available — the error must never contain the value.
-    """
-    env_pw = os.environ.get("PG_PASSWORD")
-    if env_pw:
-        return env_pw
-
-    try:
-        proc = subprocess.run(
-            [
-                "kubectl", "get", "secret", PG_SECRET_NAME,
-                "-n", NAMESPACE,
-                "-o", f"jsonpath={{.data.{PG_SECRET_KEY}}}",
-            ],
-            capture_output=True, text=True, timeout=30,
-        )
-    except FileNotFoundError:
-        raise RuntimeError(
-            f"PG_PASSWORD is unset and kubectl is not available on PATH, so "
-            f"{PG_SECRET_NAME}/{PG_SECRET_KEY} cannot be read from namespace "
-            f"{NAMESPACE}. Set PG_PASSWORD or install kubectl."
-        ) from None
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"PG_PASSWORD is unset and reading {PG_SECRET_NAME}/{PG_SECRET_KEY} "
-            f"from namespace {NAMESPACE} failed (kubectl rc={proc.returncode}). "
-            "Set PG_PASSWORD or ensure cluster access."
-        )
-    encoded = proc.stdout.strip()
-    if not encoded:
-        raise RuntimeError(
-            f"PG_PASSWORD is unset and {PG_SECRET_NAME}/{PG_SECRET_KEY} in "
-            f"namespace {NAMESPACE} is empty."
-        )
-    try:
-        return base64.b64decode(encoded).decode()
-    except Exception as exc:
-        raise RuntimeError(
-            f"PG_PASSWORD is unset and {PG_SECRET_NAME}/{PG_SECRET_KEY} in "
-            f"namespace {NAMESPACE} could not be base64-decoded: {type(exc).__name__}."
-        ) from None
-
-
 def _test_dsn(world: "TestWorld") -> str:
-    password = _resolve_pg_password()
-    return f"postgresql://{PG_USER}:{password}@{PG_HOST}:{PG_PORT}/{world.test_db}"
+    """The eval pod's PG_DSN, deliberately WITHOUT a user or a password.
+
+    libpq fills BOTH from the pod's own env: $PGUSER for the role and
+    $PGPASSWORD for its password. That is deliberate — the role name belongs
+    to the secret the lead creates, so hardcoding it here would be a guess
+    that silently drifts from the grant. Nothing in this process holds either
+    value, and neither can reach a report or an error message.
+    """
+    return f"postgresql://{PG_HOST}:{PG_PORT}/{world.test_db}"
 
 
 def _create_service(world: "TestWorld"):
