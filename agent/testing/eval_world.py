@@ -276,9 +276,17 @@ def create_eval_world(name: str, bot_name: str, seed: int = 20261130,
                   agent_digest=agent_digest, ttl=ttl)
     pod = patch_pod(_load_template(), w)
 
-    world_mod.create_test_db(world_mod.TestWorld(name=w.test_db))
+    # One TestWorld, built from the bare run name, is the single source of the
+    # db name. Do NOT pass w.test_db back into TestWorld: __post_init__
+    # prepends botmemory_test_ again, which produced a real double-prefixed
+    # database (botmemory_test_botmemory_test_eval_<name>) while w.test_db
+    # reported the single-prefixed one. Create and drop agreed only because
+    # both double-wrapped; w.test_db itself was wrong.
+    tw = world_mod.TestWorld(name=f"eval-{name}")
+    w.test_db = tw.test_db
+    world_mod.create_test_db(tw)
     _set_env(_find_container(pod, "agent"),
-             {"PG_DSN": world_mod._test_dsn(world_mod.TestWorld(name=w.test_db))},
+             {"PG_DSN": world_mod._test_dsn(tw)},
              append=False)
 
     proc = subprocess.run(["kubectl", "apply", "-n", w.namespace, "-f", "-"],
@@ -491,7 +499,10 @@ def destroy_eval_world(world: EvalWorld) -> bool:
     proc = _kubectl("delete", "pod", world.pod_name, "-n", world.namespace,
                     "--grace-period=10", "--ignore-not-found")
     try:
-        world_mod.drop_test_db(world_mod.TestWorld(name=world.test_db))
+        # Same single-source rule as create_eval_world: pass the bare run name
+        # and let TestWorld derive the one true db name. Re-wrapping
+        # world.test_db would double the prefix and drop nothing.
+        world_mod.drop_test_db(world_mod.TestWorld(name=f"eval-{world.name}"))
     except Exception:
         pass  # a dropped pod outlives a missing db; report the pod, not the db
     return proc.returncode == 0
