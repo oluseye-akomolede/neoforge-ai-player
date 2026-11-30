@@ -56,6 +56,22 @@ class DbNameTest(unittest.TestCase):
         self.assertEqual(tw.test_db, "botmemory_test_eval_o2_give_and_count_t1",
                          "the db name must stay a legal bare SQL identifier")
 
+    def test_evalworld_pod_name_is_rfc1123_too(self):
+        """The same rule holds for EvalWorld — the class that names the pod.
+
+        MEASURED: after fixing only TestWorld, the round-trip STILL failed with
+        the identical API-server error, because `eval-{name}` is built by
+        EvalWorld.__post_init__, not by TestWorld. A test that checked only the
+        sibling class was green while the product path stayed broken.
+        """
+        import re
+        ew = EW.EvalWorld(name="o2-give_and_count-t1", bot_name="Evaluator")
+        rfc1123 = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+        self.assertRegex(ew.pod_name, rfc1123,
+                         f"{ew.pod_name!r} is not a valid k8s object name")
+        self.assertEqual(ew.test_db,
+                         "botmemory_test_eval_o2_give_and_count_t1")
+
     def test_evalworld_test_db_matches_what_create_uses(self):
         """Drive create_eval_world itself and read the db it really creates.
 

@@ -108,8 +108,16 @@ class EvalWorld:
     bot_name: str = ""
 
     def __post_init__(self):
-        self.pod_name = f"eval-{self.name}"
-        self.test_db = f"botmemory_test_eval_{self.name.replace('-', '_')}"
+        # Same RFC 1123 rule as world.TestWorld (which fixes TestWorld's own
+        # objects): a task name like "give_and_count" produced a pod the API
+        # server rejected AFTER the database had been created. Sanitising here
+        # too is not redundant — the eval pod name comes from THIS class, and
+        # `_set_bot_model`/`bot_status` look the pod up by it.
+        safe = self.name.replace("_", "-").lower()
+        self.pod_name = f"eval-{safe}"
+        # test_db must stay a bare SQL identifier: world._psql issues an
+        # UNQUOTED `CREATE DATABASE {db}`. Only '-' is illegal there.
+        self.test_db = f"botmemory_test_eval_{safe.replace('-', '_')}"
 
 
 # ── template patching ───────────────────────────────────────────────────────
