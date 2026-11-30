@@ -293,6 +293,13 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # check before the bot acted -- a pass the bot never earned.
     task = TS.fill(task, RT.world_placeholders(world, task))
     report["task_filled"] = {"order": task.order_text, "criteria": task.criteria}
+    # Every number this trial's verdict hangs on, with its home. The task's own
+    # (from criteria_eval) plus the arena gate (from eval_world) are quoted, so
+    # the report never asserts a pass without showing the tolerance behind it.
+    report["tolerances"] = [
+        {"applies_to": w, "value": v, "source": src}
+        for (w, v, src) in TS.all_tolerances(task)
+    ]
     s = step("fill world-derived placeholders")
     s["detail"] = report["task_filled"]
     s["ok"] = "{" not in task.order_text and "{" not in task.criteria

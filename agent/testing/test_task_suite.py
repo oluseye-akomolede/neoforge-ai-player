@@ -6,6 +6,7 @@ criterion string: if a criterion does not parse, the task would settle by
 l3_fallback (a model) and the suite would report a pass it cannot check.
 """
 import pathlib
+import re
 import sys
 import unittest
 
@@ -180,4 +181,53 @@ class TestWorldDerivedPlaceholders(unittest.TestCase):
         T.settle(f, "Evaluator", "", criteria_eval=fake)
         self.assertEqual(fake.seen, ["bot at (212, 71, -88)"])
         self.assertNotIn("{", fake.seen[0])
+
+
+class TestTolerancesAreStatedAndPinned(unittest.TestCase):
+    """Every tolerance a verdict depends on is in the task file WITH its home,
+    and the arena gate is strictly tighter than the production grader.
+
+    The grader's numbers are literals at criteria_eval.py:176, so the pin reads
+    the source. If either side drifts, this reddens -- a tolerance quoted in
+    the report that the check no longer applies is worse than no number.
+    """
+
+    GRADER = pathlib.Path(__file__).resolve().parent.parent / "criteria_eval.py"
+
+    def _grader_tolerances(self):
+        src = self.GRADER.read_text()
+        m = re.search(r"ok\s*=\s*\(dx \+ dz\)\s*<=\s*(\d+)\s+and\s+dy\s*<=\s*(\d+)",
+                      src)
+        self.assertIsNotNone(
+            m, "position tolerance expression not found in criteria_eval -- the "
+               "pin has drifted and the task-file number is now unverified")
+        return int(m.group(1)), int(m.group(2))
+
+    def test_task_file_matches_the_grader(self):
+        horiz, vert = self._grader_tolerances()
+        t = [x for x in TASKS if x.name == "goto_coords"][0]
+        stated = {w: (v, s) for w, v, s in t.tolerances}
+        self.assertEqual(stated["horizontal"][0], horiz)
+        self.assertEqual(stated["vertical"][0], vert)
+        # And each names criteria_eval as its home, not a bare number.
+        for w in ("horizontal", "vertical"):
+            self.assertIn("criteria_eval.py", stated[w][1])
+
+    def test_arena_gate_is_strictly_tighter_than_the_grader(self):
+        horiz, vert = self._grader_tolerances()
+        import eval_world as EW
+        # Vertical is per-axis vs the grader's dy<=6.
+        self.assertLess(EW.ResetReport.TOLERANCE_VERTICAL, vert)
+        # Horizontal is per-axis; the grader tolerates the SUM |dx|+|dz|<=horiz,
+        # so 2*per-axis must stay strictly under it.
+        self.assertLess(2 * EW.ResetReport.TOLERANCE_HORIZONTAL, horiz)
+
+    def test_every_world_task_reports_the_arena_gate(self):
+        for t in TASKS:
+            names = {w for w, _, _ in task_suite.all_tolerances(t)}
+            if t.needs_world:
+                self.assertIn("arena_vertical", names, t.name)
+                self.assertIn("arena_horizontal_axis", names, t.name)
+            else:
+                self.assertFalse(any(n.startswith("arena_") for n in names), t.name)
 

@@ -31,23 +31,34 @@ agent's report alone and so is the only one runnable without a server. The
 suite records WHICH strategy settled each task, so a run where the world-state
 tasks silently fell through to result_text is visible rather than averaged in.
 
-WHAT CANNOT BE DECIDED DETERMINISTICALLY
-----------------------------------------
-Task 4.1 lists ~12 orders, but `criteria_eval` can only check a fixed grammar:
-inventory counts, bot position, one block at one coordinate, dimension, kill
-count, and success/failure tokens in the result text. Four of the listed orders
-have no checkable predicate in that grammar:
+WHAT IS NOT DECIDABLE BY `criteria_eval` ALONE
+----------------------------------------------
+`criteria_eval` can only check a fixed grammar: inventory counts, bot
+position, one block at one coordinate, dimension, kill count, and
+success/failure tokens in the result text. Several 4.1 orders have no
+predicate in that grammar:
 
     clear a 5x5x5 area      no "volume is empty" predicate
     build a 5x5 hut         no "structure exists" predicate
     store items in a chest  no "container contents" predicate
     survive one night       no day/time or death predicate
 
-Those tasks are declared here with `decidable=False` and NO `criteria`, so
-they cannot be settled by a model (`l3_fallback`) while looking like a pass.
-Scoring them today would mean a model deciding whether a structure exists —
-the sentence is plausible, the check is absent. `undecidable_tasks()` names
-them so a run reports the gap instead of averaging it away.
+THAT IS NOT THE SAME AS "UNDECIDABLE" (lead ruling, 2026-11-30). The spec asks
+for a world-state success check in the task file; where `criteria_eval` lacks
+the grammar, the HARNESS reads the world directly over RCON on the eval server
+and judges it there. `decidable=False` here marks a task whose verdict is NOT
+produced by `criteria_eval.settle` — it is settled by a harness-side world
+check — so it must never be fed to `settle()` (which would fall through to a
+model). Anything genuinely impossible after that goes back to the lead as a
+proposed spec delta with the reason, not silently declared away:
+
+    move_to_area / come_to_me  needs a mark that only a real player can set
+                               (see that task's note; no fake-player source)
+
+Every such task is `decidable=False` and carries NO `criteria`, so it cannot be
+settled by a model (`l3_fallback`) while looking like a pass.
+`undecidable_tasks()` still names them so a run reports the gap explicitly
+rather than averaging it away.
 """
 from __future__ import annotations
 
@@ -78,6 +89,32 @@ class EvalTask:
     decidable: bool = True
     # Which 4.1 order this implements, so the mapping is checkable.
     spec_order: str = ""
+    # Every tolerance this task's verdict depends on, in the task file rather
+    # than buried in a grader: (label, number, source). The number is what the
+    # check ACTUALLY applies, and the source says where it came from so a
+    # reader can go read it. An unnamed magic number in a check is a tolerance
+    # the report cannot defend.
+    tolerances: tuple[tuple[str, float, str], ...] = ()
+
+
+def _arena_tolerances() -> tuple[tuple[str, float, str], ...]:
+    """The arena-reset gate, read from its real home.
+
+    Every world task runs this reset before it is graded, and a reset that
+    misses stops the trial as a harness fault. The numbers are READ from
+    `eval_world.ResetReport`, not re-typed here, so the report can never quote
+    a tolerance the gate does not apply. Imported lazily because eval_world
+    pulls in the kubectl surface, which the criteria-only unit tests must not
+    need.
+    """
+    import testing.eval_world as EW
+
+    return (
+        ("arena_horizontal_axis", EW.ResetReport.TOLERANCE_HORIZONTAL,
+         EW.ResetReport.TOLERANCE_SOURCE),
+        ("arena_vertical", EW.ResetReport.TOLERANCE_VERTICAL,
+         EW.ResetReport.TOLERANCE_SOURCE),
+    )
 
 
 # Criterion strings are written in the exact grammar `criteria_eval` parses
@@ -163,6 +200,16 @@ TASKS: tuple[EvalTask, ...] = (
              "bot's start position, so the order and the criterion name the "
              "same real place",
         spec_order="goto coords",
+        # The numbers reproduce criteria_eval's own position check exactly. They
+        # are the production grader's, not a loosening chosen for the eval:
+        # loose enough that a real GOTO pass is recorded as a pass, and stated
+        # here so the trial report can quote both the number and its home.
+        tolerances=(
+            ("horizontal", 4.0,
+             "criteria_eval.py:176 `ok = (dx + dz) <= 4` where dx=|x-tx|, "
+             "dz=|z-tz| (horizontal is |dx|+|dz|, NOT the larger axis)"),
+            ("vertical", 6.0, "criteria_eval.py:176 `and dy <= 6`"),
+        ),
     ),
     EvalTask(
         name="placed_block",
@@ -352,6 +399,17 @@ class UnfilledPlaceholder(ValueError):
     "bot at ({x}, ...)" and the task would fall through to l3_fallback, where a
     model decides. A run must never reach settle() with one left.
     """
+
+
+def all_tolerances(task: EvalTask) -> tuple[tuple[str, float, str], ...]:
+    """Every tolerance this task's trial depends on: its own + the arena gate.
+
+    Kept as a function rather than baked into each `EvalTask` so the arena
+    numbers are always the gate's live values, and a task's own (from
+    criteria_eval) stay next to the criterion that consumes them.
+    """
+    gate = _arena_tolerances() if task.needs_world else ()
+    return tuple(task.tolerances) + tuple(gate)
 
 
 def placeholders(task: EvalTask) -> set[str]:

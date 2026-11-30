@@ -947,6 +947,28 @@ class ResetReport:
     checks: dict
     failures: list
 
+    # What "the reset took" means. Named, because the trial report has to quote
+    # the number AND its home rather than a literal buried in an expression.
+    #
+    # These are a HARNESS gate, not a verdict: `criteria_eval` later grades the
+    # bot against its own position tolerance (criteria_eval.py:176, horizontal
+    # |dx|+|dz| <= 4, vertical dy <= 6). Every one of these numbers must be
+    # strictly TIGHTER than the grader's, or the reset would call an arena
+    # "restored" that the grader then judges the bot against and misses -- a
+    # harness fault wearing a bot failure. Tested: ResetArenaToleranceTest.
+    #
+    # vertical 2.0 < 6: the teleport lands within a block, and the grader's 6
+    # exists because GOTO tolerates a Y adjustment to safe ground.
+    # horizontal 1.5 per axis is at most |dx|+|dz| = 3.0 < 4, and in practice 0:
+    # a teleport is a write to exact coordinates, not a walk.
+    TOLERANCE_HORIZONTAL = 1.5
+    TOLERANCE_VERTICAL = 2.0
+    TOLERANCE_SOURCE = (
+        "eval_world.ResetReport.TOLERANCE_HORIZONTAL/VERTICAL: harness gate "
+        "for a teleport read-back, tighter than the grader's "
+        "criteria_eval.py:176 (|dx|+|dz|<=4, dy<=6) so a reset never approves "
+        "an arena the verdict would then miss")
+
 
 def reset_arena(world: EvalWorld, *, x: float, y: float, z: float,
                 inventory: list[dict] | None = None) -> ResetReport:
@@ -987,9 +1009,9 @@ def reset_arena(world: EvalWorld, *, x: float, y: float, z: float,
     except (WorldReadingError, KeyError, TypeError, ValueError):
         bx = by = bz = None
     checks["bot_position"] = (bx is not None
-                              and abs(bx - x) < 1.5
-                              and abs(by - y) < 2.0
-                              and abs(bz - z) < 1.5)
+                              and abs(bx - x) < ResetReport.TOLERANCE_HORIZONTAL
+                              and abs(by - y) < ResetReport.TOLERANCE_VERTICAL
+                              and abs(bz - z) < ResetReport.TOLERANCE_HORIZONTAL)
     if not checks["bot_position"]:
         failures.append(f"bot_position: wanted≈({x:.0f},{y:.0f},{z:.0f}) got ({bx},{by},{bz})")
 
