@@ -44,6 +44,78 @@ class HarnessError(RuntimeError):
     """
 
 
+def assert_no_oom_kill(world, limit_bytes: int | None = None,
+                       container: str = "mc-server") -> dict:
+    """Fail loudly if the pod's cgroup has OOM-killed anything.
+
+    Why this is a harness error and not a bot failure: a trial whose container
+    was OOM-killed did not measure the bot. The bot may have been mid-action
+    when the kernel took the process, and every later record is either missing
+    or written by a restarted process. Scored as a pass or a miss it would be a
+    number about the node's memory, not about the mod.
+
+    No restart inference: `restartCount == 0` is NOT proof of no OOM. A kernel
+    kill can land inside a container that then restarts cleanly, and the count
+    only increments for pods the kubelet recreates. This reads the cgroup's own
+    `memory.events`, where `oom_kill` counts processes the kernel killed for
+    that limit and `max` counts times the group hit its ceiling.
+
+    Which container matters. Each container has its OWN cgroup, so a check that
+    reads `agent` says nothing about `mc-server` (measured: agent held 66 MB
+    anon against a 512Mi cap while mc-server sat at 100% of 8Gi with `max`
+    climbing every minute). Memory pressure in this pod lives in `mc-server`
+    — the JVM with the 311-mod pack — so that is the default. Anything that
+    needs the other container must name it.
+
+    Returns the parsed counters so a caller can report them.
+    """
+    cmd = (
+        "for f in memory.events memory.max memory.peak; do "
+        "  echo \"$f=$(cat /sys/fs/cgroup/$f 2>/dev/null | tr '\\n' ' ')\"; "
+        "done"
+    )
+    proc = _exec_in_pod(world, cmd, container=container)
+    if proc.returncode != 0:
+        raise HarnessError(
+            "could not read memory.events from the pod "
+            f"(rc={proc.returncode}): {proc.stderr.strip()[-300:]}")
+    out = proc.stdout
+    counters: dict[str, str] = {}
+    for line in out.splitlines():
+        key, _, val = line.partition("=")
+        if key in ("memory.events", "memory.max", "memory.peak"):
+            counters[key] = val.strip()
+
+    events = counters.get("memory.events", "")
+    # `memory.events` is one "name count" pair per LINE, and the pod command
+    # above joins those lines with spaces into a single string. So the units
+    # here are pairs, not "key value" chunks: splitting on the first space
+    # yields {"low": "0", "high": "0"}, and "oom_kill 2" becomes a key with no
+    # value that is silently dropped — a guard that can never fire. Split on
+    # whitespace and zip names with counts instead.
+    tokens = events.split()
+    fields = dict(zip(tokens[0::2], tokens[1::2]))
+    oom_kill = int(fields.get("oom_kill", "0") or 0)
+    # `oom` counts attempts; `oom_kill` counts kills. Either means the trial is
+    # void, but only `oom_kill` means a process actually died.
+    oom = int(fields.get("oom", "0") or 0)
+    if oom or oom_kill:
+        raise HarnessError(
+            f"the eval pod was OOM-killed (oom={oom}, oom_kill={oom_kill}): "
+            f"memory.events={events!r} memory.max={counters.get('memory.max')!r}. "
+            "This trial measured the node's memory, not the bot. Raise the "
+            "limit and re-run; do not score it.")
+
+    max_raw = counters.get("memory.max", "")
+    peak_raw = counters.get("memory.peak", "")
+    if max_raw.isdigit() and limit_bytes is not None and int(max_raw) != limit_bytes:
+        raise HarnessError(
+            f"pod memory limit is {max_raw} B, expected {limit_bytes} B — the "
+            "template changed and this trial is not on the reviewed limit.")
+    return {"events": events, "oom": oom, "oom_kill": oom_kill,
+            "memory.max": max_raw, "memory.peak": peak_raw}
+
+
 @dataclass
 class OrderResult:
     order_id: str
@@ -55,10 +127,17 @@ class OrderResult:
     body: dict
 
 
-def _exec_in_pod(world, cmd: str, timeout: int = 30) -> subprocess.CompletedProcess:
+def _exec_in_pod(world, cmd: str, timeout: int = 30,
+                 container: str = "agent") -> subprocess.CompletedProcess:
+    """Run a shell command in one container of the eval pod.
+
+    `container` defaults to `agent` because that is where orders are submitted
+    from; callers that are asking about a DIFFERENT container's resources must
+    name it, since each container has its own cgroup.
+    """
     return subprocess.run(
         ["kubectl", "exec", "-n", world.namespace, world.pod_name,
-         "-c", "agent", "--", "sh", "-c", cmd],
+         "-c", container, "--", "sh", "-c", cmd],
         capture_output=True, text=True, timeout=timeout)
 
 
