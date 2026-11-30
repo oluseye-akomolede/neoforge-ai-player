@@ -278,6 +278,87 @@ class TrajectoryReadTest(unittest.TestCase):
         self.assertIn("_unparsed", recs[1])
 
 
+class ArenaResetIsEnforcedTest(unittest.TestCase):
+    """A reset that does not take stops the trial as a harness fault.
+
+    Without this, craft_pickaxe's "from nothing" and placed_block's "not
+    already there" are claims, not measurements: the bot could pass on
+    inventory or a block it never created.
+    """
+
+    def _run_with(self, arena):
+        import run_round_trip as R
+        import eval_world as EW
+        world = _World()
+        destroyed = []
+        created = []
+        argv = ["--task", "give_and_count", "--trial", "t1", "--json"]
+        with mock.patch.object(EW, "create_eval_world",
+                               lambda *a, **k: (created.append(a) or world)), \
+             mock.patch.object(EW, "capture_pod_logs",
+                               lambda w, n: {"agent": [], "mc_server": []}), \
+             mock.patch.object(EW, "sweep_leftovers",
+                               lambda *a, **k: {"pods_found": [], "pods_deleted": [],
+                                                "dbs_found": [], "dbs_deleted": [],
+                                                "errors": []}), \
+             mock.patch.object(EW, "destroy_eval_world",
+                               lambda w: destroyed.append(w)), \
+             mock.patch.object(EW, "measure_boot",
+                               lambda w, timeout_s=0: {
+                                   "memory_peak_bytes": 1, "memory_anon_bytes": 1,
+                                   "memory_inactive_file_bytes": 1,
+                                   "boot_s": 1.0}), \
+             mock.patch.object(R.OP, "assert_no_oom_kill",
+                               lambda w, limit_bytes=None: {
+                                   "memory.max": "1", "oom": 0, "oom_kill": 0}), \
+             mock.patch.object(EW, "mod_set_identity", lambda w: {"count": 1}), \
+             mock.patch.object(EW, "assert_scoring_flags",
+                               lambda w: {"L4_ENABLED": False,
+                                          "SKILL_AUTHOR_ENABLED": False}), \
+             mock.patch.object(EW, "assert_db_reachable",
+                               lambda w: {"db_failures": 0, "healthy_lines": 1}), \
+             mock.patch.object(R, "_set_bot_model", lambda w, m: {"model": m}), \
+             mock.patch.object(EW, "agent_startup_evidence",
+                               lambda w: {"found": True, "line": "x"}), \
+             mock.patch.object(EW, "reset_plan_memory",
+                               lambda w, t: {"clean": True}), \
+             mock.patch.object(R.RT, "world_placeholders",
+                               lambda w, t: {"spawn": {"x": 1, "y": 1, "z": 1}}), \
+             mock.patch.object(EW, "reset_arena", lambda w, x, y, z: arena), \
+             mock.patch.object(R.RT, "read_trajectory", lambda w: []), \
+             mock.patch.object(R.RT, "run_one") as run_one:
+            run_one.return_value = types.SimpleNamespace(
+                passed=False, observed=False, errors=[], order_id="o",
+                accepted=True, plan_found=False, plan_matched=False,
+                plan_close=None, settled=False, strategy=None,
+                strategy_matched=False, settle_reason="", plan_waited_s=0,
+                as_dict=lambda: {})
+            rc = R.main(argv)
+        return rc, destroyed, run_one
+
+    def test_a_reset_that_did_not_take_is_a_harness_error(self):
+        arena = types.SimpleNamespace(
+            ok=False, failures=["inventory still holds 3 oak_log"],
+            inventory_after={"oak_log": 3}, position_after={"x": 1})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc, destroyed, run_one = self._run_with(arena)
+        run_one.assert_not_called()
+        self.assertEqual(len(destroyed), 1)
+        self.assertEqual(rc, 1)
+        # The fault must reach the REPORT, not just a traceback: every step
+        # measured before the reset is evidence for whoever diagnoses it.
+        report = json.loads(buf.getvalue())
+        self.assertIn("arena reset did not take", report.get("harness_error", ""))
+
+    def test_a_good_reset_lets_the_trial_run(self):
+        arena = types.SimpleNamespace(ok=True, failures=[],
+                                      inventory_after={}, position_after={})
+        rc, destroyed, run_one = self._run_with(arena)
+        run_one.assert_called_once()
+        self.assertEqual(len(destroyed), 1)
+
+
 class DestroyOnFailureTest(unittest.TestCase):
     """A harness error after create_eval_world must still delete the pod.
 
@@ -332,6 +413,12 @@ class DestroyOnFailureTest(unittest.TestCase):
                                lambda w: {"found": True, "line": "x"}), \
              mock.patch.object(EW, "reset_plan_memory",
                                lambda w, t: {"clean": True}), \
+             mock.patch.object(R.RT, "world_placeholders",
+                               lambda w, t: {"spawn": {"x": 1, "y": 1, "z": 1}}), \
+             mock.patch.object(EW, "reset_arena",
+                               lambda w, x, y, z: types.SimpleNamespace(
+                                   ok=True, failures=[], inventory_after={},
+                                   position_after={})), \
              mock.patch.object(R.RT, "run_one",
                                side_effect=R.OP.OrderRejected("queue full")):
             with self.assertRaises(R.OP.OrderRejected):
@@ -705,11 +792,17 @@ class TestWorldPlaceholders(unittest.TestCase):
                          "the place target already held a crafting_table, so "
                          "the criterion was satisfied before the bot acted")
 
-    def test_no_placeholders_means_no_reads(self):
+    def test_no_placeholders_reads_only_the_spawn_position(self):
+        # A task with no {placeholders} still needs one world read: `spawn`,
+        # used to reset the arena before the order. What it must NOT do is
+        # spend block reads it has no placeholder for.
         import round_trip as RT
         import eval_world as EW
-        with mock.patch.object(EW, "read_bot_position") as m:
+        with mock.patch.object(EW, "read_bot_position") as m, \
+             mock.patch.object(EW, "read_block_at") as mb:
+            m.return_value = {"x": 1, "y": 1, "z": 1}
             world = types.SimpleNamespace(bot_name="Evaluator")
-            self.assertEqual(
-                RT.world_placeholders(world, self._task("give_and_count")), {})
-            m.assert_not_called()
+            got = RT.world_placeholders(world, self._task("give_and_count"))
+            self.assertEqual(got, {"spawn": {"x": 1, "y": 1, "z": 1}})
+            m.assert_called_once()
+            mb.assert_not_called()

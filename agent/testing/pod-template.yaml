@@ -207,6 +207,20 @@ spec:
           value: "/srv/aibot-scripts"
         - name: PG_DSN
           value: "set-by-world.py"
+        # The eval role and its password come from the lead's secret, by
+        # reference only: the password value never appears in this file, in a
+        # manifest, in a report, or in this process. The DSN above carries
+        # neither user nor password; libpq fills them from these two.
+        - name: PGUSER
+          valueFrom:
+            secretKeyRef:
+              name: eval-pg
+              key: PGUSER
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: eval-pg
+              key: PGPASSWORD
         - name: DASHBOARD_ENABLED
           value: "true"
         - name: DASHBOARD_PORT

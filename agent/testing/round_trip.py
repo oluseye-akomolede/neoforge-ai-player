@@ -233,8 +233,14 @@ def world_placeholders(world, task: "TS.EvalTask") -> dict:
     so a pass cannot be earned by a block that was already there.
     """
     need = TS.placeholders(task)
+    # `spawn` is not a placeholder any task declares: it is where the arena
+    # reset puts the bot before the order. Read it always, from the same
+    # reported position the rest of this function trusts, so the reset target
+    # and the task's own coordinates describe one world.
+    pos0 = EW.read_bot_position(world, world.bot_name)
+    spawn = {"x": int(pos0["x"]), "y": int(pos0["y"]), "z": int(pos0["z"])}
     if not need:
-        return {}
+        return {"spawn": spawn}
     vals: dict[str, object] = {}
     if any(k.startswith("goto_") for k in need):
         pos = EW.read_bot_position(world, world.bot_name)

@@ -23,6 +23,17 @@ PG_PORT = "5432"
 # path; only the eval pod's own connections log in over TCP, as the
 # role its secret names.
 PG_USER = "aibot"
+# The eval role the lead created (minecraft-test/eval-pg, key PGUSER): LOGIN
+# only, no superuser, no createdb, verified by TCP login. It owns each eval
+# database (CREATE DATABASE ... OWNER), which is what gives it CREATE on
+# public for the tables the agent makes itself. The name is not a secret —
+# the password is, and it exists only in the pod's PGPASSWORD.
+PG_EVAL_ROLE = "aibot_eval"
+PG_EVAL_SECRET = "eval-pg"
+# Schema-only DDL for `memories`, the one table no agent module creates.
+# Dumped from botmemory_test with --schema-only: TEMPLATE botmemory was
+# rejected because it would copy real bot memories into an eval.
+MEMORIES_SQL = Path(__file__).resolve().parent / "sql" / "memories.sql"
 
 WORLD_TYPE_ENV: dict[str, dict[str, str]] = {
     "flat": {},
@@ -124,21 +135,45 @@ def _patch_container_env(pod: dict, container_name: str, overrides: dict[str, st
 def create_test_db(world: "TestWorld"):
     """Create an isolated temporary database for a test world.
 
-    The owner is `PG_EVAL_OWNER` if set, else the role running this psql.
-    The lead owns the eval role's name and grants, so the name is never
-    hardcoded here: a hardcoded owner that differed from the grant would
-    create databases nobody can log into, and the failure would surface
-    minutes later as an auth error inside the agent.
+    The database is owned by the eval role, which is what grants it CREATE on
+    `public` — so the four table sets the agent makes for itself (and the
+    `memories` DDL below) actually succeed when the pod connects over TCP as
+    that role. Losing the OWNER clause would not fail here; it would fail
+    minutes later inside the agent as a permission error, which is exactly the
+    class of late, misattributed failure this harness exists to avoid.
+
+    The role name is a parameter (PG_EVAL_OWNER), defaulting to the lead's
+    eval role, so a different deployment does not need a code change.
     """
     db = world.test_db
-    _psql(f"DROP DATABASE IF EXISTS {db};")
-    owner = os.environ.get("PG_EVAL_OWNER", "").strip()
+    owner = os.environ.get("PG_EVAL_OWNER", PG_EVAL_ROLE).strip()
     owner_clause = f" OWNER {owner}" if owner else ""
+    _psql(f"DROP DATABASE IF EXISTS {db};")
     result = _psql(f"CREATE DATABASE {db}{owner_clause};")
     if result.returncode != 0:
         raise RuntimeError(f"Failed to create test DB {db}: {result.stderr}")
     _psql("CREATE EXTENSION IF NOT EXISTS vector;", db=db)
+    _apply_memories_schema(db, owner)
     print(f"[test-world] Created temp database: {db}")
+
+
+def _apply_memories_schema(db: str, owner: str):
+    """Create the `memories` table in a fresh eval DB.
+
+    No agent module creates this table (semantic_memory.py only SELECTs and
+    INSERTs), so without this every trial logs 'Semantic memory unavailable'.
+    The DDL runs as `SET ROLE <owner>` so every object — table, sequence,
+    indexes — belongs to the eval role that will use it. Creating it as the
+    psql user and hoping the role can reach it is the failure mode this
+    avoids; ownership is what makes the later INSERTs legal.
+    """
+    ddl = MEMORIES_SQL.read_text()
+    if owner:
+        ddl = f"SET ROLE {owner};\n" + ddl
+    result = _psql(ddl, db=db)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Failed to create memories schema in {db}: {result.stderr}")
 
 
 def drop_test_db(world: "TestWorld"):

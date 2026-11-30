@@ -147,8 +147,16 @@ def main(argv=None) -> int:
     # so the step really did succeed.
     s["ok"] = True
     rc = 1
+    harness_error = None
     try:
         rc = _run_against_world(world, task, args, report, step, name)
+    except OP.HarnessError as exc:
+        # A harness fault (arena that did not reset, dead DBs, a model arm
+        # that did not take) is a RESULT, not a crash: it goes in the report
+        # with the rest of the evidence and exits 1. Letting it escape would
+        # print a traceback and lose every step measured before it.
+        harness_error = str(exc)
+        rc = 1
     finally:
         # Logs FIRST, then destroy: the containers' own lines are the only
         # record of WHY a stall stalled, and they die with the pod. Captured on
@@ -167,6 +175,9 @@ def main(argv=None) -> int:
             EW.destroy_eval_world(world)
             report["destroyed"] = True
 
+    if harness_error is not None:
+        report["harness_error"] = harness_error
+        report["outcome"] = "harness error: " + harness_error
     # Printed HERE, after the finally, so pod_logs and destroyed are in the
     # output. Printing inside the body (where the steps are built) would omit
     # both -- a report that silently lacks the evidence it was added to carry.
@@ -285,6 +296,23 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     s = step("fill world-derived placeholders")
     s["detail"] = report["task_filled"]
     s["ok"] = "{" not in task.order_text and "{" not in task.criteria
+
+    # The arena, not just the plan roots. Every trial must start from the same
+    # inventory and position, or a task whose criterion is about what the bot
+    # ENDS with (craft from nothing, place a block) can pass on state the bot
+    # did not create. reset_arena reads both back and names any miss; a miss
+    # is a harness fault, so the trial stops here instead of measuring a stale
+    # arena and calling the number a bot result.
+    spawn = RT.world_placeholders(world, task).get("spawn")
+    if spawn:
+        arena = EW.reset_arena(world, x=spawn["x"], y=spawn["y"], z=spawn["z"])
+        report["arena"] = arena.__dict__
+        s = step("reset arena (inventory + position)")
+        s["detail"] = arena.__dict__
+        s["ok"] = arena.ok
+        if not arena.ok:
+            raise OP.HarnessError(
+                "arena reset did not take: " + "; ".join(arena.failures))
 
     t0 = time.time()
     rt = RT.run_one(world, task, trial=args.trial,

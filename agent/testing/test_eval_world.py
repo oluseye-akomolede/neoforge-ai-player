@@ -661,9 +661,13 @@ class CreateTestDbOwnerTest(unittest.TestCase):
             W.create_test_db(tw)
         return [c for c in calls if "CREATE DATABASE" in c][0]
 
-    def test_owner_omitted_when_unset(self):
+    def test_owner_defaults_to_the_eval_role(self):
+        # The eval role owns every eval database: that ownership is what gives
+        # it CREATE on public for the tables the agent makes for itself.
+        # Dropping this default would not fail at CREATE DATABASE — it would
+        # fail minutes later in the agent as a permission error.
         create = self._run({})
-        self.assertNotIn("OWNER", create, create)
+        self.assertIn(f"OWNER {W.PG_EVAL_ROLE}", create)
 
     def test_owner_used_when_set(self):
         create = self._run({"PG_EVAL_OWNER": "some_eval_role"})
