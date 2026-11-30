@@ -148,6 +148,43 @@ def _set_env(container: dict, overrides: dict[str, str], *, append: bool) -> dic
     return missing
 
 
+def _assert_credential_free(pod: dict) -> None:
+    """Fail if the pod would enable mod-API auth.
+
+    HttpApiServer skips auth iff its key is null or empty, so the eval path
+    must carry no key in either place:
+      - the SERVER must not declare AIPLAYER_API_KEY at all;
+      - the AGENT's MOD_API_KEY must be empty (the template sets "").
+    Both are checked because either one alone being set turns every
+    /telemetry/orders call into a 401 that would read as a failed task.
+    """
+    problems = []
+
+    mc = _find_container(pod, "mc-server")
+    for entry in mc.get("env", []) or []:
+        if entry.get("name") == "AIPLAYER_API_KEY":
+            src = (entry.get("valueFrom", {}).get("secretKeyRef") or {}).get("name")
+            problems.append(
+                "mc-server declares AIPLAYER_API_KEY"
+                + (f" from secret {src!r}" if src else " inline")
+                + " — the eval server must have none so HttpApiServer skips auth")
+
+    for cname in ("agent",):
+        try:
+            agent = _find_container(pod, cname)
+        except KeyError:
+            continue
+        for entry in agent.get("env", []) or []:
+            if entry.get("name") == "MOD_API_KEY" and entry.get("value") not in ("", None):
+                problems.append(
+                    "agent MOD_API_KEY is non-empty — the eval agent must send "
+                    "no key; set it to \"\" in the template")
+
+    if problems:
+        raise RuntimeError(
+            "eval pod is not credential-free: " + "; ".join(problems))
+
+
 def patch_pod(pod: dict, world: EvalWorld) -> dict:
     """Turn the per-test template into an eval-world pod, mutating `pod`.
 
@@ -160,6 +197,12 @@ def patch_pod(pod: dict, world: EvalWorld) -> dict:
     meta["labels"]["test-world/name"] = world.pod_name
     meta["annotations"]["test-world/ttl"] = str(world.ttl)
     meta["annotations"]["test-world/eval-run"] = world.name
+
+    # 0 — the eval path must be credential-free. Assert it rather than assume
+    # it: if a future template change sets a key on the server, every order
+    # becomes a silent 401 and the eval measures nothing. Failing here names
+    # the cause; failing at the first order would look like a bot that can't play.
+    _assert_credential_free(pod)
 
     # 1.1 — repoint the mod-load initContainer at the test server's full set.
     mod_sync = _find_container(pod, "mod-sync")
@@ -324,20 +367,28 @@ def _api_json(world: EvalWorld, path: str, body: dict | None = None,
               method: str = "GET") -> dict:
     """Call the mod API from INSIDE the agent container via localhost:3100.
 
-    From inside the pod, so the harness needs no NodePort, no auth and no
-    networking of its own.
+    Made with Python + `requests` piped over stdin, NOT curl or wget: the agent
+    image has neither (measured — `wget: not found`, no curl on PATH), and a
+    shell one-liner would add quoting layers on top of a missing binary.
     """
-    if method == "GET" or body is None:
-        cmd = f"wget -qO- 'http://localhost:3100{path}' 2>/dev/null || true"
-    else:
-        payload = json.dumps(body).replace("'", "")
-        cmd = ("wget -qO- --header='Content-Type: application/json' "
-               f"--post-data='{payload}' 'http://localhost:3100{path}' 2>/dev/null || true")
-    proc = _kubectl("exec", "-n", world.namespace, world.pod_name, "-c", "agent", "--",
-                    "sh", "-c", cmd)
+    source = (
+        "import json, os, sys, requests\n"
+        "h = {'Content-Type': 'application/json'}\n"
+        "k = os.getenv('MOD_API_KEY')\n"
+        "if k:\n    h['X-API-Key'] = k\n"
+        f"r = requests.{method.lower()}('http://localhost:3100{path}',"
+        + (f" json=json.loads({json.dumps(json.dumps(body))!r})," if body is not None else "")
+        + " headers=h, timeout=15)\n"
+        "print(r.text)\n"
+    )
+    proc = subprocess.run(
+        ["kubectl", "exec", "-i", "-n", world.namespace, world.pod_name,
+         "-c", "agent", "--", "python3", "-B", "-"],
+        input=source, capture_output=True, text=True, timeout=60)
     text = (proc.stdout or "").strip()
     try:
-        return json.loads(text) if text else {}
+        return json.loads(text) if text else {"_rc": proc.returncode,
+                                              "_err": (proc.stderr or "")[-300:]}
     except json.JSONDecodeError:
         return {"_unparsed": text[:300], "_rc": proc.returncode}
 

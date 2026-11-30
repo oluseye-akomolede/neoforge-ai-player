@@ -1,0 +1,206 @@
+"""Order path — submit a task order and prove it reached the L3 planner.
+
+Extension, not orchestrator: the order is driven through the SAME path a
+player's chat order takes. `POST /telemetry/orders` with `status` absent is a
+SUBMISSION (`HttpApiServer.handleOrders`: "No status = a SUBMISSION"), the agent's
+`_order_worker` drains it every 2s and hands it to the planner (agent.py:5897).
+Re-implementing any of that here would measure this file instead of the product.
+
+Facts read from source, not assumed (tasks.md 2.1 says "params a JSON object,
+not a JSON-encoded string; 429 never means issued"):
+  * `params` may arrive as an object or as an object string; the handler
+    re-serialises a primitive with getAsString() and an object with toString().
+    Sending a proper JSON object is the unambiguous form, so that is what this
+    module sends.
+  * the queue cap is `OrderStore.MAX_PENDING = 20` and a full queue answers
+    429 with `{ok: false, error: "order queue full"}`. A 429 is a refusal, so
+    it raises instead of being read as an issued order.
+  * `TEXT` orders are passed through `_resolve_marked_area` BEFORE the planner
+    sees them (agent.py:5697). The plan's task text is therefore the REWRITTEN
+    text, which is why acceptance compares against the rewritten form.
+"""
+
+import json
+import re
+import subprocess
+import time
+from dataclasses import dataclass
+
+# The mod API, reached from inside the eval pod (same route the agent uses).
+MOD_API = "http://localhost:3100"
+
+
+class OrderRejected(RuntimeError):
+    """The queue refused the order. Never read a 429 as 'issued'."""
+
+
+class HarnessError(RuntimeError):
+    """The harness is broken, not the bot.
+
+    Kept separate from `OrderRejected` on purpose: a 401/403 or a non-200 from
+    the mod API means the eval is measuring nothing. Folding that into "the
+    order was rejected" would score a misconfigured pod as a failed task and
+    make a broken harness look like a bot that cannot play.
+    """
+
+
+@dataclass
+class OrderResult:
+    order_id: str
+    bot: str
+    text_sent: str
+    text_expected: str
+    accepted: bool
+    http_status: int
+    body: dict
+
+
+def _exec_in_pod(world, cmd: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["kubectl", "exec", "-n", world.namespace, world.pod_name,
+         "-c", "agent", "--", "sh", "-c", cmd],
+        capture_output=True, text=True, timeout=timeout)
+
+
+def submit_order(world, bot: str, text: str, player: str = "eval-harness") -> OrderResult:
+    """Submit one TEXT order and return the id the mod assigned it.
+
+    `player` is a deliberate, non-officer identity: orders from an officer can
+    fan out to a squad, which would run the task on bots the trial is not
+    measuring.
+
+    The call is made with Python + `requests` inside the agent container
+    because that image has NEITHER curl NOR wget (measured: `wget: not found`,
+    no curl on PATH). Python over stdin avoids both the missing binary and the
+    quoting layers that a shell one-liner would add.
+    """
+    payload = json.dumps({"bot": bot, "kind": "TEXT",
+                          "params": {"text": text}, "player": player})
+    source = (
+        "import json, os, requests\n"
+        "h = {'Content-Type': 'application/json'}\n"
+        "k = os.getenv('MOD_API_KEY')\n"
+        "if k:\n    h['X-API-Key'] = k\n"
+        f"r = requests.post('{MOD_API}/telemetry/orders', json=json.loads({payload!r}),"
+        " headers=h, timeout=15)\n"
+        "print(json.dumps({'status': r.status_code, 'body': r.text[:1000]}))\n"
+    )
+    rc, out, err = _run_python_in_pod(world, source)
+    lines = [ln for ln in out.strip().splitlines() if ln.strip()]
+    if rc != 0 or not lines:
+        raise OrderRejected(
+            f"could not reach the mod API from the pod (rc={rc}): {err.strip()[-300:]}")
+    reply = json.loads(lines[-1])
+    status = int(reply["status"])
+    try:
+        body = json.loads(reply["body"])
+    except json.JSONDecodeError:
+        body = {"_unparsed": reply["body"]}
+
+    if status == 429:
+        raise OrderRejected(f"order queue full (429) for bot {bot!r}: {body}")
+    # A 401 here is NOT a rejected order — it means the harness is reaching a
+    # world with auth enabled, which the eval path must never have. Scored as
+    # a harness error so it can't be read as "the bot failed the task".
+    if status in (401, 403):
+        raise HarnessError(
+            f"mod API rejected the harness (HTTP {status}): {body}. The eval pod "
+            "must run with an EMPTY AIPLAYER_API_KEY on the server (HttpApiServer "
+            "skips auth when the key is empty); a non-empty key means the pod "
+            "template changed and every order would silently fail.")
+    if status != 200 or not body.get("id"):
+        raise HarnessError(
+            f"order not accepted: status={status} body={body!r}. Any non-200 "
+            "from /telemetry/orders is a harness fault, never a scored miss.")
+
+    return OrderResult(order_id=str(body["id"]), bot=bot, text_sent=text,
+                       text_expected=_expect_after_rewrite(world, text),
+                       accepted=True, http_status=status, body=body)
+
+
+def _run_python_in_pod(world, source: str, timeout: int = 60) -> tuple[int, str, str]:
+    """Run Python in the agent container by piping source to `python3 -`.
+
+    NOT `python3 -c "<source>"`: the source crosses ssh, kubectl and sh before
+    it reaches Python, and a `-c` string survived none of those layers intact
+    when this was first written (three real SyntaxErrors). Stdin has no
+    quoting layer.
+    """
+    proc = subprocess.run(
+        ["kubectl", "exec", "-i", "-n", world.namespace, world.pod_name,
+         "-c", "agent", "--", "python3", "-B", "-"],
+        input=source, capture_output=True, text=True, timeout=timeout)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _expect_after_rewrite(world, text: str) -> str:
+    """The text the planner should see, after `_resolve_marked_area`.
+
+    MEASURED behaviour: "come to the marked area" becomes
+    "come to the -1446 55 -646" against the live mark buffer, so the rewrite is
+    real and order-dependent. The expected text is therefore computed by
+    calling the SAME function the agent calls, inside the pod — never by
+    re-implementing the rewrite here (test-must-not-rebuild-the-render) and
+    never by assuming the text passes through unchanged.
+    """
+    source = (
+        "import sys, json\n"
+        "sys.path.insert(0, '/opt/aibot-agent')\n"
+        "import agent\n"
+        f"print(json.dumps(agent._resolve_marked_area({json.dumps(text)})))\n"
+    )
+    rc, out, err = _run_python_in_pod(world, source)
+    lines = [ln for ln in out.strip().splitlines() if ln.strip()]
+    if rc != 0 or not lines:
+        # Falling back to the unrewritten text would let the later comparison
+        # pass vacuously whenever a rewrite did happen. Raise instead.
+        raise RuntimeError(
+            "could not evaluate _resolve_marked_area in the pod, so the expected "
+            f"plan text is unknown (rc={rc}): {err.strip()[-300:]}")
+    return json.loads(lines[-1])
+
+
+def wait_for_plan(world, order: OrderResult, timeout_s: int = 180,
+                  poll_s: int = 5) -> dict:
+    """Wait for the plan this order produced, and return what was observed.
+
+    Reads the agent's own log for an `l3_plan_created` event. The event lives in
+    a bounded ring, so this polls from the moment the order is accepted rather
+    than after a delay.
+
+    Returns {"found": bool, "line": str, "matched": bool, "waited_s": float}.
+    """
+    deadline = time.time() + timeout_s
+    t0 = time.time()
+    needle = order.text_expected.lower()[:60]
+    seen_lines = []
+    while time.time() < deadline:
+        proc = subprocess.run(
+            ["kubectl", "logs", world.pod_name, "-n", world.namespace, "-c", "agent",
+             "--since=10m"], capture_output=True, text=True, timeout=60)
+        for line in (proc.stdout or "").splitlines():
+            if "l3_plan_created" in line:
+                seen_lines.append(line.strip())
+                if needle and needle in line.lower():
+                    return {"found": True, "line": line.strip(), "matched": True,
+                            "waited_s": round(time.time() - t0, 1)}
+                # An event for this bot that lacks the text is still evidence a
+                # plan was built — keep it, but do not call it a match.
+        time.sleep(poll_s)
+    return {"found": bool(seen_lines),
+            "line": seen_lines[-1] if seen_lines else "",
+            "matched": False,
+            "waited_s": round(time.time() - t0, 1)}
+
+
+def order_correlation_gap() -> str:
+    """What task 2.2 says is missing, stated so it is not mistaken for done.
+
+    `l3_plan_created` carries no order id and lives in a 200-event ring. So
+    `wait_for_plan` above correlates by TEXT, which is weaker: two orders with
+    the same text in one run are indistinguishable. Closing that needs an
+    order id on the event — a separate agent change, not something the harness
+    can supply.
+    """
+    return ("l3_plan_created carries no order id; the harness correlates by plan "
+            "text, so identical texts in one run cannot be told apart")
