@@ -112,7 +112,23 @@ def main(argv=None) -> int:
     # Reaching here means create_eval_world returned a world and did not raise,
     # so the step really did succeed.
     s["ok"] = True
+    try:
+        return _run_against_world(world, task, args, report, step, name)
+    finally:
+        # Everything after create_eval_world is inside this. Before it, an OOM
+        # raise, a rejected order or a crashed boot left a 10Gi pod and its
+        # database behind -- measured twice (t8, t9), both requiring a manual
+        # kubectl delete. A harness that leaks cluster state on its own error
+        # path is not a harness anyone can run repeatedly.
+        if not args.keep:
+            EW.destroy_eval_world(world)
+            report["destroyed"] = True
 
+
+def _run_against_world(world, task, args, report, step, name) -> int:
+    """The body of `main` once the world exists. Kept separate so the whole
+    thing can sit inside one try/finally without re-indenting the report code.
+    """
     boot = EW.measure_boot(world, timeout_s=1800)
     report["boot"] = boot
     s = step("boot")
@@ -120,8 +136,6 @@ def main(argv=None) -> int:
     if not s["ok"]:
         report["outcome"] = "boot failed"
         print(json.dumps(report, indent=2) if args.json else report)
-        if not args.keep:
-            EW.destroy_eval_world(world)
         return 1
 
     oom = OP.assert_no_oom_kill(world)
@@ -207,7 +221,6 @@ def main(argv=None) -> int:
             print(f"  error     {e}")
 
     if not args.keep:
-        EW.destroy_eval_world(world)
         print(f"  pod deleted")
     return 0 if rt.passed else 1
 

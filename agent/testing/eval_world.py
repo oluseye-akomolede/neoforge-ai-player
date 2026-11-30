@@ -260,9 +260,14 @@ def patch_pod(pod: dict, world: EvalWorld) -> dict:
             "property-definitions.json). Refusing to run an unseeded eval.")
 
     # 1.2 — the eval bot reaches L3 the way prod's bots do: named in
-    # SCRIPT_BOTS. USE_L3_PLAN_LAYER is set FALSE deliberately: prod does not
-    # set it (config default off), and the design review's M-2 says a run that
-    # relied on the flag would measure a path prod never takes.
+    # SCRIPT_BOTS. The USE_L3_PLAN_LAYER flag is optional here and set false:
+    # MEASURED on the live test agent (2026-11-30, `kubectl -n minecraft-test
+    # get deploy aibot-agent-test -o go-template`, key names only) it DOES
+    # carry that key, so the earlier claim "prod does not set it" was wrong.
+    # It does not change the plan prompt -- both mechanisms reach the same
+    # call_plan with the same script_mode -- and SCRIPT_BOTS is the mechanism
+    # that decides prompt content, so this run pins the flag off and measures
+    # the path production's SCRIPT_BOTS bots take.
     agent = _find_container(pod, "agent")
     world.l3_mechanism = "SCRIPT_BOTS"
     _set_env(agent, {

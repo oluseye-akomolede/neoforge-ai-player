@@ -193,6 +193,18 @@ spec:
           value: "http://ollama-l3.minecraft-test.svc.cluster.local:11434"
         - name: USE_L3_PLAN_LAYER
           value: "true"
+        # Parity with the live test agent (measured 2026-11-30 from
+        # `kubectl -n minecraft-test get deploy aibot-agent-test -o jsonpath`).
+        # Both are non-secret values the live deployment sets; without them
+        # `planner.script_mode` returns False on every eval bot and the plan
+        # prompt is 5,414 chars instead of the 9,448 the live bots are sent.
+        # That is a harness measuring a different prompt than production, not
+        # a bot failure. The runner itself authenticates with its own secret;
+        # this URL carries no credential.
+        - name: SCRIPT_RUNNER_URL
+          value: "http://agent-script-runner.minecraft-test.svc.cluster.local:8080"
+        - name: SCRIPTS_DIR
+          value: "/srv/aibot-scripts"
         - name: PG_DSN
           value: "set-by-world.py"
         - name: DASHBOARD_ENABLED

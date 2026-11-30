@@ -34,6 +34,7 @@ class _World:
     namespace = "minecraft-test"
     pod_name = "eval-unittest"
     bot_name = "Evaluator"
+    test_db = "botmemory_test_unittest"
 
 
 def _records_jsonl(records):
@@ -271,6 +272,59 @@ class TrajectoryReadTest(unittest.TestCase):
             recs = RT.read_trajectory(_World())
         self.assertEqual(len(recs), 2, "the corrupt line must survive as a record")
         self.assertIn("_unparsed", recs[1])
+
+
+class DestroyOnFailureTest(unittest.TestCase):
+    """A harness error after create_eval_world must still delete the pod.
+
+    Measured: runs t8 and t9 raised (HarnessError on the model arm) and each
+    left a 10Gi pod plus its database behind, needing a manual kubectl delete.
+    The destroy is the only thing that puts cluster state back, so it must run
+    on the error path, not only on the success path.
+    """
+
+    def _main_with_submit_raising(self, keep=False):
+        import run_round_trip as R
+        import eval_world as EW
+        world = _World()
+        destroyed = []
+        argv = ["--task", "give_and_count", "--trial", "t1"]
+        if keep:
+            argv.append("--keep")
+        with mock.patch.object(EW, "create_eval_world",
+                               lambda *a, **k: world), \
+             mock.patch.object(EW, "destroy_eval_world",
+                               lambda w: destroyed.append(w)), \
+             mock.patch.object(EW, "measure_boot",
+                               lambda w, timeout_s=0: {
+                                   "memory_peak_bytes": 1, "memory_anon_bytes": 1,
+                                   "memory_inactive_file_bytes": 1,
+                                   "boot_s": 1.0}), \
+             mock.patch.object(R.OP, "assert_no_oom_kill",
+                               lambda w, limit_bytes=None: {
+                                   "memory.max": "1", "oom": 0, "oom_kill": 0}), \
+             mock.patch.object(EW, "mod_set_identity", lambda w: {"count": 1}), \
+             mock.patch.object(R, "_set_bot_model",
+                               lambda w, m: {"model": m}), \
+             mock.patch.object(EW, "agent_startup_evidence",
+                               lambda w: {"found": True, "line": "x"}), \
+             mock.patch.object(EW, "reset_plan_memory",
+                               lambda w, t: {"clean": True}), \
+             mock.patch.object(R.RT, "run_one",
+                               side_effect=R.OP.OrderRejected("queue full")):
+            with self.assertRaises(R.OP.OrderRejected):
+                R.main(argv)
+        return destroyed, world
+
+    def test_a_rejected_order_still_destroys_the_pod(self):
+        """Mutant: move the destroy back outside try/finally -> this reddens."""
+        destroyed, world = self._main_with_submit_raising()
+        self.assertEqual(destroyed, [world],
+                         "a rejected order must not strand a 10Gi pod")
+
+    def test_keep_leaves_the_pod_alone_even_on_failure(self):
+        destroyed, _ = self._main_with_submit_raising(keep=True)
+        self.assertEqual(destroyed, [], "--keep must suppress the destroy")
 
 
 if __name__ == "__main__":
