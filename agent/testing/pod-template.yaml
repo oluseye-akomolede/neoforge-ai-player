@@ -69,7 +69,13 @@ spec:
           # built against 21.1.235; do not float it.
           value: "21.1.235"
         - name: MEMORY
-          value: "2G"
+          # Measured: 2G heap against a 3Gi container limit was OOMKilled
+          # (exitCode 137) loading this 311-mod pack. The earlier "563Mi, so
+          # memory is not the constraint" reading was taken during mod
+          # DISCOVERY, before the pack was resident — it was premature and
+          # wrong. The live server runs MEMORY=16G; 6G is ample for one eval
+          # world and leaves JVM off-heap headroom under an 8Gi limit.
+          value: "6G"
         - name: ENABLE_RCON
           value: "true"
         - name: RCON_PASSWORD
@@ -132,18 +138,17 @@ spec:
         - name: world-data
           mountPath: /data
       resources:
-        # Measured on the failed smoke: mc-server sat at 2226m against a
-        # cpu:"2" limit (throttled) while using only 563Mi of memory. The CPU
-        # limit was the binding constraint during mod loading, not memory, so
-        # raise CPU and leave the memory limit where it was. The live server
-        # runs MEMORY=16G; that is not needed for an eval world and would be a
-        # careless claim on a shared node.
+        # Measured: mc-server was OOMKilled (exitCode 137) at a 3Gi limit with
+        # MEMORY=2G. It also sat at 2226m against cpu:"2" during loading.
+        # Both were binding; fix both. 8Gi limit gives the JVM room for
+        # 6G heap plus metaspace/off-heap (~1.5-2G for this pack). Raise the
+        # request with the limit so the pod is not evictable under pressure.
         requests:
           cpu: "2"
-          memory: 2560Mi
+          memory: 6Gi
         limits:
           cpu: "4"
-          memory: 3Gi
+          memory: 8Gi
       readinessProbe:
         # Must read a body, not just dial: a tcpSocket probe goes Ready as soon
         # as the port binds, so a hung server would look Ready — the exact
