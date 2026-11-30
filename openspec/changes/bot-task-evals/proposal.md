@@ -28,12 +28,15 @@ The eval lives in this repo, extending the existing harness in
 world access and checks already go through the AI Player mod's HTTP API and
 server commands, so a second mod would duplicate them.
 
-1. **Real conditions.** An eval world is an ephemeral pod (existing
-   `world.py` lifecycle) that loads the *test server's full mod set* from
-   `minecraft-mods/test/current`, on normal terrain with a fixed seed, never
-   the test or prod world. The agent image and env match prod
-   (`USE_L3_PLAN_LAYER` on, same digest), so the eval measures the shipped
-   harness, not a lab variant.
+1. **Real conditions.** A run uses one long-lived eval pod (extending the
+   existing `world.py` lifecycle: TTL = run length) that loads the *test
+   server's full mod set* from `minecraft-mods/test/current`, on normal terrain
+   with a fixed seed, never the test or prod world; the arena is reset between
+   trials inside it. The agent image and planning config match prod's
+   mechanism: the eval bot reaches L3 the way prod's bots do, by being named in
+   `SCRIPT_BOTS`, with the "L3 path on" startup line asserted. (`USE_L3_PLAN_LAYER`
+   is optional; prod runs L3 through `SCRIPT_BOTS`.) Same digest as prod, so the
+   eval measures the shipped harness, not a lab variant.
 2. **Real order path.** Orders enter through the same intake as a player's
    order (the overlay `/telemetry/orders` queue that `_order_worker` drains),
    worded the way a player words them. Not `/api/directive`, which skips the
@@ -46,8 +49,12 @@ server commands, so a second mod would duplicate them.
 4. **A/B by model only.** An arm is a model tag. The bots' calls already all
    go to the llm-gateway's Ollama-shaped `/api/chat` with the profile's model
    tag; the gateway gains a route that sends tags with a provider prefix to that
-   provider's API and returns the same envelope. Agent code is identical in
-   both arms.
+   provider's API and returns the same envelope — as a per-field contract
+   (`done_reason`, `eval_count` + `prompt_eval_count`, `format`→structured
+   output, `model` = requested tag, `think` policy) that holds for whichever
+   provider backs arm B (the frontier provider is not yet settled). Any field
+   left unmapped is listed as a known non-model difference. Agent code is
+   identical in both arms.
 5. **Metrics.** Per trial: pass/fail, time to pass, model calls, tokens in/out,
    gateway queue wait vs inference time, and one failure reason from a fixed
    taxonomy. Per task and arm: success rate with its interval, median time,
@@ -60,9 +67,11 @@ server commands, so a second mod would duplicate them.
 - Never on `minecraft-data` prod. Eval pods only.
 - The V100s hold one model: the local arm uses the loaded model
   (`qwen3.8:27b-q4_K_M` on 11-30) and records the tag it actually got.
-- The frontier arm runs only after the owner has a dollar estimate computed
-  from the local arm's measured tokens, and has OKed it. Model choice is the
-  owner's (asked 11-30, `qitem-20261130175536-4028f461e4eb9010`).
+- The frontier arm runs only after the owner has a dollar estimate and has OKed
+  it; the estimate may come from the local arm's measured tokens but is a proxy
+  (tokenisation differs across providers), and the hard stop prices from measured
+  frontier usage. Model choice is the owner's and is not yet settled (asked
+  11-30, `qitem-20261130175536-4028f461e4eb9010`).
 - Heavy work is a bounded k8s Job, not on the VM or sigma-control1.
 
 ## Out of scope

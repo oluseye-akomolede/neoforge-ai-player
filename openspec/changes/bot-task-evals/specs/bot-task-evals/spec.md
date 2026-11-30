@@ -1,15 +1,16 @@
 ## ADDED Requirements
 
 ### Requirement: Eval Worlds Use Real Conditions
-An eval run MUST execute in an ephemeral eval world pod that loads the same mod set as the test server (`minecraft-mods/test/current`), on normal terrain with a fixed seed recorded in the report. It MUST NOT read or write the prod world or the test server's world. The agent in the eval pod MUST run the same image digest and the same planning configuration as prod.
+An eval run MUST execute in one long-lived eval world pod per run (not a fresh pod per trial), loading the same mod set as the test server (`minecraft-mods/test/current`), on normal terrain with a fixed seed recorded in the report. The arena is restored between trials inside that pod (see Trials Are Independent). The pod MUST NOT read or write the prod world or the test server's world. The agent in the eval pod MUST run the same image digest and the same planning configuration as prod.
 
 #### Scenario: Eval world matches the shipped stack
 - GIVEN an eval run is started
 - WHEN the eval world pod becomes ready
 - THEN its loaded mod list equals the test server's mod list by file name and sha256
 - AND the agent image digest equals the prod agent's digest
-- AND `USE_L3_PLAN_LAYER` is on
-- AND the report records the seed, the mod-set hash and the agent digest
+- AND the eval bot reaches the L3 planner through the same mechanism prod uses (the eval bot is named in `SCRIPT_BOTS`; `USE_L3_PLAN_LAYER` is optional and must match whatever prod uses)
+- AND the agent startup log prints the "L3 path on" line for the eval bot
+- AND the report records the seed, the mod-set hash, the agent digest and the L3-path mechanism used
 
 #### Scenario: Prod and test worlds are never touched
 - GIVEN an eval run of any size
@@ -22,8 +23,10 @@ Each task's order MUST reach the bot through the same intake a player's order us
 #### Scenario: Order goes through the player intake
 - GIVEN a task whose order is "chop 10 oak logs"
 - WHEN the harness issues it
-- THEN the order appears in the bot's order intake as a player order
-- AND the bot's log shows it being classified and planned like a player order
+- THEN the order is submitted to `/telemetry/orders` with `kind=TEXT` and `params` as a JSON object carrying the order text (not a JSON-encoded string), to a non-officer eval bot (a bot with no squad members)
+- AND the submission returns HTTP 200 with an order id (a full queue returns 429 and the harness must not treat the order as issued)
+- AND the bot's order worker drains it and reaches the L3 planner
+- AND the plan's task text equals the order text after the agent's own text rewrite (`_resolve_marked_area`), so an assertion on the planned text compares the rewritten text, not the submitted string
 
 ### Requirement: Task Definitions
 Each eval task MUST be a declarative file giving: an id, a setup (arena reset, starting inventory, bot and player positions, time of day), the order text, a timeout, and one or more world-state success checks. A task MAY define a prior step whose outcome later steps rely on (for example a place the bot is later asked to return to).
@@ -40,24 +43,33 @@ Each eval task MUST be a declarative file giving: an id, a setup (arena reset, s
 - AND the measured step passes only if the bot ends within the recorded area
 
 ### Requirement: Trials Are Independent
-Every trial MUST start from a reset state: the arena restored, the bot's inventory and position set by the task setup, and the bot's semantic memory and plan memory isolated from other trials and from the live bots. Trial order MUST be shuffled across tasks and arms within a run.
+Every trial MUST start from a reset state: the arena restored, the bot's inventory and position set by the task setup, and the bot's semantic memory and plan memory isolated from other trials and from the live bots. Plan memory is file-based (`plan_store` writes `<bot>_current.json` and `archive/*.json` under `$AIBOT_PLANS_DIR`, and `plan_memory` rebuilds its index from that archive), so a reset that only wipes database rows does not isolate trials. Trial order MUST be shuffled across tasks and arms within a run.
 
 #### Scenario: No carry-over between trials
 - GIVEN trial 1 of a task stored a plan in plan memory
 - WHEN trial 2 of the same task starts
-- THEN the bot has no stored plan or memory from trial 1
+- THEN `$AIBOT_PLANS_DIR` and `$AIBOT_TRAJECTORY_DIR` point at a path empty of any plan or trajectory from trial 1 (a per-trial `emptyDir`)
+- AND the agent process running trial 2 started after trial 1 ended, so its in-process plan-memory index and semantic-memory cache are empty
+- AND trial 2's planner receives no template recalled from trial 1
 
 ### Requirement: Model Arms Differ Only by Model
-An arm MUST be defined by a model tag alone. The agent code, prompts, image and config MUST be identical across arms. Model calls for a frontier arm MUST go through the llm-gateway, which routes a provider-prefixed tag to that provider and returns the same response envelope as for a local model.
+An arm MUST be defined by a model tag alone. The agent code, prompts, image and config MUST be identical across arms. Model calls for a frontier arm MUST go through the llm-gateway, which routes a provider-prefixed tag to that provider and returns the same response envelope as for a local model. The envelope contract MUST hold for whichever provider backs the frontier arm, and MUST preserve, field by field: `done_reason` (mapped from the provider's finish/stop reason, so the agent's truncation guard still fires), `eval_count` (output tokens) and `prompt_eval_count` (input tokens, added to the envelope), JSON-mode (the agent's `format: "json"` mapped to the provider's structured-output field), `model` (the tag the client requested, not the deployment's configured model), and the `think` policy. Any request or response field the translator cannot map MUST be listed in the report as a known non-model difference.
 
 #### Scenario: Same harness, different model
 - GIVEN arms `local` and `frontier`
 - WHEN the report is produced
 - THEN it shows one agent digest and one config hash for both arms
-- AND each trial records the model tag the gateway actually served
+- AND each trial records the model tag the gateway actually served (the requested tag, not the provider's configured model)
+- AND any field the frontier route could not map is listed as a known non-model difference
+
+#### Scenario: Token counts are present on both arms
+- GIVEN a completed trial on each arm
+- WHEN its metrics are recorded
+- THEN both arms report `prompt_eval_count` (tokens in) and `eval_count` (tokens out)
+- AND a frontier reply that was truncated is reported with `done_reason` set, so a truncation is not misread as an empty answer
 
 ### Requirement: Frontier Spend Is Approved First
-A frontier arm MUST NOT run until the owner has been sent a dollar estimate derived from the local arm's measured tokens per trial and has approved it. The run MUST stop when its measured spend reaches the approved amount.
+A frontier arm MUST NOT run until the owner has been sent a dollar estimate and has approved it. The estimate MAY be derived from the local arm's measured tokens, but MUST say so and MUST treat that as a proxy (prompt tokenisation differs across providers). The run MUST stop when the gateway's measured frontier usage reaches the approved amount; the hard stop is priced from measured frontier token counts, not from the local-arm extrapolation.
 
 #### Scenario: Spend cap reached
 - GIVEN an approved frontier budget
