@@ -208,6 +208,9 @@ spec:
       ports:
         - containerPort: 5000
           name: dashboard
+      volumeMounts:
+        - name: eval-profiles
+          mountPath: /opt/aibot-agent/eval-profiles
       resources:
         requests:
           cpu: 200m
@@ -220,3 +223,6 @@ spec:
       emptyDir: {}
     - name: world-data
       emptyDir: {}
+    - name: eval-profiles
+      configMap:
+        name: eval-bot-profile

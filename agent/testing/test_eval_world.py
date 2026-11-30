@@ -8,13 +8,18 @@ KILLS:
   * dropping the credential-free assertion -> test_patch_refuses_a_key
   * dropping the RFC 1123 sanitising of the object name ->
     test_an_underscored_name_still_creates_a_valid_pod
+  * not mounting the eval bot's profile (the run-4 state: 5 image bots, no
+    Evaluator, an order no bot would act on) ->
+    test_evalworld_test_db_matches_what_create_uses
 """
+import json
 import pathlib
 import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+import yaml  # noqa: E402
 import eval_world as EW  # noqa: E402
 import world as W  # noqa: E402
 
@@ -84,6 +89,7 @@ class DbNameTest(unittest.TestCase):
 
         created = []
         dsn_for = []
+        applied = []
 
         def fake_create_db(tw):
             created.append(tw.test_db)
@@ -92,10 +98,16 @@ class DbNameTest(unittest.TestCase):
             dsn_for.append(tw.test_db)
             return "postgresql://stub/db"
 
+        def fake_run(cmd, input=None, **k):
+            # The ConfigMap goes out through kubectl apply with a manifest on
+            # stdin, and so does the pod. Capture both so the test can read
+            # what was really applied, not a twin of it.
+            applied.append(input)
+            return type("R", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
         with mock.patch.object(W, "create_test_db", fake_create_db), \
              mock.patch.object(W, "_test_dsn", fake_dsn), \
-             mock.patch.object(EW.subprocess, "run", lambda *a, **k: type(
-                 "R", (), {"returncode": 0, "stderr": "", "stdout": ""})()):
+             mock.patch.object(EW.subprocess, "run", fake_run):
             w = EW.create_eval_world("o2-unit", "EvalBot")
 
         self.assertEqual(len(created), 1, "create_test_db not called once")
@@ -104,6 +116,38 @@ class DbNameTest(unittest.TestCase):
         self.assertFalse(created[0].startswith("botmemory_test_botmemory_test_"),
                          f"double prefix: {created[0]!r}")
         self.assertEqual(created, dsn_for, "PG_DSN points at a different db")
+
+        # The eval bot must EXIST as a profile. Without this the agent boots
+        # only the image's bots and nothing acts on the order — a run that
+        # measures nothing and (before `passed` existed) could still print
+        # OK. Assert on the manifests actually applied.
+        self.assertEqual(len(applied), 2,
+                         "expected a ConfigMap then the pod, got "
+                         f"{len(applied)} apply call(s)")
+        cm = yaml.safe_load(applied[0])
+        self.assertEqual(cm["kind"], "ConfigMap")
+        self.assertEqual(cm["metadata"]["name"], EW.EVAL_PROFILE_CM)
+        profile_ids = [json.loads(txt)["name"]
+                       for txt in cm["data"].values()]
+        self.assertEqual(profile_ids, ["EvalBot"],
+                         "the mounted profile set is not exactly the eval bot")
+        self.assertEqual(json.loads(next(iter(cm["data"].values())))["model"],
+                         EW.EVAL_MODEL)
+
+        pod = yaml.safe_load(applied[1])
+        agent = next(c for c in pod["spec"]["containers"]
+                     if c["name"] == "agent")
+        env = {e["name"]: e.get("value") for e in agent.get("env", [])}
+        self.assertEqual(env.get("PROFILES_DIR"), "/opt/aibot-agent/eval-profiles",
+                         "agent would read the image's bots, not the eval bot")
+        mounts = {m["name"]: m["mountPath"]
+                  for m in agent.get("volumeMounts", [])}
+        self.assertEqual(mounts.get("eval-profiles"),
+                         "/opt/aibot-agent/eval-profiles")
+        vols = {v["name"]: v for v in pod["spec"]["volumes"]}
+        self.assertIn("configMap", vols["eval-profiles"],
+                      "mounting an emptyDir would leave PROFILES_DIR empty, "
+                      "and the agent would start zero bots")
 
 
 class CredentialFreeTest(unittest.TestCase):

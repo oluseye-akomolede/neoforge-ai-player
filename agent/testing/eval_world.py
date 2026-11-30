@@ -41,6 +41,15 @@ from pathlib import Path
 TEMPLATE_PATH = Path(__file__).resolve().parent / "pod-template.yaml"
 NAMESPACE = "minecraft-test"
 
+# The model the eval bot runs on. Local by construction: it is served by the
+# in-cluster ollama at OLLAMA_URL, and L4_ENABLED is false, so no call leaves
+# the cluster. Pinned here rather than inherited from an image profile because
+# an image profile is the product's config, not the trial's.
+EVAL_MODEL = "qwen3.8:27b-q4_K_M"
+# The ConfigMap the pod template mounts at /opt/aibot-agent/eval-profiles and
+# points PROFILES_DIR at (see _write_eval_profile).
+EVAL_PROFILE_CM = "eval-bot-profile"
+
 # The bucket the eval world loads its mods from: the SAME set the test server
 # runs, not the lightweight subset the per-test template uses.
 EVAL_MOD_BUCKET = "minecraft-mods/test/current"
@@ -299,11 +308,75 @@ def create_eval_world(name: str, bot_name: str, seed: int = 20261130,
              {"PG_DSN": world_mod._test_dsn(tw)},
              append=False)
 
+    # The eval bot must EXIST as a profile, or the agent boots only the five
+    # image bots and nothing ever acts on the order. There is no zz-eval.json
+    # in the repo or the image: `load_profiles()` globs PROFILES_DIR for
+    # *.json, and with the image's own profiles that is axiom/forge/mystic/
+    # scout/tiller. Measured on run 4: `All 5 bots started`, no Evaluator, so
+    # the order sat in the queue and the run measured nothing. `SCRIPT_BOTS`
+    # naming a bot is not the same as that bot existing.
+    #
+    # The mount is a ConfigMap, not the image dir: the image filesystem is
+    # not ours to write at boot. It carries ONLY the eval bot, so the run has
+    # exactly the one bot a 1x1 trial means — no sibling bot can pick up the
+    # order or consume GPU the measurement is for.
+    _write_eval_profile(w, pod)
+
     proc = subprocess.run(["kubectl", "apply", "-n", w.namespace, "-f", "-"],
                           input=yaml.dump(pod), capture_output=True, text=True, timeout=30)
     if proc.returncode != 0:
         raise RuntimeError(f"Failed to create eval pod: {proc.stderr.strip()[:400]}")
     return w
+
+
+def _write_eval_profile(world: EvalWorld, pod: dict) -> None:
+    """Create the ConfigMap the agent's PROFILES_DIR mounts, holding one bot."""
+    profile = {
+        "name": world.bot_name,
+        "model": EVAL_MODEL,
+        "specializations": ["gathering"],
+        "personality": (
+            f"You are {world.bot_name}, a task-following bot in an evaluation "
+            "harness. Carry out the order you are given exactly, using your "
+            "tools, then report what you did. Do not delegate to other bots; "
+            "you are the only bot."),
+        "modes": {
+            "self_preservation": True,
+            "self_defense": True,
+            "hunting": False,
+            "item_collecting": True,
+            "torch_placing": False,
+            "cowardice": False,
+            "chatter": False,
+        },
+        "goals": ["Carry out the order you are given, then report it"],
+    }
+    cm = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": EVAL_PROFILE_CM,
+                     "labels": {"test-world/name": world.pod_name}},
+        "data": {"eval.json": json.dumps(profile, indent=2)},
+    }
+    proc = subprocess.run(
+        ["kubectl", "apply", "-n", world.namespace, "-f", "-"],
+        input=yaml.dump(cm), capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"could not create the eval bot profile ConfigMap "
+            f"({proc.returncode}): {proc.stderr.strip()[:300]}")
+    # append=True because PROFILES_DIR is NOT in the template: it is added
+    # here. The returned `missing` is still checked, because append=True also
+    # means a typo in the container name would report nothing and mount the
+    # profile where nothing reads it.
+    missing = _set_env(_find_container(pod, "agent"),
+                       {"PROFILES_DIR": "/opt/aibot-agent/eval-profiles"},
+                       append=True)
+    if missing:
+        raise RuntimeError(
+            f"could not set {sorted(missing)} on the agent container — the "
+            "eval bot's profile would be mounted where nothing reads it")
+
 
 
 def wait_booted(world: EvalWorld, timeout_s: int = 1200, poll_s: int = 10) -> bool:
@@ -508,6 +581,11 @@ def destroy_eval_world(world: EvalWorld) -> bool:
     import world as world_mod
     proc = _kubectl("delete", "pod", world.pod_name, "-n", world.namespace,
                     "--grace-period=10", "--ignore-not-found")
+    # The profile ConfigMap is per-run and carries nothing the next run wants;
+    # left behind it accumulates one object per run and a later create of the
+    # same name would apply over stale data.
+    _kubectl("delete", "configmap", EVAL_PROFILE_CM, "-n", world.namespace,
+             "--ignore-not-found")
     try:
         # Same single-source rule as create_eval_world: pass the bare run name
         # and let TestWorld derive the one true db name. Re-wrapping
