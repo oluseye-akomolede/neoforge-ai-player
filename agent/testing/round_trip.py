@@ -29,6 +29,12 @@ import eval_world as EW
 import order_path as OP
 import task_suite as TS
 
+# The block `placed_block` asks the bot to put down. crafting_table is chosen
+# because a fresh world has none in inventory, so a pass requires the bot to
+# actually craft and place one; a block it spawns holding would be a pass it
+# never earned.
+PLACE_BLOCK_ID = "minecraft:crafting_table"
+
 
 @dataclass
 class RoundTrip:
@@ -236,11 +242,55 @@ def world_placeholders(world, task: "TS.EvalTask") -> dict:
         # A few blocks away, so "go to" is an action and not a no-op: a task
         # whose target is where the bot already stands is satisfied by doing
         # nothing, and would report a pass the bot never performed.
-        vals.update(goto_x=bx + 8, goto_y=by, goto_z=bz + 8)
+        #
+        # The offset direction is measured, not assumed: +8 on both axes can
+        # be inside a hill or over water, and the bot would then fail for
+        # terrain while the report blamed its navigation. Walk the candidate
+        # offsets and take the first whose feet AND head are open.
+        # KNOWN LIMITATION, stated so it is not mistaken for terrain awareness:
+        # the target's Y is the bot's CURRENT Y. Both feet and head must be air
+        # there, so the spot is standable at that height, but a gentle slope
+        # makes the exact Y wrong and the bot would stop 1-2 blocks off. The
+        # position strategy compares with a tolerance; if a run fails within a
+        # few blocks, this is why, and the fix is to search vertically here
+        # rather than to widen the tolerance.
+        picked = None
+        for dx, dz in ((8, 8), (8, 0), (0, 8), (-8, 0), (0, -8), (-8, -8),
+                       (8, -8), (-8, 8)):
+            cx, cz = bx + dx, bz + dz
+            feet = EW.read_block_at(world, world.bot_name, cx, by, cz)
+            head = EW.read_block_at(world, world.bot_name, cx, by + 1, cz)
+            if feet and head and feet.endswith(":air") and head.endswith(":air"):
+                picked = (cx, by, cz)
+                break
+        if picked is None:
+            raise EW.WorldReadingError(
+                f"no open standable spot within 8 blocks of the bot at "
+                f"({bx}, {by}, {bz}); a goto task cannot be staged here")
+        vals.update(goto_x=picked[0], goto_y=picked[1], goto_z=picked[2])
     if any(k.startswith("place_") for k in need):
         pos = EW.read_bot_position(world, world.bot_name)
+        # A block the bot carries is not required: "next to you" is a place
+        # order. crafting_table is chosen because a fresh world has none in
+        # inventory, so the pass depends on the bot crafting and placing it,
+        # and because it is cheap to recognise in world_state.
+        wanted = PLACE_BLOCK_ID
         px, py, pz = int(pos["x"]) + 2, int(pos["y"]), int(pos["z"])
-        vals.update(place_x=px, place_y=py, place_z=pz)
+        for dx, dz in ((2, 0), (-2, 0), (0, 2), (0, -2), (2, 2), (-2, -2)):
+            cand = (int(pos["x"]) + dx, int(pos["y"]), int(pos["z"]) + dz)
+            got = EW.read_block_at(world, world.bot_name, *cand)
+            # AIR only: anything else is already occupied, and the wanted
+            # block already standing there is a freebie that would pass the
+            # check before the bot acted.
+            if got and got.endswith(":air"):
+                px, py, pz = cand
+                break
+        else:
+            raise EW.WorldReadingError(
+                f"no placeable block within 2 of the bot at "
+                f"({pos['x']}, {pos['y']}, {pos['z']}) to stage a place into; "
+                "the place task cannot be set up in this world")
+        vals.update(place_x=px, place_y=py, place_z=pz, block_id=wanted)
     missing = need - set(vals)
     if missing:
         raise EW.WorldReadingError(

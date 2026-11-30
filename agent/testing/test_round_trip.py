@@ -375,12 +375,18 @@ class TestWorldPlaceholders(unittest.TestCase):
     the same class of pass as a pre-existing crafting_table at spawn.
     """
 
-    def _run(self, task, pos):
+    def _run(self, task, pos, blocks=None):
         import round_trip as RT
         import task_suite as TS
         import eval_world as EW
         world = types.SimpleNamespace(bot_name="Evaluator")
-        with mock.patch.object(EW, "read_bot_position", return_value=pos):
+        # Every spot open unless a test says otherwise: the derivation reads the
+        # world to avoid staging a target inside terrain.
+        blocks = blocks or {}
+        with mock.patch.object(EW, "read_bot_position", return_value=pos), \
+             mock.patch.object(EW, "read_block_at",
+                               side_effect=lambda w, b, x, y, z:
+                               blocks.get((x, y, z), "minecraft:air")):
             return TS.fill(task, RT.world_placeholders(world, task))
 
     def _task(self, name):
@@ -400,6 +406,61 @@ class TestWorldPlaceholders(unittest.TestCase):
                       {"x": 10, "y": 64, "z": -5, "dimension": "overworld"})
         self.assertNotIn("{", f.order_text)
         self.assertNotIn("{", f.criteria)
+
+    def test_goto_skips_a_solid_target(self):
+        """A target inside terrain makes a CORRECT bot fail for the map.
+
+        The first candidate offset is (+8,+8). With stone at both feet and
+        head there, the derivation must move on to another offset and never
+        emit a coordinate the bot cannot stand in.
+        """
+        solid = {}
+        for (dx, dz) in ((8, 8),):
+            solid[(10 + dx, 64, -5 + dz)] = "minecraft:stone"
+            solid[(10 + dx, 65, -5 + dz)] = "minecraft:stone"
+        f = self._run(self._task("goto_coords"),
+                      {"x": 10, "y": 64, "z": -5, "dimension": "overworld"},
+                      blocks=solid)
+        self.assertNotIn("(18, 64, 3)", f.criteria,
+                         "the solid (+8,+8) spot was chosen as the goto target, "
+                         "so the bot would be sent inside a hill")
+        self.assertNotIn("{", f.criteria)
+
+    def test_goto_refuses_when_every_spot_is_solid(self):
+        """If nothing is standable it must raise, not pick a spot anyway."""
+        import round_trip as RT
+        import eval_world as EW
+        wall = {}
+        for dx in (-8, 0, 8):
+            for dz in (-8, 0, 8):
+                wall[(10 + dx, 64, -5 + dz)] = "minecraft:stone"
+                wall[(10 + dx, 65, -5 + dz)] = "minecraft:stone"
+        world = types.SimpleNamespace(bot_name="Evaluator")
+        with mock.patch.object(EW, "read_bot_position",
+                               return_value={"x": 10, "y": 64, "z": -5,
+                                             "dimension": "overworld"}), \
+             mock.patch.object(EW, "read_block_at",
+                               side_effect=lambda w, b, x, y, z:
+                               wall.get((x, y, z), "minecraft:air")):
+            with self.assertRaises(EW.WorldReadingError):
+                RT.world_placeholders(world, self._task("goto_coords"))
+
+    def test_place_target_is_air_and_supplies_the_block(self):
+        f = self._run(self._task("placed_block"),
+                      {"x": 10, "y": 64, "z": -5, "dimension": "overworld"})
+        self.assertNotIn("{", f.order_text)
+        self.assertNotIn("{", f.criteria)
+        self.assertIn("minecraft:crafting_table", f.criteria)
+
+    def test_place_does_not_target_a_spot_already_holding_the_block(self):
+        """The wanted block already there would pass before the bot acted."""
+        taken = {(12, 64, -5): "minecraft:crafting_table"}
+        f = self._run(self._task("placed_block"),
+                      {"x": 10, "y": 64, "z": -5, "dimension": "overworld"},
+                      blocks=taken)
+        self.assertNotIn("(12, 64, -5)", f.criteria,
+                         "the place target already held a crafting_table, so "
+                         "the criterion was satisfied before the bot acted")
 
     def test_no_placeholders_means_no_reads(self):
         import round_trip as RT

@@ -860,7 +860,10 @@ def read_bot_position(world: EvalWorld, bot_name: str,
     deadline = time.time() + timeout_s
     last = ""
     while time.time() < deadline:
-        rc, out, err = _run_python_in_pod(world, source, timeout=60)
+        proc = _kubectl("exec", "-i", "-n", world.namespace, world.pod_name,
+                        "-c", "agent", "--", "python3", "-B", "-",
+                        input_text=source)
+        rc, out, err = proc.returncode, proc.stdout, proc.stderr
         last = (out or err or "").strip()
         if rc == 0:
             lines = [ln for ln in (out or "").splitlines() if ln.strip()]
@@ -894,7 +897,10 @@ def read_block_at(world: EvalWorld, bot_name: str, x: int, y: int, z: int) -> st
         "import api\n"
         f"print(json.dumps({{'block': api.block_at({json.dumps(bot_name)}, {x}, {y}, {z})}}))\n"
     )
-    rc, out, err = _run_python_in_pod(world, source, timeout=60)
+    proc = _kubectl("exec", "-i", "-n", world.namespace, world.pod_name,
+                    "-c", "agent", "--", "python3", "-B", "-",
+                    input_text=source)
+    rc, out, err = proc.returncode, proc.stdout, proc.stderr
     lines = [ln for ln in (out or "").splitlines() if ln.strip()]
     if rc != 0 or not lines:
         raise WorldReadingError(
