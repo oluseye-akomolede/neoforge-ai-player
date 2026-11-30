@@ -354,5 +354,108 @@ class ReadBlockAtTest(unittest.TestCase):
             EW._kubectl = orig
 
 
+class PodDeadlineTest(unittest.TestCase):
+    """The pod must outlive a dead runner.
+
+    KILLS:
+      * dropping activeDeadlineSeconds from patch_pod ->
+        test_patch_sets_a_deadline_on_the_pod
+      * making the deadline a constant that ignores the run's timeouts ->
+        test_deadline_grows_with_the_task_timeout
+    """
+
+    def _world(self, task_timeout_s=900):
+        return EW.EvalWorld(name="o2-x-t1", bot_name="Evaluator",
+                            task_timeout_s=task_timeout_s)
+
+    def test_patch_sets_a_deadline_on_the_pod(self):
+        w = self._world()
+        pod = EW.patch_pod(EW._load_template(), w)
+        self.assertEqual(pod["spec"].get("activeDeadlineSeconds"),
+                         w.pod_deadline_s)
+        # A deadline smaller than one boot would reap a healthy pod.
+        self.assertGreater(pod["spec"]["activeDeadlineSeconds"],
+                           EW.EVAL_BOOT_MARGIN_S)
+
+    def test_deadline_grows_with_the_task_timeout(self):
+        short = self._world(600).pod_deadline_s
+        long = self._world(2400).pod_deadline_s
+        self.assertGreater(long, short)
+        self.assertGreaterEqual(long - short, 2 * (2400 - 600) - 1)
+
+
+class SweepTest(unittest.TestCase):
+    """sweep_leftovers must reclaim eval leftovers and reach nothing else.
+
+    KILLS:
+      * dropping `-l test-world=true` from the pod listing (sweeping the whole
+        namespace, which includes the live test server) ->
+        test_sweep_lists_only_eval_pods
+      * dropping the keep-name check -> test_sweep_keeps_the_named_pod
+      * treating a failed listing as "nothing found" ->
+        test_a_failed_listing_is_an_error_not_a_clean_sweep
+    """
+
+    def setUp(self):
+        self.orig = EW._kubectl
+        self.calls = []
+
+    def tearDown(self):
+        EW._kubectl = self.orig
+
+    def _fake(self, pods="", dbs="botmemory\nbotmemory_test\n", rc_pods=0):
+        def run(*args, **kw):
+            self.calls.append(list(args))
+            class P:
+                returncode = 0
+                stderr = ""
+                stdout = ""
+            p = P()
+            a = list(args)
+            if a[:2] == ["get", "pods"]:
+                p.returncode, p.stdout = rc_pods, pods
+            elif a[:2] == ["delete", "pod"]:
+                p.stdout = "ok"
+            elif "psql" in a and "SELECT datname" in (a[-1] or ""):
+                p.stdout = dbs
+            elif "psql" in a:
+                p.stdout = "DROP DATABASE"
+            return p
+        EW._kubectl = run
+
+    def test_sweep_lists_only_eval_pods(self):
+        self._fake(pods="pod/eval-a\npod/eval-b\n")
+        EW.sweep_leftovers()
+        listing = [c for c in self.calls if c[:2] == ["get", "pods"]][0]
+        self.assertIn("-l", listing)
+        self.assertEqual(listing[listing.index("-l") + 1], EW.EVAL_LABEL_SELECTOR)
+
+    def test_sweep_keeps_the_named_pod(self):
+        self._fake(pods="pod/eval-keep\npod/eval-old\n")
+        r = EW.sweep_leftovers(keep="eval-keep")
+        self.assertEqual(r["pods_deleted"], ["eval-old"])
+        self.assertNotIn("eval-keep", r["pods_deleted"])
+
+    def test_sweep_drops_only_eval_databases(self):
+        self._fake(pods="",
+                   dbs="botmemory\nbotmemory_test\nbotmemory_test_eval_old\n")
+        r = EW.sweep_leftovers()
+        self.assertEqual(r["dbs_deleted"], ["botmemory_test_eval_old"])
+        drops = [c for c in self.calls
+                 if "psql" in c and "DROP DATABASE" in (c[-1] or "")]
+        # The live and the shared test db must never be in a DROP.
+        for call in drops:
+            self.assertNotIn("botmemory_test_botmemory", call[-1])
+            self.assertNotIn('"botmemory"', call[-1])
+        self.assertEqual(len(drops), 1)
+
+    def test_a_failed_listing_is_an_error_not_a_clean_sweep(self):
+        self._fake(rc_pods=1)
+        r = EW.sweep_leftovers()
+        self.assertTrue(r["errors"])
+        # And it must not go on to guess at database names.
+        self.assertEqual([c for c in self.calls if "psql" in c], [])
+
+
 if __name__ == "__main__":
     unittest.main()

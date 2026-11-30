@@ -52,6 +52,18 @@ Every trial MUST start from a reset state: the arena restored, the bot's invento
 - AND the agent process running trial 2 started after trial 1 ended, so its in-process plan-memory index and semantic-memory cache are empty
 - AND trial 2's planner receives no template recalled from trial 1
 
+#### Scenario: A trial that is killed leaks nothing
+- GIVEN a trial whose runner process is killed (SIGKILL, OOM, or an outer `timeout`) after the eval pod was created
+- WHEN the pod is created
+- THEN the pod carries `activeDeadlineSeconds` no larger than the task timeout plus the boot margin, so the API server kills it without any process from the runner
+- AND the pod and its database are reclaimed without a manual `kubectl delete`
+
+#### Scenario: A new run sweeps an earlier run's leftovers
+- GIVEN an earlier run left an eval pod or eval database behind
+- WHEN a new trial starts
+- THEN a start-of-run sweep deletes eval pods and eval databases labeled with the earlier run, before the new pod is created
+- AND the sweep reports what it deleted, and deletes nothing outside the eval label set
+
 ### Requirement: Model Arms Differ Only by Model
 An arm MUST be defined by a model tag alone. The agent code, prompts, image and config MUST be identical across arms. Model calls for a frontier arm MUST go through the llm-gateway, which routes a provider-prefixed tag to that provider and returns the same response envelope as for a local model. The envelope contract MUST hold for whichever provider backs the frontier arm, and MUST preserve, field by field: `done_reason` (mapped from the provider's finish/stop reason, so the agent's truncation guard still fires), `eval_count` (output tokens) and `prompt_eval_count` (input tokens, added to the envelope), JSON-mode (the agent's `format: "json"` mapped to the provider's structured-output field), `model` (the tag the client requested, not the deployment's configured model), and the `think` policy. Any request or response field the translator cannot map MUST be listed in the report as a known non-model difference.
 

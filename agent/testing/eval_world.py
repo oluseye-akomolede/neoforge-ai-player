@@ -61,6 +61,12 @@ EVAL_MOD_BUCKET = "minecraft-mods/test/current"
 # 10-15 minutes on its own. The per-test 1800s would reap a run mid-suite.
 DEFAULT_RUN_TTL = 8 * 3600
 
+# Boot margin for the pod's own deadline: MEASURED, not guessed. Boots on this
+# harness have run 152-251 s (t12 152 s, t13 251 s); 600 s is ~2.4x the slowest
+# observed boot, which covers a cold mod-sync pull without letting a wedged pod
+# sit for the 8 h run TTL.
+EVAL_BOOT_MARGIN_S = 600
+
 # PLAN_DIRS: per-trial, pod-local, and wiped by `reset_plan_memory`.
 PLANS_DIR = "/tmp/eval-plans"
 TRAJECTORY_DIR = "/tmp/eval-trajectories"
@@ -114,6 +120,9 @@ class EvalWorld:
     name: str
     namespace: str = NAMESPACE
     ttl: int = DEFAULT_RUN_TTL
+    # Seconds the task may take, boot excluded. The pod's activeDeadlineSeconds
+    # is boot margin + this, so the API server reaps a pod whose runner died.
+    task_timeout_s: int = 1800
     pod_name: str = ""
     seed: int = 20261130
     agent_digest: str = ""
@@ -132,6 +141,18 @@ class EvalWorld:
         # test_db must stay a bare SQL identifier: world._psql issues an
         # UNQUOTED `CREATE DATABASE {db}`. Only '-' is illegal there.
         self.test_db = f"botmemory_test_eval_{safe.replace('-', '_')}"
+
+    @property
+    def pod_deadline_s(self) -> int:
+        """activeDeadlineSeconds: boot margin + the longest the task may run.
+
+        A try/finally in the runner cannot destroy the pod when the runner
+        itself is SIGKILLed (a foreground `timeout`, an OOM, a Ctrl-C), which
+        leaked a 10Gi pod and its database on 2026-11-30. This deadline is
+        enforced by the API server, so it holds regardless of the runner.
+        Both plan and close can run their own timeout in sequence, hence 2x.
+        """
+        return EVAL_BOOT_MARGIN_S + 2 * self.task_timeout_s
 
 
 # ── template patching ───────────────────────────────────────────────────────
@@ -219,6 +240,8 @@ def patch_pod(pod: dict, world: EvalWorld) -> dict:
     meta["labels"]["test-world/name"] = world.pod_name
     meta["annotations"]["test-world/ttl"] = str(world.ttl)
     meta["annotations"]["test-world/eval-run"] = world.name
+    # Enforced by the kubelet/API server, so it survives the runner's death.
+    pod["spec"]["activeDeadlineSeconds"] = world.pod_deadline_s
 
     # 0 — the eval path must be credential-free. Assert it rather than assume
     # it: if a future template change sets a key on the server, every order
@@ -290,8 +313,99 @@ def patch_pod(pod: dict, world: EvalWorld) -> dict:
 # ── lifecycle ───────────────────────────────────────────────────────────────
 
 
+EVAL_LABEL_SELECTOR = "test-world=true"
+EVAL_DB_PREFIX = "botmemory_test_eval_"
+
+
+def sweep_leftovers(keep: str = "") -> dict:
+    """Delete eval pods and eval databases left by an earlier run.
+
+    Why this exists: the runner's try/finally cannot run when the runner is
+    SIGKILLed, so a killed trial leaves a 10Gi pod and its database. On
+    2026-11-30 a 15 s foreground probe did exactly that and it stood for 20
+    minutes until found by hand. The pod deadline (activeDeadlineSeconds) reaps
+    the pod eventually; this sweep is what makes the NEXT run start clean
+    immediately, and it is the only thing that reclaims the database, which no
+    deadline covers.
+
+    Scope is the eval label only (`test-world=true`): the live test server and
+    the prod database carry neither, and a sweep that could reach them is not
+    worth the convenience. `keep` spares one pod by name (the caller's own).
+
+    Returns the arithmetic it actually performed, so a "swept" that deleted
+    nothing cannot be mistaken for a clean cluster.
+    """
+    import world as world_mod
+
+    result = {"pods_found": [], "pods_deleted": [], "dbs_found": [],
+              "dbs_deleted": [], "errors": [], "kept": keep}
+
+    proc = _kubectl("get", "pods", "-n", NAMESPACE, "-l", EVAL_LABEL_SELECTOR,
+                    "-o", "name", timeout=30)
+    if proc.returncode != 0:
+        result["errors"].append(f"listing eval pods failed: {proc.stderr.strip()[:300]}")
+        return result
+    # `kubectl -o name` prints `pod/<name>` or a count line on no match.
+    names = [ln.split("/", 1)[1].strip() for ln in (proc.stdout or "").splitlines()
+             if ln.strip().startswith("pod/")]
+    result["pods_found"] = names
+
+    for pod in names:
+        if pod == keep:
+            continue
+        d = _kubectl("delete", "pod", pod, "-n", NAMESPACE,
+                     "--grace-period=10", "--ignore-not-found", timeout=120)
+        if d.returncode == 0:
+            result["pods_deleted"].append(pod)
+        else:
+            result["errors"].append(f"delete pod {pod}: {d.stderr.strip()[:200]}")
+
+    # Databases: the pod name carries the run name, and the db is derived from
+    # the run name with '-' -> '_'. Query for the prefix, never construct a name
+    # and hope: an eval db whose pod is already gone still matches here.
+    listing = _psql_databases()
+    if listing.get("error"):
+        result["errors"].append(listing["error"])
+        return result
+    dbs = [d for d in listing["databases"] if d.startswith(EVAL_DB_PREFIX)]
+    result["dbs_found"] = dbs
+    for db in dbs:
+        sw = _psql_scalar(f'DROP DATABASE IF EXISTS "{db}";')
+        if sw.get("error"):
+            result["errors"].append(f"drop db {db}: {sw['error']}")
+        else:
+            result["dbs_deleted"].append(db)
+    return result
+
+
+def _psql_databases() -> dict:
+    """Every database name, read with the same UNQUOTED-name convention
+    `_psql_scalar` writes with."""
+    listing = _psql_scalar("SELECT datname FROM pg_database;")
+    if listing.get("error"):
+        return listing
+    names = [ln.strip() for ln in (listing.get("value") or "").splitlines() if ln.strip()]
+    return {"databases": names}
+
+
+def _psql_scalar(sql: str) -> dict:
+    """Run one SQL statement against the cluster's pgvector as aibot.
+
+    Reached with `kubectl exec` into the pgvector pod rather than a local
+    psql: this VM has no client and no route. A command failure is returned as
+    `error`, never as an empty result — "the query could not run" and "the
+    query found nothing" are different facts and the sweep must not merge them.
+    """
+    proc = _kubectl("exec", "-n", "minecraft-test", "deploy/pgvector", "--",
+                    "psql", "-U", "aibot", "-d", "postgres", "-Atc", sql, timeout=60)
+    if proc.returncode != 0:
+        return {"error": (proc.stderr or proc.stdout or "").strip()[-300:] or "psql failed"}
+    return {"value": (proc.stdout or "").strip()}
+
+
 def create_eval_world(name: str, bot_name: str, seed: int = 20261130,
-                      agent_digest: str = "", ttl: int = DEFAULT_RUN_TTL) -> EvalWorld:
+                      agent_digest: str = "", ttl: int = DEFAULT_RUN_TTL,
+                      task_timeout_s: int = 1800) -> EvalWorld:
     """Create the run's single pod. Does NOT wait for it to boot.
 
     The per-run database is created with the SAME helper `world.py` uses, so
@@ -300,7 +414,8 @@ def create_eval_world(name: str, bot_name: str, seed: int = 20261130,
     import world as world_mod
 
     w = EvalWorld(name=name, bot_name=bot_name, seed=seed,
-                  agent_digest=agent_digest, ttl=ttl)
+                  agent_digest=agent_digest, ttl=ttl,
+                  task_timeout_s=task_timeout_s)
     pod = patch_pod(_load_template(), w)
 
     # One TestWorld, built from the bare run name, is the single source of the

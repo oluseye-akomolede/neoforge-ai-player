@@ -113,8 +113,27 @@ def main(argv=None) -> int:
         report["steps"].append({"step": label, "ok": None, "detail": value})
         return report["steps"][-1]
 
-    world = EW.create_eval_world(name, args.bot, seed=args.seed)
+    # Start clean: a killed earlier run leaves a 10Gi pod and a database that
+    # no deadline reclaims. Runs BEFORE create so the new pod cannot be swept,
+    # and is reported (not silent) so a run that swept nothing says so.
+    try:
+        sweep = EW.sweep_leftovers(keep=f"eval-{name.replace('_', '-').lower()}")
+    except Exception as exc:  # a broken sweep must not stop the measurement
+        sweep = {"pods_found": [], "pods_deleted": [], "dbs_found": [],
+                 "dbs_deleted": [], "errors": [f"sweep raised: {exc}"]}
+    report["sweep"] = sweep
+    s = step("sweep leftovers")
+    s["detail"] = sweep
+    # A sweep that could not list is reported but does not block: the pod's own
+    # deadline still bounds the leak, and refusing to run would trade a
+    # cluster-hygiene problem for a lost trial.
+    s["ok"] = True
+
+    world = EW.create_eval_world(
+        name, args.bot, seed=args.seed,
+        task_timeout_s=max(args.plan_timeout, args.close_timeout))
     report["pod"] = world.pod_name
+    report["pod_deadline_s"] = world.pod_deadline_s
     report["db"] = world.test_db
     s = step("create_eval_world")
     # Reaching here means create_eval_world returned a world and did not raise,

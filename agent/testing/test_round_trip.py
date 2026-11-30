@@ -38,6 +38,7 @@ class _World:
     pod_name = "eval-unittest"
     bot_name = "Evaluator"
     test_db = "botmemory_test_unittest"
+    pod_deadline_s = 4000
 
 
 def _records_jsonl(records):
@@ -286,16 +287,29 @@ class DestroyOnFailureTest(unittest.TestCase):
     on the error path, not only on the success path.
     """
 
+    @staticmethod
+    def _sweep_stub(raises=False):
+        """The sweep is cluster I/O; these tests are about the destroy path."""
+        if raises:
+            def boom(keep=""):
+                raise RuntimeError("kubectl is gone")
+            return {"side_effect": boom}
+        return {"return_value": {"pods_found": [], "pods_deleted": [],
+                                 "dbs_found": [], "dbs_deleted": [], "errors": []}}
+
     def _main_with_submit_raising(self, keep=False):
         import run_round_trip as R
         import eval_world as EW
         world = _World()
         destroyed = []
+        created = []
         argv = ["--task", "give_and_count", "--trial", "t1"]
         if keep:
             argv.append("--keep")
         with mock.patch.object(EW, "create_eval_world",
-                               lambda *a, **k: world), \
+                               lambda *a, **k: (created.append(a) or world)), \
+             mock.patch.object(EW, "sweep_leftovers",
+                               **self._sweep_stub()), \
              mock.patch.object(EW, "destroy_eval_world",
                                lambda w: destroyed.append(w)), \
              mock.patch.object(EW, "measure_boot",
@@ -327,6 +341,31 @@ class DestroyOnFailureTest(unittest.TestCase):
         destroyed, world = self._main_with_submit_raising()
         self.assertEqual(destroyed, [world],
                          "a rejected order must not strand a 10Gi pod")
+
+    def test_a_raising_sweep_still_runs_and_destroys_the_trial(self):
+        """Mutant: let sweep_leftovers' exception escape main -> this reddens.
+
+        A sweep that cannot list the cluster is a hygiene problem. Trading a
+        run's measurement for it is the wrong trade, and it would also skip
+        the destroy this class exists to protect.
+        """
+        import run_round_trip as R
+        import eval_world as EW
+        created, destroyed, world = [], [], _World()
+        with mock.patch.object(EW, "create_eval_world",
+                               lambda *a, **k: (created.append(a) or world)), \
+             mock.patch.object(EW, "destroy_eval_world",
+                               lambda w: destroyed.append(w)), \
+             mock.patch.object(EW, "sweep_leftovers",
+                               **self._sweep_stub(raises=True)), \
+             mock.patch.object(EW, "measure_boot",
+                               lambda w, timeout_s=0: {
+                                   "memory_peak_bytes": None}):
+            # main returns its status; only the __main__ guard calls sys.exit.
+            rc = R.main(["--task", "give_and_count", "--trial", "t1"])
+        self.assertEqual(rc, 1, "a failed boot is a miss, not a crash")
+        self.assertTrue(created, "a raising sweep must not stop creation")
+        self.assertEqual(destroyed, [world], "and must not skip the destroy")
 
     def test_keep_leaves_the_pod_alone_even_on_failure(self):
         destroyed, _ = self._main_with_submit_raising(keep=True)
