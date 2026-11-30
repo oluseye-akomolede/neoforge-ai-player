@@ -140,15 +140,30 @@ spec:
       resources:
         # Measured: mc-server was OOMKilled (exitCode 137) at a 3Gi limit with
         # MEMORY=2G. It also sat at 2226m against cpu:"2" during loading.
-        # Both were binding; fix both. 8Gi limit gives the JVM room for
-        # 6G heap plus metaspace/off-heap (~1.5-2G for this pack). Raise the
-        # request with the limit so the pod is not evictable under pressure.
+        # Both were binding; fix both.
+        #
+        # Memory, measured twice and RAISED once (lead, 18:54Z):
+        #   * an 8Gi limit was touched exactly — memory.peak hit memory.max
+        #     (8,589,991,936 / 8,589,934,592 B) and memory.events showed the
+        #     cgroup reclaiming at its ceiling (max 2,124, later 4,445: two
+        #     samples, not a measured rate). A 40-sample probe after Ready
+        #     found memory.peak FLAT at that value for 10 minutes.
+        #   * anon alone reached 7.71 GB at Ready on an IDLE boot with no order
+        #     sent, and was still climbing (7.38 -> 7.76 GB in one minute). The
+        #     earlier "2.2 GB margin" reading was a mid-boot sample and was
+        #     wrong: real margin was ~1.4 GB and shrinking.
+        #   * that is before any chunk loading. A 6G heap plus off-heap for 311
+        #     mods heads toward 8 GB of anon once a bot starts loading chunks.
+        # So the limit is 10Gi (authorized by the lead; worker2 has the room).
+        # Do NOT lower the heap to 4G to buy margin — that is not the trade
+        # (lead, 18:54Z). If memory is ever scarce again, ask before changing
+        # either number.
         requests:
           cpu: "2"
           memory: 6Gi
         limits:
           cpu: "4"
-          memory: 8Gi
+          memory: 10Gi
       readinessProbe:
         # Must read a body, not just dial: a tcpSocket probe goes Ready as soon
         # as the port binds, so a hung server would look Ready — the exact
