@@ -160,7 +160,32 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
         row["cause"] = "-" if row["verdict"] == "pass" else (outcome or "-")
     row["seconds"] = report.get("elapsed_s", wall)
     row["outcome"] = report.get("outcome", "-")
+    # F (lead 12-01 20:41Z): the bot's OWN end-of-trial inventory read is the
+    # arbiter for item-count tasks (mine_stone). The bot's self-grade is not
+    # ground truth; the count it actually holds is. Put it in the row so a
+    # mine_stone fail can be read as "real bot fail (<16)" vs "grade wrong
+    # (>=16)" without re-opening the pod log.
+    inv = report.get("inventory")
+    if inv:
+        row["inventory"] = inv
     return row
+
+
+def _inventory_cause(inv: dict) -> str:
+    """One-line item-count summary for the cause column (F)."""
+    if not isinstance(inv, dict):
+        return ""
+    items = inv.get("items")
+    if not isinstance(items, dict):
+        return ""
+    # Criterion-relevant items first, then the rest by count.
+    want = ("minecraft:cobblestone", "minecraft:stone",
+            "minecraft:raw_iron", "minecraft:iron_ingot")
+    parts = [f"{k.replace('minecraft:', '')}={items[k]}" for k in want
+             if isinstance(items.get(k), int) and items.get(k)]
+    if not parts:
+        return "inventory: (no criterion item)"
+    return "inventory: " + " ".join(parts)
 
 
 def _is_harness_outcome(outcome) -> bool:
@@ -195,7 +220,11 @@ def _fmt_table(rows: list[dict]) -> str:
     head = f"{'task':20s} {'pass/fail':9s} {'seconds':>8s}  cause"
     lines = [head, "-" * len(head)]
     for r in rows:
-        lines.append(f"{r['task']:20s} {r['verdict']:20s} {str(r['seconds']):>8s}  {r['cause']}")
+        cause = r['cause']
+        inv = _inventory_cause(r.get("inventory"))
+        if inv:
+            cause = f"{cause}  |  {inv}"
+        lines.append(f"{r['task']:20s} {r['verdict']:20s} {str(r['seconds']):>8s}  {cause}")
     npass = sum(1 for r in rows if r["verdict"] == "pass")
     nfail = sum(1 for r in rows if r["verdict"] == "fail")
     nerr = sum(1 for r in rows if r["verdict"] == "ERROR")

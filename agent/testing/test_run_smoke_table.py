@@ -185,5 +185,32 @@ class MutantProofOutputReading(unittest.TestCase):
         self.assertEqual(row["verdict"], "pass", row)
 
 
+class InventoryCauseTest(unittest.TestCase):
+    """F (lead 12-01 20:41Z): the bot's own item count decides mine_stone.
+
+    The bot's self-grade is not ground truth, its inventory is. So the row
+    must carry the criterion item count; a fail with cobblestone>=16 is a
+    grade bug, a fail with <16 is a real bot fail.
+    """
+
+    def test_row_keeps_the_inventory_read(self):
+        rep = {"task": "mine_stone", "outcome": "observed but NOT passed: x",
+               "inventory": {"items": {"minecraft:cobblestone": 18}}}
+        row = _run_with(json.dumps(rep))
+        self.assertEqual(row["inventory"]["items"]["minecraft:cobblestone"], 18)
+
+    def test_cause_names_the_cobblestone_count(self):
+        from run_smoke_table import _inventory_cause
+        s = _inventory_cause({"items": {"minecraft:cobblestone": 18,
+                                        "minecraft:dirt": 3}})
+        self.assertIn("cobblestone=18", s)
+        self.assertNotIn("dirt", s)          # only criterion items surface
+
+    def test_absent_count_says_so_rather_than_zero(self):
+        from run_smoke_table import _inventory_cause
+        s = _inventory_cause({"items": {"minecraft:cobblestone": 0}})
+        self.assertIn("no criterion item", s)  # absence is stated, not a false 0
+
+
 if __name__ == "__main__":
     unittest.main()
