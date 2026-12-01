@@ -132,8 +132,12 @@ def _fmt_table(rows: list[dict]) -> str:
     npass = sum(1 for r in rows if r["verdict"] == "pass")
     nfail = sum(1 for r in rows if r["verdict"] == "fail")
     nerr = sum(1 for r in rows if r["verdict"] == "ERROR")
+    nnm = sum(1 for r in rows if r["verdict"] == "not measured")
     lines.append("-" * len(head))
-    lines.append(f"{len(rows)} tasks: {npass} pass, {nfail} fail, {nerr} error")
+    tail = f"{len(rows)} tasks: {npass} pass, {nfail} fail, {nerr} error"
+    if nnm:
+        tail += f", {nnm} not measured"
+    lines.append(tail)
     return "\n".join(lines)
 
 
@@ -145,6 +149,11 @@ def main(argv=None) -> int:
     ap.add_argument("--only", default="", help="comma list; run only these")
     ap.add_argument("--plan-timeout", type=int, default=1200)
     ap.add_argument("--close-timeout", type=int, default=600)
+    ap.add_argument("--not-measured", action="append", default=[],
+                    metavar="TASK:REASON",
+                    help="emit a 'not measured' row for TASK with REASON, "
+                         "without running it (e.g. come_to_me:'no player "
+                         "stand-in possible'). Repeatable.")
     args = ap.parse_args(argv)
 
     order = [t.strip() for t in args.tasks.split(",") if t.strip()] or list(DEFAULT_TASK_ORDER)
@@ -167,6 +176,25 @@ def main(argv=None) -> int:
     print(f"trial={args.trial} tasks={len(order)} report_dir={report_dir}", file=sys.stderr)
 
     rows: list[dict] = []
+    # "not measured" rows first: a task we deliberately do NOT run still gets a
+    # row so the table never silently omits it (an absent row reads as "passed
+    # by omission", which is the same silent-no-op class as an empty --only).
+    for spec in args.not_measured:
+        if ":" not in spec:
+            print(f"--not-measured needs TASK:REASON, got {spec!r}",
+                  file=sys.stderr)
+            return 2
+        nm_task, nm_reason = spec.split(":", 1)
+        nm_task = nm_task.strip()
+        if nm_task not in known:
+            print(f"--not-measured unknown task {nm_task!r}; "
+                  f"known: {sorted(known)}", file=sys.stderr)
+            return 2
+        rows.append({"task": nm_task, "trial": f"{args.trial}-{nm_task}",
+                     "verdict": "not measured", "seconds": "-",
+                     "cause": nm_reason.strip()})
+        print(f"[{nm_task}] not measured: {nm_reason.strip()}", file=sys.stderr)
+
     for task in order:
         before = _sweep()
         print(f"[{task}] pre-sweep pods_deleted={before.get('pods_deleted')} "
