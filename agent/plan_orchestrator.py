@@ -46,6 +46,12 @@ MAX_ATTEMPTS = 3
 MAX_REPLANS_PER_SUBTASK = 2
 MAX_SPEC_REFINES = 3
 
+# Verbs that mean a step wants the bot to SAY something, so an IDLE-only step
+# carrying one is announced in chat instead of silently closing (see
+# _say_if_announce and the "Subtask Lifecycle State Machine" spec).
+_ANNOUNCE_VERB = re.compile(r"\b(announce|report|tell|say|inform|notify)\b",
+                            re.IGNORECASE)
+
 DispatchFn = Callable[[dict[str, Any]], str]
 WorldStateFn = Callable[[], str]
 OnPlanCreated = Callable[[Plan], None]
@@ -614,6 +620,31 @@ def _dispatch_started(result: Any) -> bool:
     return True
 
 
+def _say_if_announce(bot_name: str, subtask: Subtask) -> bool:
+    """If the subtask asks the bot to say something, say it in chat.
+
+    Returns True when a message was sent. The verb set is deliberately narrow
+    (announce / report / tell) and matched on word boundaries so "Announce
+    completion in chat." or "tell me when you have it" qualify but a step that
+    merely contains those letters does not. The message is derived from the
+    subtask's own text, since that is what the planner asked the bot to say; the
+    call goes through the existing chat path so it reaches players exactly as
+    any other chat does. A failure to chat must not fail the step — the work is
+    already done and the step is being closed — so it is logged and swallowed.
+    """
+    text = str(getattr(subtask, "description", "") or "")
+    if not _ANNOUNCE_VERB.search(text):
+        return False
+    try:
+        import api as _api
+        _api.chat(bot_name, text.strip())
+        return True
+    except Exception as e:  # a chat miss must not reopen a closed step
+        log.warning("[%s] announce chat failed for subtask %d: %s",
+                    bot_name, subtask.id, e)
+        return False
+
+
 def _step(plan: Plan, subtask: Subtask, model: str,
           dispatch_fn: DispatchFn, world_state_fn: WorldStateFn,
           dim_list: list[str] | None = None, cancel_event=None) -> bool:
@@ -698,6 +729,29 @@ def _step(plan: Plan, subtask: Subtask, model: str,
     subtask.status = "executing"
     subtask.directives = list(directives)
     plan_store.write(plan)
+
+    # An IDLE-only step completes at once (spec: "Subtask Lifecycle State
+    # Machine"). The mod's IdleBehavior.tick always returns RUNNING — an IDLE
+    # directive is "stand by" and NEVER finishes by design — so dispatching one
+    # holds the plan open until DIRECTIVE_MAX_SECONDS (900 s). A planner emits
+    # such a step whenever the task asks the bot to SAY something ("mine 16
+    # stone and tell me when you have it" -> step 2 "Announce completion in
+    # chat." -> IDLE {}), which burned every such trial to the ~618 s timeout.
+    # Skip the dispatch; if the step is a say-something step, say it now via the
+    # existing chat path. This is deterministic in L2 and leaves the planner
+    # prompt untouched (local and frontier models must see the same prompt).
+    if directives and all(str(d.get("kind", "")).upper() == "IDLE"
+                          for d in directives):
+        said = _say_if_announce(plan.bot, subtask)
+        log.info("[%s] subtask %d is IDLE-only: completing at once%s",
+                 plan.bot, subtask.id, " (announced)" if said else "")
+        telemetry.push(plan.bot, "idle_step_complete",
+                       f"[idle_only] subtask {subtask.id} closed without dispatch")
+        subtask.status = "complete"
+        subtask.error = None
+        plan.advance()
+        plan_store.write(plan)
+        return True
 
     # A kind outside the known vocabulary is not dispatched (spec: Directive
     # Normalization). The vocabulary is BINDABLE_KINDS — the single source of

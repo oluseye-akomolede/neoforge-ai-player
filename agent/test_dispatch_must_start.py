@@ -400,6 +400,115 @@ def test_skill_exemption_is_exact_equality_not_prefix():
               (sub.error or "").startswith("unknown_kind:"), f"error={sub.error!r}")
 
 
+def _run_idle_step(description, n=2, current=2):
+    """Drive one real _step for an IDLE-only subtask.
+
+    `current` selects which subtask is under test (so a 2-subtask plan can put
+    the announce step at 2). Returns (cont, dispatched, sub, chat_calls, ev).
+    api.chat is mocked (the real chat path's leaf) so the test asserts _step
+    CALLS it, without a network.
+    """
+    plan = Plan(
+        task="mine 16 stone and tell me when you have it", bot="scout",
+        created_at="2026-12-01T00:00:00", status="executing",
+        subtasks=[
+            Subtask(id=1, description="Mine 16 stone blocks.", criteria="x",
+                    status="complete"),
+            Subtask(id=2, description=description, criteria="inventory has 16"),
+        ][:n],
+        current_subtask_id=current,
+    )
+    dispatched = []
+    chat_calls = []
+
+    def fake_exec(**kw):
+        return ([{"kind": "IDLE"}], "call-1")
+
+    def fake_dispatch(d):
+        dispatched.append(str(d.get("kind", "")).upper())
+        return f"COMPLETED {d.get('kind')}"
+
+    def fake_chat(bot, msg):
+        chat_calls.append((bot, msg))
+
+    sub = plan.subtasks[current - 1]
+    patches = [
+        mock.patch.object(l3_planner, "call_exec", side_effect=fake_exec),
+        mock.patch.object(plan_orchestrator.plan_store, "write"),
+        mock.patch.object(plan_orchestrator.telemetry, "push"),
+        mock.patch.object(plan_orchestrator, "evaluate_criteria",
+                         return_value=(False, "mock", "not satisfied")),
+        mock.patch.object(plan_orchestrator.api, "chat", side_effect=fake_chat),
+    ]
+    ev = None
+    for i, p in enumerate(patches):
+        m = p.start()
+        if i == 3:
+            ev = m
+    try:
+        cont = plan_orchestrator._step(
+            plan, sub, "m", fake_dispatch, lambda: "world", dim_list=[],
+            cancel_event=None)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    return cont, dispatched, sub, chat_calls, ev
+
+
+def test_idle_only_step_completes_without_dispatch():
+    """An IDLE-only step completes at once; the IDLE is never dispatched.
+
+    Fails on the OLD code: it dispatched IDLE to the mod, which IdleBehavior
+    never finishes, so the step blocked to the directive timeout. Here the
+    dispatch list must be empty and the subtask complete.
+    """
+    print("4a. an IDLE-only step completes without dispatching")
+    cont, dispatched, sub, chat, ev = _run_idle_step(
+        "Report the result in chat.")
+
+    check("IDLE was NOT dispatched to the mod", dispatched == [],
+          f"dispatched={dispatched}")
+    check("subtask completed at once", sub.status == "complete",
+          f"status={sub.status}")
+    check("criteria were not evaluated (nothing to measure)", ev.call_count == 0,
+          f"calls={ev.call_count}")
+    check("plan continues", cont is True, f"cont={cont}")
+
+
+def test_idle_only_announce_step_says_it_in_chat():
+    """An IDLE step whose text says announce/report/tell is announced.
+
+    Fails on the OLD code, which dispatched IDLE and never spoke, so the
+    'tell me when you have it' order was never actually answered.
+    """
+    print("4b. an IDLE announce step says it in the existing chat path")
+    cont, dispatched, sub, chat, ev = _run_idle_step(
+        "Announce completion in chat.")
+
+    check("the bot said the announcement", len(chat) == 1, f"chat={chat}")
+    check("chat used the bot's name", chat and chat[0][0] == "scout",
+          f"chat={chat}")
+    check("the announcement carries the step's text",
+          chat and "Announce completion" in chat[0][1], f"chat={chat}")
+    check("still no IDLE dispatch", dispatched == [], f"dispatched={dispatched}")
+
+
+def test_idle_only_non_announce_step_says_nothing():
+    """An IDLE step that does NOT ask to say anything closes silently.
+
+    Guards the verb gate: a stray word must not turn every IDLE step into chat
+    spam. This is the negative half of the announce rule.
+    """
+    print("4c. an IDLE step with no announce verb says nothing")
+    cont, dispatched, sub, chat, ev = _run_idle_step(
+        "Wait here quietly.")
+
+    check("no chat was sent", chat == [], f"chat={chat}")
+    check("subtask still completed at once", sub.status == "complete",
+          f"status={sub.status}")
+    check("no IDLE dispatch", dispatched == [], f"dispatched={dispatched}")
+
+
 def main():
     for fn in (test_invented_kind_is_not_dispatched,
                test_skill_exemption_is_exact_equality_not_prefix,
@@ -413,7 +522,10 @@ def main():
                test_one_started_directive_still_evaluates_criteria,
                test_zero_directive_attempt_is_unchanged,
                test_started_but_failed_still_evaluates,
-               test_every_not_started_shape_is_refused):
+               test_every_not_started_shape_is_refused,
+               test_idle_only_step_completes_without_dispatch,
+               test_idle_only_announce_step_says_it_in_chat,
+               test_idle_only_non_announce_step_says_nothing):
         fn()
     print()
     if failures:
