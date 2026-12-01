@@ -212,5 +212,21 @@ class InventoryCauseTest(unittest.TestCase):
         self.assertIn("no criterion item", s)  # absence is stated, not a false 0
 
 
+class DigestHeaderTest(unittest.TestCase):
+    """The table names the exact image it ran against (lead: include the digest)."""
+
+    def test_digest_is_read_from_the_template_not_typed(self):
+        from run_smoke_table import _agent_digest
+        d = _agent_digest()
+        # The real template pins a digest; a hand-typed one in a doc could drift.
+        self.assertIn("/agent@sha256:", d)
+
+    def test_digest_line_is_in_the_rendered_table(self):
+        from run_smoke_table import _fmt_table
+        txt = _fmt_table([{"task": "x", "verdict": "pass",
+                           "seconds": 1, "cause": "-"}])
+        self.assertIn("agent image:", txt)
+
+
 if __name__ == "__main__":
     unittest.main()

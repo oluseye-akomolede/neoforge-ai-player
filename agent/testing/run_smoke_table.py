@@ -220,9 +220,26 @@ def _last_json_object(text: str):
     return None
 
 
+def _agent_digest() -> str:
+    """The agent image the run used, read from the pod template.
+
+    Read, never hand-typed: the table must name the exact image it ran
+    against (a digest typed into a doc can drift from the pinned template).
+    """
+    tpl = HERE / "pod-template.yaml"
+    try:
+        for line in tpl.read_text().splitlines():
+            s = line.strip()
+            if s.startswith("image:") and "/agent@" in s:
+                return s.split("image:", 1)[1].strip()
+    except OSError:
+        pass
+    return "(agent image not found in pod-template.yaml)"
+
+
 def _fmt_table(rows: list[dict]) -> str:
     head = f"{'task':20s} {'pass/fail':9s} {'seconds':>8s}  cause"
-    lines = [head, "-" * len(head)]
+    lines = [f"agent image: {_agent_digest()}", head, "-" * len(head)]
     for r in rows:
         cause = r['cause']
         inv = _inventory_cause(r.get("inventory"))
