@@ -23,6 +23,7 @@ import io
 import json
 import pathlib
 import sys
+import time
 import types
 import unittest
 from unittest import mock
@@ -172,7 +173,8 @@ class WaitForPlanTest(unittest.TestCase):
         _Order.bot = bot
         out = json.dumps({"events": events})
         with mock.patch.object(OP, "_run_python_in_pod",
-                               lambda *a, **k: (0, out + "\n", "")):
+                               lambda *a, **k: (0, out + "\n", "")), \
+             mock.patch.object(OP, "read_declines", lambda *a, **k: []):
             return OP.wait_for_plan(_World(), _Order(), timeout_s=1, poll_s=0)
 
     def test_plan_is_read_from_the_event_stream_not_the_log(self):
@@ -190,7 +192,8 @@ class WaitForPlanTest(unittest.TestCase):
             text_expected = "take 5 oak_log"
             bot = "Evaluator"
 
-        with mock.patch.object(OP, "_run_python_in_pod", _cap):
+        with mock.patch.object(OP, "_run_python_in_pod", _cap), \
+             mock.patch.object(OP, "read_declines", lambda *a, **k: []):
             r = OP.wait_for_plan(_World(), _Order(), timeout_s=1, poll_s=0)
         self.assertTrue(r["found"], "the event stream carries the plan")
         self.assertTrue(r["matched"])
@@ -215,6 +218,56 @@ class WaitForPlanTest(unittest.TestCase):
         r = self._run([ev])
         self.assertTrue(r["found"], "a plan for this bot WAS seen")
         self.assertFalse(r["matched"], "but it is not this order's text")
+
+    def test_a_decline_ends_the_wait_at_once(self):
+        """A declined order never emits l3_plan_created, so an event-only wait
+        burns the whole plan ceiling on an answer the bot already gave -- the
+        1580s store_in_chest hang. wait_for_plan must return the decline, and
+        return FAST (well under the timeout), not at the ceiling."""
+        import order_path as OP
+
+        class _Decline:
+            task = "store the extra blocks in the chest"
+            declined = "asked_to_clarify"
+            reason = "your inventory is empty (0/36), so there is nothing to store."
+
+        class _Order:
+            text_expected = "store the extra blocks in the chest"
+            bot = "Evaluator"
+
+        empty = (0, json.dumps({"events": []}) + "\n", "")
+        with mock.patch.object(OP, "_run_python_in_pod", lambda *a, **k: empty), \
+             mock.patch.object(OP, "read_declines",
+                               lambda *a, **k: [_Decline()]):
+            t0 = time.time()
+            r = OP.wait_for_plan(_World(), _Order(), timeout_s=30, poll_s=0.05)
+            took = time.time() - t0
+        self.assertIsNotNone(r.get("declined"),
+                             "the decline the bot gave must be the answer returned")
+        self.assertEqual(r["declined"].declined, "asked_to_clarify")
+        self.assertLess(took, 5,
+                        f"a decline must end the wait at once, not at the {30}s ceiling")
+
+    def test_a_stale_decline_for_another_order_does_not_satisfy_this_wait(self):
+        """The decline archive is append-only and shared across orders in a
+        pod. A decline left by an EARLIER order must not end this wait."""
+        import order_path as OP
+
+        class _Old:
+            task = "mine all of the cobblestone on the hill"
+            declined = "asked_to_clarify"
+            reason = "which hill?"
+
+        class _Order:
+            text_expected = "store the extra blocks in the chest"
+            bot = "Evaluator"
+
+        empty = (0, json.dumps({"events": []}) + "\n", "")
+        with mock.patch.object(OP, "_run_python_in_pod", lambda *a, **k: empty), \
+             mock.patch.object(OP, "read_declines", lambda *a, **k: [_Old()]):
+            r = OP.wait_for_plan(_World(), _Order(), timeout_s=0.3, poll_s=0.01)
+        self.assertIsNone(r.get("declined"),
+                          "another order's decline is not this order's answer")
 
 
 class ModelArmTest(unittest.TestCase):

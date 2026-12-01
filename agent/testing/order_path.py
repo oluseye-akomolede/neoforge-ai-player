@@ -327,6 +327,20 @@ def wait_for_plan(world, order: OrderResult, timeout_s: int = 180,
         "print(json.dumps(json.loads(r.read().decode())))\n"
     )
     while time.time() < deadline:
+        # A DECLINED order never produces an l3_plan_created event, so waiting
+        # only on the event stream would burn the whole plan ceiling on an order
+        # the bot already refused or asked about -- the 1580s store_in_chest
+        # hang. A decline is the bot's answer: stop now and report it, SCOPED to
+        # this order's task text so a decline left by an earlier order in the
+        # same pod cannot satisfy it (the archive is append-only).
+        try:
+            for d in read_declines(world):
+                if needle and needle in d.task.lower():
+                    return {"found": False, "matched": False, "declined": d,
+                            "line": "", "waited_s": round(time.time() - t0, 1),
+                            "events_seen": len(seen)}
+        except HarnessError:
+            pass            # a failed decline read is not "declined"; keep waiting
         try:
             rc, out, _err = _run_python_in_pod(world, source, timeout=30)
         except subprocess.SubprocessError:

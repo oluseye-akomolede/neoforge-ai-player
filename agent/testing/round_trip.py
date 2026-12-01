@@ -253,6 +253,19 @@ def run_one(world, task: TS.EvalTask, trial: str = "t1",
     rt.plan_line = plan.get("line", "")
     rt.plan_waited_s = plan.get("waited_s")
 
+    # The bot may have DECLINED the order instead of planning it. wait_for_plan
+    # returns that at once (a declined order never emits l3_plan_created), so we
+    # stop here rather than waiting out the close ceiling on an answer already
+    # given. Terminal: no plan to close or settle.
+    if plan.get("declined") is not None:
+        decline = plan["declined"]
+        rt.declined = decline.declined
+        rt.decline_reason = decline.reason
+        rt.decline_waited_s = plan.get("waited_s")
+        rt.close_status = "declined"
+        rt.errors.append(f"L3 {decline.declined}: {decline.reason[:200]}")
+        return rt
+
     # Close is matched on the text the PLANNER saw (order.text_expected), which
     # is what l3_plan_created and plan_close both carry.
     _wait_started = time.time()
