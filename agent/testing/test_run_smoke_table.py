@@ -172,7 +172,49 @@ class HarnessOutcomeIsNotAFailTest(unittest.TestCase):
         self.assertEqual(row["verdict"], "ERROR", row)
 
 
-class MutantProofOutputReading(unittest.TestCase):
+class HarnessRefusalBucketsAsErrorTest(unittest.TestCase):
+    """G-1 (reviewer 12-01 23:42Z): the 4.6 displacement safety refusal must
+    bucket ERROR (harness), never a bot task-fail. The producer string is
+    "harness refusal: ..." (run_round_trip.py:484). Without matching it in
+    _is_harness_outcome, a refused trial would corrupt the arm comparison as a
+    bot fail -- contradicting the grading-integrity spec and F-1."""
+
+    REFUSAL = ("harness refusal: bot could not be placed outside the return "
+               "box before the order: displace: bot still inside the box")
+
+    def test_refusal_on_stdout_is_error_not_fail(self):
+        rep = {"task": "return_to_cleared", "outcome": self.REFUSAL,
+               "elapsed_s": 2.0}
+        row = _run_with(json.dumps(rep))
+        self.assertEqual(row["verdict"], "ERROR", row)
+
+    def test_refusal_recovered_from_disk_is_error_not_fail(self):
+        # A teardown error (no stdout JSON) whose disk report carries the
+        # refusal outcome must still be ERROR, not a recovered "fail".
+        from unittest import mock
+        orig_run = RST.subprocess.run
+        RST.subprocess.run = lambda *a, **k: _Proc(
+            stdout="", stderr="ERROR: kubectl delete pod: timed out",
+            returncode=1)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                logdir = pathlib.Path(d) / "logs"
+                tdir = logdir / "t1-t"
+                tdir.mkdir(parents=True)
+                (tdir / "report.json").write_text(json.dumps(
+                    {"outcome": self.REFUSAL, "elapsed_s": 2.0}))
+                with mock.patch.object(RST.EW, "TRIAL_LOG_DIR", logdir):
+                    row = RST._run_one("t", "t", 10, 10, pathlib.Path(d))
+        finally:
+            RST.subprocess.run = orig_run
+        self.assertEqual(row["verdict"], "ERROR", row)
+
+    def test_a_real_bot_incomplete_stays_fail(self):
+        # Contrast guard: the classifier must not over-match. A genuine bot
+        # outcome is still "fail", so ERROR did not swallow bot results.
+        rep = {"task": "t", "outcome": "incomplete: no plan_close"}
+        row = _run_with(json.dumps(rep))
+        self.assertEqual(row["verdict"], "fail", row)
     """A report with outcome 'passed' and a stale 'ok': False must read pass.
 
     This is the exact shape that fooled the old reader only if the old reader
