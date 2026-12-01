@@ -1211,8 +1211,25 @@ def _rcon_client_source() -> str:
     return path.read_text()
 
 
+# The RCON round-trip runs as `kubectl exec python3 -` inside the agent
+# container. Three separate clocks stack up: the ssh round-trip, container
+# exec + interpreter startup, and the in-pod socket work (connect + login +
+# the commands). The FIRST live come_to_me trial (12-01) died because the exec
+# subprocess deadline was the RCON socket timeout alone, so a healthy exec that
+# merely needed a second to start was killed at 10 s before the login packet
+# was ever written — reported as a bare TimeoutExpired, which reads like a dead
+# server. The exec budget must exceed the socket budget by the startup margin.
+RCON_EXEC_MARGIN_S = 30
+# The mc-server's RCON port binds during boot, before the world has loaded and
+# the RCON handler answers; a connect there opens TCP then times out on the
+# login reply. That window is a boot race, not a dead server, so retry the
+# whole exec within this bound and only then declare RCON unavailable.
+RCON_BOOT_WINDOW_S = 90
+RCON_BOOT_RETRY_S = 10
+
+
 def rcon_commands(world: EvalWorld, cmds: list[str],
-                  timeout: int = 60) -> list[str]:
+                  timeout: int = 10) -> list[str]:
     """Run read-only RCON commands on the eval server; return their replies.
 
     The commands and the in-pod source travel as one generated script on
@@ -1220,7 +1237,12 @@ def rcon_commands(world: EvalWorld, cmds: list[str],
     env (RCON_PASSWORD via valueFrom) and is never part of any payload the
     harness holds. A connect failure or a per-command error raises
     WorldReadingError (UNREAD), never a block or a zero.
+
+    `timeout` is the in-pod SOCKET budget only. The exec subprocess is given
+    RCON_EXEC_MARGIN_S more than that, and a boot-race timeout is retried for
+    up to RCON_BOOT_WINDOW_S before the reading is declared unavailable.
     """
+    import subprocess
     script = (
         # The client module travels WITH the script rather than being imported
         # from the image: the agent container has sockets but shipping
@@ -1234,7 +1256,7 @@ def rcon_commands(world: EvalWorld, cmds: list[str],
         "pw = os.environ.get('RCON_PASSWORD', '')\n"
         "out = []\n"
         "try:\n"
-        "    sock = connect('127.0.0.1', 25575, password=pw, timeout=10)\n"
+        f"    sock = connect('127.0.0.1', 25575, password=pw, timeout={timeout})\n"
         "except Exception as e:\n"
         "    print(json.dumps({'error': 'connect: ' + type(e).__name__ + ': ' + str(e)}))\n"
         "    sys.exit(0)\n"
@@ -1246,9 +1268,25 @@ def rcon_commands(world: EvalWorld, cmds: list[str],
         "sock.close()\n"
         "print(json.dumps({'results': out}))\n"
     )
-    proc = _kubectl("exec", "-i", "-n", world.namespace, world.pod_name,
-                    "-c", "agent", "--", "python3", "-B", "-",
-                    input_text=script, timeout=timeout)
+    exec_deadline = timeout + RCON_EXEC_MARGIN_S
+    waited = 0
+    while True:
+        try:
+            proc = _kubectl("exec", "-i", "-n", world.namespace, world.pod_name,
+                            "-c", "agent", "--", "python3", "-B", "-",
+                            input_text=script, timeout=exec_deadline)
+            break
+        except subprocess.TimeoutExpired:
+            # A boot-race connect (or a slow exec start) eats the whole exec
+            # budget. Retry within the boot window; if it never answers, say so
+            # plainly rather than surfacing an opaque subprocess timeout.
+            if waited + RCON_BOOT_RETRY_S > RCON_BOOT_WINDOW_S:
+                raise WorldReadingError(
+                    f"RCON exec did not answer within {RCON_BOOT_WINDOW_S}s "
+                    f"(exec budget {exec_deadline}s/attempt) — the server's "
+                    "RCON handler never replied")
+            time.sleep(RCON_BOOT_RETRY_S)
+            waited += RCON_BOOT_RETRY_S
     out = (proc.stdout or "").strip()
     lines = [ln for ln in out.splitlines() if ln.strip()]
     if not lines:

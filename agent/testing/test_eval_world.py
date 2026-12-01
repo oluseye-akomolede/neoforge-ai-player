@@ -859,3 +859,56 @@ class RconCommandsTest(unittest.TestCase):
         _, sources = self._capture(["ok"])
         # The script as a whole must be valid Python before it reaches the pod.
         compile(sources[0], "<pod>", "exec")
+
+
+class RconExecBudgetTest(unittest.TestCase):
+    """The kubectl-exec deadline must exceed the in-pod RCON socket timeout.
+
+    KILLS:
+      * passing the socket timeout straight to the exec (the 12-01 bug: a
+        healthy exec killed at 10 s before the login packet was written, read
+        as TimeoutExpired / "server dead") -> test_exec_budget_exceeds_socket
+      * letting TimeoutExpired escape instead of retrying then reporting
+        RCON unavailable -> test_timeout_retries_then_raises
+    """
+
+    def _capture_timeout(self, cmds):
+        world = types.SimpleNamespace(namespace="ns", pod_name="pod")
+        seen = []
+
+        def fake_kubectl(*a, **k):
+            seen.append(k.get("timeout"))
+            return types.SimpleNamespace(stdout='{"results": ["r"]}', returncode=0)
+
+        orig = EW._kubectl
+        EW._kubectl = fake_kubectl
+        try:
+            EW.rcon_commands(world, cmds, timeout=10)
+        finally:
+            EW._kubectl = orig
+        return seen[0]
+
+    def test_exec_budget_exceeds_socket(self):
+        budget = self._capture_timeout(["list"])
+        self.assertEqual(budget, 10 + EW.RCON_EXEC_MARGIN_S)
+        self.assertGreater(budget, 10)
+
+    def test_timeout_retries_then_raises(self):
+        import subprocess
+        world = types.SimpleNamespace(namespace="ns", pod_name="pod")
+        calls = []
+
+        def fake_kubectl(*a, **k):
+            calls.append(1)
+            raise subprocess.TimeoutExpired("kubectl", k.get("timeout"))
+
+        orig_k, orig_sleep = EW._kubectl, EW.time.sleep
+        EW._kubectl = fake_kubectl
+        EW.time.sleep = lambda s: None
+        try:
+            with self.assertRaises(EW.WorldReadingError):
+                EW.rcon_commands(world, ["list"], timeout=10)
+        finally:
+            EW._kubectl, EW.time.sleep = orig_k, orig_sleep
+        # It retried (more than one attempt) before giving up.
+        self.assertGreater(len(calls), 1)
