@@ -65,18 +65,20 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
 - [x] 4.2 Two vague orders modelled on the playtest (`o1`, `o3`) with a defined acceptable outcome. Built in `task_suite.py`: `o3` (=return_to_box on the cleared box, order carries no coordinates) and `o1` (=mined, inventory-increase of mining drops >= MINE_MIN=16). Both pass only on the measured outcome; a clarify ends the trial as fail/cause asked_to_clarify (an eval has no player to answer).
 - [ ] 4.3 Each task passes on a scripted "perfect bot" check (setup + success check sanity) before any model trial. Mechanism built: `agent/testing/probe_perfect_build.py` builds the perfect end state by RCON (fill/setblock/item) on a live pod and runs the task's own `world_state_check`; a check that fails its own perfect build is a harness bug. Ticked only when its live table shows PASS per world-check task.
 - [ ] 4.4 (open question, evidence gathered 12-01) `world_check` must read where the
-      L1 BUILD actually puts a hut. `buildShelter()` (Java `BuildBehavior`) treats the
-      directive's `(x,y,z)` as the **min corner**: the footprint is `origin..origin+4` in
-      x/z (a 5x5), centre `origin+(2, y+1, 2)`, walls rising from the floor at `y-1`.
-      `read_hut_regions()` instead samples a **centred ring** at the *spawn* column with
-      `wall_y = spawn feet y` and an interior "above" probe at `cy+2`. build_hut smoke5:
-      bot placed **96 quartz** at the directive origin `(0,118,0)` and its own subtask
-      criterion (block at `(0,118,0)` is quartz) was True, but the ring read **6** and the
-      above-probe **0** — the mismatch of corner-origin vs centred-ring and feet-y vs
-      build-y, not a bot failure. Decision needed: re-anchor the check to the BUILD origin
-      read from the directive/agent log, and read the 5x5 footprint across the wall height,
-      rather than a centred single-y ring. Do NOT loosen the check without this anchor fix:
-      the bot's own criteria are its self-report, not ground truth.
+      L1 BUILD actually puts a hut. `buildShelter()` (`BuildBehavior.java:106`) sets the
+      build origin to **2 blocks in front of the bot** (`origin =
+      player.blockPosition().relative(facing, 2)`), then fills `x,z ∈ [0,4]` from that
+      origin, walls at `y ∈ [0,2]`, roof at `y=3`. So the hut's centre is ~4 blocks from
+      where the bot stands and 2 blocks ahead of it. `read_hut_regions()` instead samples
+      a **centred ring** at the *spawn* column with `wall_y = spawn feet y` and an
+      interior "above" probe at `cy+2` — off the actual hut in x/z AND one block low in y.
+      build_hut smoke6: all 3 subtasks True, but the ring read **6** (need >=12). The
+      probe (`probe_perfect_build.py`) settles it empirically: a hut built **centred** on
+      the anchor should pass if the check is right; a hut built the way `buildShelter`
+      does should also pass. Decision needed: re-anchor the check to the BUILD origin
+      (from the directive/agent log) and read the 5x5 footprint across the wall height,
+      rather than a centred single-y ring. Do NOT loosen the check without this anchor
+      fix: the bot's own criteria are its self-report, not ground truth.
 - [ ] 4.5 (finding, not fixed — needs the lead's call) smelt_iron's smoke6 failure is
       NOT the "COMPLETED skill returns empty {}" story. The trial record shows the bot
       SUCCEEDED (subtask1 world_state held 3/3 iron ingots, `settled True`) and the run
