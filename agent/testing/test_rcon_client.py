@@ -109,9 +109,24 @@ class TestLogin(unittest.TestCase):
         self.assertTrue(sock.closed)
 
 
+class TimeoutStubSock(StubSock):
+    """Same as StubSock, but recv on an empty buffer raises socket.timeout.
+
+    This is what a REAL idle socket does: after the server's last packet it
+    blocks and the socket timeout fires. StubSock returns b'' (which reads as a
+    clean EOF), so both endings must be exercised.
+    """
+
+    def recv(self, n):
+        if not self._buf:
+            raise socket.timeout("timed out")
+        return super().recv(n)
+
+
 class TestCommand(unittest.TestCase):
-    def _run(self, incoming, cmd="execute if block 0 0 0 minecraft:air"):
-        sock = StubSock(incoming)
+    def _run(self, incoming, cmd="execute if block 0 0 0 minecraft:air",
+             sock_cls=StubSock):
+        sock = sock_cls(incoming)
         return R.command(sock, cmd), sock
 
     def test_multi_part_output_concatenates_until_the_terminator(self):
@@ -127,9 +142,42 @@ class TestCommand(unittest.TestCase):
         out, _ = self._run(incoming)
         self.assertEqual(out, "")
 
+    def test_single_nonempty_packet_then_silence_returns_it(self):
+        # THE BUG (12-01): vanilla sends one type-0 packet and NO empty
+        # terminator. The old loop blocked on the missing trailer and timed out;
+        # this must return the reply. Driven through a real-idle (timeout) sock.
+        incoming = frame(2, R.SERVERDATA_RESPONSE_VALUE, "The time is 23\n")
+        for cls in (StubSock, TimeoutStubSock):
+            with self.subTest(sock=cls.__name__):
+                out, _ = self._run(incoming, sock_cls=cls)
+                self.assertEqual(out, "The time is 23\n")
+
+    def test_multipart_then_silence_no_terminator_concatenates(self):
+        # Same defect for a multi-packet reply that never sends a terminator.
+        incoming = frame(2, R.SERVERDATA_RESPONSE_VALUE, "a\n") + \
+            frame(2, R.SERVERDATA_RESPONSE_VALUE, "b\n")
+        out, _ = self._run(incoming, sock_cls=TimeoutStubSock)
+        self.assertEqual(out, "a\nb\n")
+
+    def test_silence_with_no_packet_at_all_still_raises(self):
+        # The server never answered. Returning "" would be "could not read" read
+        # as "the world says false" — the exact confusion the module forbids.
+        for cls in (StubSock, TimeoutStubSock):
+            with self.subTest(sock=cls.__name__):
+                with self.assertRaises((R.RconError, socket.timeout, TimeoutError)):
+                    self._run(b"", sock_cls=cls)
+
+    def test_a_packet_for_another_request_ends_this_reply(self):
+        # A different request id is the next reply, not ours: stop and keep
+        # only our own body, rather than appending a foreign line or raising.
+        incoming = frame(2, R.SERVERDATA_RESPONSE_VALUE, "ours\n") + \
+            frame(99, R.SERVERDATA_RESPONSE_VALUE, "theirs\n")
+        out, _ = self._run(incoming, sock_cls=TimeoutStubSock)
+        self.assertEqual(out, "ours\n")
+
     def test_unexpected_packet_type_raises(self):
-        # Anything that is not a response value while awaiting output is a
-        # protocol surprise, not text to keep.
+        # Anything that is not a response value for OUR id while awaiting
+        # output is a protocol surprise, not text to keep.
         incoming = frame(2, R.SERVERDATA_AUTH_RESPONSE, "surprise")
         with self.assertRaises(R.RconError):
             self._run(incoming)

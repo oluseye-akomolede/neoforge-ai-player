@@ -18,8 +18,12 @@ Protocol facts this depends on (Minecraft RCON / Source RCON):
   * type 3 is a login, answered by type 2 with the SAME request id on success
     and -1 on a bad password;
   * type 2 is a command, answered by type 0, possibly in several packets;
-  * an EMPTY type-0 packet is the terminator, so a command's output is
-    everything received before it.
+  * the Source-RCON spec describes an EMPTY type-0 packet as the terminator,
+    but the vanilla 1.21.1 server this rig talks to does NOT send it: it sends
+    its reply packet(s) and then goes silent (proven by an in-pod raw capture
+    12-01 — `time query daytime` yields one type-0 packet and no trailer). So
+    completion is detected by terminator OR trailing silence, never by the
+    terminator alone; see `command()`.
 
 A connection failure, an auth rejection and a silence all mean "no reading",
 and each raises rather than returning an empty string: a world-state check
@@ -105,16 +109,52 @@ def connect(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
 
 
 def command(sock: socket.socket, cmd: str, request_id: int = 2) -> str:
-    """Run one command and return everything before the empty terminator."""
+    """Run one command and return its full output.
+
+    Completion is detected WITHOUT depending on the empty type-0 terminator.
+    A live trace of the vanilla 1.21.1 server (12-01, in-pod raw capture) shows
+    it answers `time query daytime` with exactly ONE non-empty type-0 packet and
+    then goes silent — it never sends the empty trailer the Source-RCON spec
+    describes. The old loop waited for that trailer forever and hung to the
+    socket timeout on every command, which read as "the RCON handler never
+    replied" even though the reply had already arrived. So the loop now ends on
+    the FIRST of these:
+
+      * an empty type-0 packet (the spec's terminator, still honoured for any
+        server that does send it);
+      * a packet carrying a different request id (the next reply on the wire,
+        not ours);
+      * socket silence / EOF AFTER at least one packet (the reply ended, the
+        server simply has nothing more to say).
+
+    Silence BEFORE any packet is still an error: the server never answered, and
+    returning "" there would be the forbidden confusion of "could not read"
+    with "the world says false".
+    """
     sock.sendall(_packet(request_id, SERVERDATA_EXECCOMMAND, cmd))
     parts = []
     while True:
-        rid, ptype, body = _read_packet(sock)
+        try:
+            rid, ptype, body = _read_packet(sock)
+        except (socket.timeout, TimeoutError):
+            if parts:
+                break            # silence after a reply = the reply is complete
+            raise                # nothing at all: let the caller see UNREAD
+        except RconError as e:
+            # A stub/closed stream ends the same way a real idle socket does:
+            # "closed after 0 of 4 bytes" mid-frame was the old hang's twin.
+            if parts and "closed after" in str(e):
+                break
+            raise
+        if rid != request_id:
+            # Another command's reply is already queued ahead of this one.
+            # Treat it as end-of-reply rather than appending (or raising on) it.
+            break
         if ptype != SERVERDATA_RESPONSE_VALUE:
-            # Some servers interleave; anything that is not a response to this
-            # command is a protocol surprise, not output to keep.
+            # Some servers interleave; anything not a response to this command
+            # is a protocol surprise, not output to keep.
             raise RconError(f"unexpected packet type {ptype} while reading {cmd!r}")
         if body == "":
-            break
+            break                # the spec's explicit terminator
         parts.append(body)
     return "".join(parts)
