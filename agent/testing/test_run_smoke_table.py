@@ -65,6 +65,19 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(row["verdict"], "ERROR", row)
         self.assertEqual(row["rc"], 1)
 
+    def test_needs_world_refusal_is_not_an_error(self):
+        # The runner refuses needs_world=False with rc=2 and this stderr.
+        err = ("task 'talk_and_report' needs_world=False; a round-trip is "
+               "pointless for it — run it with task_suite directly")
+        row = _run_with("", stderr=err, rc=2)
+        self.assertEqual(row["verdict"], "not round-trippable", row)
+
+    def test_other_rc2_is_still_an_error(self):
+        # A genuine rc=2 refusal (unscored task) must stay ERROR.
+        err = "task 'x' is unscored (no criteria_eval criterion and no harness world check)"
+        row = _run_with("", stderr=err, rc=2)
+        self.assertEqual(row["verdict"], "ERROR", row)
+
 
 class MutantProofOutputReading(unittest.TestCase):
     """A report with outcome 'passed' and a stale 'ok': False must read pass.

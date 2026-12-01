@@ -94,6 +94,18 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
     row = {"task": task, "trial": tag, "rc": proc.returncode, "wall_s": wall}
     if report is None:
         tail = "\n".join((proc.stderr or "").strip().splitlines()[-6:])
+        # The round-trip runner deliberately refuses a needs_world=False task
+        # (rc=2, "a round-trip is pointless for it"). That is a routing fact,
+        # not a measured failure: its criterion is result_text, and the in-pod
+        # settle never passes a last_result_text, so a round-trip can never
+        # settle it. Record it as not-round-trippable, not ERROR, so it stops
+        # inflating the harness-error count.
+        if proc.returncode == 2 and "needs_world=False" in (proc.stderr or ""):
+            row["verdict"] = "not round-trippable"
+            row["cause"] = "needs_world=False: criterion is result_text, which " \
+                           "the in-pod settle cannot reproduce"
+            row["seconds"] = wall
+            return row
         row["verdict"] = "ERROR"
         row["cause"] = f"runner produced no JSON (rc={proc.returncode}); {tail}"
         row["seconds"] = wall
@@ -133,15 +145,18 @@ def _fmt_table(rows: list[dict]) -> str:
     head = f"{'task':20s} {'pass/fail':9s} {'seconds':>8s}  cause"
     lines = [head, "-" * len(head)]
     for r in rows:
-        lines.append(f"{r['task']:20s} {r['verdict']:9s} {str(r['seconds']):>8s}  {r['cause']}")
+        lines.append(f"{r['task']:20s} {r['verdict']:20s} {str(r['seconds']):>8s}  {r['cause']}")
     npass = sum(1 for r in rows if r["verdict"] == "pass")
     nfail = sum(1 for r in rows if r["verdict"] == "fail")
     nerr = sum(1 for r in rows if r["verdict"] == "ERROR")
     nnm = sum(1 for r in rows if r["verdict"] == "not measured")
+    nrt = sum(1 for r in rows if r["verdict"] == "not round-trippable")
     lines.append("-" * len(head))
     tail = f"{len(rows)} tasks: {npass} pass, {nfail} fail, {nerr} error"
     if nnm:
         tail += f", {nnm} not measured"
+    if nrt:
+        tail += f", {nrt} not round-trippable"
     lines.append(tail)
     return "\n".join(lines)
 
