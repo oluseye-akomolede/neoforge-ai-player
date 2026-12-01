@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import shutil
 import sys
 import time
 
@@ -83,8 +84,43 @@ def _build_hut_cmds(ax, ay, az):
     return cmds
 
 
+def _build_hut_botshelter_cmds(ax, ay, az, facing=None):
+    """The hut the BOT actually builds, replicated from BuildBehavior.buildShelter().
+
+    This is the geometry #4 is about. `buildShelter` (Java) lays a 5x5 box at
+    OFFSETS x,z in [0,4] from an ORIGIN that is the bot's position moved 2 blocks
+    along its facing -- NOT centred on the bot. Walls at origin-y 0..2, roof at
+    +3. `read_hut_regions`, by contrast, samples a ring CENTRED on the bot's
+    feet. If the check rejects THIS build, the check is wrong for the bot's own
+    hut -- the lead's (A) "a check that fails a perfect build is a harness bug".
+
+    `facing` is (fdx, fdz) on the dominant axis the bot faces; default +Z.
+    """
+    fdx, fdz = facing if facing else (0, 1)
+    # origin = bot + 2 blocks along facing (BuildBehavior.java:106)
+    ox, oz = int(ax) + 2 * fdx, int(az) + 2 * fdz
+    oy = int(ay)
+    cmds = []
+    # Floor, walls (0..2, with the door gap), roof at +3 -- verbatim shape.
+    block = "minecraft:oak_planks"
+    for x in range(5):
+        for z in range(5):
+            cmds.append(f"setblock {ox+x} {oy-1} {oz+z} {block}")     # floor
+    for y in range(3):
+        for x in range(5):
+            cmds.append(f"setblock {ox+x} {oy+y} {oz+0} {block}")
+            cmds.append(f"setblock {ox+x} {oy+y} {oz+4} {block}")
+        for z in range(1, 4):
+            cmds.append(f"setblock {ox+0} {oy+y} {oz+z} {block}")
+            if not (y < 2 and z == 2):
+                cmds.append(f"setblock {ox+4} {oy+y} {oz+z} {block}")  # door gap
+    for x in range(5):
+        for z in range(5):
+            cmds.append(f"setblock {ox+x} {oy+3} {oz+z} {block}")      # roof
+    return cmds
+
+
 def _store_in_chest_cmds(ax, ay, az):
-    # A chest beside the bot, filled with a stack of items -- well over the
     # check's minimum. Placed inside the chest search radius (4 blocks) and the
     # chest-cells band (y-1..y+1), so read_chests will find and count it.
     cx, cz = int(ax) + 1, int(az)
@@ -118,6 +154,60 @@ def _anchor(world):
     return int(pos["x"]), int(pos["y"]), int(pos["z"])
 
 
+def _probe_build_hut_both(world, task, ax, ay, az) -> dict:
+    """Build the hut the BOT actually builds, then grade it with the centred
+    check -- and state the raw ring/above counts so #4 is settled with numbers.
+
+    A centred 'perfect' hut would trivially pass (the check samples a ring and
+    an above cell, both of which a centred build fills). The question that
+    matters is whether the check accepts the bot's real hut, which buildShelter
+    lays down from an origin 2 blocks ahead of the bot. So we build THAT.
+    """
+    # The bot faces an unknown direction, but buildShelter lays the hut 2 blocks
+    # along whatever it faces AND spans +0..+4 from there -- so ANY facing puts
+    # the hut's centre ~4 blocks off the bot, which is the #4 mismatch. +Z is a
+    # valid orientation and fixes the offset; a yaw-precise build would move the
+    # hut's centre elsewhere on the same circle, not remove the offset.
+    facing = (0, 1)
+
+    cmds = _build_hut_botshelter_cmds(ax, ay, az, facing=facing)
+    replies = EW.run_commands(world, cmds)
+    errors = [r for r in replies if str(r).startswith("RCON_ERROR")]
+    if errors:
+        return {"task": task.name, "probed": False, "anchor": [ax, ay, az],
+                "geometry": "bot(buildShelter)", "facing": list(facing),
+                "why": f"RCON write failed: {errors[0][:200]}"}
+
+    readings = EW.read_hut_regions(world, ax, ay, az)   # the CENTRED check
+    ring = readings.get("ring", {})
+    above = readings.get("above", {})
+    ring_solid = sum(1 for v in ring.values() if v not in (None, "minecraft:air"))
+    above_solid = sum(1 for v in above.values() if v not in (None, "minecraft:air"))
+    try:
+        out = TS.world_state_check(task, readings)
+        ok, reason = out.satisfied, out.reason
+    except Exception as exc:
+        ok, reason = None, f"check raised: {exc}"
+
+    return {
+        "task": task.name,
+        "probed": True,
+        "anchor": [ax, ay, az],
+        "geometry": "bot(buildShelter): origin=bot+2*facing, offsets 0..4, roof +3",
+        "facing": list(facing),
+        "wrote": len(cmds),
+        "ring_solid": f"{ring_solid}/{len(ring)}",
+        "above_solid": f"{above_solid}/{len(above)}",
+        "satisfied": ok,
+        "verdict": ("PASS - check recognises the bot's own hut (centred ring)"
+                    if ok else
+                    "FAIL - HARNESS BUG: check rejects the bot's own hut"
+                    if ok is False else
+                    "UNREAD - check could not read the world"),
+        "reason": reason,
+    }
+
+
 def probe(world, task) -> dict:
     builder = BUILDERS[task.name]
     if builder is None:
@@ -125,6 +215,13 @@ def probe(world, task) -> dict:
                 "why": "no world-state reader: graded by criteria, not a "
                        "world_check (nothing for a perfect build to satisfy)"}
     ax, ay, az = _anchor(world)
+    # build_hut is the one task whose PERFECT build depends on WHICH perfect
+    # build you mean: a hut centred on the bot (what the check's ring assumes)
+    # or the hut the bot's own buildShelter lays down (origin 2 blocks ahead,
+    # offsets 0..4 -- NOT centred). Both are reported, because #4 is exactly the
+    # question of whether the check accepts the bot's real hut.
+    if task.name == "build_hut":
+        return _probe_build_hut_both(world, task, ax, ay, az)
     cmds = builder(ax, ay, az)
     if cmds is None:
         return {"task": task.name, "probed": False,
@@ -173,12 +270,24 @@ def probe(world, task) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--trial", default="perfect1")
+    ap.add_argument("--bot", default="Evaluator",
+                    help="bot name in the pod (run_round_trip's default is Evaluator)")
     ap.add_argument("--report-dir", default="")
     ap.add_argument("--only", default="",
                     help="comma list of task names to probe; default all probeable")
     ap.add_argument("--keep", action="store_true",
                     help="leave the pod up (default: tear down)")
     args = ap.parse_args(argv)
+
+    # The eval harness shells out to `kubectl`, which does not exist natively
+    # on this VM: it must be the ssh-forwarding shim (/tmp/evalbin/kubectl,
+    # %q-quoting each arg). Without it, a kubectl call fails with
+    # FileNotFoundError DEEP in create_eval_world -- after the database is made
+    # but before the pod is, so the pod/db leak and the traceback is lost to a
+    # buffer. Fail loud and early instead of leaking.
+    if not shutil.which("kubectl"):
+        ap.error("kubectl not on PATH; run with PATH=/tmp/evalbin:$PATH "
+                 "(the ssh-forwarding shim; a bare kubectl does not exist here)")
 
     want = [t.strip() for t in args.only.split(",") if t.strip()]
     tasks = [t for t in TS.TASKS if t.name in BUILDERS]
@@ -206,7 +315,7 @@ def main(argv=None) -> int:
         # a shared world would carry one task's perfect build into the next and
         # read the wrong thing. A clean pod per task also matches "run it on a
         # live eval pod" -- the check sees only the world that task made.
-        world = EW.create_eval_world(f"{name}_{task.name}", "EvalBot")
+        world = EW.create_eval_world(f"{name}_{task.name}", args.bot)
         t0 = time.time()
         try:
             boot = EW.measure_boot(world, timeout_s=1800)
