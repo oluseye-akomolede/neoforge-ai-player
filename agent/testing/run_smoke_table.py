@@ -1,0 +1,198 @@
+"""Drive one eval trial per task, one pod at a time, and print the smoke table.
+
+The lead's order (12-01 10:10Z, item 2): "one trial per task, all 12 + 2 vague,
+one pod at a time; columns task, pass/fail, cause, seconds". This script is that
+driver, and it lives here rather than in a shell one-liner because a number
+quoted from an untracked command cannot be re-derived later
+(see memory: measurement-must-live-in-the-repo).
+
+WHAT IT DOES PER TASK
+---------------------
+1. sweep any leftover eval pod + DB from an earlier task (the same
+   `eval_world.sweep_leftovers` the runner's own start-of-run uses), so a crash
+   in task N never contaminates task N+1. Printed with its own arithmetic.
+2. run `run_round_trip.py --task <t> --trial <tag> --json` in a subprocess, one
+   at a time, capturing stdout (the JSON report) and stderr (the log).
+3. read the report's `ok` / `outcome` / `elapsed_s` / `trajectory.cause`.
+4. accumulate a row and move on. A task that crashes the runner (non-zero exit
+   with no JSON) is a row too: "ERROR", with the tail of stderr as the cause.
+
+A row is NOT a verdict on the bot. A task whose plan fails is a legitimate
+"fail" row; the suite's job here is to report what happened per task, not to
+average it. `--report-dir` keeps each task's full JSON for diagnosis.
+
+USAGE (from agent/, with the kubectl shim on PATH):
+    PATH=/tmp/evalbin:$PATH nice -n 19 python3 testing/run_smoke_table.py \
+        --trial smoke1 --report-dir /tmp/smoke1 [--only task1,task2] [--tasks ...]
+
+It is safe to Ctrl-C: an interrupted run leaves the current pod, and the next
+invocation's start-of-run sweep deletes it.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import eval_world as EW          # noqa: E402
+import task_suite as TS          # noqa: E402
+
+DEFAULT_TASK_ORDER = [
+    # Criteria-decidable tasks first (fast sanity), then the world-check ones.
+    "talk_and_report",     # report-only control, no world needed? still a pod today
+    "give_and_count",
+    "mine_stone",
+    "mine_iron",
+    "craft_pickaxe",
+    "smelt_iron",
+    "goto_coords",
+    "placed_block",
+    # world-check tasks (harness-side predicates over RCON)
+    "come_to_me",
+    "clear_area",
+    "build_hut",
+    "store_in_chest",
+    "survive_night",
+    "return_to_cleared",
+]
+
+
+def _sweep() -> dict:
+    """Delete any leftover eval pod + DB; return the sweep's own arithmetic."""
+    return EW.sweep_leftovers()
+
+
+def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
+             report_dir: pathlib.Path) -> dict:
+    """Run one task to completion; return its row (never raises on task failure)."""
+    tag = f"{trial}-{task}"
+    cmd = [sys.executable, str(HERE / "run_round_trip.py"),
+           "--task", task, "--trial", tag, "--json",
+           "--plan-timeout", str(plan_timeout),
+           "--close-timeout", str(close_timeout)]
+    t0 = time.time()
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=plan_timeout + close_timeout + 900)
+    wall = round(time.time() - t0, 1)
+    (report_dir / f"{tag}.json").write_text(proc.stdout or "")
+    (report_dir / f"{tag}.err").write_text(proc.stderr or "")
+    # stdout is the JSON report; stderr is the human log.
+    report = None
+    if proc.stdout.strip():
+        try:
+            report = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            # The report may be preceded by log lines on stdout in some paths;
+            # take the last balanced JSON object.
+            report = _last_json_object(proc.stdout)
+    row = {"task": task, "trial": tag, "rc": proc.returncode, "wall_s": wall}
+    if report is None:
+        tail = "\n".join((proc.stderr or "").strip().splitlines()[-6:])
+        row["verdict"] = "ERROR"
+        row["cause"] = f"runner produced no JSON (rc={proc.returncode}); {tail}"
+        row["seconds"] = wall
+        return row
+    row["verdict"] = "pass" if report.get("ok") else "fail"
+    cause = (report.get("trajectory") or {}).get("cause")
+    if cause:
+        row["cause"] = (cause.get("reason") if isinstance(cause, dict)
+                        else str(cause))
+    else:
+        row["cause"] = "-" if row["verdict"] == "pass" else report.get("outcome", "-")
+    row["seconds"] = report.get("elapsed_s", wall)
+    row["outcome"] = report.get("outcome", "-")
+    return row
+
+
+def _last_json_object(text: str):
+    """Best-effort: parse the last top-level {...} block in `text`."""
+    end = text.rfind("}")
+    while end != -1:
+        start = text.rfind("\n{", 0, end)
+        if start == -1:
+            start = text.find("{")
+        chunk = text[start:end + 1]
+        try:
+            return json.loads(chunk)
+        except json.JSONDecodeError:
+            end = text.rfind("}", 0, end)
+    return None
+
+
+def _fmt_table(rows: list[dict]) -> str:
+    head = f"{'task':20s} {'pass/fail':9s} {'seconds':>8s}  cause"
+    lines = [head, "-" * len(head)]
+    for r in rows:
+        lines.append(f"{r['task']:20s} {r['verdict']:9s} {str(r['seconds']):>8s}  {r['cause']}")
+    npass = sum(1 for r in rows if r["verdict"] == "pass")
+    nfail = sum(1 for r in rows if r["verdict"] == "fail")
+    nerr = sum(1 for r in rows if r["verdict"] == "ERROR")
+    lines.append("-" * len(head))
+    lines.append(f"{len(rows)} tasks: {npass} pass, {nfail} fail, {nerr} error")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--trial", default="smoke1")
+    ap.add_argument("--report-dir", default="/tmp/smoke")
+    ap.add_argument("--tasks", default="", help="comma list; default = full order")
+    ap.add_argument("--only", default="", help="comma list; run only these")
+    ap.add_argument("--plan-timeout", type=int, default=1200)
+    ap.add_argument("--close-timeout", type=int, default=600)
+    args = ap.parse_args(argv)
+
+    order = [t.strip() for t in args.tasks.split(",") if t.strip()] or list(DEFAULT_TASK_ORDER)
+    known = {t.name for t in TS.TASKS}
+    # Validate the names the user TYPED, before filtering: a typo in --only
+    # used to filter to an empty set and print a zero-row table as if that were
+    # a result (a silent no-op that reads like success). Names are valid if the
+    # suite knows them, whether or not they are in the default order.
+    wanted = [t.strip() for t in args.only.split(",") if t.strip()]
+    typed = list(order) + wanted
+    unknown = [t for t in typed if t not in known]
+    if unknown:
+        print(f"unknown task(s): {unknown}; known: {sorted(known)}", file=sys.stderr)
+        return 2
+    if wanted:
+        order = [t for t in wanted]
+
+    report_dir = pathlib.Path(args.report_dir)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    print(f"trial={args.trial} tasks={len(order)} report_dir={report_dir}", file=sys.stderr)
+
+    rows: list[dict] = []
+    for task in order:
+        before = _sweep()
+        print(f"[{task}] pre-sweep pods_deleted={before.get('pods_deleted')} "
+              f"dbs_deleted={before.get('dbs_deleted')}", file=sys.stderr)
+        print(f"[{task}] running ...", file=sys.stderr, flush=True)
+        try:
+            row = _run_one(task, args.trial, args.plan_timeout,
+                           args.close_timeout, report_dir)
+        except subprocess.TimeoutExpired:
+            row = {"task": task, "trial": f"{args.trial}-{task}",
+                   "verdict": "ERROR", "cause": "runner wall-clock timeout",
+                   "seconds": "-", "verdict_detail": "timeout"}
+        rows.append(row)
+        print(f"[{task}] -> {row['verdict']} ({row.get('seconds')}s) {row['cause']}",
+              file=sys.stderr, flush=True)
+        # Persist after every row so an interrupt still leaves the table so far.
+        (report_dir / "table.json").write_text(json.dumps(rows, indent=2))
+        (report_dir / "TABLE.txt").write_text(_fmt_table(rows) + "\n")
+
+    after = _sweep()
+    print(f"[final] sweep pods_deleted={after.get('pods_deleted')} "
+          f"dbs_deleted={after.get('dbs_deleted')}", file=sys.stderr)
+    table = _fmt_table(rows)
+    print(table)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

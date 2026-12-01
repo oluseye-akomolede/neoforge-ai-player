@@ -92,9 +92,17 @@ def _kubectl(*args, capture=True) -> subprocess.CompletedProcess:
     shim is loud rather than half-creating a world. Kept as a precondition
     rather than auto-detected: silently switching to ssh would change which
     cluster a run targets.
+
+    stdin is BOUND, not inherited (2026-12-01). Nothing in this harness sends
+    stdin through here — no `apply -f -`, no `exec -i`. An inherited stdin is
+    a pipe a background run never closes, and ssh forwards it to the remote
+    kubectl, which reads it to EOF: the first call of the first trial blocked
+    for 9 minutes that way. Same fix as eval_world._kubectl; keep the two
+    condition-for-condition.
     """
     cmd = ["kubectl"] + list(args)
-    return subprocess.run(cmd, capture_output=capture, text=True, timeout=30)
+    return subprocess.run(cmd, capture_output=capture, stdin=subprocess.DEVNULL,
+                          text=True, timeout=30)
 
 
 def _psql(sql: str, db: str = "botmemory") -> subprocess.CompletedProcess:

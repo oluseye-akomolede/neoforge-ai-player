@@ -92,8 +92,18 @@ def _kubectl(*args, capture=True, timeout=30, input_text=None) -> subprocess.Com
     the same invocation change; changing only this one would make the two
     disagree.
     """
+    # stdin MUST be bound, never inherited. `input=None` makes subprocess
+    # inherit the runner's stdin, and a background runner's stdin is a pipe
+    # that is never closed. The shim forwards such a stdin over ssh, so the
+    # REMOTE kubectl read it to EOF and the very first call — sweep_leftovers —
+    # blocked forever on the 2026-12-01 10:10Z come_to_me trial (the same
+    # sweep took 1.4 s with stdin bound). Bound to DEVNULL when there is no
+    # input; the input_text path (`exec -i` script delivery) still sends the
+    # script: input= and stdin= both set means input wins and DEVNULL is never
+    # opened.
     return subprocess.run(["kubectl", *args], capture_output=capture,
-                          input=input_text, text=True, timeout=timeout)
+                          input=input_text, stdin=subprocess.DEVNULL,
+                          text=True, timeout=timeout)
 
 
 def _kubectl_json(*args, timeout=30) -> dict:

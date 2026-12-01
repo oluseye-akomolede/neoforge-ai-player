@@ -182,12 +182,19 @@ def settle_in_pod(world, task: TS.EvalTask, bot: str,
 
 def run_one(world, task: TS.EvalTask, trial: str = "t1",
             plan_timeout_s: int = 900, close_timeout_s: int = 900,
-            model: str | None = None) -> RoundTrip:
-    """Drive one task through the whole 2.x path and report every observation."""
+            model: str | None = None,
+            player: str = "eval-harness") -> RoundTrip:
+    """Drive one task through the whole 2.x path and report every observation.
+
+    `player` is the order's sender. It is the stand-in bot's name for
+    come_to_me so "come to me" resolves to that live entity (the planner names
+    the sender: planner.py:511), and the neutral harness identity otherwise.
+    """
     rt = RoundTrip(task=task.name, trial=trial, bot=world.bot_name,
                    order_text=task.order_text)
     try:
-        order = OP.submit_order(world, world.bot_name, task.order_text)
+        order = OP.submit_order(world, world.bot_name, task.order_text,
+                                player=player)
     except (OP.OrderRejected, OP.HarnessError) as exc:
         rt.errors.append(f"submit: {type(exc).__name__}: {exc}")
         return rt
@@ -297,6 +304,17 @@ def world_placeholders(world, task: "TS.EvalTask") -> dict:
                 f"({pos['x']}, {pos['y']}, {pos['z']}) to stage a place into; "
                 "the place task cannot be set up in this world")
         vals.update(place_x=px, place_y=py, place_z=pz, block_id=wanted)
+    if any(k.startswith("box_") for k in need):
+        # The clear_area / return_to_cleared box, from the anchor the arena
+        # reset put the bot at. Same radius/height the RCON scan uses
+        # (world_checks.CLEAR_RADIUS / CLEAR_HEIGHT) so the order's named
+        # coordinates and the grader's scanned cells are ONE box, not two
+        # boxes that happen to round the same way.
+        import world_checks as WC
+        r, h = WC.CLEAR_RADIUS, WC.CLEAR_HEIGHT
+        bx, by, bz = spawn["x"], spawn["y"], spawn["z"]
+        vals.update(box_x0=bx - r, box_y0=by - h, box_z0=bz - r,
+                    box_x1=bx + r, box_y1=by + h, box_z1=bz + r)
     missing = need - set(vals)
     if missing:
         raise EW.WorldReadingError(

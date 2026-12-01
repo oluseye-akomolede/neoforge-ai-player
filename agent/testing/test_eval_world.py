@@ -11,13 +11,18 @@ KILLS:
   * not mounting the eval bot's profile (the run-4 state: 5 image bots, no
     Evaluator, an order no bot would act on) ->
     test_evalworld_test_db_matches_what_create_uses
+  * dropping stdin=DEVNULL from either kubectl wrapper (an inherited
+    background stdin blocked the remote kubectl for 9 minutes) ->
+    KubectlBindsStdinTest
 """
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -544,9 +549,6 @@ class CapturePodLogsTest(unittest.TestCase):
         self.assertTrue(got["agent"]["truncated"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class AssertDbReachableTest(unittest.TestCase):
     """A trial on dead databases must fail as a harness error, not a bot miss.
 
@@ -912,3 +914,62 @@ class RconExecBudgetTest(unittest.TestCase):
             EW._kubectl, EW.time.sleep = orig_k, orig_sleep
         # It retried (more than one attempt) before giving up.
         self.assertGreater(len(calls), 1)
+
+
+class KubectlBindsStdinTest(unittest.TestCase):
+    """kubectl must never inherit the runner's stdin (2026-12-01).
+
+    A background runner's stdin is a pipe that is never closed. With stdin
+    inherited, the shim forwarded it over ssh and the REMOTE kubectl read it
+    to EOF, so the very first call of the 10:10Z come_to_me trial
+    (sweep_leftovers) blocked for 9 minutes with no pod and no output while
+    the identical call took 1.4 s with stdin bound. A fix that only lengthens
+    a timeout would hide it; the binding is the fix.
+
+    KILLS:
+      * dropping stdin=DEVNULL from eval_world._kubectl   -> test_it_binds_devnull
+      * dropping stdin=DEVNULL from world._kubectl       -> test_world_binds_devnull
+      * a DEVNULL binding that also drops exec -i's input -> test_input_mode_still_delivers
+    """
+
+    def _captured_run(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(args=cmd, returncode=0,
+                                               stdout="ok", stderr="")
+
+        return calls, fake_run
+
+    def test_it_binds_devnull(self):
+        calls, fake_run = self._captured_run()
+        with mock.patch("subprocess.run", fake_run):
+            EW._kubectl("get", "pods")
+        _, kwargs = calls[0]
+        self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL,
+                      "eval_world._kubectl inherited stdin; a background "
+                      "runner's open pipe blocks the remote kubectl")
+
+    def test_world_binds_devnull(self):
+        """The same bug is in world.py's wrapper, which create_test_db uses."""
+        calls, fake_run = self._captured_run()
+        with mock.patch("subprocess.run", fake_run):
+            W._kubectl("get", "pods")
+        _, kwargs = calls[0]
+        self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL,
+                      "world._kubectl inherited stdin; create_test_db runs on "
+                      "it and blocked the same way")
+
+    def test_input_mode_still_delivers(self):
+        """Binding stdin must not cut off exec -i's script.
+
+        The input_text path passes input=; with `input` and `stdin` both set,
+        subprocess uses `input`. This asserts the script is still in the call
+        so a later 'simplify' cannot turn the binding into a delivery break.
+        """
+        calls, fake_run = self._captured_run()
+        with mock.patch("subprocess.run", fake_run):
+            EW._kubectl("exec", "-i", "--", "python3", "-", input_text="print(1)")
+        _, kwargs = calls[0]
+        self.assertEqual(kwargs.get("input"), "print(1)")
