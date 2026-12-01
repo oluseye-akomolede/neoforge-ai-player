@@ -95,6 +95,30 @@ def _set_bot_model(world, model: str) -> dict:
     return got
 
 
+def _save_report_durably(report: dict, name: str) -> str:
+    """Write the trial report to TRIAL_LOG_DIR/<name>/report.json, fsync'd.
+
+    Called in the `finally` BEFORE teardown, so a graded verdict survives any
+    teardown failure. Returns the path written. Sorted keys + a trailing newline
+    so the file is stable and diffable across runs; the content is the same
+    report that is later printed to stdout, so the on-disk copy and the
+    stdout copy cannot disagree.
+    """
+    out_dir = EW.TRIAL_LOG_DIR / name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "report.json"
+    # Marshal first, so a non-serialisable object fails here (and is recorded)
+    # rather than leaving a half-written file.
+    blob = json.dumps(report, indent=2, sort_keys=True, default=str)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(blob)
+        f.write("\n")
+        f.flush()
+        import os
+        os.fsync(f.fileno())
+    return str(path)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", default="give_and_count")
@@ -195,14 +219,34 @@ def main(argv=None) -> int:
             report["pod_logs"] = EW.capture_pod_logs(world, name)
         except Exception as exc:  # log capture must never block teardown
             report["pod_logs"] = {"error": f"capture raised: {exc}"}
+        # THE VERDICT IS SAVED BEFORE TEARDOWN. Before this, the report lived
+        # only in memory and was printed to stdout after the finally -- so a
+        # teardown that raised (clear_area smoke5: `kubectl delete pod` timed out
+        # at 30s AFTER the task had passed with criteria True) escaped the
+        # finally, skipped the print, and discarded a fully graded PASS. Writing
+        # the report to disk here means no teardown failure can ever lose a
+        # verdict: the file survives even if destroy_eval_world raises.
+        try:
+            _save_report_durably(report, name)
+            report["report_saved"] = True
+        except Exception as exc:  # a failed save must not block the destroy
+            report["report_saved"] = False
+            report["report_save_error"] = f"{type(exc).__name__}: {exc}"
         # Everything after create_eval_world is inside this. Before it, an OOM
         # raise, a rejected order or a crashed boot left a 10Gi pod and its
         # database behind -- measured twice (t8, t9), both requiring a manual
         # kubectl delete. A harness that leaks cluster state on its own error
         # path is not a harness anyone can run repeatedly.
         if not args.keep:
-            EW.destroy_eval_world(world)
-            report["destroyed"] = True
+            try:
+                EW.destroy_eval_world(world)
+                report["destroyed"] = True
+            except Exception as exc:
+                # A teardown failure is recorded, NEVER raised past this point:
+                # the verdict is already on disk, and an uncaught exception here
+                # would also skip the stdout print below.
+                report["destroyed"] = False
+                report["destroy_error"] = f"{type(exc).__name__}: {exc}"
 
     if harness_error is not None:
         report["harness_error"] = harness_error

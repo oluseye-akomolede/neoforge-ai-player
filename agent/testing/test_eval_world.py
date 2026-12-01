@@ -573,7 +573,10 @@ class AssertDbReachableTest(unittest.TestCase):
         orig = EW._kubectl
         EW._kubectl = fake_kubectl
         try:
-            return EW.assert_db_reachable(world)
+            # wait_s=0: these tests hand a STATIC log and assert the refusal.
+            # The bounded wait is a separate behaviour, pinned by
+            # AssertDbReachableWaitTest, which drives a log that CHANGES.
+            return EW.assert_db_reachable(world, wait_s=0)
         finally:
             EW._kubectl = orig
 
@@ -1089,3 +1092,115 @@ class KubectlBindsStdinTest(unittest.TestCase):
             self.fail(f"_kubectl built a stdin+input call: {e}")
         finally:
             os.environ["PATH"] = old_path
+
+
+class AssertDbReachableWaitTest(unittest.TestCase):
+    """#3: a slow-booting pod must not be misread as a dead database.
+
+    KILLS:
+      * reading the log ONCE (no wait) -> test_waits_for_a_late_semantic_line
+        (this is the exact pre-fix code: mine_iron smoke5 printed its
+        'Semantic memory:' line ~200s after pod-Ready, long after the one read)
+      * treating a DB-failure line as 'keep waiting' -> test_a_failure_line_is_decisive_at_once
+      * silently passing when the line never comes -> test_never_appearing_is_an_error_that_names_the_wait
+    """
+
+    def _world(self):
+        return EW.EvalWorld(name="o2-wait", bot_name="EvalBot")
+
+    def test_waits_for_a_late_semantic_line(self):
+        calls = {"n": 0}
+
+        def fake_kubectl(*a, **k):
+            calls["n"] += 1
+            # First two reads: still booting (no DB line). Third: connected.
+            if calls["n"] < 3:
+                return subprocess.CompletedProcess(a, 0, "[agent] Mod API not ready (attempt 39/90)\n", "")
+            return subprocess.CompletedProcess(a, 0, "[Evaluator] Semantic memory: 0 memories (0 cached)\n", "")
+
+        slept = []
+        orig_k, orig_sleep = EW._kubectl, EW.time.sleep
+        EW._kubectl = fake_kubectl
+        EW.time.sleep = lambda s: slept.append(s)
+        try:
+            out = EW.assert_db_reachable(self._world(), wait_s=300, poll_s=5)
+        finally:
+            EW._kubectl, EW.time.sleep = orig_k, orig_sleep
+        self.assertEqual(out["healthy_lines"], 1)
+        self.assertGreaterEqual(out["waited_s"], 0.0)
+        self.assertGreaterEqual(calls["n"], 3, "must re-read the log, not read once")
+
+    def test_a_failure_line_is_decisive_at_once(self):
+        calls = {"n": 0}
+
+        def fake_kubectl(*a, **k):
+            calls["n"] += 1
+            return subprocess.CompletedProcess(
+                a, 0, "[agent] password authentication failed for user \"aibot\"\n", "")
+
+        orig_k, orig_sleep = EW._kubectl, EW.time.sleep
+        EW._kubectl = fake_kubectl
+        EW.time.sleep = lambda s: None
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                EW.assert_db_reachable(self._world(), wait_s=300, poll_s=5)
+        finally:
+            EW._kubectl, EW.time.sleep = orig_k, orig_sleep
+        self.assertIn("cannot reach its databases", str(cm.exception))
+        self.assertEqual(calls["n"], 1, "a rejected password must not be waited on")
+
+    def test_never_appearing_is_an_error_that_names_the_wait(self):
+        def fake_kubectl(*a, **k):
+            return subprocess.CompletedProcess(a, 0, "[agent] Mod API not ready (attempt 90/90)\n", "")
+
+        # Drive the clock deterministically so the wait terminates fast.
+        clock = {"t": 0.0}
+
+        def fake_time():
+            return clock["t"]
+
+        def fake_sleep(s):
+            clock["t"] += s
+
+        orig_k, orig_sleep, orig_time = EW._kubectl, EW.time.sleep, EW.time.time
+        EW._kubectl = fake_kubectl
+        EW.time.sleep = fake_sleep
+        EW.time.time = fake_time
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                EW.assert_db_reachable(self._world(), wait_s=30, poll_s=5)
+        finally:
+            EW._kubectl, EW.time.sleep, EW.time.time = orig_k, orig_sleep, orig_time
+        msg = str(cm.exception)
+        self.assertIn("after waiting", msg)
+        self.assertIn("cap 30s", msg)
+
+
+class DestroyDeleteTimeoutTest(unittest.TestCase):
+    """#2: the pod delete gets a bounded, longer timeout than the 30s default.
+
+    KILLS: leaving destroy_eval_world on the _kubectl 30s default ->
+    test_delete_passes_the_longer_timeout (clear_area smoke5 timed out at 30s
+    over an ssh round-trip to the controlplane).
+    """
+
+    def test_delete_passes_the_longer_timeout(self):
+        seen = []
+
+        def fake_kubectl(*a, **k):
+            seen.append({"args": a, "timeout": k.get("timeout")})
+            return subprocess.CompletedProcess(a, 0, "", "")
+
+        orig_k = EW._kubectl
+        EW._kubectl = fake_kubectl
+        try:
+            with mock.patch.object(W, "drop_test_db", lambda *a, **k: None):
+                EW.destroy_eval_world(EW.EvalWorld(name="o2-del", bot_name="EvalBot"))
+        finally:
+            EW._kubectl = orig_k
+        # The POD delete is the first call; the configmap delete has no timeout.
+        pod_delete = [c for c in seen if c["args"][:2] == ("delete", "pod")]
+        self.assertEqual(len(pod_delete), 1, "expected exactly one pod delete")
+        self.assertEqual(pod_delete[0]["timeout"], EW.POD_DELETE_TIMEOUT_S)
+        self.assertGreater(EW.POD_DELETE_TIMEOUT_S, 30,
+                           "the fix is pointless unless it exceeds the 30s default")

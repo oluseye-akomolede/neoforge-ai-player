@@ -64,6 +64,19 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
 - [ ] 4.1 goto coords; chop 10 logs; mine 16 stone; mine 3 iron ore; craft stone pickaxe from nothing; smelt 3 iron; clear a 5x5x5 area; build a 5x5 hut; store items in a chest; come to me; go back to the area you cleared (prior step); survive one night.
 - [ ] 4.2 Two vague orders modelled on the playtest (`o1`, `o3`) with a defined acceptable outcome.
 - [ ] 4.3 Each task passes on a scripted "perfect bot" check (setup + success check sanity) before any model trial.
+- [ ] 4.4 (open question, evidence gathered 12-01) `world_check` must read where the
+      L1 BUILD actually puts a hut. `buildShelter()` (Java `BuildBehavior`) treats the
+      directive's `(x,y,z)` as the **min corner**: the footprint is `origin..origin+4` in
+      x/z (a 5x5), centre `origin+(2, y+1, 2)`, walls rising from the floor at `y-1`.
+      `read_hut_regions()` instead samples a **centred ring** at the *spawn* column with
+      `wall_y = spawn feet y` and an interior "above" probe at `cy+2`. build_hut smoke5:
+      bot placed **96 quartz** at the directive origin `(0,118,0)` and its own subtask
+      criterion (block at `(0,118,0)` is quartz) was True, but the ring read **6** and the
+      above-probe **0** — the mismatch of corner-origin vs centred-ring and feet-y vs
+      build-y, not a bot failure. Decision needed: re-anchor the check to the BUILD origin
+      read from the directive/agent log, and read the 5x5 footprint across the wall height,
+      rather than a centred single-y ring. Do NOT loosen the check without this anchor fix:
+      the bot's own criteria are its self-report, not ground truth.
 
 ## 5. Metrics, reasons, report
 - [ ] 5.1 Per-trial record (spec: Trial Metrics and Failure Reasons; tokens in/out depend on 3.1a); failure reason classified from agent log markers, not by an LLM.

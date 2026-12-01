@@ -74,7 +74,7 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
     """Run one task to completion; return its row (never raises on task failure)."""
     tag = f"{trial}-{task}"
     cmd = [sys.executable, str(HERE / "run_round_trip.py"),
-           "--task", task, "--trial", tag, "--json",
+           "--task", task, "--trial", tag, "--name", tag, "--json",
            "--plan-timeout", str(plan_timeout),
            "--close-timeout", str(close_timeout)]
     t0 = time.time()
@@ -92,6 +92,18 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
             # take the last balanced JSON object.
             report = _last_json_object(proc.stdout)
     row = {"task": task, "trial": tag, "rc": proc.returncode, "wall_s": wall}
+    if report is None:
+        # #2: the runner saves the graded verdict to disk BEFORE teardown, so a
+        # teardown failure (e.g. `kubectl delete pod` timing out) can lose the
+        # stdout JSON but not the grade. Read the durable report; a real PASS
+        # followed by a teardown error must read as pass with a teardown note.
+        saved = EW.TRIAL_LOG_DIR / tag / "report.json"
+        if saved.is_file():
+            try:
+                report = json.loads(saved.read_text())
+                row["cause_extra"] = "verdict recovered from disk after teardown error"
+            except (OSError, json.JSONDecodeError):
+                report = None
     if report is None:
         tail = "\n".join((proc.stderr or "").strip().splitlines()[-6:])
         # The round-trip runner deliberately refuses a needs_world=False task

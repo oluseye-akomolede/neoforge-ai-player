@@ -716,6 +716,129 @@ class TestUnscoredIsRefusedBeforeAPod(unittest.TestCase):
         self.assertEqual(rc, 2)
 
 
+class SaveReportDurablyTest(unittest.TestCase):
+    """#2: the verdict is saved to disk BEFORE teardown, so a teardown failure
+    cannot discard a graded result. clear_area smoke5 passed the task, then
+    `kubectl delete pod` timed out; the report lived only in memory and was
+    printed after the finally, so a raising teardown discarded a full PASS.
+
+    KILLS:
+      * removing the _save_report_durably call from the finally ->
+        test_the_verdict_is_saved_before_a_raising_teardown
+      * letting a teardown exception escape the finally ->
+        test_a_raising_teardown_still_returns_the_graded_verdict
+    """
+
+    @staticmethod
+    def _drive(save_spy, destroy_raises, against=None):
+        """Run main() through a world whose ORDER is rejected (so we reach the
+        finally fast) with destroy patched to raise. Same fakes as
+        DestroyOnFailureTest, so this exercises the real finally block."""
+        import io
+        import contextlib
+        import run_round_trip as R
+        import eval_world as EW
+        world = _World()
+        argv = ["--task", "give_and_count", "--trial", "t1", "--json"]
+        out = io.StringIO()
+
+        def _boom(w):
+            raise RuntimeError("kubectl delete pod: timed out")
+
+        with mock.patch.object(EW, "create_eval_world", lambda *a, **k: world), \
+             mock.patch.object(EW, "sweep_leftovers",
+                               return_value={"pods_found": [], "pods_deleted": [],
+                                             "dbs_found": [], "dbs_deleted": [],
+                                             "errors": []}), \
+             mock.patch.object(EW, "destroy_eval_world", _boom if destroy_raises
+                               else (lambda w: None)), \
+             mock.patch.object(EW, "measure_boot",
+                               lambda w, timeout_s=0: {
+                                   "memory_peak_bytes": 1, "memory_anon_bytes": 1,
+                                   "memory_inactive_file_bytes": 1, "boot_s": 1.0}), \
+             mock.patch.object(R.OP, "assert_no_oom_kill",
+                               lambda w, limit_bytes=None: {
+                                   "memory.max": "1", "oom": 0, "oom_kill": 0}), \
+             mock.patch.object(EW, "mod_set_identity", lambda w: {"count": 1}), \
+             mock.patch.object(EW, "assert_scoring_flags",
+                               lambda w: {"L4_ENABLED": False,
+                                          "SKILL_AUTHOR_ENABLED": False}), \
+             mock.patch.object(EW, "assert_db_reachable",
+                               lambda w: {"db_failures": 0, "healthy_lines": 1}), \
+             mock.patch.object(R, "_set_bot_model", lambda w, m: {"model": m}), \
+             mock.patch.object(EW, "agent_startup_evidence",
+                               lambda w: {"found": True, "line": "x"}), \
+             mock.patch.object(EW, "reset_plan_memory", lambda w, t: {"clean": True}), \
+             mock.patch.object(R.RT, "world_placeholders",
+                               lambda w, t: {"spawn": {"x": 1, "y": 1, "z": 1}}), \
+             mock.patch.object(EW, "reset_arena",
+                               lambda w, x, y, z: types.SimpleNamespace(
+                                   ok=True, failures=[], inventory_after={},
+                                   position_after={})), \
+             mock.patch.object(R.RT, "run_one",
+                               side_effect=R.OP.OrderRejected("stop here")), \
+             mock.patch.object(R, "_save_report_durably", save_spy), \
+             mock.patch.object(R, "_run_against_world",
+                               against or (lambda *a, **k: 1)):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    R.main(argv)
+                except R.OP.OrderRejected:
+                    pass
+        return out.getvalue()
+
+    def test_the_verdict_is_saved_before_a_raising_teardown(self):
+        saved = []
+
+        def spy(report, name):
+            saved.append(dict(report))
+            return "/tmp/x/report.json"
+
+        self._drive(spy, destroy_raises=True)
+        self.assertTrue(saved, "the report must be saved even when teardown raises")
+        # The saved snapshot must carry the graded fields, not a torn half.
+        self.assertIn("steps", saved[0])
+
+    def test_a_raising_teardown_still_saves_the_graded_verdict(self):
+        saved = []
+
+        def spy(report, name):
+            saved.append(dict(report))
+            return "/tmp/x/report.json"
+
+        # The run GRADES (a real "passed" verdict lands in the report), then
+        # teardown raises -- the exact shape of clear_area smoke5, where the
+        # task had passed and the delete timed out. The graded verdict must
+        # reach disk before the raising teardown: a teardown failure must never
+        # discard a graded result.
+        def _graded_then_raise(world, task, args, report, step, name):
+            report["outcome"] = "passed"
+            return 0
+
+        self._drive(spy, destroy_raises=True,
+                    against=_graded_then_raise)
+        self.assertTrue(saved, "the verdict must be saved before the raising teardown")
+        self.assertEqual(saved[0].get("outcome"), "passed")
+
+    def test_the_report_is_on_disk(self):
+        import run_round_trip as R
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            old = R.EW.TRIAL_LOG_DIR
+            R.EW.TRIAL_LOG_DIR = pathlib.Path(d)
+            try:
+                report = {"outcome": "passed", "elapsed_s": 1.2,
+                          "steps": [{"step": "round-trip", "ok": True}]}
+                path = R._save_report_durably(report, "o2-unit-save")
+            finally:
+                R.EW.TRIAL_LOG_DIR = old
+            p = pathlib.Path(path)
+            self.assertTrue(p.exists(), "the report must be written to disk")
+            self.assertEqual(p.name, "report.json")
+            self.assertEqual(p.parent.name, "o2-unit-save")
+            self.assertEqual(json.loads(p.read_text())["outcome"], "passed")
+
+
 if __name__ == "__main__":
     unittest.main()
 

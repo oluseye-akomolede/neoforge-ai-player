@@ -79,6 +79,54 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(row["verdict"], "ERROR", row)
 
 
+class RecoverVerdictFromDiskTest(unittest.TestCase):
+    """#2: a teardown failure (kubectl delete timed out, rc!=0, no stdout JSON)
+    after a graded PASS must read as pass, recovered from the durable
+    report.json the runner wrote before teardown. clear_area smoke5 lost a
+    full PASS this way.
+
+    KILLS: removing the disk fallback -> this row flips to ERROR.
+    """
+
+    def test_a_teardown_error_recovers_the_passed_verdict(self):
+        from unittest import mock
+        orig_run = RST.subprocess.run
+        RST.subprocess.run = lambda *a, **k: _Proc(
+            stdout="", stderr="ERROR: kubectl delete pod: timed out", returncode=1)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                # The runner saved the verdict before the teardown blew up.
+                logdir = pathlib.Path(d) / "logs"
+                trial = "t1-t"  # _run_one builds tag = f"{trial}-{task}"
+                trial_dir = logdir / trial
+                trial_dir.mkdir(parents=True)
+                (trial_dir / "report.json").write_text(json.dumps(
+                    {"outcome": "passed", "elapsed_s": 414.5,
+                     "steps": [{"step": "round-trip", "ok": True}]}))
+                with mock.patch.object(RST.EW, "TRIAL_LOG_DIR", logdir):
+                    row = RST._run_one("t", "t1", 10, 10, pathlib.Path(d))
+        finally:
+            RST.subprocess.run = orig_run
+        self.assertEqual(row["verdict"], "pass",
+                         "a graded pass must survive a teardown error")
+        self.assertIn("recovered from disk", row.get("cause_extra", ""))
+
+    def test_a_teardown_error_with_no_saved_report_is_still_error(self):
+        from unittest import mock
+        orig_run = RST.subprocess.run
+        RST.subprocess.run = lambda *a, **k: _Proc(
+            stdout="", stderr="boom", returncode=1)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                logdir = pathlib.Path(d) / "logs"
+                logdir.mkdir()
+                with mock.patch.object(RST.EW, "TRIAL_LOG_DIR", logdir):
+                    row = RST._run_one("t", "t1", 10, 10, pathlib.Path(d))
+        finally:
+            RST.subprocess.run = orig_run
+        self.assertEqual(row["verdict"], "ERROR")
+
+
 class MutantProofOutputReading(unittest.TestCase):
     """A report with outcome 'passed' and a stale 'ok': False must read pass.
 

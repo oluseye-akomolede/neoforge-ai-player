@@ -124,6 +124,21 @@ def _kubectl_json(*args, timeout=30) -> dict:
 # enough to keep out of git and to read.
 LOG_TAIL_LINES = 2000
 
+# A graceful pod delete has to stop a 10Gi JVM container and wait for the API
+# server to confirm, over an ssh round-trip; the 30s _kubectl default was too
+# short under load (clear_area smoke5). This is a bounded ceiling, not an
+# unlimited wait: if the pod is still terminating at 180s the delete is reported
+# as failed, and the already-saved verdict stands.
+POD_DELETE_TIMEOUT_S = 180
+
+# Maximum time to wait for the agent's own "Semantic memory:" connect line
+# before calling a trial's databases unreachable. The pre-2026-12-01 code read
+# the log once, right after the pod reached all-containers-Ready, and refused if
+# the line was not there yet -- but the agent's planner/bot startup can lag
+# container-Ready by ~200s on a slow-boot pod (mine_iron smoke5: 39 mod-API
+# retries ~195s). A bounded wait distinguishes "still booting" from "no DB".
+DB_READY_WAIT_S = 300
+
 # Where the copies land on the host. Untracked (see .git/info/exclude): these
 # are evidence for one run, not source.
 TRIAL_LOG_DIR = Path("/tmp/eval-trial-logs")
@@ -718,44 +733,70 @@ def read_scoring_flags_in_pod(world: EvalWorld, timeout_s: int = 60,
         time.sleep(poll_s)
 
 
-def assert_db_reachable(world: EvalWorld) -> dict:
-    """Raise HarnessError unless the agent's own log shows its DBs reachable.
+def assert_db_reachable(world: EvalWorld,
+                        wait_s: int = DB_READY_WAIT_S,
+                        poll_s: int = 5) -> dict:
+    """Wait (bounded) for the agent's own log to show its DBs reachable.
 
     Every trial before 2026-11-30 ran against dead databases and still looked
     like a bot failure: the agent logs `password authentication failed` and
     carries on with no semantic memory and no terrain data, so a stall reads
     as a planner/skill miss. This turns that into a harness error instead.
 
-    Reads the log only — no file is written, because this runs before the
-    trial's log dir exists. A trial whose agent never printed a DB line is
-    NOT a pass: the healthy path prints one `Semantic memory: N memories`
-    line at connect (agent.py:617), so its absence is itself suspicious and
-    is reported, not silently accepted.
+    WHY A WAIT. The pod reports all-containers-Ready when the agent process is
+    up serving, but the agent's planner/bot startup -- which is what prints the
+    `Semantic memory: N memories` connect line (agent.py:617) -- can lag
+    container-Ready by ~200s on a slow boot (mine_iron smoke5: 39 mod-API
+    retries, ~195s, before the line appeared). The old code read the log ONCE at
+    container-Ready and refused if the line was not there, so a healthy but
+    slow-booting pod was misreported as "databases may be dead". This polls up
+    to `wait_s` seconds for the healthy line.
+
+    Distinctions kept precise:
+      * a DB-FAILURE line (password auth failed / unavailable) is fatal at
+        once -- waiting will not fix a wrong password, so it raises immediately.
+      * only a MISSING healthy line after the full bounded wait is the
+        "no DB" refusal; it now names the wait time, so a slow boot is visible
+        in the row rather than hidden.
+
+    Reads the log only -- no file is written, because this runs before the
+    trial's log dir exists.
     """
-    proc = _kubectl("logs", "-n", world.namespace, world.pod_name,
-                    "-c", "agent", "--tail", "4000", timeout=60)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"could not read the agent log to check DB reachability "
-            f"(kubectl rc={proc.returncode}): {(proc.stderr or '').strip()[:300]}")
-    text = proc.stdout or ""
-    bad = [ln for ln in text.splitlines()
-           if _DB_FAILURE_PATTERN.search(ln)]
-    if bad:
-        raise RuntimeError(
-            "the eval pod cannot reach its databases — this trial would "
-            "measure a bot running without semantic memory or terrain data, "
-            f"not the planned behaviour. Lines ({len(bad)}): "
-            + " | ".join(ln.strip()[:200] for ln in bad[:4]))
-    healthy = [ln for ln in text.splitlines()
-               if _DB_HEALTHY_PATTERN.search(ln)]
-    if not healthy:
-        raise RuntimeError(
-            "no 'Semantic memory:' connect line in the agent log, so DB "
-            "reachability was never demonstrated; refusing to score a trial "
-            "whose databases may be dead")
-    return {"db_failures": 0, "healthy_lines": len(healthy),
-            "sample": healthy[-1].strip()[:200]}
+    deadline = time.time() + max(0, wait_s)
+    started = time.time()
+    text = ""
+    while True:
+        proc = _kubectl("logs", "-n", world.namespace, world.pod_name,
+                        "-c", "agent", "--tail", "4000", timeout=60)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"could not read the agent log to check DB reachability "
+                f"(kubectl rc={proc.returncode}): {(proc.stderr or '').strip()[:300]}")
+        text = proc.stdout or ""
+        # A failure line is decisive immediately: no amount of waiting makes a
+        # rejected password succeed.
+        bad = [ln for ln in text.splitlines()
+               if _DB_FAILURE_PATTERN.search(ln)]
+        if bad:
+            raise RuntimeError(
+                "the eval pod cannot reach its databases — this trial would "
+                "measure a bot running without semantic memory or terrain data, "
+                f"not the planned behaviour. Lines ({len(bad)}): "
+                + " | ".join(ln.strip()[:200] for ln in bad[:4]))
+        healthy = [ln for ln in text.splitlines()
+                   if _DB_HEALTHY_PATTERN.search(ln)]
+        if healthy:
+            return {"db_failures": 0, "healthy_lines": len(healthy),
+                    "waited_s": round(time.time() - started, 1),
+                    "sample": healthy[-1].strip()[:200]}
+        if time.time() >= deadline:
+            break
+        time.sleep(poll_s)
+    waited = time.time() - started
+    raise RuntimeError(
+        "no 'Semantic memory:' connect line in the agent log after waiting "
+        f"{round(waited, 1)}s (cap {wait_s}s), so DB reachability was never "
+        "demonstrated; refusing to score a trial whose databases may be dead")
 
 
 def assert_scoring_flags(world: EvalWorld) -> dict:
@@ -1047,8 +1088,19 @@ def restart_pod(world: EvalWorld) -> bool:
 
 def destroy_eval_world(world: EvalWorld) -> bool:
     import world as world_mod
+    # A graceful pod delete waits for the kubelet to stop the 10Gi server
+    # container (SIGTERM, JVM shutdown, grace-period) and then for the API
+    # server to confirm removal -- all over an ssh round-trip to the
+    # controlplane. Measured: that exceeded the 30s default in the clear_area
+    # smoke5 trial, so `kubectl delete` timed out and raised AFTER the task had
+    # already passed, discarding a graded result. The delete now gets its own
+    # bounded, longer budget (POD_DELETE_TIMEOUT_S). The verdict is already
+    # saved to disk before this runs (see run_round_trip: the report is written
+    # in a finally BEFORE destroy), so even a failed delete cannot lose it -- but
+    # a delete that fits its budget keeps the next trial from racing a stale pod.
     proc = _kubectl("delete", "pod", world.pod_name, "-n", world.namespace,
-                    "--grace-period=10", "--ignore-not-found")
+                    "--grace-period=10", "--ignore-not-found",
+                    timeout=POD_DELETE_TIMEOUT_S)
     # The profile ConfigMap is per-run and carries nothing the next run wants;
     # left behind it accumulates one object per run and a later create of the
     # same name would apply over stale data.
