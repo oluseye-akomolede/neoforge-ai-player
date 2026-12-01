@@ -54,6 +54,22 @@ STORE_MIN = 1             # "your items": at least one item moved into a chest
 # so a bot that does nothing stays at spawn and is far — the far bound alone
 # then distinguishes "came" from "did nothing", with no no-op-pass loophole.
 COME_MAX_DIST = 3.0       # arrival radius in blocks (a step up on a ledge fits)
+MINE_MIN = 16             # o1 "mine all blocks on the island": a real mining
+                          # run clears well over a stack; 16 separates mining
+                          # from a stray dig while staying reachable on a small
+                          # island. Counted as an INCREASE over the starting
+                          # inventory, so a pre-stocked bot cannot pass idle.
+MINING_DROPS = frozenset({
+    "minecraft:cobblestone", "minecraft:cobbled_deepslate",
+    "minecraft:stone", "minecraft:deepslate",
+    "minecraft:coal", "minecraft:charcoal",
+    "minecraft:raw_iron", "minecraft:raw_copper", "minecraft:raw_gold",
+    "minecraft:iron_ore", "minecraft:copper_ore", "minecraft:gold_ore",
+    "minecraft:diamond", "minecraft:redstone", "minecraft:lapis_lazuli",
+    "minecraft:emerald", "minecraft:flint", "minecraft:dirt",
+    "minecraft:gravel", "minecraft:sand", "minecraft:sandstone",
+    "minecraft:andesite", "minecraft:diorite", "minecraft:granite",
+})
 
 CHECKS_SOURCE = (
     "testing/world_checks.py: CLEAR_RADIUS=2 -> 5x5 footprint, CLEAR_HEIGHT=2 "
@@ -283,3 +299,33 @@ def in_box_ok(bot_pos: dict, box: dict) -> tuple[bool, str]:
                        f"y[{box['box_y0']},{box['box_y1']}] "
                        f"z[{box['box_z0']},{box['box_z1']}]")
     return True, f"bot back inside the cleared box at ({x:.1f}, {y:.1f}, {z:.1f})"
+
+
+def mined_ok(start_counts: dict[str, int],
+             end_counts: dict[str, int]) -> tuple[bool, str]:
+    """o1 verdict: the bot mined, measured as an increase in mined-item stacks.
+
+    "mine all of the blocks on our current island" has no bounded volume to
+    scan (the island is large and shapeless), so the outcome is graded by the
+    DROP of the work: the trial reads the inventory before and after, and counts
+    the increase in items that only come from mining. Counting the increase over
+    the starting inventory, never the absolute total, is what stops a bot that
+    was handed tools/ore up front from passing without digging.
+
+    Only mining drops are counted. Planks, torches and crafted goods are
+    excluded because a bot can make them without mining; cobblestone, raw ores
+    and the stone family are the products of breaking blocks. The set is named
+    here so the count is inspectable rather than "everything that went up".
+    """
+    gained = {}
+    for item, n in end_counts.items():
+        if item in MINING_DROPS:
+            delta = n - start_counts.get(item, 0)
+            if delta > 0:
+                gained[item] = delta
+    total = sum(gained.values())
+    detail = ", ".join(f"{k} +{v}" for k, v in sorted(gained.items())) or "none"
+    if total < MINE_MIN:
+        return False, (f"mined items rose by {total} (need >= {MINE_MIN}); "
+                       f"gained: {detail}")
+    return True, f"mined items rose by {total} (>= {MINE_MIN}); gained: {detail}"

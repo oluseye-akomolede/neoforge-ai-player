@@ -352,6 +352,43 @@ TASKS: tuple[EvalTask, ...] = (
              "world_checks.in_box_ok on the live bot position over RCON.",
         spec_order="go back to the area you cleared",
     ),
+    EvalTask(
+        name="o3",
+        order_text="go to the area that you cleared",
+        criteria="",           # scored by world_check: bot inside the box
+        expects_strategy="world_check",
+        needs_world=True,
+        decidable=False,
+        world_check="return_to_box",
+        note="A VAGUE order, modelled on the 11-29 playtest (proposal.md), where "
+             "the bot asked a clarifying question and stopped. Acceptable "
+             "outcome: the bot does NOT clarify and ends inside the box it was "
+             "clearing; the box is the same one clear_area names, centred on the "
+             "spawn anchor, and the order gives NO coordinates, so the bot must "
+             "decide where 'the area you cleared' is. A clarify ends the trial "
+             "as a fail with cause asked_to_clarify (spec: a vague order is "
+             "scored on its outcome, and an eval has no player to answer).",
+        spec_order="go to the area that you cleared",
+    ),
+    EvalTask(
+        name="o1",
+        order_text="mine all of the blocks on our current island",
+        criteria="",           # scored by world_check: mining drops rose
+        expects_strategy="world_check",
+        needs_world=True,
+        decidable=False,
+        world_check="mined",
+        note="A VAGUE order, modelled on the 11-29 playtest (proposal.md), where "
+             "the bot declined (clarify). The island is large and shapeless, so "
+             "there is no bounded volume to scan; the outcome is the DROP of the "
+             "work: the inventory is read before and after and the increase in "
+             "mining drops (world_checks.MINING_DROPS) must reach MINE_MIN. "
+             "Counting increase-over-start, never the total, stops a pre-stocked "
+             "bot passing idle. Acceptable outcome: the bot does NOT clarify and "
+             "actually mines; a clarify ends the trial as a fail (cause "
+             "asked_to_clarify).",
+        spec_order="mine all of the blocks on our current island",
+    ),
 )
 
 
@@ -432,6 +469,9 @@ def world_state_check(task: EvalTask, readings: dict) -> TaskOutcome:
         ok, reason = WC.near_ok(readings["bot_pos"], readings["standin_pos"])
     elif task.world_check == "return_to_box":
         ok, reason = WC.in_box_ok(readings["bot_pos"], readings["box"])
+    elif task.world_check == "mined":
+        ok, reason = WC.mined_ok(readings["start_inventory"],
+                                 readings["end_inventory"])
     else:
         raise UndecidableTask(
             f"task {task.name!r} names world_check {task.world_check!r}, which "

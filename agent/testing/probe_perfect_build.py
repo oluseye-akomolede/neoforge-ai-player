@@ -126,6 +126,10 @@ def probe(world, task) -> dict:
                        "world_check (nothing for a perfect build to satisfy)"}
     ax, ay, az = _anchor(world)
     cmds = builder(ax, ay, az)
+    if cmds is None:
+        return {"task": task.name, "probed": False,
+                "why": "no world-state reader: graded by criteria, not a "
+                       "world_check (nothing for a perfect build to satisfy)"}
     replies = EW.run_commands(world, cmds)
     errors = [r for r in replies if str(r).startswith("RCON_ERROR")]
     if errors:
@@ -186,22 +190,41 @@ def main(argv=None) -> int:
         tasks = [t for t in tasks if t.name in want]
 
     name = f"{args.trial}"
-    world = EW.create_eval_world(name, "EvalBot")
     rows = []
-    try:
-        boot = EW.measure_boot(world, timeout_s=1800)
-        if boot.get("memory_peak_bytes") is None:
-            print("boot failed; nothing to probe", file=sys.stderr)
-            return 1
-        for task in tasks:
-            t0 = time.time()
-            row = probe(world, task)
-            row["secs"] = round(time.time() - t0, 1)
-            rows.append(row)
-            print(json.dumps(row), flush=True)
-    finally:
-        if not args.keep:
-            EW.destroy_eval_world(world)
+    for task in tasks:
+        # A task with no builder (placed_block) has nothing to write or read:
+        # report it as not-probed WITHOUT booting a pod. Booting one just to say
+        # "nothing to build" also races another run's leftover sweep.
+        if BUILDERS[task.name] is None:
+            rows.append({"task": task.name, "probed": False, "secs": 0.0,
+                         "why": "no world-state reader: graded by criteria, not "
+                                "a world_check (nothing for a perfect build to "
+                                "satisfy)"})
+            print(json.dumps(rows[-1]), flush=True)
+            continue
+        # One fresh world per task: the probes WRITE (fill air, place blocks), so
+        # a shared world would carry one task's perfect build into the next and
+        # read the wrong thing. A clean pod per task also matches "run it on a
+        # live eval pod" -- the check sees only the world that task made.
+        world = EW.create_eval_world(f"{name}_{task.name}", "EvalBot")
+        t0 = time.time()
+        try:
+            boot = EW.measure_boot(world, timeout_s=1800)
+            if boot.get("memory_peak_bytes") is None:
+                row = {"task": task.name, "probed": False,
+                       "why": "boot failed; nothing to probe"}
+            else:
+                try:
+                    row = probe(world, task)
+                except Exception as exc:    # one task's fault must not lose the rest
+                    row = {"task": task.name, "probed": False,
+                           "why": f"probe raised: {type(exc).__name__}: {exc}"}
+        finally:
+            if not args.keep:
+                EW.destroy_eval_world(world)
+        row["secs"] = round(time.time() - t0, 1)
+        rows.append(row)
+        print(json.dumps(row), flush=True)
 
     if args.report_dir:
         pathlib.Path(args.report_dir).mkdir(parents=True, exist_ok=True)

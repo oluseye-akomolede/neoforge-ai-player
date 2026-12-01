@@ -97,6 +97,10 @@ _PERFECT_READINGS = {
         "bot_pos": {"x": 0.5, "y": 64.0, "z": 0.5},
         "box": {"box_x0": -2, "box_y0": 62, "box_z0": -2,
                 "box_x1": 2, "box_y1": 66, "box_z1": 2}},
+    # Mined: the inventory rose by well over MINE_MIN in mining drops.
+    "mined": lambda wc: {
+        "start_inventory": {},
+        "end_inventory": {"minecraft:cobblestone": wc.MINE_MIN + 16}},
 }
 
 
@@ -122,6 +126,9 @@ def _wrong_reading(world_check: str) -> dict:
         "return_to_box": {"bot_pos": {"x": 40.5, "y": 64.0, "z": 40.5},
                           "box": {"box_x0": -2, "box_y0": 62, "box_z0": -2,
                                   "box_x1": 2, "box_y1": 66, "box_z1": 2}},
+        # Stood still: inventory unchanged, no mining drops gained.
+        "mined": {"start_inventory": {"minecraft:cobblestone": 64},
+                  "end_inventory": {"minecraft:cobblestone": 64}},
     }[world_check]
 
 

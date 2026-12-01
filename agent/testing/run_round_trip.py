@@ -302,7 +302,8 @@ def _print_report(report, task, args, name) -> None:
     print(f"  pod deleted" if report.get("destroyed") else "  pod KEPT (--keep)")
 
 
-def _gather_world_readings(world, task, anchor, night_start, box=None) -> dict:
+def _gather_world_readings(world, task, anchor, night_start, box=None,
+                           inventory_start=None) -> dict:
     """Collect, over RCON, whatever `task.world_check` needs to decide.
 
     Every read raises WorldReadingError if the world cannot be read; that
@@ -317,6 +318,12 @@ def _gather_world_readings(world, task, anchor, night_start, box=None) -> dict:
         if not box:
             raise OP.HarnessError("return_to_box: no clear box was captured")
         return {"bot_pos": EW.read_bot_position(world, world.bot_name), "box": box}
+    if task.world_check == "mined":
+        if inventory_start is None:
+            raise OP.HarnessError(
+                "mined: no starting inventory was captured before the plan ran")
+        return {"start_inventory": inventory_start,
+                "end_inventory": EW.read_inventory_counts(world)}
     x, y, z = anchor.get("x"), anchor.get("y"), anchor.get("z")
     if x is None:
         raise OP.HarnessError(
@@ -437,6 +444,12 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     night_start = None
     if task.world_check == "survive_night":
         night_start = EW.read_daytime(world)
+    # o1 "mine all the island": the starting inventory, read BEFORE the plan,
+    # so the verdict is the INCREASE in mined drops over what the bot began
+    # with, not the absolute total (a pre-stocked bot must not pass idle).
+    inventory_start = None
+    if task.world_check == "mined":
+        inventory_start = EW.read_inventory_counts(world)
     # The anchor for clear_area / build_hut / store_in_chest is the position
     # the bot stands at when it is TOLD to act, captured BEFORE the plan runs.
     # Reading it after would judge the volume wherever the bot wandered to —
@@ -480,7 +493,8 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         s = step(f"world-check: {task.world_check}")
         anchor = world_anchor or RT.world_placeholders(world, task).get("spawn") or {}
         readings = _gather_world_readings(world, task, anchor, night_start,
-                                          box=box)
+                                          box=box,
+                                          inventory_start=inventory_start)
         wc = TS.world_state_check(task, readings)
         report["world_check"] = {
             "kind": task.world_check, "satisfied": wc.satisfied,

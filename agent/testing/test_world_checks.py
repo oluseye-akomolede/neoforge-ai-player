@@ -126,6 +126,48 @@ class TestParsers(unittest.TestCase):
         self.assertIsNone(W.parse_block_state("not a block response"))
 
 
+class MinedOkTest(unittest.TestCase):
+    """o1 "mine all the island": the verdict is the INCREASE in mining drops,
+    read against the starting inventory, so an idle or pre-stocked bot fails.
+    """
+
+    def test_gaining_a_stack_of_cobblestone_passes(self):
+        ok, why = W.mined_ok({"minecraft:cobblestone": 0},
+                             {"minecraft:cobblestone": 32})
+        self.assertTrue(ok, why)
+        self.assertIn("+32", why)
+
+    def test_no_gain_fails(self):
+        # Same inventory before and after: the bot stood still.
+        inv = {"minecraft:cobblestone": 64}
+        ok, why = W.mined_ok(inv, dict(inv))
+        self.assertFalse(ok)
+        self.assertIn("rose by 0", why)
+
+    def test_a_prestocked_bot_that_does_not_mine_fails(self):
+        # The absolute total is already over the minimum, but it did not rise:
+        # counting increase-over-start is what stops this passing idle.
+        ok, _ = W.mined_ok({"minecraft:cobblestone": 64},
+                           {"minecraft:cobblestone": 64})
+        self.assertFalse(ok)
+
+    def test_crafted_goods_do_not_count_as_mining(self):
+        # A bot that made planks/torches without mining must not pass.
+        ok, why = W.mined_ok(
+            {"minecraft:cobblestone": 4},
+            {"minecraft:cobblestone": 4,
+             "minecraft:oak_planks": 64, "minecraft:stick": 32})
+        self.assertFalse(ok)
+        self.assertIn("rose by 0", why)
+
+    def test_only_the_increase_counts_not_the_total(self):
+        # +8 mined on top of 100 held is 8, below the 16 minimum.
+        ok, why = W.mined_ok({"minecraft:cobblestone": 100},
+                             {"minecraft:cobblestone": 108})
+        self.assertFalse(ok)
+        self.assertIn("+8", why)
+
+
 if __name__ == "__main__":
     unittest.main()
 

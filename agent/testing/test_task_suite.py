@@ -186,9 +186,59 @@ class TestWorldStateCheckDispatch(unittest.TestCase):
         with self.assertRaises(WC.WorldCheckError):
             task_suite.world_state_check(t, {"volume": {}})
 
+    def test_mined_pass_and_fail(self):
+        # o1 dispatches to mined_ok: mining drops rising >= MINE_MIN passes.
+        t = self._task("o1")
+        ok = task_suite.world_state_check(
+            t, {"start_inventory": {}, "end_inventory": {"minecraft:cobblestone": 32}})
+        self.assertTrue(ok.satisfied)
+        bad = task_suite.world_state_check(
+            t, {"start_inventory": {"minecraft:cobblestone": 64},
+                "end_inventory": {"minecraft:cobblestone": 64}})
+        self.assertFalse(bad.satisfied)
+
+
+class TestVagueOrders(unittest.TestCase):
+    """o1/o3 are the 4.2 vague orders from the playtest: scored on outcome, and
+    a clarify is a fail (an eval has no player to answer the question)."""
+
+    def _t(self, name):
+        return next(t for t in TASKS if t.name == name)
+
+    def test_both_exist_and_are_world_checked(self):
+        for name, check in (("o1", "mined"), ("o3", "return_to_box")):
+            t = self._t(name)
+            self.assertEqual(t.world_check, check, name)
+            self.assertEqual(t.expects_strategy, "world_check")
+            self.assertTrue(t.needs_world)
+
+    def test_orders_are_the_playtest_text_with_no_coordinates(self):
+        # The vagueness is the point: neither order names a coordinate, so a
+        # bot cannot just copy the target out of the prompt.
+        for name in ("o1", "o3"):
+            order = self._t(name).order_text
+            self.assertNotIn("{", order, f"{name} must not carry a placeholder")
+            for tok in ("(", "-1", " 64", " 1 "):
+                self.assertNotIn(tok, order, f"{name} order looks coordinate-bearing")
+
+    def test_o3_order_matches_the_playtest_wording(self):
+        self.assertEqual(self._t("o3").order_text,
+                         "go to the area that you cleared")
+
+    def test_o1_order_matches_the_playtest_wording(self):
+        self.assertEqual(self._t("o1").order_text,
+                         "mine all of the blocks on our current island")
+
+    def test_a_clarify_settles_as_fail_with_cause(self):
+        # The runner ends a clarify trial as fail/cause asked_to_clarify; the
+        # task itself never has a criterion that a clarify could satisfy.
+        t = self._t("o1")
+        self.assertFalse(t.criteria)   # nothing for a clarify to "pass"
+
+
     def test_unknown_check_name_raises(self):
         from dataclasses import replace
-        t = replace(self._task("clear_area"), world_check="nonsense")
+        t = replace(self._t("o1"), world_check="nonsense")
         with self.assertRaises(UndecidableTask):
             task_suite.world_state_check(t, {})
 

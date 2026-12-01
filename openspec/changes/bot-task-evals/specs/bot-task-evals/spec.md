@@ -42,6 +42,21 @@ Each eval task MUST be a declarative file giving: an id, a setup (arena reset, s
 - THEN its prior step orders the bot to clear an area and records that area
 - AND the measured step passes only if the bot ends within the recorded area
 
+#### Scenario: A vague order is scored on its outcome, not on asking
+- GIVEN a task whose order is deliberately vague (for example "go to the area
+  that you cleared", with no coordinates; or "mine all of the blocks on our
+  current island"), matching the playtest transcripts where the bot asked a
+  clarifying question and stopped
+- WHEN the trial runs
+- THEN a clarifying question ends the trial at once as a failure whose cause is
+  the question, and the question is recorded, because an eval has no player to
+  answer it
+- AND the task passes only on its measured outcome (the bot reaches the
+  previously-cleared area; the bot actually mines), so a clarify never counts
+  as a pass
+- AND the task names which world check or strategy settles its outcome, because
+  its vague order alone cannot be graded
+
 #### Scenario: come_to_me is not measured in v1
 - GIVEN the v1 task set
 - WHEN the suite runs

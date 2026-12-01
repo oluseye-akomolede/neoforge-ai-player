@@ -62,8 +62,8 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
 
 ## 4. Task suite (~12, player wording)
 - [ ] 4.1 goto coords; chop 10 logs; mine 16 stone; mine 3 iron ore; craft stone pickaxe from nothing; smelt 3 iron; clear a 5x5x5 area; build a 5x5 hut; store items in a chest; come to me; go back to the area you cleared (prior step); survive one night.
-- [ ] 4.2 Two vague orders modelled on the playtest (`o1`, `o3`) with a defined acceptable outcome.
-- [ ] 4.3 Each task passes on a scripted "perfect bot" check (setup + success check sanity) before any model trial.
+- [x] 4.2 Two vague orders modelled on the playtest (`o1`, `o3`) with a defined acceptable outcome. Built in `task_suite.py`: `o3` (=return_to_box on the cleared box, order carries no coordinates) and `o1` (=mined, inventory-increase of mining drops >= MINE_MIN=16). Both pass only on the measured outcome; a clarify ends the trial as fail/cause asked_to_clarify (an eval has no player to answer).
+- [ ] 4.3 Each task passes on a scripted "perfect bot" check (setup + success check sanity) before any model trial. Mechanism built: `agent/testing/probe_perfect_build.py` builds the perfect end state by RCON (fill/setblock/item) on a live pod and runs the task's own `world_state_check`; a check that fails its own perfect build is a harness bug. Ticked only when its live table shows PASS per world-check task.
 - [ ] 4.4 (open question, evidence gathered 12-01) `world_check` must read where the
       L1 BUILD actually puts a hut. `buildShelter()` (Java `BuildBehavior`) treats the
       directive's `(x,y,z)` as the **min corner**: the footprint is `origin..origin+4` in
@@ -77,6 +77,15 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
       read from the directive/agent log, and read the 5x5 footprint across the wall height,
       rather than a centred single-y ring. Do NOT loosen the check without this anchor fix:
       the bot's own criteria are its self-report, not ground truth.
+- [ ] 4.5 (finding, not fixed — needs the lead's call) smelt_iron's smoke6 failure is
+      NOT the "COMPLETED skill returns empty {}" story. The trial record shows the bot
+      SUCCEEDED (subtask1 world_state held 3/3 iron ingots, `settled True`) and the run
+      ended `incomplete: no plan_close observed` after the 632s close ceiling — the plan
+      never emitted a close for the smelt order, so the runner waited out its timeout.
+      Swept the agent log for this order: zero `plan_close`. That is a product-behaviour
+      question (why doesn't the smelt plan close?), not a one-line grader fix, so per the
+      lead it is told first rather than fixed blind. Do not conflate with the empty-{}
+      hypothesis until the plan-close path is traced.
 
 ## 5. Metrics, reasons, report
 - [ ] 5.1 Per-trial record (spec: Trial Metrics and Failure Reasons; tokens in/out depend on 3.1a); failure reason classified from agent log markers, not by an LLM.
