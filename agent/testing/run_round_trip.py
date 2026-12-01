@@ -409,10 +409,10 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     if task.world_check == "come_to_me":
         standin = "EvalStandin"
         sp = RT.world_placeholders(world, task).get("spawn") or {}
-        EW.spawn_standin(world, standin)
+        spawned = EW.spawn_standin(world, standin)  # raises if refused
+        report["standin"] = {"name": standin, "spawn": sp, "spawn_reply": spawned}
         EW.move_entity(world, standin, sp.get("x", 0) + 3, sp.get("y", 64),
                        sp.get("z", 0) + 3)
-        report["standin"] = {"name": standin, "spawn": sp}
     elif task.world_check in ("clear_area", "return_to_box"):
         import world_checks as WC
         sp = RT.world_placeholders(world, task).get("spawn") or {}
