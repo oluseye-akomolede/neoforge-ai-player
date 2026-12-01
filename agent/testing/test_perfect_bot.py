@@ -61,7 +61,7 @@ class TestTheCheckersBite(unittest.TestCase):
         # wrongly and test_every_scored_task_rejects_a_wrong_completion reddens.
         import world_checks as WC
         orig = WC.hut_ok
-        WC.hut_ok = lambda ring, above: (True, "mutant: always ok")
+        WC.hut_ok = lambda region: (True, "mutant: always ok")
         try:
             t = next(t for t in TS.TASKS if t.name == "build_hut")
             rec = PB.check_task(t)

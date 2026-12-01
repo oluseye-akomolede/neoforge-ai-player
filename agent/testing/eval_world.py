@@ -1556,21 +1556,28 @@ def read_clear_area_volume(world: EvalWorld, cx: int, cy: int, cz: int) -> dict:
 
 
 def read_hut_regions(world: EvalWorld, cx: int, cy: int, cz: int) -> dict:
-    """The footprint RING (walls) and the above-head region, for build_hut."""
+    """The block region a hut can occupy, for build_hut.
+
+    `buildShelter` (`BuildBehavior.java:106`) builds from an origin **2 blocks
+    in front of the bot** (`origin = player.blockPosition().relative(facing, 2)`)
+    and fills `x,z in [0,4]` from that origin. So relative to the bot's stand
+    column the hut spans `+2..+6` in the facing direction and `-2..+2` across
+    it — NOT a ring centred on the bot. The harness does not know which way the
+    bot faced, so this reads a box big enough to contain the hut in ANY of the
+    four facings (lateral `+-r`, fore/aft `-r..+(r+2)`) over the wall height
+    `0..HUT_WALL_TOP`. `hut_ok` then accepts a 5-wide wall ring found ANYWHERE
+    in this box at the wall height. Reading a superset and matching inside it
+    is what makes the check read where the build actually is, without having to
+    trust a facing the log may not carry.
+    """
     import world_checks as WC
     r = WC.CLEAR_RADIUS
-    wall_y = cy                              # walls at the anchor's feet level
-    ring, above = [], []
-    for dx in range(-r, r + 1):
-        for dz in range(-r, r + 1):
-            on_edge = abs(dx) == r or abs(dz) == r
-            cell = (cx + dx, wall_y, cz + dz)
-            if on_edge:
-                ring.append(cell)
-            # above-head sample: one block over the interior at the ceiling
-            above.append((cx + dx, wall_y + 2, cz + dz))
-    return {"ring": _read_cells(world, ring),
-            "above": _read_cells(world, above)}
+    pad = WC.HUT_STANDOFF
+    cells = [(x, y, z)
+             for x in range(cx - r - pad, cx + r + pad + 1)
+             for z in range(cz - r - pad, cz + r + pad + 1)
+             for y in range(cy, cy + WC.HUT_WALL_TOP + 1)]
+    return {"region": _read_cells(world, cells)}
 
 
 def read_chests(world: EvalWorld, cx: int, cy: int, cz: int,

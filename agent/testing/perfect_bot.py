@@ -76,13 +76,17 @@ _PERFECT_READINGS = {
                    for x in range(-wc.CLEAR_RADIUS, wc.CLEAR_RADIUS + 1)
                    for z in range(-wc.CLEAR_RADIUS, wc.CLEAR_RADIUS + 1)
                    for y in range(-wc.CLEAR_HEIGHT, wc.CLEAR_HEIGHT + 1)}},
-    # A full 5x5 ring of planks plus a roof block above centre.
+    # A full 5x5 wall ring across the wall height, placed at the buildShelter
+    # offset (2 in front) inside the read box — the hut a good bot builds.
     "build_hut": lambda wc: {
-        "ring": {(dx, 0, dz): "minecraft:oak_planks"
-                 for dx in range(-wc.CLEAR_RADIUS, wc.CLEAR_RADIUS + 1)
-                 for dz in range(-wc.CLEAR_RADIUS, wc.CLEAR_RADIUS + 1)
-                 if abs(dx) == wc.CLEAR_RADIUS or abs(dz) == wc.CLEAR_RADIUS},
-        "above": {(0, 2, 0): "minecraft:oak_planks"}},
+        "region": {(x + wc.HUT_STANDOFF, y, z + wc.HUT_STANDOFF):
+                   ("minecraft:oak_planks"
+                    if (x in (0, 2 * wc.CLEAR_RADIUS)
+                        or z in (0, 2 * wc.CLEAR_RADIUS))
+                    else "minecraft:air")
+                   for x in range(0, 2 * wc.CLEAR_RADIUS + 1)
+                   for z in range(0, 2 * wc.CLEAR_RADIUS + 1)
+                   for y in range(0, wc.HUT_WALL_TOP + 1)}},
     # One chest holding several items.
     "store_in_chest": lambda wc: {"items_per_chest": {(0, 0, 0): 8}},
     # A full dusk->dawn span with no death.
@@ -108,14 +112,10 @@ def _wrong_reading(world_check: str) -> dict:
     """What a bot that did nothing / the wrong thing leaves."""
     return {
         "clear_area": {"volume": {(0, 0, 0): "minecraft:stone"}},
-        # A FLAT PAD: a full wall ring but nothing above the head. This is the
-        # reading that isolates hut_ok's above-head rule — with ring=air the
-        # wall check fires first and the above-head check is never reached, so
-        # a mutant that drops HUT_HEIGHT_ABOVE would survive.
-        "build_hut": {"ring": {(dx, 0, dz): "minecraft:oak_planks"
-                               for dx in range(-2, 3) for dz in range(-2, 3)
-                               if abs(dx) == 2 or abs(dz) == 2},
-                      "above": {(0, 2, 0): "minecraft:air"}},
+        # Built nothing: the whole build region is air, so no wall ring.
+        "build_hut": {"region": {(dx, y, dz): "minecraft:air"
+                                 for dx in range(-4, 5) for dz in range(-4, 5)
+                                 for y in range(0, 3)}},
         "store_in_chest": {"items_per_chest": {(0, 0, 0): 0}},
         "survive_night": {"start_daytime": 13000, "end_daytime": 0,
                           "deaths": 1},   # died

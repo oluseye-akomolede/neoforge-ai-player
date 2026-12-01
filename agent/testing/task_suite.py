@@ -456,7 +456,7 @@ def world_state_check(task: EvalTask, readings: dict) -> TaskOutcome:
     if task.world_check == "clear_area":
         ok, reason = WC.clear_area_ok(readings["volume"])
     elif task.world_check == "build_hut":
-        ok, reason = WC.hut_ok(readings["ring"], readings["above"])
+        ok, reason = WC.hut_ok(readings["region"])
     elif task.world_check == "store_in_chest":
         ok, reason = WC.chest_stored_ok(readings["items_per_chest"])
     elif task.world_check == "survive_night":

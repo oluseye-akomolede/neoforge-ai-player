@@ -72,13 +72,18 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
       where the bot stands and 2 blocks ahead of it. `read_hut_regions()` instead samples
       a **centred ring** at the *spawn* column with `wall_y = spawn feet y` and an
       interior "above" probe at `cy+2` — off the actual hut in x/z AND one block low in y.
-      build_hut smoke6: all 3 subtasks True, but the ring read **6** (need >=12). The
-      probe (`probe_perfect_build.py`) settles it empirically: a hut built **centred** on
-      the anchor should pass if the check is right; a hut built the way `buildShelter`
-      does should also pass. Decision needed: re-anchor the check to the BUILD origin
-      (from the directive/agent log) and read the 5x5 footprint across the wall height,
-      rather than a centred single-y ring. Do NOT loosen the check without this anchor
-      fix: the bot's own criteria are its self-report, not ground truth.
+      build_hut smoke6: all 3 subtasks True, but the ring read **6** (need >=12).
+      **MEASURED 12-01 (`probe_perfect_build.py --only build_hut`)**: a hut built
+      EXACTLY as `buildShelter` does (origin = bot + 2*facing, offsets 0..4, roof +3),
+      96 blocks written, anchor (0,118,0) — the centred-ring check read **7/16 ring
+      solid (need >=12), 3/25 above**, verdict **FAIL: check rejects the bot's own hut**.
+      That is a harness bug, now proven with numbers, not guessed. (For contrast
+      `clear_area` PASSES its own perfect build: fill 125 cells -> air, check
+      `satisfied: true` — so clear_area's check is correct and its smoke6 fail was a
+      real bot miss, not a box mismatch.) Fix: re-anchor the hut check to the BUILD
+      origin (from the directive/agent log) and read the 5x5 footprint across the wall
+      height, rather than a centred single-y ring. Do NOT loosen the check without this
+      anchor fix: the bot's own criteria are its self-report, not ground truth.
 - [ ] 4.5 (finding, not fixed — needs the lead's call) smelt_iron's smoke6 failure is
       NOT the "COMPLETED skill returns empty {}" story. The trial record shows the bot
       SUCCEEDED (subtask1 world_state held 3/3 iron ingots, `settled True`) and the run

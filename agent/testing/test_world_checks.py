@@ -53,40 +53,47 @@ class TestClearArea(unittest.TestCase):
 
 
 class TestHut(unittest.TestCase):
-    def _ring(self, n_solid):
-        """A footprint ring with exactly n_solid solid cells (rest air)."""
-        ring = {}
-        cells = [(x, 0, z) for x in range(5) for z in range(5)
-                 if x in (0, 4) or z in (0, 4)]
-        for i, c in enumerate(cells):
-            ring[c] = STONE if i < n_solid else AIR
-        return ring
+    def _region(self, ox=0, oz=0, walls=16, roof=4, size=9, top=2):
+        """A read box `size` wide, walls at y 0..top, a hut with `walls` solid
+        ring cells and `roof` solid cells over the interior, placed at an
+        offset (ox,oz) from the box's corner. Everything else is air."""
+        cells = [(x, y, z) for x in range(size) for z in range(size)
+                 for y in range(top + 1)]
+        region = {c: AIR for c in cells}
+        ring = [(x, 0, z) for x in range(5) for z in range(5)
+                if x in (0, 4) or z in (0, 4)]
+        for i, (dx, _y, dz) in enumerate(ring):
+            b = STONE if i < walls else AIR
+            for y in range(top + 1):
+                region[(ox + dx, y, oz + dz)] = b
+        for i, (dx, dz) in enumerate([(x, z) for x in range(1, 4) for z in range(1, 4)]):
+            region[(ox + dx, top, oz + dz)] = STONE if i < roof else AIR
+        return region
 
-    def _above(self, n_solid):
-        above = {}
-        for i, c in enumerate([(x, 3, z) for x in range(5) for z in range(5)]):
-            above[c] = STONE if i < n_solid else AIR
-        return above
+    def test_full_ring_passes(self):
+        ok, why = W.hut_ok(self._region())
+        self.assertTrue(ok, why)
 
-    def test_ring_and_roof_passes(self):
-        ok, why = W.hut_ok(self._ring(16), self._above(4))
+    def test_offset_bot_built_hut_passes(self):
+        # THE #4 REGRESSION: buildShelter puts the hut at an offset from the
+        # bot (origin = bot + 2*facing). A perfect offset hut MUST pass; the
+        # old centred-ring check read 7/16 and failed it.
+        ok, why = W.hut_ok(self._region(ox=2, oz=2))
         self.assertTrue(ok, why)
 
     def test_sparse_ring_fails(self):
-        ok, why = W.hut_ok(self._ring(6), self._above(4))
+        ok, why = W.hut_ok(self._region(walls=6))
         self.assertFalse(ok)
         self.assertIn("wall", why)
 
-    def test_flat_pad_without_height_fails(self):
-        ok, why = W.hut_ok(self._ring(16), self._above(0))
+    def test_all_air_region_fails(self):
+        ok, why = W.hut_ok(self._region(walls=0, roof=0))
         self.assertFalse(ok)
-        self.assertIn("above", why)
+        self.assertIn("wall", why)
 
     def test_missing_region_raises(self):
         with self.assertRaises(W.WorldCheckError):
-            W.hut_ok({}, self._above(4))
-        with self.assertRaises(W.WorldCheckError):
-            W.hut_ok(self._ring(16), {})
+            W.hut_ok({})
 
 
 class TestChest(unittest.TestCase):

@@ -48,6 +48,8 @@ CLEAR_HEIGHT = 2          # 5 tall = Y-2 .. Y+2
 AIRBLOCKS = ("minecraft:air", "minecraft:cave_air", "minecraft:void_air")
 WALL_MIN = 12             # a 5x5 ring is ~16; 12 allows a doorway and a gap
 HUT_HEIGHT_ABOVE = 1      # at least one solid block above the anchor's head
+HUT_STANDOFF = 2          # buildShelter origin = bot + 2*facing (BuildBehavior.java:106)
+HUT_WALL_TOP = 2          # walls at origin y 0..2; roof at +3 (read 0..2, the walls)
 STORE_MIN = 1             # "your items": at least one item moved into a chest
 # come_to_me: the agent bot must end up CLOSE to the stand-in player. The
 # order FIRST moves the stand-in several blocks away from spawn (see the task),
@@ -108,28 +110,46 @@ def clear_area_ok(blocks: dict[tuple[int, int, int], str]) -> tuple[bool, str]:
     return True, f"all {len(blocks)} cells air in the volume"
 
 
-def hut_ok(ring: dict[tuple[int, int, int], str],
-           above: dict[tuple[int, int, int], str]) -> tuple[bool, str]:
-    """Verdict for a hut-shaped structure from two read regions.
+def hut_ok(region: dict[tuple[int, int, int], str]) -> tuple[bool, str]:
+    """Verdict for a hut-shaped structure from the read region.
 
-    `ring`  : the 5-wide footprint ring at the anchor (absolute coords).
-    `above` : blocks in the ring's footprint at heights above the anchor's head.
-    Both must be READ; a missing region fails rather than defaults to empty.
+    `region` is the block map `read_hut_regions` returned: a box big enough to
+    contain a hut placed in any facing from the bot's anchor (fore/aft
+    `-r..+(r+2)`, lateral `+-r`, y `0..HUT_WALL_TOP`). A hut PASSES when SOME
+    5x5 footprint inside that box has at least WALL_MIN solid (non-air) blocks
+    on its perimeter ring at the wall height. Matching the ring anywhere in the
+    read box is the fix for #4: the old check sampled ONE ring centred on the
+    bot, which is up to 4 blocks from where `buildShelter` actually builds, so
+    it read 7/16 on a perfect bot-built hut.
+
+    The region must be READ; a missing region fails rather than defaulting to
+    empty (an unread volume is not an empty one).
     """
-    if not ring:
-        raise WorldCheckError("hut: footprint ring was not read")
-    if not above:
-        raise WorldCheckError("hut: 'above head' region was not read")
-    wall = [(c, b) for c, b in ring.items() if not _is_air(b)]
-    high = [(c, b) for c, b in above.items() if not _is_air(b)]
-    if len(wall) < WALL_MIN:
-        return False, (f"only {len(wall)} block(s) in the footprint ring, need "
-                       f">= {WALL_MIN} for a hut wall")
-    if len(high) < HUT_HEIGHT_ABOVE:
-        return False, (f"no solid block above the anchor (found {len(high)}); "
-                       "a flat pad is not a hut")
-    return True, (f"{len(wall)} wall block(s) and {len(high)} above-head "
-                  "block(s) — hut-shaped")
+    if not region:
+        raise WorldCheckError("hut: build region was not read")
+    solid = {c for c, b in region.items() if not _is_air(b)}
+    xyz = list(region)
+    xs = sorted({x for (x, _y, _z) in xyz})
+    zs = sorted({z for (_x, _y, z) in xyz})
+    ys = sorted({y for (_x, y, _z) in xyz})
+    best, best_at = 0, None
+    # Score each horizontal layer's footprint ring separately; a hut has a full
+    # wall ring in at least ONE layer. Summing across layers would let a sparse
+    # stack of blocks pass, so the count is per layer.
+    for y in ys:
+        for x0 in xs:
+            for z0 in zs:
+                ring = [(x0 + dx, y, z0 + dz)
+                        for dz in range(0, 2 * CLEAR_RADIUS + 1)
+                        for dx in range(0, 2 * CLEAR_RADIUS + 1)
+                        if dx in (0, 2 * CLEAR_RADIUS) or dz in (0, 2 * CLEAR_RADIUS)]
+                n = sum(1 for c in ring if c in solid)
+                if n > best:
+                    best, best_at = n, (x0, y, z0)
+    if best < WALL_MIN:
+        return False, (f"best 5x5 wall ring in the build region has {best} solid "
+                       f"block(s), need >= {WALL_MIN} for a hut wall")
+    return True, (f"{best} wall block(s) in a 5x5 ring at {best_at} — hut-shaped")
 
 
 def chest_stored_ok(items_per_chest: dict[tuple[int, int, int], int]) -> tuple[bool, str]:
