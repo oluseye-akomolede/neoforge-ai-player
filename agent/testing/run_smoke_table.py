@@ -100,6 +100,16 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
         # settle never passes a last_result_text, so a round-trip can never
         # settle it. Record it as not-round-trippable, not ERROR, so it stops
         # inflating the harness-error count.
+        if proc.returncode == 2 and "come_to_me is dropped from v1" in (proc.stderr or ""):
+            # Owner dropped come_to_me from v1 (12-01 13:52Z): it needs a real
+            # second player, and bots cannot see other bots
+            # (BotPlayer.java:97-100). The runner refuses it; record the exact
+            # reason as not-measured, never as a pass/fail/error.
+            row["verdict"] = "not measured"
+            row["cause"] = ("no real player on the eval server; bots cannot "
+                            "see other bots (BotPlayer.java:97-100)")
+            row["seconds"] = wall
+            return row
         if proc.returncode == 2 and "needs_world=False" in (proc.stderr or ""):
             row["verdict"] = "not round-trippable"
             row["cause"] = "needs_world=False: criterion is result_text, which " \

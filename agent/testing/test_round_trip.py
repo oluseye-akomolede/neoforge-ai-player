@@ -878,15 +878,16 @@ class FailureCauseOnlyForFailuresTest(unittest.TestCase):
                         "a seen plan with no close is a timeout to the classifier")
 
 
-class TestStandinIsAlwaysDespawned(unittest.TestCase):
-    """come_to_me spawns a stand-in bot; a failed trial must not leak it.
+class TestComeToMeSpawnsNoStandin(unittest.TestCase):
+    """come_to_me is dropped from v1 (owner, 12-01 13:52Z): no stand-in is spawned.
 
-    The stand-in is despawned in a `finally`, so a `run_one` that raises must
-    still clean it up. Mutant: remove the try/finally and let despawn run only
-    on success -> this test's despawned list stays empty and it reddens.
+    A spawned bot is invisible to getPlayers()/the level (BotPlayer.java:97-100),
+    so a stand-in could never be followed or read. The runner must NOT spawn one
+    and must submit the order through the player path as "eval-harness". Mutant:
+    re-add the spawn_standin call -> the spawned list fills and this reddens.
     """
 
-    def test_standin_despawned_when_run_raises(self):
+    def test_come_to_me_never_spawns_a_standin(self):
         import types
         import eval_world as EW
         import run_round_trip as R
@@ -894,8 +895,8 @@ class TestStandinIsAlwaysDespawned(unittest.TestCase):
         import task_suite as TS
         import order_path as OP
 
-        despawned = []
         spawned = []
+        seen_player = {}
         args = types.SimpleNamespace(trial="t1", plan_timeout=1,
                                      close_timeout=1, model=None)
         task = [t for t in TS.TASKS if t.name == "come_to_me"][0]
@@ -906,12 +907,12 @@ class TestStandinIsAlwaysDespawned(unittest.TestCase):
             report["steps"].append(d)
             return d
 
+        def fake_run_one(world, task, trial, plan_timeout_s, close_timeout_s,
+                         model, player):
+            seen_player["player"] = player
+            raise RuntimeError("stop after observing the submit")
+
         world = types.SimpleNamespace(bot_name="Evaluator")
-        holder = {"err": None}
-
-        def boom(*a, **k):
-            raise RuntimeError("plan crashed")
-
         with mock.patch.object(EW, "measure_boot",
                                return_value={"memory_peak_bytes": 1}), \
              mock.patch.object(OP, "assert_no_oom_kill",
@@ -932,13 +933,10 @@ class TestStandinIsAlwaysDespawned(unittest.TestCase):
                                    __dict__={"ok": True, "failures": []})), \
              mock.patch.object(EW, "spawn_standin",
                                side_effect=lambda w, n: spawned.append(n) or {}), \
-             mock.patch.object(EW, "move_entity", return_value={}), \
-             mock.patch.object(EW, "despawn_standin",
-                               side_effect=lambda w, n: despawned.append(n) or {}), \
-             mock.patch.object(RT, "run_one", side_effect=boom):
+             mock.patch.object(RT, "run_one", side_effect=fake_run_one):
             with self.assertRaises(RuntimeError):
                 R._run_against_world(world, task, args, report, step, "x")
 
-        self.assertEqual(spawned, ["EvalStandin"])
-        self.assertEqual(despawned, ["EvalStandin"],
-                         "a crashed come_to_me trial leaked its stand-in bot")
+        self.assertEqual(spawned, [], "come_to_me must not spawn a stand-in")
+        self.assertEqual(seen_player.get("player"), "eval-harness",
+                         "the order must go through the player path as eval-harness")

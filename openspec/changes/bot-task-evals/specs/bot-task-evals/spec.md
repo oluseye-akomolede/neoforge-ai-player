@@ -42,6 +42,13 @@ Each eval task MUST be a declarative file giving: an id, a setup (arena reset, s
 - THEN its prior step orders the bot to clear an area and records that area
 - AND the measured step passes only if the bot ends within the recorded area
 
+#### Scenario: come_to_me is not measured in v1
+- GIVEN the v1 task set
+- WHEN the suite runs
+- THEN come_to_me is reported as "not measured: no real player on the eval server; bots cannot see other bots (BotPlayer.java:97-100)"
+- AND no stand-in bot is spawned in its place
+- AND come_to_me is not counted as a pass or a fail in the totals
+
 ### Requirement: Trials Are Independent
 Every trial MUST start from a reset state: the arena restored, the bot's inventory and position set by the task setup, and the bot's semantic memory and plan memory isolated from other trials and from the live bots. Plan memory is file-based (`plan_store` writes `<bot>_current.json` and `archive/*.json` under `$AIBOT_PLANS_DIR`, and `plan_memory` rebuilds its index from that archive), so a reset that only wipes database rows does not isolate trials. Trial order MUST be shuffled across tasks and arms within a run.
 

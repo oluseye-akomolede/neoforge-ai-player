@@ -119,6 +119,17 @@ def main(argv=None) -> int:
         print(f"task {task.name!r} needs_world=False; a round-trip is pointless "
               "for it — run it with task_suite directly", file=sys.stderr)
         return 2
+    if task.world_check == "come_to_me":
+        # Owner decision (12-01 13:52Z): come_to_me is DROPPED from v1. "Come to
+        # me" resolves to the order's sender, which requires a real second
+        # player on the eval server. A spawned stand-in cannot substitute: a bot
+        # is inserted into playersByUUID only, not getPlayers() or the level
+        # (BotPlayer.java:97-100), so the follower and RCON never see it. Rather
+        # than spawn a doomed stand-in, refuse and let the report say so.
+        print("come_to_me is dropped from v1: no real player on the eval server; "
+              "bots cannot see other bots (BotPlayer.java:97-100) — not measured",
+              file=sys.stderr)
+        return 2
     if not task.decidable and not task.world_check:
         # Refuse before spending a 10Gi pod and ~20 minutes: the task has
         # neither a criterion nor a harness world check, so nothing could settle
@@ -247,22 +258,17 @@ def _print_report(report, task, args, name) -> None:
     print(f"  pod deleted" if report.get("destroyed") else "  pod KEPT (--keep)")
 
 
-def _gather_world_readings(world, task, anchor, night_start,
-                           standin=None, box=None) -> dict:
+def _gather_world_readings(world, task, anchor, night_start, box=None) -> dict:
     """Collect, over RCON, whatever `task.world_check` needs to decide.
 
     Every read raises WorldReadingError if the world cannot be read; that
     propagates as a harness fault, never a False verdict. `anchor` is the
     spawn coordinate the task filled from the world, so the scan is centred on
-    where the bot actually is, not an assumed origin. `standin` is the name of
-    the spawned stand-in player for come_to_me; `box` is the clear box for
-    return_to_box (both gathered by the caller from the world it already read).
+    where the bot actually is, not an assumed origin. `box` is the clear box for
+    return_to_box (gathered by the caller from the world it already read).
+    come_to_me, which needed a stand-in player position, is dropped from v1 and
+    refused before this runs, so it is not handled here.
     """
-    if task.world_check == "come_to_me":
-        if not standin:
-            raise OP.HarnessError("come_to_me: no stand-in player name was supplied")
-        return {"bot_pos": EW.read_bot_position(world, world.bot_name),
-                "standin_pos": EW.read_entity_pos(world, standin)}
     if task.world_check == "return_to_box":
         if not box:
             raise OP.HarnessError("return_to_box: no clear box was captured")
@@ -395,25 +401,12 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     if task.world_check in ("clear_area", "build_hut", "store_in_chest"):
         world_anchor = RT.world_placeholders(world, task).get("spawn") or {}
 
-    # come_to_me: "come to me" resolves to the ORDER'S SENDER, not a mark. A
-    # spawned second bot is a real ServerPlayer (BotServerPlayer extends
-    # ServerPlayer), so the harness spawns one agent-less stand-in, moves it a
-    # few blocks off spawn, submits the order with player=<standin>, and the
-    # planner emits Follow/goto_player <standin> (planner.py:606,621). The
-    # stand-in is despawned in `finally` so a failed trial never leaks a bot.
-    # The BOX for clear_area/return_to_cleared is the anchor +/- the same
-    # radius the RCON scan uses, so the order's named coordinates and the
-    # scanned cells are ONE box.
-    standin = None
+    # The BOX for clear_area/return_to_cleared is the anchor +/- the same radius
+    # the RCON scan uses, so the order's named coordinates and the scanned cells
+    # are ONE box. (come_to_me is dropped from v1 and refused above, so there is
+    # no stand-in to spawn; orders go through the player path as "eval-harness".)
     box = None
-    if task.world_check == "come_to_me":
-        standin = "EvalStandin"
-        sp = RT.world_placeholders(world, task).get("spawn") or {}
-        spawned = EW.spawn_standin(world, standin)  # raises if refused
-        report["standin"] = {"name": standin, "spawn": sp, "spawn_reply": spawned}
-        EW.move_entity(world, standin, sp.get("x", 0) + 3, sp.get("y", 64),
-                       sp.get("z", 0) + 3)
-    elif task.world_check in ("clear_area", "return_to_box"):
+    if task.world_check in ("clear_area", "return_to_box"):
         import world_checks as WC
         sp = RT.world_placeholders(world, task).get("spawn") or {}
         r, h = WC.CLEAR_RADIUS, WC.CLEAR_HEIGHT
@@ -422,25 +415,18 @@ def _run_against_world(world, task, args, report, step, name) -> int:
                "box_x1": cx + r, "box_y1": cy + h, "box_z1": cz + r}
         report["box"] = box
 
-    try:
-        rt = RT.run_one(world, task, trial=args.trial,
-                        plan_timeout_s=args.plan_timeout,
-                        close_timeout_s=args.close_timeout,
-                        model=(report.get("model_resolved") or {}).get("model"),
-                        player=standin or "eval-harness")
-    finally:
-        if standin:
-            try:
-                EW.despawn_standin(world, standin)
-            except Exception as exc:      # a leaked bot must not mask the result
-                report.setdefault("standin_cleanup_error", str(exc))
+    rt = RT.run_one(world, task, trial=args.trial,
+                    plan_timeout_s=args.plan_timeout,
+                    close_timeout_s=args.close_timeout,
+                    model=(report.get("model_resolved") or {}).get("model"),
+                    player="eval-harness")
     report["round_trip"] = rt.as_dict()
 
     if task.world_check:
         s = step(f"world-check: {task.world_check}")
         anchor = world_anchor or RT.world_placeholders(world, task).get("spawn") or {}
         readings = _gather_world_readings(world, task, anchor, night_start,
-                                          standin=standin, box=box)
+                                          box=box)
         wc = TS.world_state_check(task, readings)
         report["world_check"] = {
             "kind": task.world_check, "satisfied": wc.satisfied,
