@@ -103,6 +103,14 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
       it changes the runner's setup path and needs the lead's call on whether o3/return
       should count as a travelled pass. The smoke6 `return_to_cleared` PASS is therefore
       NOT yet evidence the bot can return; treat it as unproven until displacement lands.
+- [ ] 4.7 (12-01) store_in_chest perfect-build probe returned UNREAD, not a verdict: the
+      probe wrote 2 RCON commands (setblock chest + item replace) but `read_chests` found
+      no chest cell (`chest_stored_ok` correctly RAISES "no chest contents were read",
+      never a silent pass — good). So the check's own correctness for store_in_chest is
+      UNPROVEN either way; the probe's chest placement needs fixing first (likely
+      `setblock` landing in a cell the read band/search does not cover, or a solid cell).
+      Do not read this as "the check is wrong" — the check behaved correctly (raise, not
+      pass). Retry after fixing the probe's placement.
 
 ## 5. Metrics, reasons, report
 - [ ] 5.1 Per-trial record (spec: Trial Metrics and Failure Reasons; tokens in/out depend on 3.1a); failure reason classified from agent log markers, not by an LLM.
