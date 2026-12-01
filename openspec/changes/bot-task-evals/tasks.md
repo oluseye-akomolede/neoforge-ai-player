@@ -93,6 +93,16 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
       question (why doesn't the smelt plan close?), not a one-line grader fix, so per the
       lead it is told first rather than fixed blind. Do not conflate with the empty-{}
       hypothesis until the plan-close path is traced.
+- [ ] 4.6 (finding, 12-01, needs a decision) `return_to_box` is trivially passable: the
+      box is centred on the spawn anchor and the runner does NOT move the bot out of it
+      before the order. A bot that does nothing stays at spawn, which is inside the box,
+      so `in_box_ok` returns True. This affects `return_to_cleared` AND `o3` (its vague
+      twin): a "pass" there may be a free pass, not travelling the bot did. To grade real
+      travel the bot must be displaced several blocks OUTSIDE the box before the order
+      (the `come_to_me` task already does this for the stand-in player). Not fixed here —
+      it changes the runner's setup path and needs the lead's call on whether o3/return
+      should count as a travelled pass. The smoke6 `return_to_cleared` PASS is therefore
+      NOT yet evidence the bot can return; treat it as unproven until displacement lands.
 
 ## 5. Metrics, reasons, report
 - [ ] 5.1 Per-trial record (spec: Trial Metrics and Failure Reasons; tokens in/out depend on 3.1a); failure reason classified from agent log markers, not by an LLM.
