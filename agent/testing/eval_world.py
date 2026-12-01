@@ -1199,6 +1199,18 @@ def read_block_at(world: EvalWorld, bot_name: str, x: int, y: int, z: int) -> st
 # prints the password. This is the only new route into the world, and it is
 # read-only: every command here is `execute if`/`data get`/`time query`/`data
 # get entity`. No setblock, no summon, no time set.
+def _rcon_client_source() -> str:
+    """The body of `rcon_client.py`, ready to run as a stdin script.
+
+    The stdin script executes at module scope, so the client's top-level
+    `def connect` / `def command` land in the script's globals and the command
+    loop calls them directly. Docstrings are kept (harmless); the file has no
+    `if __name__` block, so nothing executes on import side-effects.
+    """
+    path = Path(__file__).with_name("rcon_client.py")
+    return path.read_text()
+
+
 def rcon_commands(world: EvalWorld, cmds: list[str],
                   timeout: int = 60) -> list[str]:
     """Run read-only RCON commands on the eval server; return their replies.
@@ -1210,20 +1222,25 @@ def rcon_commands(world: EvalWorld, cmds: list[str],
     WorldReadingError (UNREAD), never a block or a zero.
     """
     script = (
+        # The client module travels WITH the script rather than being imported
+        # from the image: the agent container has sockets but shipping
+        # rcon_client.py into it would change the image under evaluation, and a
+        # bare `import rcon_client` failed in-pod (12-01, ModuleNotFoundError).
+        # Embedding the file's own source means the pod runs the exact code the
+        # unit tests cover — one source of truth, no vendored copy to drift.
+        _rcon_client_source() + "\n"
         "import os, sys, json\n"
-        "sys.path.insert(0, '/opt/aibot-agent')\n"
-        "import rcon_client as R\n"
         f"cmds = json.loads({json.dumps(json.dumps(cmds))})\n"
         "pw = os.environ.get('RCON_PASSWORD', '')\n"
         "out = []\n"
         "try:\n"
-        "    sock = R.connect('127.0.0.1', 25575, password=pw, timeout=10)\n"
+        "    sock = connect('127.0.0.1', 25575, password=pw, timeout=10)\n"
         "except Exception as e:\n"
         "    print(json.dumps({'error': 'connect: ' + type(e).__name__ + ': ' + str(e)}))\n"
         "    sys.exit(0)\n"
         "for c in cmds:\n"
         "    try:\n"
-        "        out.append(R.command(sock, c))\n"
+        "        out.append(command(sock, c))\n"
         "    except Exception as e:\n"
         "        out.append('RCON_ERROR: ' + type(e).__name__ + ': ' + str(e))\n"
         "sock.close()\n"

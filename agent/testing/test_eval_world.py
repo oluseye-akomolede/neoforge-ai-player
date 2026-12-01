@@ -809,3 +809,53 @@ class ResetArenaTest(unittest.TestCase):
         finally:
             EW.read_bot_position = saved
         self.assertFalse(rep.checks["bot_position"])
+
+
+class RconCommandsTest(unittest.TestCase):
+    """rcon_commands must EMBED the client, not import it in-pod.
+
+    A bare `import rcon_client` inside the agent container raised
+    ModuleNotFoundError on the first live come_to_me trial (12-01): the client
+    is not shipped in the image, and adding it would change the image under
+    evaluation. The generated stdin script now carries rcon_client.py's own
+    source, so the pod runs exactly the code the unit tests cover.
+
+    KILLS:
+      * reverting to `import rcon_client` (the live failure) ->
+        test_the_script_embeds_the_client_not_an_import
+    """
+
+    def _capture(self, replies, cmds=None):
+        world = types.SimpleNamespace(namespace="ns", pod_name="pod")
+        sources = []
+        cmds = cmds or ["execute if block 0 64 0 minecraft:air"]
+
+        def fake_kubectl(*a, **k):
+            sources.append(k.get("input_text") or "")
+            return types.SimpleNamespace(
+                stdout=json.dumps({"results": replies}) + "\n",
+                returncode=0, stderr="")
+
+        orig = EW._kubectl
+        EW._kubectl = fake_kubectl
+        try:
+            out = EW.rcon_commands(world, cmds)
+        finally:
+            EW._kubectl = orig
+        return out, sources
+
+    def test_the_script_embeds_the_client_not_an_import(self):
+        out, sources = self._capture(["Test passed"])
+        self.assertIn("def connect", sources[0])
+        self.assertIn("def command", sources[0])
+        self.assertNotIn("import rcon_client", sources[0])
+
+    def test_it_round_trips_results(self):
+        out, _ = self._capture(
+            ["Test passed", "second"], cmds=["c1", "c2"])
+        self.assertEqual(out, ["Test passed", "second"])
+
+    def test_the_embedded_client_compiles(self):
+        _, sources = self._capture(["ok"])
+        # The script as a whole must be valid Python before it reaches the pod.
+        compile(sources[0], "<pod>", "exec")
