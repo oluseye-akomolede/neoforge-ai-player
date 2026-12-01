@@ -265,7 +265,7 @@ def _strategy_result_text(subtask: Subtask, last_result_text: str) -> tuple[bool
 _FALLBACK_PROMPT = """You are an evaluator. Given a subtask's completion criterion and
 the most recent execution evidence, judge whether the criterion is satisfied.
 
-Output ONLY JSON: {"satisfied": true|false, "reason": "<short>"}
+Output ONLY JSON: {{"satisfied": true|false, "reason": "<short>"}}
 No prose, no fences.
 
 Criterion: {criterion}

@@ -104,6 +104,21 @@ Each trial MUST record pass/fail, time to pass, model call count, tokens in and 
 - WHEN the bot replies with a clarifying question instead of acting
 - THEN the trial fails with reason `asked_to_clarify`
 
+### Requirement: Grading Is Trustworthy and Never Crashes
+The success verdict MUST come from the task's world-state check, not from the bot's own report of what it did; a bot's self-assessment is not ground truth. Every grading strategy MUST be able to run on any criterion without raising: the L3 fallback grader builds its prompt from a fixed template and MUST render that template correctly for any criterion text, including text that resembles a JSON example. If a grading step nevertheless fails, the trial MUST be reported as `harness_error` and excluded from success rates, never scored as a task failure.
+
+#### Scenario: The L3 fallback grader renders its prompt
+- GIVEN a subtask whose criterion reaches the L3 fallback grading strategy
+- WHEN `_strategy_l3_fallback` builds its prompt from the criterion, description and last result
+- THEN it produces a prompt containing those three values
+- AND it does not raise, even though the template contains a literal JSON example with braces
+
+#### Scenario: A grader crash is not a task failure
+- GIVEN a trial whose grading step fails inside the pod (a non-zero exit from the evaluator)
+- WHEN the trial is recorded
+- THEN its outcome is `harness_error`, counted separately
+- AND it is not counted as a pass or a fail in the task's success rate
+
 ### Requirement: Eval Report
 A run MUST produce a report giving, per task and arm: trials, success rate with a 95% interval, median time to pass, median calls and tokens, and failure-reason counts; plus an overall comparison and the cost of each arm. The report MUST state which playtest failures each task reproduces.
 
