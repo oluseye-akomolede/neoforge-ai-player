@@ -1233,6 +1233,11 @@ def _rcon_client_source() -> str:
 # was ever written — reported as a bare TimeoutExpired, which reads like a dead
 # server. The exec budget must exceed the socket budget by the startup margin.
 RCON_EXEC_MARGIN_S = 30
+# A batch of read-only commands runs in ONE exec. After the settle fix a single
+# `execute if block` reply ends in ~settle (well under a second), so budget
+# generously per command; a 125-cell clear-area scan then needs ~2s live, not
+# the 40s a single-command budget allowed before the 12-01 smoke2 stall.
+RCON_PER_CMD_BUDGET_S = 3
 # The mc-server's RCON port binds during boot, before the world has loaded and
 # the RCON handler answers; a connect there opens TCP then times out on the
 # login reply. That window is a boot race, not a dead server, so retry the
@@ -1260,9 +1265,15 @@ def rcon_commands(world: EvalWorld, cmds: list[str],
     harness holds. A connect failure or a per-command error raises
     WorldReadingError (UNREAD), never a block or a zero.
 
-    `timeout` is the in-pod SOCKET budget only. The exec subprocess is given
-    RCON_EXEC_MARGIN_S more than that, and a boot-race timeout is retried for
-    up to RCON_BOOT_WINDOW_S before the reading is declared unavailable.
+    `timeout` is the in-pod SOCKET budget for the FIRST packet of each command.
+    The exec subprocess is sized for the WHOLE batch: each command costs at most
+    ~settle (a reply then silence) once answered, so N read-only commands need
+    roughly N x RCON_PER_CMD_BUDGET_S, not one command's socket timeout. Sizing
+    it for a single command (12-01 smoke2) made a 125-cell clear-area scan —
+    one exec, 125 `execute if block` reads — time out at a 40s budget even
+    though every read answered in under a second, which read as a dead RCON
+    handler. A boot-race timeout is still retried for up to RCON_BOOT_WINDOW_S
+    before the reading is declared unavailable.
     """
     import subprocess
     script = (
@@ -1290,7 +1301,8 @@ def rcon_commands(world: EvalWorld, cmds: list[str],
         "sock.close()\n"
         "print(json.dumps({'results': out}))\n"
     )
-    exec_deadline = timeout + RCON_EXEC_MARGIN_S
+    exec_deadline = max(timeout + RCON_EXEC_MARGIN_S,
+                        len(cmds) * RCON_PER_CMD_BUDGET_S + RCON_EXEC_MARGIN_S)
     waited = 0
     while True:
         try:

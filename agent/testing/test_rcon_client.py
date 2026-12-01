@@ -41,6 +41,9 @@ class StubSock:
     def settimeout(self, t):
         self.timeout = t
 
+    def gettimeout(self):
+        return getattr(self, "timeout", None)
+
     def close(self):
         self.closed = True
 
@@ -206,6 +209,61 @@ class TestCommand(unittest.TestCase):
         incoming = frame(2, R.SERVERDATA_RESPONSE_VALUE, "abc")[:-3]
         with self.assertRaises(R.RconError):
             self._run(incoming)
+
+
+class TestSettleIsShortOverARealSocket(unittest.TestCase):
+    """The reply must end in ~settle, NOT in the full socket timeout.
+
+    12-01 smoke2: clear_area scanned a whole volume with hundreds of
+    `execute if block` reads in one exec. Vanilla answers each with ONE packet
+    then silence. If `command` discovered that silence by waiting the socket's
+    full timeout, every read cost `timeout` seconds and the batch blew the exec
+    budget — a stall indistinguishable from a dead RCON handler. This drives
+    the REAL `command` over a REAL loopback socket whose peer sends one packet
+    and then HOLDS the connection open (never closes), so only the settle
+    window can end the read. Assert wall time is near settle, far under the
+    socket timeout.
+    """
+
+    def test_single_packet_reply_ends_in_settle_not_timeout(self):
+        import threading
+        import time
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        host, port = srv.getsockname()
+        reply = frame(2, R.SERVERDATA_RESPONSE_VALUE, "The time is 5\n")
+        held = threading.Event()
+
+        def server():
+            conn, _ = srv.accept()
+            try:
+                conn.recv(1024)                 # swallow the request frame
+                conn.sendall(reply)             # one packet ...
+                held.wait(3.0)                  # ... then SILENCE, socket open
+            finally:
+                conn.close()
+
+        th = threading.Thread(target=server, daemon=True)
+        th.start()
+        try:
+            cli = socket.create_connection((host, port), timeout=5.0)
+            t0 = time.monotonic()
+            out = R.command(cli, "time query daytime", settle=0.4)
+            elapsed = time.monotonic() - t0
+            cli.close()
+        finally:
+            held.set()
+            th.join(1.0)
+            srv.close()
+
+        self.assertEqual(out, "The time is 5\n")
+        # Settle is 0.4 s and the socket timeout is 5 s. A regression to
+        # "wait the full socket timeout" would take ~5 s; this must be well under.
+        self.assertLess(elapsed, 2.0,
+                        f"single-packet reply took {elapsed:.2f}s — settle window "
+                        "is not ending the read early (batch reads would stall)")
 
 
 if __name__ == "__main__":

@@ -880,7 +880,8 @@ class RconExecBudgetTest(unittest.TestCase):
 
         def fake_kubectl(*a, **k):
             seen.append(k.get("timeout"))
-            return types.SimpleNamespace(stdout='{"results": ["r"]}', returncode=0)
+            body = json.dumps({"results": ["r"] * len(cmds)})
+            return types.SimpleNamespace(stdout=body, returncode=0)
 
         orig = EW._kubectl
         EW._kubectl = fake_kubectl
@@ -894,6 +895,17 @@ class RconExecBudgetTest(unittest.TestCase):
         budget = self._capture_timeout(["list"])
         self.assertEqual(budget, 10 + EW.RCON_EXEC_MARGIN_S)
         self.assertGreater(budget, 10)
+
+    def test_exec_budget_scales_with_batch(self):
+        # 12-01 smoke2: clear_area sends a 125-cell `execute if block` batch in
+        # ONE exec. A budget sized for a single command (10 + margin) timed out
+        # even though every read answered sub-second — it read as a dead RCON
+        # handler. The budget must grow with the command count. Mutant: revert
+        # to `timeout + margin` and this reddens because 40 < 125 * per-cmd.
+        n = 125
+        budget = self._capture_timeout(["execute if block 0 0 0 minecraft:air"] * n)
+        self.assertGreaterEqual(budget, n * EW.RCON_PER_CMD_BUDGET_S)
+        self.assertGreater(budget, 10 + EW.RCON_EXEC_MARGIN_S)
 
     def test_timeout_retries_then_raises(self):
         import subprocess

@@ -108,7 +108,8 @@ def connect(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
         raise
 
 
-def command(sock: socket.socket, cmd: str, request_id: int = 2) -> str:
+def command(sock: socket.socket, cmd: str, request_id: int = 2,
+            settle: float = 0.4) -> str:
     """Run one command and return its full output.
 
     Completion is detected WITHOUT depending on the empty type-0 terminator.
@@ -117,8 +118,8 @@ def command(sock: socket.socket, cmd: str, request_id: int = 2) -> str:
     then goes silent — it never sends the empty trailer the Source-RCON spec
     describes. The old loop waited for that trailer forever and hung to the
     socket timeout on every command, which read as "the RCON handler never
-    replied" even though the reply had already arrived. So the loop now ends on
-    the FIRST of these:
+    replied" even though the reply had already arrived. So the loop ends on the
+    FIRST of:
 
       * an empty type-0 packet (the spec's terminator, still honoured for any
         server that does send it);
@@ -127,34 +128,52 @@ def command(sock: socket.socket, cmd: str, request_id: int = 2) -> str:
       * socket silence / EOF AFTER at least one packet (the reply ended, the
         server simply has nothing more to say).
 
-    Silence BEFORE any packet is still an error: the server never answered, and
+    Silence before any packet is still an error: the server never answered, and
     returning "" there would be the forbidden confusion of "could not read"
     with "the world says false".
+
+    `settle` is the wait for a FOLLOW-UP packet once the first packet has
+    arrived. It must be short: the real reply is a single packet followed by
+    silence, so waiting the full socket timeout to discover the silence would
+    cost `timeout` seconds PER COMMAND — which, for a batch like a clear-area
+    scan's hundreds of `execute if block` reads in one exec, blows the exec
+    budget and looks exactly like a stall (12-01 smoke2: it did). The FIRST
+    packet keeps the socket's own timeout, since that wait is the genuine
+    "server did not answer" case and is the only one worth a long wait.
     """
+    orig_timeout = sock.gettimeout()
     sock.sendall(_packet(request_id, SERVERDATA_EXECCOMMAND, cmd))
     parts = []
-    while True:
-        try:
-            rid, ptype, body = _read_packet(sock)
-        except (socket.timeout, TimeoutError):
-            if parts:
-                break            # silence after a reply = the reply is complete
-            raise                # nothing at all: let the caller see UNREAD
-        except RconError as e:
-            # A stub/closed stream ends the same way a real idle socket does:
-            # "closed after 0 of 4 bytes" mid-frame was the old hang's twin.
-            if parts and "closed after" in str(e):
+    try:
+        while True:
+            # First packet: wait the socket's full timeout (a real no-answer).
+            # After that: only a short settle, because the reply is the packets
+            # that already arrived and the server then goes silent.
+            sock.settimeout(orig_timeout if not parts else settle)
+            try:
+                rid, ptype, body = _read_packet(sock)
+            except (socket.timeout, TimeoutError):
+                if parts:
+                    break        # silence after a reply = the reply is complete
+                raise            # nothing at all: let the caller see UNREAD
+            except RconError as e:
+                # A stub/closed stream ends the same way a real idle socket does:
+                # "closed after 0 of 4 bytes" mid-frame was the old hang's twin.
+                if parts and "closed after" in str(e):
+                    break
+                raise
+            if rid != request_id:
+                # Another command's reply is already queued ahead of this one.
+                # Treat it as end-of-reply rather than appending (or raising on) it.
                 break
-            raise
-        if rid != request_id:
-            # Another command's reply is already queued ahead of this one.
-            # Treat it as end-of-reply rather than appending (or raising on) it.
-            break
-        if ptype != SERVERDATA_RESPONSE_VALUE:
-            # Some servers interleave; anything not a response to this command
-            # is a protocol surprise, not output to keep.
-            raise RconError(f"unexpected packet type {ptype} while reading {cmd!r}")
-        if body == "":
-            break                # the spec's explicit terminator
-        parts.append(body)
+            if ptype != SERVERDATA_RESPONSE_VALUE:
+                # Some servers interleave; anything not a response to this command
+                # is a protocol surprise, not output to keep.
+                raise RconError(f"unexpected packet type {ptype} while reading {cmd!r}")
+            if body == "":
+                break            # the spec's explicit terminator
+            parts.append(body)
+    finally:
+        sock.settimeout(orig_timeout)
     return "".join(parts)
+
