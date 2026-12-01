@@ -486,7 +486,12 @@ def summary(outcomes: list[TaskOutcome]) -> dict:
 
 
 # ── filling world-derived placeholders ─────────────────────────────────────
-_PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
+# Placeholder names may contain digits: the clear_area / return_to_box box is
+# named box_x0, box_y1, … . An earlier [a-z_]+ class silently skipped every
+# {box_x0}-style name, so placeholders() reported none for those tasks and
+# fill() then raised KeyError on the untouched template (12-01 smoke run:
+# clear_area and return_to_cleared both died with KeyError: 'box_x0').
+_PLACEHOLDER = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
 
 
 class UnfilledPlaceholder(ValueError):

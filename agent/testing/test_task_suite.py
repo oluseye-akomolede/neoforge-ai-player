@@ -251,6 +251,23 @@ class TestWorldDerivedPlaceholders(unittest.TestCase):
         self.assertNotIn("{", f.criteria)
         self.assertNotIn("{", f.order_text)
 
+    def test_digit_suffixed_box_placeholders_are_discovered_and_fillable(self):
+        # box_x0/box_y1/… contain DIGITS. A [a-z_]+ placeholder regex skipped
+        # them, so placeholders() saw none, and fill() raised KeyError on the
+        # unfilled template — the clear_area / return_to_cleared smoke failures.
+        import task_suite as T
+        for name in ("clear_area", "return_to_cleared"):
+            t = [x for x in T.TASKS if x.name == name][0]
+            need = T.placeholders(t)
+            self.assertIn("box_x0", need, f"{name} lost its box_x0 placeholder")
+            self.assertIn("box_z1", need, f"{name} lost its box_z1 placeholder")
+            vals = {"box_x0": 1, "box_y0": 2, "box_z0": 3,
+                    "box_x1": 4, "box_y1": 5, "box_z1": 6}
+            f = T.fill(t, vals)
+            self.assertNotIn("{", f.order_text, f"{name} order left a brace")
+            self.assertIn("(1, 2, 3)", f.order_text)
+            self.assertIn("(4, 5, 6)", f.order_text)
+
     def test_fill_raises_when_a_value_is_missing(self):
         import task_suite as T
         t = [x for x in T.TASKS if x.name == "goto_coords"][0]
