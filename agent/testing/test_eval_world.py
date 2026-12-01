@@ -1046,3 +1046,34 @@ class KubectlBindsStdinTest(unittest.TestCase):
             EW._kubectl("exec", "-i", "--", "python3", "-", input_text="print(1)")
         _, kwargs = calls[0]
         self.assertEqual(kwargs.get("input"), "print(1)")
+        # And stdin MUST be None: subprocess.run raises "stdin and input
+        # arguments may not both be used" when both are set. This killed the
+        # 12-01 10:xxZ come_to_me v2 trial before any pod work. A fake_run
+        # cannot raise it, so assert the argument shape here too.
+        self.assertIsNone(kwargs.get("stdin"),
+                          "input= and stdin= both set: subprocess.run will "
+                          "raise ValueError before the command runs")
+
+    def test_real_run_accepts_the_built_kwargs(self):
+        """Drive the REAL subprocess.run so the both-set ValueError can surface.
+
+        Fake-run tests assert call shapes but never execute subprocess.run's
+        own validation. Here we call it for real with a trivial command that
+        consumes the script on stdin, so a regression to unconditional
+        stdin=DEVNULL raises the actual ValueError.
+        """
+        # subprocess.run validates stdin-vs-input BEFORE it spawns, so:
+        #   - both set  -> ValueError (the bug)        <- must NOT happen
+        #   - input only -> spawn attempt -> FileNotFoundError (kubectl absent)
+        # Force an empty PATH so kubectl is definitely not found and the only
+        # outcome past validation is FileNotFoundError.
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = ""
+        try:
+            EW._kubectl("exec", "-i", "--", "python3", "-", input_text="x")
+        except FileNotFoundError:
+            pass  # got past validation: correct
+        except ValueError as e:
+            self.fail(f"_kubectl built a stdin+input call: {e}")
+        finally:
+            os.environ["PATH"] = old_path

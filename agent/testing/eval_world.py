@@ -99,10 +99,13 @@ def _kubectl(*args, capture=True, timeout=30, input_text=None) -> subprocess.Com
     # blocked forever on the 2026-12-01 10:10Z come_to_me trial (the same
     # sweep took 1.4 s with stdin bound). Bound to DEVNULL when there is no
     # input; the input_text path (`exec -i` script delivery) still sends the
-    # script: input= and stdin= both set means input wins and DEVNULL is never
-    # opened.
+    # script. subprocess.run raises "stdin and input arguments may not both be
+    # used" if both are set — which killed the first 12-01 come_to_me v2 trial
+    # before any pod work. So the binding is CONDITIONAL, not additive: DEVNULL
+    # only when there is no input_text.
+    stdin = subprocess.DEVNULL if input_text is None else None
     return subprocess.run(["kubectl", *args], capture_output=capture,
-                          input=input_text, stdin=subprocess.DEVNULL,
+                          input=input_text, stdin=stdin,
                           text=True, timeout=timeout)
 
 
