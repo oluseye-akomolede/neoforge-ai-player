@@ -318,6 +318,31 @@ class TestTolerancesAreStatedAndPinned(unittest.TestCase):
         # so 2*per-axis must stay strictly under it.
         self.assertLess(2 * EW.ResetReport.TOLERANCE_HORIZONTAL, horiz)
 
+    def test_all_tolerances_imports_like_the_runner(self):
+        """The runner runs from agent/ with only testing/ on sys.path, so the
+        eval_world import inside all_tolerances must be BARE `import
+        eval_world`. A hardcoded `import testing.eval_world` raised
+        ModuleNotFoundError on the first live trial (12-01) while every
+        package-mode unit test stayed green. This subprocess reproduces the
+        runner's mode exactly."""
+        import subprocess
+        import sys
+        import os
+        code = (
+            "import sys, os;"
+            "sys.path.insert(0, os.path.abspath('.'));"
+            "import task_suite as TS;"
+            "t=[x for x in TS.TASKS if x.name=='goto_coords'][0];"
+            "print(len(TS.all_tolerances(t)))"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "4")
+
     def test_every_world_task_reports_the_arena_gate(self):
         for t in TASKS:
             names = {w for w, _, _ in task_suite.all_tolerances(t)}

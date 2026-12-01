@@ -120,7 +120,13 @@ def _arena_tolerances() -> tuple[tuple[str, float, str], ...]:
     pulls in the kubectl surface, which the criteria-only unit tests must not
     need.
     """
-    import testing.eval_world as EW
+    # `testing/` is on sys.path when the suite runs (`-t .` from agent/), so
+    # the module is bare `eval_world`; `testing.eval_world` raises
+    # ModuleNotFoundError in that mode (hit on the first live trial, 12-01).
+    try:
+        import eval_world as EW
+    except ModuleNotFoundError:            # pragma: no cover - package mode
+        import testing.eval_world as EW
 
     return (
         ("arena_horizontal_axis", EW.ResetReport.TOLERANCE_HORIZONTAL,
