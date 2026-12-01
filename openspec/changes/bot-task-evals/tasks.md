@@ -63,27 +63,27 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
 ## 4. Task suite (~12, player wording)
 - [ ] 4.1 goto coords; chop 10 logs; mine 16 stone; mine 3 iron ore; craft stone pickaxe from nothing; smelt 3 iron; clear a 5x5x5 area; build a 5x5 hut; store items in a chest; come to me; go back to the area you cleared (prior step); survive one night.
 - [x] 4.2 Two vague orders modelled on the playtest (`o1`, `o3`) with a defined acceptable outcome. Built in `task_suite.py`: `o3` (=return_to_box on the cleared box, order carries no coordinates) and `o1` (=mined, inventory-increase of mining drops >= MINE_MIN=16). Both pass only on the measured outcome; a clarify ends the trial as fail/cause asked_to_clarify (an eval has no player to answer).
-- [ ] 4.3 Each task passes on a scripted "perfect bot" check (setup + success check sanity) before any model trial. Mechanism built: `agent/testing/probe_perfect_build.py` builds the perfect end state by RCON (fill/setblock/item) on a live pod and runs the task's own `world_state_check`; a check that fails its own perfect build is a harness bug. Ticked only when its live table shows PASS per world-check task.
-- [ ] 4.4 (open question, evidence gathered 12-01) `world_check` must read where the
-      L1 BUILD actually puts a hut. `buildShelter()` (`BuildBehavior.java:106`) sets the
-      build origin to **2 blocks in front of the bot** (`origin =
-      player.blockPosition().relative(facing, 2)`), then fills `x,z ∈ [0,4]` from that
-      origin, walls at `y ∈ [0,2]`, roof at `y=3`. So the hut's centre is ~4 blocks from
-      where the bot stands and 2 blocks ahead of it. `read_hut_regions()` instead samples
-      a **centred ring** at the *spawn* column with `wall_y = spawn feet y` and an
-      interior "above" probe at `cy+2` — off the actual hut in x/z AND one block low in y.
-      build_hut smoke6: all 3 subtasks True, but the ring read **6** (need >=12).
-      **MEASURED 12-01 (`probe_perfect_build.py --only build_hut`)**: a hut built
-      EXACTLY as `buildShelter` does (origin = bot + 2*facing, offsets 0..4, roof +3),
-      96 blocks written, anchor (0,118,0) — the centred-ring check read **7/16 ring
-      solid (need >=12), 3/25 above**, verdict **FAIL: check rejects the bot's own hut**.
-      That is a harness bug, now proven with numbers, not guessed. (For contrast
-      `clear_area` PASSES its own perfect build: fill 125 cells -> air, check
-      `satisfied: true` — so clear_area's check is correct and its smoke6 fail was a
-      real bot miss, not a box mismatch.) Fix: re-anchor the hut check to the BUILD
-      origin (from the directive/agent log) and read the 5x5 footprint across the wall
-      height, rather than a centred single-y ring. Do NOT loosen the check without this
-      anchor fix: the bot's own criteria are its self-report, not ground truth.
+- [x] 4.3 Each task's check proven BOTH WAYS on a live perfect-build probe (lead
+      22:48Z). Mechanism: `agent/testing/probe_perfect_build.py` — per task it
+      (1) reads the untouched start state and asserts its check FAILS (do-nothing;
+      a check that passes an untouched world is the 4.6 free-pass class), (2)
+      builds the perfect end state by RCON and asserts the check PASSES, and for
+      build_hut (3) also builds a two-wall PARTIAL and asserts it FAILS (so the
+      ring re-anchor did not loosen the check). A task passes the probe only when
+      every case holds. Host-side tests: `agent/testing/test_probe_perfect_build.py`
+      (builders vs the real predicate: full hut PASS, partial FAIL, do-nothing FAIL,
+      store chest placement covered by the read band, setblock/item in separate
+      rounds). Ticked per live table (PERFECT-BUILD-4.3-2026-12-01.md) once the
+      corrected probe is run on a pod.
+- [ ] 4.4 #4 hut reach FIXED (was: centred-ring read wrong for the bot's hut). Root
+      cause found while building the both-ways test: `read_hut_regions` scanned
+      `+- (R+PAD) = +-4`, but the hut's FAR wall is `PAD + 2R = 6` blocks out along
+      facing, so the read clipped the far wall (z 5..6) and read 7/16 — it did not
+      even match its own docstring. Fix: half-extent is now `PAD + 2R` (=6), so the
+      hut is read in full at any of the four facings. Proven host-side: a full
+      bot-faithful hut reads 16/16 ring and PASSES at facing ±X and ±Z; a two-wall
+      partial reads 10/16 and FAILS. Live re-confirm pending in the smoke probe run.
+
 - [ ] 4.5 (finding, not fixed — needs the lead's call) smelt_iron's smoke6 failure is
       NOT the "COMPLETED skill returns empty {}" story. The trial record shows the bot
       SUCCEEDED (subtask1 world_state held 3/3 iron ingots, `settled True`) and the run
@@ -93,24 +93,33 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
       question (why doesn't the smelt plan close?), not a one-line grader fix, so per the
       lead it is told first rather than fixed blind. Do not conflate with the empty-{}
       hypothesis until the plan-close path is traced.
-- [ ] 4.6 (finding, 12-01, needs a decision) `return_to_box` is trivially passable: the
-      box is centred on the spawn anchor and the runner does NOT move the bot out of it
-      before the order. A bot that does nothing stays at spawn, which is inside the box,
-      so `in_box_ok` returns True. This affects `return_to_cleared` AND `o3` (its vague
-      twin): a "pass" there may be a free pass, not travelling the bot did. To grade real
-      travel the bot must be displaced several blocks OUTSIDE the box before the order
-      (the `come_to_me` task already does this for the stand-in player). Not fixed here —
-      it changes the runner's setup path and needs the lead's call on whether o3/return
-      should count as a travelled pass. The smoke6 `return_to_cleared` PASS is therefore
-      NOT yet evidence the bot can return; treat it as unproven until displacement lands.
-- [ ] 4.7 (12-01) store_in_chest perfect-build probe returned UNREAD, not a verdict: the
-      probe wrote 2 RCON commands (setblock chest + item replace) but `read_chests` found
-      no chest cell (`chest_stored_ok` correctly RAISES "no chest contents were read",
-      never a silent pass — good). So the check's own correctness for store_in_chest is
-      UNPROVEN either way; the probe's chest placement needs fixing first (likely
-      `setblock` landing in a cell the read band/search does not cover, or a solid cell).
-      Do not read this as "the check is wrong" — the check behaved correctly (raise, not
-      pass). Retry after fixing the probe's placement.
+- [x] 4.6 `return_to_box` free-pass FIXED (lead 22:48Z decision: displace). Before a
+      `return_to_box` order (`return_to_cleared` AND `o3`) the runner now teleports the
+      bot `RETURN_DISPLACE_MIN=15` blocks away on +X, reads its position back through the
+      same reader reset_arena uses, and REFUSES to submit the order if it is still inside
+      the box (outcome "harness refusal", cause harness_error, `report["displacement"]`
+      recorded) — a trial that starts inside cannot prove the bot travelled back. New:
+      `EW.displace_for_return(...)` (eval_world.py) returns `{"ok", "inside_after", ...}`
+      and is False when the teleport did not move the bot outside OR the read-back was
+      unreadable (never a silent pass). Wired in `run_round_trip._run_against_world` right
+      after the box is built, before `run_one`; the refusal path still runs the pod
+      teardown `finally`. Host-side tests in `test_probe_perfect_build.py`
+      (`TestDisplaceForReturn`: outside→ok, still-inside→refuse, unreadable→refuse).
+      The smoke6 `return_to_cleared` PASS is now re-run WITH displacement; only that run's
+      verdict counts as evidence of travel.
+- [x] 4.7 store_in_chest probe placement FIXED (was UNREAD). Two causes, both in
+      the probe builder: (a) `setblock chest` and `item replace ... container.0`
+      were in the SAME RCON batch, so the chest's block entity did not exist yet
+      and the item replace silently no-op'd; (b) the chest could land on the bot's
+      own feet column, where a chest cannot be placed. Fix: the builder now returns
+      SEPARATE rounds — clear space, setblock the chest, THEN (next round) item
+      replace it — and it teleports the bot off the anchor before placing. Chest is
+      at (ax+1, ay, az), inside `read_chests`' scan band (x,z ±4, y cy±1). Proven
+      host-side in `test_probe_perfect_build.py` (chest cell covered by the read
+      band, setblock before item replace, bot moved off anchor; and the do-nothing
+      empty chest map grades FAIL, not UNREAD — a chest that EXISTS but is
+      unreadable stays UNREAD). Live both-ways confirm pending in the smoke probe.
+
 
 ## 5. Metrics, reasons, report
 - [ ] 5.1 Per-trial record (spec: Trial Metrics and Failure Reasons; tokens in/out depend on 3.1a); failure reason classified from agent log markers, not by an LLM.

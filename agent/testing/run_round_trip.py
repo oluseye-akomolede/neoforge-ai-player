@@ -473,6 +473,21 @@ def _run_against_world(world, task, args, report, step, name) -> int:
                "box_x1": cx + r, "box_y1": cy + h, "box_z1": cz + r}
         report["box"] = box
 
+    # 4.6: return_to_box is trivially passable if the bot starts INSIDE the box
+    # (do nothing -> in_box_ok True). So displace the bot clearly outside BEFORE
+    # the order and refuse to submit if it is still inside after read-back. A
+    # trial whose bot never left cannot show it travelled back (lead 22:48Z).
+    if task.world_check == "return_to_box" and box is not None:
+        disp = EW.displace_for_return(world, x=cx, y=cy, z=cz, box=box)
+        report["displacement"] = disp
+        if not disp["ok"]:
+            report["outcome"] = ("harness refusal: bot could not be placed "
+                                 "outside the return box before the order: "
+                                 + "; ".join(disp["failures"]))
+            report["cause"] = "harness_error"
+            print(f"    [displace] REFUSED order: {disp['failures']}")
+            return 1
+
     rt = RT.run_one(world, task, trial=args.trial,
                     plan_timeout_s=args.plan_timeout,
                     close_timeout_s=args.close_timeout,

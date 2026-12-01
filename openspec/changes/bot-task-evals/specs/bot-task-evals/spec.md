@@ -149,6 +149,26 @@ Every world-state success check MUST be shown to pass a world built directly int
 - THEN both use the same absolute box, derived from one anchor read before the order is submitted
 - AND a bot that clears a different box does not pass by having cleared its own
 
+### Requirement: Every Success Check Is Proven Both Ways
+A world-state success check MUST be shown to FAIL the untouched start state before any model trial relies on it, as well as to pass a perfect build. A check that passes a world where no bot action happened is trivially satisfiable (a free pass) and MUST be fixed or reported as such. Where a check is reached by re-anchoring a read onto a structure (for example accepting a wall ring found anywhere in a read box), the probe MUST also show that a PARTIAL build — a structure that is not the whole thing — still FAILS, so re-anchoring cannot have loosened the check into accepting anything.
+
+#### Scenario: Do-nothing start state fails every check
+- GIVEN an eval pod for a world-check task and its untouched start state
+- WHEN the probe runs the task's own check with no bot action taken
+- THEN the check fails (the task is not already satisfied)
+- AND a check that passes the untouched world is reported as a harness bug, not as a passing build
+
+#### Scenario: A partial build still fails a re-anchored check
+- GIVEN a build_hut check that accepts a wall ring found anywhere in its read box
+- WHEN the probe builds only a partial hut (two of the four walls) inside that box
+- THEN the check fails, so the re-anchoring did not make the check accept anything ring-shaped
+
+#### Scenario: The hut read box reaches the whole hut
+- GIVEN the hut `buildShelter` places, whose far wall is `standoff + 2*radius` blocks from the bot along its facing
+- WHEN the check reads its block region before matching a ring
+- THEN the region's reach on each axis covers that far wall in any of the four facings
+- AND the perfect bot-built hut is read in full, not clipped at its far wall
+
 ### Requirement: A Slow Start Is Waited For, Not Refused
 A trial MUST NOT fail because the agent server was slow to finish booting. The harness MUST wait for the agent's database-ready line within a bounded window and report the wait; it MUST report an error only if that line never appears, with the time waited. A container that is Ready is not proof its databases are reachable.
 
@@ -157,6 +177,16 @@ A trial MUST NOT fail because the agent server was slow to finish booting. The h
 - WHEN the harness checks database reachability
 - THEN it waits up to its bounded window for the agent's ready line
 - AND it reports the wait, rather than refusing the trial at pod-Ready
+
+### Requirement: A World-State Goal Is Reported Separately From Plan Closure
+For a task whose success is judged on the world (strategy `world_state`), the report MUST show whether the goal was met in the world and whether the plan closed as two separate readings, not folded into a single pass. A bot that achieves the end state (for example three iron ingots settled in the world) but whose plan never emits a close has NOT passed, yet the two facts MUST both be visible so the arms stay comparable.
+
+#### Scenario: Met goal with an unclosed plan is legible
+- GIVEN a world_state task where the bot reached the world end state but the plan never closed
+- WHEN the report is generated
+- THEN the row shows the goal as met in the world
+- AND the row shows the plan as not closed
+- AND the verdict is fail, because the plan did not close
 
 ### Requirement: Eval Report
 A run MUST produce a report giving, per task and arm: trials, success rate with a 95% interval, median time to pass, median calls and tokens, and failure-reason counts; plus an overall comparison and the cost of each arm. The report MUST state which playtest failures each task reproduces.

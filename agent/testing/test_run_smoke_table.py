@@ -212,6 +212,37 @@ class InventoryCauseTest(unittest.TestCase):
         self.assertIn("no criterion item", s)  # absence is stated, not a false 0
 
 
+class GoalVsPlanFieldsTest(unittest.TestCase):
+    """E (lead 12-01 22:48Z): world_state tasks show goal-in-world NEXT TO
+    plan-closed, so smelt_iron's met-goal/never-closed case is legible and the
+    arms stay comparable without folding the two into one pass."""
+
+    def test_goal_met_but_plan_not_closed_is_recorded(self):
+        rep = {"task": "smelt_iron", "outcome": "incomplete: no plan_close",
+               "trajectory": {"strategy": "world_state", "settled": True,
+                              "close_status": "declined"}}
+        row = _run_with(json.dumps(rep))
+        self.assertIs(row["goal_met_in_world"], True)
+        self.assertIs(row["plan_closed"], False)
+        # And the verdict stays fail: the plan did not close.
+        self.assertEqual(row["verdict"], "fail")
+
+    def test_both_fields_render_in_the_table(self):
+        from run_smoke_table import _fmt_table
+        txt = _fmt_table([{
+            "task": "smelt_iron", "verdict": "fail", "seconds": 632,
+            "cause": "no plan_close",
+            "goal_met_in_world": True, "plan_closed": False}])
+        self.assertIn("goal met in world: yes", txt)
+        self.assertIn("plan closed: no", txt)
+
+    def test_no_trajectory_fields_for_result_text_task(self):
+        # A task with no world_state settlement must not sprout the two fields.
+        rep = {"task": "talk_and_report", "outcome": "incomplete", "trajectory": {}}
+        row = _run_with(json.dumps(rep))
+        self.assertNotIn("goal_met_in_world", row)
+
+
 class DigestHeaderTest(unittest.TestCase):
     """The table names the exact image it ran against (lead: include the digest)."""
 

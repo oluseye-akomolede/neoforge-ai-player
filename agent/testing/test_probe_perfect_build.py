@@ -1,0 +1,243 @@
+"""The perfect-build probe's builders, tested against the SAME predicate it probes.
+
+The probe (probe_perfect_build.py) writes RCON setblocks into a live pod then
+runs the task's own check. We cannot boot a pod here, so these tests take the
+builders' setblock commands, apply them to an in-memory block map shaped
+exactly like `eval_world.read_hut_regions` / `read_chests` scan, and run the
+real `world_checks` predicate. That proves the BOTH-WAYS contract the lead
+required (22:48Z):
+
+  * the FULL hut builder must produce a region `hut_ok` ACCEPTS (perfect PASS),
+  * the PARTIAL (two-wall) builder must produce one it REJECTS (partial FAIL),
+  * the untouched start state must be REJECTED (do-nothing FAIL),
+  * the store_in_chest builder's chest must land in a cell `read_chests`' scan
+    covers (so the perfect build is READ, not silently unread), and the
+    do-nothing empty map must grade FAIL, not UNREAD.
+
+If a builder here disagrees with the check, the live probe would report a
+harness bug. This catches that disagreement in the suite instead.
+"""
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import probe_perfect_build as P     # noqa: E402
+import world_checks as W            # noqa: E402
+import task_suite as TS             # noqa: E402
+
+AIR = "minecraft:air"
+PLANK = "minecraft:oak_planks"
+R = W.CLEAR_RADIUS
+PAD = W.HUT_STANDOFF
+WALL_TOP = W.HUT_WALL_TOP
+
+
+def _empty_region(cx=0, cy=0, cz=0):
+    """The block map read_hut_regions would scan, all air initially.
+
+    The scan box half-extent is `PAD + 2*R` (the far wall is that far out),
+    matching eval_world.read_hut_regions.
+    """
+    reach = PAD + 2 * R
+    d = {}
+    for x in range(cx - reach, cx + reach + 1):
+        for z in range(cz - reach, cz + reach + 1):
+            for y in range(cy, cy + WALL_TOP + 1):
+                d[(x, y, z)] = AIR
+    return d
+
+
+def _apply(region, cmds):
+    """Apply setblock commands from a builder onto a region map (outside stays air).
+
+    Builder commands name absolute coords; a cell outside the scanned region is
+    genuinely not read, so it stays absent (not air) -- exactly as the live
+    reader would not see it. That is the point: a builder that puts its walls
+    outside the scan box reads as empty in the check.
+    """
+    for c in cmds:
+        parts = c.split()
+        if parts[0] != "setblock":
+            continue
+        x, y, z = int(parts[1]), int(parts[2]), int(parts[3])
+        if (x, y, z) in region:
+            region[(x, y, z)] = parts[4]
+    return region
+
+
+def _flatten(spec):
+    """A builder returns a flat list OR a list of rounds; flatten to commands."""
+    if spec and isinstance(spec[0], list):
+        return [c for round_ in spec for c in round_]
+    return spec
+
+
+class TestHutBothWays(unittest.TestCase):
+    A = (0, 0, 0)  # anchor at origin; facing +Z is the probe's default
+
+    def _region_after(self, cmds):
+        region = _empty_region(*self.A)
+        return _apply(region, _flatten(cmds))
+
+    def test_do_nothing_region_fails(self):
+        # Untouched world: all air, no ring -> the check must say no.
+        region = _empty_region(*self.A)
+        ok, _ = W.hut_ok(region)
+        self.assertFalse(ok, "an untouched world must not pass build_hut")
+
+    def test_full_bot_hut_passes(self):
+        cmds = P._build_hut_botshelter_cmds(*self.A, facing=(0, 1))
+        ok, reason = W.hut_ok(self._region_after(cmds))
+        self.assertTrue(ok, f"full bot hut must pass its own check: {reason}")
+
+    def test_partial_two_walls_fails(self):
+        # The lead's partial: two opposing walls (2 walls of the 4). Its
+        # perimeter at any one layer is 10 cells (< WALL_MIN=12) -> FAIL.
+        cmds = P._partial_hut_cmds(*self.A, facing=(0, 1))
+        ok, reason = W.hut_ok(self._region_after(cmds))
+        self.assertFalse(
+            ok, f"a two-wall partial must NOT pass (re-anchoring trap): {reason}")
+
+    def test_partial_is_not_trivially_empty(self):
+        # Guard the test above: the partial must actually WRITE walls, so its
+        # FAIL is 'not enough walls', not 'nothing was written'. Two 5-wide
+        # walls over 3 layers = 30 blocks -- more than the full hut has on ONE
+        # layer, but they do not form a ring (per-layer perimeter stays 10).
+        cmds = _flatten(P._partial_hut_cmds(*self.A, facing=(0, 1)))
+        self.assertTrue(any("setblock" in c for c in cmds))
+        region = self._region_after(cmds)
+        solid = sum(1 for b in region.values() if b not in (AIR, None))
+        self.assertGreater(solid, 0, "partial wrote no blocks")
+        self.assertEqual(solid, 2 * (2 * R + 1) * (WALL_TOP + 1),
+                         "two 5-wide walls over the wall height")
+
+
+class TestStoreInChestBothWays(unittest.TestCase):
+    def test_do_nothing_empty_map_is_fail_not_unread(self):
+        # Untouched world: no chest -> read_chests returns {}. The check raises
+        # 'no chest contents were read'. For the DO-NOTHING probe that raise is
+        # world-truth ("no chest"), so _grade_do_nothing must return FAIL (False),
+        # NOT UNREAD (None) -- otherwise a task that trivially passes (the 4.6
+        # class) would hide behind an UNREAD and never be caught.
+        task = next(t for t in TS.TASKS if t.name == "store_in_chest")
+        ok, reason = P._grade_do_nothing(task, {"items_per_chest": {}})
+        self.assertIs(ok, False, f"do-nothing must be FAIL, got {ok}: {reason}")
+
+    def test_do_nothing_unreadable_chest_stays_unread(self):
+        # Contrast: if a chest EXISTS but its Items are unreadable (a non-empty
+        # map can't express that, so model it as the reader raising while the
+        # map is None), the do-nothing grade must stay UNREAD, never FAIL.
+        task = next(t for t in TS.TASKS if t.name == "store_in_chest")
+        ok, _ = P._grade_do_nothing(task, {"items_per_chest": None})
+        self.assertIsNone(ok, "unreadable chest on do-nothing must stay UNREAD")
+
+    def test_chest_cell_is_covered_by_the_scan(self):
+        # The perfect chest must sit inside read_chests' scan band (x,z +-4,
+        # y in cy-1..cy+1) or the perfect build reads as 'no chest' and the
+        # check wrongly fails a perfect world (the 4.7 unread bug).
+        ax, ay, az = 10, 64, 10
+        rounds = P._store_in_chest_cmds(ax, ay, az, bot="Evaluator")
+        flat = _flatten(rounds)
+        chest = [c for c in flat if c.split()[0] == "setblock"][0].split()
+        cx, cy, cz = int(chest[1]), int(chest[2]), int(chest[3])
+        self.assertTrue(ax - 4 <= cx <= ax + 4, "chest x outside read band")
+        self.assertTrue(az - 4 <= cz <= az + 4, "chest z outside read band")
+        self.assertTrue(ay - 1 <= cy <= ay + 1, "chest y outside read band")
+        # And it must NOT be the bot's own feet column (a chest cannot be placed
+        # where the player stands -- the old builder's silent no-op).
+        self.assertNotEqual((cx, cy, cz), (ax, ay, az))
+
+    def test_store_builder_places_then_fills_in_separate_rounds(self):
+        # 4.7: the setblock and the item replace must be in DIFFERENT RCON
+        # rounds, so the chest's block entity exists before items go in. A
+        # single batch makes item replace silently no-op on a fresh chest.
+        rounds = P._store_in_chest_cmds(0, 0, 0, bot="Evaluator")
+        self.assertTrue(rounds and isinstance(rounds[0], list),
+                        "store builder must return rounds (list of lists)")
+        setblock_round = next((i for i, r in enumerate(rounds)
+                               if any(c.startswith("setblock") for c in r)), None)
+        item_round = next((i for i, r in enumerate(rounds)
+                           if any(c.startswith("item replace") for c in r)), None)
+        self.assertIsNotNone(setblock_round)
+        self.assertIsNotNone(item_round)
+        self.assertGreater(item_round, setblock_round,
+                           "item replace must run in a LATER round than setblock")
+
+    def test_store_builder_moves_the_bot_off_the_anchor(self):
+        # A chest cannot be placed in the cell the player occupies, so the
+        # builder must teleport the bot away from the anchor before setblock.
+        rounds = P._store_in_chest_cmds(5, 70, 5, bot="Evaluator")
+        flat = _flatten(rounds)
+        self.assertTrue(any(c.startswith("tp Evaluator") for c in flat),
+                        "store builder must teleport the bot off the anchor")
+
+
+class TestPartialAlsoFailsAtEveryLayer(unittest.TestCase):
+    def test_best_ring_under_min(self):
+        # Direct numeric proof, independent of the region filter: the two
+        # opposing walls form a 5-wide run of 5 on each side = 10 perimeter
+        # cells per layer, under WALL_MIN (12), for all 3 layers.
+        outside = "out"
+        cmds = _flatten(P._partial_hut_cmds(0, 0, 0, facing=(0, 1)))
+        ox, oz = 2, 2   # origin = anchor + 2*facing
+        per_layer = {}
+        for c in cmds:
+            if not c.startswith("setblock"):
+                continue
+            _, _x, y, _z, _b = c.split()
+            per_layer[int(y)] = per_layer.get(int(y), 0) + 1
+        for y, n in per_layer.items():
+            self.assertEqual(n, 10, f"layer y={y} wrote {n}, expected 10")
+            self.assertLess(n, W.WALL_MIN)
+
+
+class TestDisplaceForReturn(unittest.TestCase):
+    """4.6: the displacement gate must BITE when read-back is still inside."""
+
+    BOX = {"box_x0": -2, "box_y0": 63, "box_z0": -2,
+           "box_x1": 2, "box_y1": 66, "box_z1": 2}
+
+    def _run(self, readback):
+        import testing.eval_world as E
+        sent = {}
+        orig_api, orig_pos = E._api_json, E.read_bot_position
+
+        def fake_api(world, path, body=None, method="POST"):
+            sent["path"] = path
+            sent["body"] = body
+            return {}
+
+        def fake_pos(world, bot, timeout_s=0, poll_s=0):
+            return readback
+
+        E._api_json, E.read_bot_position = fake_api, fake_pos
+        try:
+            # x,y,z = spawn (0,64,0); box +-2 => displaced to +15 must be OUT.
+            rep = E.displace_for_return(
+                type("W", (), {"bot_name": "Evaluator"})(),
+                x=0, y=64, z=0, box=self.BOX)
+        finally:
+            E._api_json, E.read_bot_position = orig_api, orig_pos
+        return rep, sent
+
+    def test_outside_pass(self):
+        rep, sent = self._run({"x": 15.0, "y": 64.0, "z": 0.0})
+        self.assertTrue(rep["ok"], rep["failures"])
+        self.assertIs(rep["inside_after"], False)
+        self.assertIn("teleport", sent["path"])
+
+    def test_still_inside_refuses(self):
+        rep, _ = self._run({"x": 1.0, "y": 64.0, "z": 1.0})
+        self.assertFalse(rep["ok"], "still-inside must refuse")
+        self.assertIs(rep["inside_after"], True)
+
+    def test_unreadable_readback_refuses(self):
+        # A position read that fails must NOT pass by default.
+        rep, _ = self._run(None)
+        self.assertFalse(rep["ok"], "unreadable read-back must refuse")
+        self.assertIsNone(rep["inside_after"])
+
+
+if __name__ == "__main__":
+    unittest.main()

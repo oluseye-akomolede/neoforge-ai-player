@@ -172,7 +172,21 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
     inv = report.get("inventory")
     if inv:
         row["inventory"] = inv
+    # E (lead 12-01 22:48Z): score a world_state task by the SPEC'S SEPARATE
+    # FIELDS, not one folded pass. smelt_iron can meet its goal in the world
+    # (3 ingots settled True) while its plan never emits a plan_close -- a
+    # product gap we are NOT fixing in v1. Showing "goal met in world" next to
+    # "plan closed" keeps the arms comparable: a bot that makes the ingots is
+    # distinguishable from one that never did, regardless of the close path.
+    traj = report.get("trajectory") or {}
+    if traj.get("strategy") is not None or traj.get("settled") is not None:
+        row["goal_met_in_world"] = (traj.get("settled") is True)
+        row["plan_closed"] = (traj.get("close_status") == "complete")
     return row
+
+
+def _yn(v) -> str:
+    return "yes" if v else "no"
 
 
 def _inventory_cause(inv: dict) -> str:
@@ -242,6 +256,11 @@ def _fmt_table(rows: list[dict]) -> str:
     lines = [f"agent image: {_agent_digest()}", head, "-" * len(head)]
     for r in rows:
         cause = r['cause']
+        # E: world_state tasks show goal-in-world and plan-closed side by side,
+        # so a bot that met the goal but whose plan never closed is not hidden.
+        if "goal_met_in_world" in r:
+            cause = (f"goal met in world: {_yn(r['goal_met_in_world'])} | "
+                     f"plan closed: {_yn(r['plan_closed'])}  |  {cause}")
         inv = _inventory_cause(r.get("inventory"))
         if inv:
             cause = f"{cause}  |  {inv}"

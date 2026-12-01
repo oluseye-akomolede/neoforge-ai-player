@@ -13,19 +13,25 @@ check cannot recognise the work when it is there. This script separates them
 by building the ideal world directly and asking the SAME predicate the runner
 uses (task_suite.world_state_check over eval_world.read_*).
 
-WHAT IT DOES, PER TASK
-----------------------
+WHAT IT DOES, PER TASK (lead 12-01 22:48Z: prove EVERY check BOTH ways)
+-----------------------------------------------------------------------
 1. create ONE eval world (fresh pod, fresh db), boot it.
 2. read the spawn anchor from the bot's reported position (the same anchor the
    trial fills into the order and centres its scan on).
-3. write the perfect end state for that task by RCON (fill/setblock/give).
-4. read the world back with the task's own reader and run
-   task_suite.world_state_check.
-5. record pass/fail + the reader's reason, tear the world down.
+3. DO-NOTHING baseline FIRST, before any write: read the untouched start state
+   with the task's own reader and run its check. It MUST FAIL. A check that
+   PASSES an untouched world is trivially satisfiable (the 4.6 free-pass class)
+   and is a harness bug -- the bot could pass without doing anything.
+4. write the perfect end state for that task by RCON (fill/setblock/give), read
+   it back and run the SAME check. It MUST PASS. A check that says NO here is a
+   harness bug: the world demonstrably holds what the task asks for.
+5. build_hut gets a THIRD case: a PARTIAL build (two walls) that MUST FAIL, so
+   re-anchoring the read cannot make the check accept "anything ring-shaped".
+6. record each case's verdict + the reader's reason, tear the world down.
 
-A check that says NO here is a harness bug: the world demonstrably holds what
-the task asks for. A check that says YES has been proven to recognise a correct
-build, so a smoke-row fail on that task is a fact about the bot, not the check.
+A task passes the probe only when ALL its cases hold: do-nothing FAILS,
+perfect PASSES (and, for build_hut, partial FAILS). Then a smoke-row result on
+that task is a fact about the bot, not the check.
 
 Only the world-check tasks that have a buildable end state are probed;
 task_suite owns the list. Every write goes through eval_world.run_commands, the
@@ -59,29 +65,9 @@ import world_checks as WC        # noqa: E402
 # disagree about the box, this probe is where that shows up -- so the numbers
 # come from world_checks, never from a literal here.
 
-def _clear_area_cmds(ax, ay, az):
+def _clear_area_cmds(ax, ay, az, bot=None):
     r, h = WC.CLEAR_RADIUS, WC.CLEAR_HEIGHT
     return [f"fill {ax-r} {ay-h} {az-r} {ax+r} {ay+h} {az+r} minecraft:air"]
-
-
-def _build_hut_cmds(ax, ay, az):
-    # A 5x5 ring of solid blocks at the anchor's feet level, plus a roof cell
-    # over the interior. This is exactly the shape hut_ok accepts (ring walls
-    # at wall_y = ay, an "above" cell at ay+2); building it complete (full ring,
-    # not a doorway-short one) is the ideal the check must pass.
-    r = WC.CLEAR_RADIUS
-    ax, az = int(ax), int(az)
-    y = int(ay)
-    cmds = []
-    for dx in range(-r, r + 1):
-        for dz in range(-r, r + 1):
-            if abs(dx) == r or abs(dz) == r:
-                cmds.append(f"setblock {ax+dx} {y} {az+dz} minecraft:oak_planks")
-    # above-head sample cell(s): fill the whole ceiling plane so every cell
-    # read_hut_regions samples is solid.
-    cmds.append(
-        f"fill {ax-r} {y+2} {az-r} {ax+r} {y+2} {az+r} minecraft:oak_planks")
-    return cmds
 
 
 def _build_hut_botshelter_cmds(ax, ay, az, facing=None):
@@ -120,21 +106,39 @@ def _build_hut_botshelter_cmds(ax, ay, az, facing=None):
     return cmds
 
 
-def _store_in_chest_cmds(ax, ay, az):
-    # A chest holding one stack of ITEMS_TO_STORE (32 cobblestone), the count the
-    # check's minimum requires. Placed inside the chest search radius (4 blocks)
-    # and the chest-cells band (y-1..y+1), so read_chests will find and count it.
-    cx, cz = int(ax) + 1, int(az)
-    cy = int(ay)
-    return [
-        f"setblock {cx} {cy} {cz} minecraft:chest",
-        # Items go in by cloning a filled container command: `item replace` is
-        # the server-supported way to put a stack into a container slot.
-        f"item replace block {cx} {cy} {cz} container.0 with minecraft:cobblestone 32",
-    ]
+def _store_in_chest_cmds(ax, ay, az, bot=None):
+    # A chest holding one stack of ITEMS_TO_STORE (32 cobblestone). Place it
+    # CLEARLY inside the search band: read_chests scans x,z in ±4 and y in
+    # cy-1..cy+1, so (ax+1, ay, az) is a covered cell and NOT the bot's own feet.
+    #
+    # (4.7) The old builder put the chest and its contents in ONE batch. Two
+    # things stood between a perfect build and a readable chest:
+    #   * item-replace-into-a-just-setblocked-chest: the block entity is not
+    #     committed within the same tick, so `item replace` no-ops.
+    #   * standing on the anchor: a chest cannot be placed in a cell the player
+    #     occupies, so any cell under the bot's feet fails setblock silently.
+    # Fix both: clear space first, place the chest in a SEPARATE round from the
+    # items, and teleport the bot OFF the anchor before the setblock. Returns a
+    # list of ROUNDS (each a command list) that the caller runs one at a time,
+    # so the setblock lands before the item replace and the teleport.
+    bx, by, bz = int(ax), int(ay), int(az)
+    cx, cy, cz = bx + 1, by, bz
+    place_space = [f"fill {cx-1} {cy} {cz-1} {cx+1} {cy+1} {cz+1} minecraft:air"]
+    setblock = [f"setblock {cx} {cy} {cz} minecraft:chest"]
+    fill_items = [
+        f"item replace block {cx} {cy} {cz} container.0 with "
+        f"minecraft:cobblestone {STORE_ITEMS}"]
+    # Move the bot off the anchor so the setblock cell is free; +3 z is well
+    # inside the ±4 search band's outer edge, so the bot is near but not on it.
+    teleport = [f"tp {bot} {bx} {by} {bz+3}"] if bot else []
+    return [place_space, setblock, fill_items, teleport]
 
 
-def _placed_block_cmds(ax, ay, az):
+# One stack; matches world_checks.STORE_MIN so a single stack meets the minimum.
+STORE_ITEMS = 32
+
+
+def _placed_block_cmds(ax, ay, az, bot=None):
     # placed_block is graded by criteria (the block the mod reports placing),
     # not by a world_check reader -- see task_suite. There is no world-state
     # predicate to probe, so this one is a NO-PROBE by design and the table
@@ -144,7 +148,10 @@ def _placed_block_cmds(ax, ay, az):
 
 BUILDERS = {
     "clear_area": _clear_area_cmds,
-    "build_hut": _build_hut_cmds,
+    # build_hut is special-handled in probe() (_probe_build_hut, three cases:
+    # do-nothing FAIL, partial FAIL, full PASS). This entry is just the
+    # presence marker BUILDERS uses to list it as probeable.
+    "build_hut": True,
     "store_in_chest": _store_in_chest_cmds,
     "placed_block": _placed_block_cmds,
 }
@@ -155,14 +162,106 @@ def _anchor(world):
     return int(pos["x"]), int(pos["y"]), int(pos["z"])
 
 
-def _probe_build_hut_both(world, task, ax, ay, az) -> dict:
-    """Build the hut the BOT actually builds, then grade it with the centred
-    check -- and state the raw ring/above counts so #4 is settled with numbers.
+def _reader_for(task, world, ax, ay, az):
+    """The SAME reader the runner uses for this task. None => no world reader."""
+    if task.world_check == "clear_area":
+        return EW.read_clear_area_volume(world, ax, ay, az)
+    if task.world_check == "build_hut":
+        return EW.read_hut_regions(world, ax, ay, az)
+    if task.world_check == "store_in_chest":
+        return EW.read_chests(world, ax, ay, az)
+    return None
 
-    A centred 'perfect' hut would trivially pass (the check samples a ring and
-    an above cell, both of which a centred build fills). The question that
-    matters is whether the check accepts the bot's real hut, which buildShelter
-    lays down from an origin 2 blocks ahead of the bot. So we build THAT.
+
+def _grade(task, readings):
+    """Run the task's own check over a reader's output. Returns (ok, reason).
+
+    ok is True / False / None; None means the check could not read the world
+    (WorldCheckError) -- an UNREAD, never a verdict either way.
+    """
+    try:
+        out = TS.world_state_check(task, readings)
+        return out.satisfied, out.reason
+    except Exception as exc:            # WorldCheckError: unread, not a verdict
+        return None, f"check raised: {exc}"
+
+
+def _grade_do_nothing(task, readings):
+    """The DO-NOTHING grade. An untouched world has done nothing, so the task
+    must be unsatisfied -- and that is TRUE by construction, not a guess.
+
+    The one case where `world_state_check` raises on an untouched world is
+    store_in_chest: `read_chests` finds no chest and `chest_stored_ok` raises
+    "no chest contents were read". On a TRIAL that raise is right (a bot whose
+    chest could not be read is UNREAD, not a failure). But in the DO-NOTHING
+    probe there is no bot and no chest because the start state is untouched --
+    "no chest" IS the world truth, so the do-nothing verdict is FAIL (nothing
+    stored), not UNREAD. Only a *trial-time* unreadable chest stays UNREAD.
+    """
+    items = (readings or {}).get("items_per_chest")
+    try:
+        out = TS.world_state_check(task, readings)
+        return out.satisfied, out.reason
+    except Exception as exc:
+        # No chest read on the start state == nothing stored == correct FAIL.
+        if items is not None and not items:
+            return False, f"do-nothing: no chest in the start state ({exc})"
+        return None, f"check raised: {exc}"
+
+
+def _case(name, ok, reason, must):
+    """One must-pass / must-fail case. `must` is True or False."""
+    if ok is None:
+        verdict = "UNREAD"
+        held = False
+    else:
+        verdict = "PASS" if ok else "FAIL"
+        held = (ok == must)
+    return {"case": name, "must": "pass" if must else "fail",
+            "observed": verdict, "reason": reason, "held": held}
+
+
+def _partial_hut_cmds(ax, ay, az, facing=None):
+    """Two walls of the bot's hut (not all four): the partial build the lead
+    says must FAIL. Same origin/geometry as the full build, but only the
+    -X and +X side walls (z fixed at the two rim columns), leaving two open.
+    Re-anchoring must not make two walls pass as a hut."""
+    fdx, fdz = facing if facing else (0, 1)
+    ox, oz = int(ax) + 2 * fdx, int(az) + 2 * fdz
+    oy = int(ay)
+    block = "minecraft:oak_planks"
+    cmds = []
+    # Two opposing walls only (the two long sides), 3 blocks high, full span.
+    for y in range(3):
+        for x in range(5):
+            cmds.append(f"setblock {ox+x} {oy+y} {oz+0} {block}")
+            cmds.append(f"setblock {ox+x} {oy+y} {oz+4} {block}")
+    return cmds
+
+
+def _run_rounds(world, spec):
+    """Run a builder's output, one RCON round per element of a list-of-lists.
+
+    A builder returns either a flat command list (one round, run as authored) or
+    a list of rounds (each its own rcon_commands batch, run in order) when the
+    write needs a tick to commit between steps -- store_in_chest needs the chest's
+    block entity to exist before `item replace` targets it (4.7). Returns the
+    first RCON_ERROR string seen, or None.
+    """
+    rounds = spec if spec and isinstance(spec[0], list) else [spec]
+    for cmds in rounds:
+        if not cmds:
+            continue
+        for r in EW.run_commands(world, cmds):
+            if str(r).startswith("RCON_ERROR"):
+                return str(r)[:200]
+    return None
+
+
+def _probe_build_hut(world, task, ax, ay, az) -> dict:
+    """build_hut needs THREE cases (lead 22:48Z), because #4 re-anchored the read:
+    do-nothing FAILS, the full bot-faithful hut PASSES, and a two-wall partial
+    FAILS (so the fix cannot have loosened the check into "any ring passes").
     """
     # The bot faces an unknown direction, but buildShelter lays the hut 2 blocks
     # along whatever it faces AND spans +0..+4 from there -- so ANY facing puts
@@ -170,102 +269,97 @@ def _probe_build_hut_both(world, task, ax, ay, az) -> dict:
     # valid orientation and fixes the offset; a yaw-precise build would move the
     # hut's centre elsewhere on the same circle, not remove the offset.
     facing = (0, 1)
+    cases = []
 
-    cmds = _build_hut_botshelter_cmds(ax, ay, az, facing=facing)
-    replies = EW.run_commands(world, cmds)
-    errors = [r for r in replies if str(r).startswith("RCON_ERROR")]
-    if errors:
+    # (1) DO-NOTHING: the untouched start state must FAIL.
+    ok, reason = _grade_do_nothing(task, _reader_for(task, world, ax, ay, az))
+    cases.append(_case("do_nothing", ok, reason, must=False))
+
+    # (2) PARTIAL (two walls) must FAIL. Written first so it never sits over the
+    # full hut; the full build overwrites it in case (3).
+    err = _run_rounds(world, _partial_hut_cmds(ax, ay, az, facing=facing))
+    if err:
         return {"task": task.name, "probed": False, "anchor": [ax, ay, az],
-                "geometry": "bot(buildShelter)", "facing": list(facing),
-                "why": f"RCON write failed: {errors[0][:200]}"}
+                "geometry": "bot(buildShelter) partial", "facing": list(facing),
+                "cases": cases, "why": f"RCON write failed (partial): {err}"}
+    ok, reason = _grade(task, _reader_for(task, world, ax, ay, az))
+    cases.append(_case("partial_two_walls", ok, reason, must=False))
 
-    readings = EW.read_hut_regions(world, ax, ay, az)   # the CENTRED check
-    ring = readings.get("ring", {})
-    above = readings.get("above", {})
+    # (3) PERFECT (full bot-faithful hut) must PASS.
+    err = _run_rounds(world, _build_hut_botshelter_cmds(ax, ay, az, facing=facing))
+    if err:
+        return {"task": task.name, "probed": False, "anchor": [ax, ay, az],
+                "geometry": "bot(buildShelter) full", "facing": list(facing),
+                "cases": cases, "why": f"RCON write failed (full): {err}"}
+    readings = _reader_for(task, world, ax, ay, az)
+    ring = readings.get("ring", {}) or {}
+    above = readings.get("above", {}) or {}
     ring_solid = sum(1 for v in ring.values() if v not in (None, "minecraft:air"))
     above_solid = sum(1 for v in above.values() if v not in (None, "minecraft:air"))
-    try:
-        out = TS.world_state_check(task, readings)
-        ok, reason = out.satisfied, out.reason
-    except Exception as exc:
-        ok, reason = None, f"check raised: {exc}"
+    ok, reason = _grade(task, readings)
+    cases.append(_case("perfect_full_hut", ok, reason, must=True))
 
-    return {
-        "task": task.name,
-        "probed": True,
-        "anchor": [ax, ay, az],
-        "geometry": "bot(buildShelter): origin=bot+2*facing, offsets 0..4, roof +3",
-        "facing": list(facing),
-        "wrote": len(cmds),
-        "ring_solid": f"{ring_solid}/{len(ring)}",
-        "above_solid": f"{above_solid}/{len(above)}",
-        "satisfied": ok,
-        "verdict": ("PASS - check recognises the bot's own hut (centred ring)"
-                    if ok else
-                    "FAIL - HARNESS BUG: check rejects the bot's own hut"
-                    if ok is False else
-                    "UNREAD - check could not read the world"),
-        "reason": reason,
-    }
+    return _row(task, ax, ay, az, cases,
+                extra={"geometry": "bot(buildShelter): origin=bot+2*facing, "
+                                   "offsets 0..4, roof +3",
+                       "facing": list(facing),
+                       "ring_solid": f"{ring_solid}/{len(ring)}",
+                       "above_solid": f"{above_solid}/{len(above)}"})
+
+
+def _row(task, ax, ay, az, cases, extra=None) -> dict:
+    held = all(c["held"] for c in cases)
+    row = {"task": task.name, "probed": True, "anchor": [ax, ay, az],
+           "cases": cases, "held": held,
+           "verdict": ("PASS - check proven both ways"
+                       if held else
+                       "FAIL - HARNESS BUG: a case did not hold "
+                       "(" + "; ".join(c["case"] for c in cases if not c["held"])
+                       + ")")}
+    if extra:
+        row.update(extra)
+    return row
 
 
 def probe(world, task) -> dict:
     builder = BUILDERS[task.name]
     if builder is None:
-        return {"task": task.name, "probed": False,
+        return {"task": task.name, "probed": False, "held": None,
                 "why": "no world-state reader: graded by criteria, not a "
                        "world_check (nothing for a perfect build to satisfy)"}
     ax, ay, az = _anchor(world)
-    # build_hut is the one task whose PERFECT build depends on WHICH perfect
-    # build you mean: a hut centred on the bot (what the check's ring assumes)
-    # or the hut the bot's own buildShelter lays down (origin 2 blocks ahead,
-    # offsets 0..4 -- NOT centred). Both are reported, because #4 is exactly the
-    # question of whether the check accepts the bot's real hut.
     if task.name == "build_hut":
-        return _probe_build_hut_both(world, task, ax, ay, az)
-    cmds = builder(ax, ay, az)
+        return _probe_build_hut(world, task, ax, ay, az)
+
+    cases = []
+    # (1) DO-NOTHING must FAIL: the untouched world must not already satisfy it.
+    ok, reason = _grade_do_nothing(task, _reader_for(task, world, ax, ay, az))
+    cases.append(_case("do_nothing", ok, reason, must=False))
+
+    # (2) PERFECT must PASS.
+    # store_in_chest's builder needs the bot's name (to teleport it off the
+    # anchor before placing the chest); the other builders ignore the kwarg.
+    cmds = builder(ax, ay, az, bot=world.bot_name)
     if cmds is None:
-        return {"task": task.name, "probed": False,
+        return {"task": task.name, "probed": False, "held": None,
                 "why": "no world-state reader: graded by criteria, not a "
                        "world_check (nothing for a perfect build to satisfy)"}
-    replies = EW.run_commands(world, cmds)
-    errors = [r for r in replies if str(r).startswith("RCON_ERROR")]
-    if errors:
+    err = _run_rounds(world, cmds)
+    if err:
         return {"task": task.name, "probed": False, "anchor": [ax, ay, az],
-                "why": f"RCON write failed: {errors[0][:200]}"}
-
-    # Read back through the SAME reader the runner uses for this task, then the
-    # SAME predicate. Nothing here re-implements either.
-    if task.world_check == "clear_area":
-        readings = EW.read_clear_area_volume(world, ax, ay, az)
-    elif task.world_check == "build_hut":
-        readings = EW.read_hut_regions(world, ax, ay, az)
-    elif task.world_check == "store_in_chest":
-        readings = EW.read_chests(world, ax, ay, az)
-    else:
-        return {"task": task.name, "probed": False,
+                "cases": cases,
+                "why": f"RCON write failed: {err}"}
+    readings = _reader_for(task, world, ax, ay, az)
+    if readings is None:
+        return {"task": task.name, "probed": False, "anchor": [ax, ay, az],
+                "cases": cases,
                 "why": f"no reader for world_check {task.world_check!r}"}
+    ok, reason = _grade(task, readings)
+    cases.append(_case("perfect", ok, reason, must=True))
 
-    try:
-        out = TS.world_state_check(task, readings)
-        ok, reason = out.satisfied, out.reason
-    except Exception as exc:            # WorldCheckError: unread, not a verdict
-        ok, reason = None, f"check raised: {exc}"
-
-    return {
-        "task": task.name,
-        "probed": True,
-        "anchor": [ax, ay, az],
-        "wrote": len(cmds),
-        "satisfied": ok,
-        # The judgement the lead asked for, stated where the evidence is.
-        "verdict": ("PASS - check recognises a perfect build"
-                    if ok else
-                    "FAIL - HARNESS BUG: check rejected a perfect build"
-                    if ok is False else
-                    "UNREAD - check could not read the world"),
-        "reason": reason,
-    }
+    n_wrote = (sum(len(r) for r in cmds if isinstance(r, list))
+               if any(isinstance(r, list) for r in cmds) else len(cmds))
+    return _row(task, ax, ay, az, cases, extra={"wrote": n_wrote})
 
 
 def main(argv=None) -> int:
@@ -350,6 +444,11 @@ def main(argv=None) -> int:
         else:
             verdict = f"{r['verdict']}"
         print(f"{r['task']:18} {verdict:56} {r['secs']}")
+        # Per-case detail so the both-ways proof is visible, not just a verdict.
+        for c in r.get("cases", []):
+            print(f"    {c['case']:20} must {c['must']:4} "
+                  f"-> {c['observed']:6} {'OK' if c['held'] else '**BROKEN**'}"
+                  f"  ({c['reason'][:60]})")
     return 0
 
 

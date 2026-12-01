@@ -1081,9 +1081,61 @@ def reset_arena(world: EvalWorld, *, x: float, y: float, z: float,
     return ResetReport(ok=not failures, checks=checks, failures=failures)
 
 
+RETURN_DISPLACE_MIN = 15   # blocks; box half-extent is CLEAR_RADIUS=2, so 15 is clear
+
+
+def displace_for_return(world: EvalWorld, *, x: float, y: float, z: float,
+                        box: dict, distance: int = RETURN_DISPLACE_MIN) -> dict:
+    """Move the bot clearly OUTSIDE `box` before a return-to-cleared order (4.6).
+
+    return_to_box is trivially passable if the bot starts INSIDE the box: a bot
+    that does nothing stays there and `in_box_ok` returns True (lead 22:48Z,
+    reviewer-confirmed). So before a return_to_cleared / o3 order the bot is
+    teleported `distance` blocks away on +X, its position read back through the
+    same reader reset_arena uses, and the caller MUST refuse to submit the order
+    if it is still inside the box -- a trial that starts inside cannot show the
+    bot travelled back.
+
+    Returns {"ok", "from", "to", "distance", "inside_after", "failures"}. `ok` is
+    False (never silently True) if the teleport did not move the bot outside.
+    """
+    checks: dict = {}
+    failures: list = []
+    # +X keeps it simple; `distance` = 15 is well beyond the box half-extent (2),
+    # so the bot lands outside in any axis convention.
+    tx, ty, tz = float(x) + distance, float(y), float(z)
+    _api_json(world, f"/bot/{world.bot_name}/teleport",
+              {"x": tx, "y": ty, "z": tz}, "POST")
+    try:
+        pos = read_bot_position(world, world.bot_name, timeout_s=30, poll_s=1)
+        bx, by, bz = float(pos["x"]), float(pos["y"]), float(pos["z"])
+    except (WorldReadingError, KeyError, TypeError, ValueError):
+        bx = by = bz = None
+    moved = (bx is not None
+             and abs(bx - tx) < ResetReport.TOLERANCE_HORIZONTAL * 4
+             and abs(bz - tz) < ResetReport.TOLERANCE_HORIZONTAL * 4)
+    checks["moved"] = moved
+    if not moved:
+        failures.append(
+            f"displace: wanted≈({tx:.0f},{ty:.0f},{tz:.0f}) got ({bx},{by},{bz})")
+    # The point of displacing: the bot must NOT be inside the box after.
+    inside = None
+    if bx is not None:
+        inside = (box["box_x0"] <= bx <= box["box_x1"]
+                  and box["box_y0"] <= by <= box["box_y1"]
+                  and box["box_z0"] <= bz <= box["box_z1"])
+    checks["outside_after"] = (inside is False)
+    if inside is not False:
+        failures.append(
+            f"displace: bot still inside the box after teleport "
+            f"(pos ({bx},{by},{bz}); box {box})")
+    return {"ok": not failures, "from": None, "to": [tx, ty, tz],
+            "distance": distance, "inside_after": inside,
+            "checks": checks, "failures": failures}
+
+
 def restart_pod(world: EvalWorld) -> bool:
     """Delete-and-recreate THIS eval pod — the reset of last resort.
-
     Scoped to the eval pod by name: the test server and aibot-agent-test are
     never touched. Used when a reset failed, so the next trial starts from a
     fresh boot instead of measuring a stale arena.
@@ -1561,21 +1613,27 @@ def read_hut_regions(world: EvalWorld, cx: int, cy: int, cz: int) -> dict:
     `buildShelter` (`BuildBehavior.java:106`) builds from an origin **2 blocks
     in front of the bot** (`origin = player.blockPosition().relative(facing, 2)`)
     and fills `x,z in [0,4]` from that origin. So relative to the bot's stand
-    column the hut spans `+2..+6` in the facing direction and `-2..+2` across
-    it — NOT a ring centred on the bot. The harness does not know which way the
-    bot faced, so this reads a box big enough to contain the hut in ANY of the
-    four facings (lateral `+-r`, fore/aft `-r..+(r+2)`) over the wall height
-    `0..HUT_WALL_TOP`. `hut_ok` then accepts a 5-wide wall ring found ANYWHERE
-    in this box at the wall height. Reading a superset and matching inside it
-    is what makes the check read where the build actually is, without having to
-    trust a facing the log may not carry.
+    column the hut spans, along the FACING axis, `+2..+6` (origin +2, then 4
+    further) and `-2..+2` across it. The harness does not know which way the bot
+    faced, so it reads ONE box large enough to contain the hut in ANY of the four
+    facings. That box must reach `+6` on every axis (the far wall is `PAD + 2*R`
+    blocks out), and `-6` too (the opposite facing). A box that only reached
+    `+-(R+PAD)=+-4` -- the previous version -- cut off the hut's far wall
+    (z 5..6 with facing +Z) and so rejected the bot's own hut: the #4 bug.
+    So the half-extent is `PAD + 2*R`, not `R + PAD`.
+
+    `hut_ok` accepts a 5-wide wall ring found ANYWHERE in this box at the wall
+    height. Reading a superset and matching inside it is what makes the check
+    read where the build actually is, without trusting a facing the log may not
+    carry.
     """
     import world_checks as WC
     r = WC.CLEAR_RADIUS
     pad = WC.HUT_STANDOFF
+    reach = pad + 2 * r          # far wall = origin(+pad) + span(2r); see docstring
     cells = [(x, y, z)
-             for x in range(cx - r - pad, cx + r + pad + 1)
-             for z in range(cz - r - pad, cz + r + pad + 1)
+             for x in range(cx - reach, cx + reach + 1)
+             for z in range(cz - reach, cz + reach + 1)
              for y in range(cy, cy + WC.HUT_WALL_TOP + 1)]
     return {"region": _read_cells(world, cells)}
 
