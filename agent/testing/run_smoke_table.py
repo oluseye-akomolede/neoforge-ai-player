@@ -61,6 +61,10 @@ DEFAULT_TASK_ORDER = [
     "store_in_chest",
     "survive_night",
     "return_to_cleared",
+    # vague orders (spec 4.2): scored on the measured outcome; a clarify is a
+    # fail with cause asked_to_clarify, not a hang.
+    "o3",   # "go to the area that you cleared" -- return_to_box, no coords
+    "o1",   # "mine all of the blocks on our current island" -- mined, drops
 ]
 
 

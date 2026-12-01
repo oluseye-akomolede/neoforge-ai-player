@@ -121,8 +121,9 @@ def _build_hut_botshelter_cmds(ax, ay, az, facing=None):
 
 
 def _store_in_chest_cmds(ax, ay, az):
-    # check's minimum. Placed inside the chest search radius (4 blocks) and the
-    # chest-cells band (y-1..y+1), so read_chests will find and count it.
+    # A chest holding one stack of ITEMS_TO_STORE (32 cobblestone), the count the
+    # check's minimum requires. Placed inside the chest search radius (4 blocks)
+    # and the chest-cells band (y-1..y+1), so read_chests will find and count it.
     cx, cz = int(ax) + 1, int(az)
     cy = int(ay)
     return [
