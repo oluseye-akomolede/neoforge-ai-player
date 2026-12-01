@@ -136,16 +136,44 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
     # run_round_trip.py: since {rt.passed} -> outcome "passed"). It has no
     # top-level "ok" boolean, so reading one silently marked every genuine
     # pass as "fail". Pass iff outcome is exactly "passed".
-    row["verdict"] = "pass" if report.get("outcome") == "passed" else "fail"
+    #
+    # F-1 (reviewer, 12-01 18:25Z): a HARNESS failure is not a bot failure.
+    # `run_round_trip.py` emits "harness error: <msg>" when the harness itself
+    # broke (no grade exists) and "boot failed" when the pod never produced a
+    # memory peak (infrastructure). Counting either as "fail" corrupts the
+    # arm comparison -- the grading-integrity requirement excludes harness
+    # errors from success rates. Bucket them as ERROR (the existing
+    # harness-failure verdict), never "fail". Only a graded bot outcome
+    # ("observed but NOT passed: ..." / "incomplete: ...") is a "fail".
+    outcome = report.get("outcome")
+    if _is_harness_outcome(outcome):
+        row["verdict"] = "ERROR"
+    elif outcome == "passed":
+        row["verdict"] = "pass"
+    else:
+        row["verdict"] = "fail"
     cause = (report.get("trajectory") or {}).get("cause")
     if cause:
         row["cause"] = (cause.get("reason") if isinstance(cause, dict)
                         else str(cause))
     else:
-        row["cause"] = "-" if row["verdict"] == "pass" else report.get("outcome", "-")
+        row["cause"] = "-" if row["verdict"] == "pass" else (outcome or "-")
     row["seconds"] = report.get("elapsed_s", wall)
     row["outcome"] = report.get("outcome", "-")
     return row
+
+
+def _is_harness_outcome(outcome) -> bool:
+    """True if `outcome` is a harness/infra failure, not a graded bot result.
+
+    Producer strings (see run_round_trip.py): "harness error: <msg>" when the
+    harness broke (no grade exists); "boot failed" when the pod never came up
+    (infrastructure). Neither is a bot outcome, so neither may count as a
+    task failure in the arm comparison (F-1, reviewer 12-01 18:25Z).
+    """
+    if not isinstance(outcome, str):
+        return outcome is None
+    return outcome.startswith("harness error") or outcome == "boot failed"
 
 
 def _last_json_object(text: str):

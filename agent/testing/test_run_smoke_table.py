@@ -127,6 +127,51 @@ class RecoverVerdictFromDiskTest(unittest.TestCase):
         self.assertEqual(row["verdict"], "ERROR")
 
 
+class HarnessOutcomeIsNotAFailTest(unittest.TestCase):
+    """F-1 (reviewer, 12-01 18:25Z): a harness/infra failure is not a bot
+    failure. run_round_trip emits "harness error: <msg>" (harness broke, no
+    grade exists) and "boot failed" (pod never produced a memory peak).
+    Counting either as "fail" corrupts the arm comparison -- the
+    grading-integrity requirement excludes harness errors from success rates.
+
+    KILLS: reverting the mapping to `fail` for any outcome != "passed"
+    reddens every assertion here.
+    """
+
+    def test_harness_error_on_stdout_is_error_not_fail(self):
+        rep = {"task": "t", "outcome": "harness error: DB password rejected",
+               "elapsed_s": 3.1}
+        row = _run_with(json.dumps(rep))
+        self.assertEqual(row["verdict"], "ERROR", row)
+
+    def test_boot_failed_on_stdout_is_error_not_fail(self):
+        rep = {"task": "t", "outcome": "boot failed", "elapsed_s": 259.9}
+        row = _run_with(json.dumps(rep))
+        self.assertEqual(row["verdict"], "ERROR", row)
+
+    def test_harness_error_recovered_from_disk_is_error_not_fail(self):
+        # A teardown error (no stdout JSON) whose disk report carries a
+        # harness-error outcome must still be ERROR, not a recovered "fail".
+        from unittest import mock
+        orig_run = RST.subprocess.run
+        RST.subprocess.run = lambda *a, **k: _Proc(
+            stdout="", stderr="ERROR: kubectl delete pod: timed out",
+            returncode=1)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                logdir = pathlib.Path(d) / "logs"
+                tdir = logdir / "t1-t"
+                tdir.mkdir(parents=True)
+                (tdir / "report.json").write_text(json.dumps(
+                    {"outcome": "harness error: DB password rejected",
+                     "elapsed_s": 3.1}))
+                with mock.patch.object(RST.EW, "TRIAL_LOG_DIR", logdir):
+                    row = RST._run_one("t", "t1", 10, 10, pathlib.Path(d))
+        finally:
+            RST.subprocess.run = orig_run
+        self.assertEqual(row["verdict"], "ERROR", row)
+
+
 class MutantProofOutputReading(unittest.TestCase):
     """A report with outcome 'passed' and a stale 'ok': False must read pass.
 
