@@ -369,3 +369,27 @@ class TestTolerancesAreStatedAndPinned(unittest.TestCase):
             else:
                 self.assertFalse(any(n.startswith("arena_") for n in names), t.name)
 
+
+
+class SetupInventoryTest(unittest.TestCase):
+    """A task whose order presupposes items must state them, or the bot is
+    asked to store an empty backpack and a correct refusal grades as a fail."""
+
+    def _task(self, name):
+        return next(t for t in task_suite.world_check_tasks() if t.name == name)
+
+    def test_store_in_chest_gives_the_bot_something_to_store(self):
+        inv = self._task("store_in_chest").setup_inventory
+        self.assertTrue(inv, "store_in_chest must give the bot items to store")
+        total = sum(int(i.get("count", 0)) for i in inv)
+        self.assertGreater(total, 0)
+        for i in inv:
+            self.assertIn("item_id", i)
+
+    def test_every_given_item_has_a_count_and_id(self):
+        # Shape guard: the mod's /give rejects an item without item_id, and a
+        # missing count defaults to 1 -- fine, but the task should say it.
+        for t in task_suite.TASKS:
+            for i in t.setup_inventory:
+                self.assertIn("item_id", i)
+                self.assertIn("count", i)

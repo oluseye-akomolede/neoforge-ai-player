@@ -128,3 +128,34 @@ class TestParsers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SurviveNightTest(unittest.TestCase):
+    """A dead bot must never read as a survivor.
+
+    The death count is derived from health at the END of the reading, so a bot
+    the mod has already respawned reads health 20 while having died. The health
+    is passed through so a 0 at dawn is a death, whatever the count says.
+    """
+
+    def test_a_full_night_with_no_death_passes(self):
+        ok, why = W.survive_night_ok(start_daytime=13000, end_daytime=100,
+                                     deaths=0, end_health=20.0)
+        self.assertTrue(ok, why)
+
+    def test_zero_health_at_dawn_is_a_death(self):
+        ok, why = W.survive_night_ok(start_daytime=13000, end_daytime=100,
+                                     deaths=0, end_health=0.0)
+        self.assertFalse(ok, why)
+        self.assertIn("dead", why)
+
+    def test_a_recorded_death_still_fails(self):
+        ok, why = W.survive_night_ok(start_daytime=13000, end_daytime=100,
+                                     deaths=1, end_health=20.0)
+        self.assertFalse(ok)
+
+    def test_a_trial_that_never_reached_dusk_fails(self):
+        ok, why = W.survive_night_ok(start_daytime=1000, end_daytime=2000,
+                                     deaths=0, end_health=20.0)
+        self.assertFalse(ok)
+        self.assertIn("dusk", why)

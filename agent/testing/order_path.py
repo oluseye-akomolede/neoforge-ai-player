@@ -219,6 +219,57 @@ def _run_python_in_pod(world, source: str, timeout: int = 60) -> tuple[int, str,
     return proc.returncode, proc.stdout, proc.stderr
 
 
+@dataclass
+class Decline:
+    """An L3 refuse/clarify for this order, read from the plan archive.
+
+    The agent archives every plan it writes, and a declined plan carries
+    `meta = {"declined": "clarify"|"refuse", "reason": <the question>}`
+    (plan_orchestrator.call_plan's PlanClarification branch). The archive is
+    therefore the record of the bot's OWN decision -- the harness does not
+    guess it from chat or from a missing plan.
+
+    `task` is the archived plan's task text, so the caller can refuse to read
+    a decline that belongs to some earlier order.
+    """
+    path: str
+    declined: str          # "clarify" | "refuse"
+    reason: str
+    task: str
+
+
+def read_declines(world) -> list[Decline]:
+    """Every archived declined plan, newest last.
+
+    Unreadable archive -> HarnessError. An empty list is a fact ("nothing
+    declined yet"), a failed read is not: treating them the same would let a
+    pod we cannot read look like a bot that planned fine.
+    """
+    source = (
+        "import glob, json, os\n"
+        "d = os.path.join(os.getenv('AIBOT_PLANS_DIR', '/tmp/eval-plans'), 'archive')\n"
+        "out = []\n"
+        "for p in sorted(glob.glob(d + '/*.json'), key=os.path.getmtime):\n"
+        "    try:\n"
+        "        j = json.load(open(p))\n"
+        "    except Exception:\n"
+        "        continue\n"
+        "    m = j.get('meta') or {}\n"
+        "    if m.get('declined') in ('clarify', 'refuse'):\n"
+        "        out.append({'path': p, 'declined': m.get('declined'),\n"
+        "                    'reason': str(m.get('reason') or ''),\n"
+        "                    'task': str(j.get('task') or '')})\n"
+        "print(json.dumps(out))\n"
+    )
+    rc, out, err = _run_python_in_pod(world, source)
+    lines = [ln for ln in out.strip().splitlines() if ln.strip()]
+    if rc != 0 or not lines:
+        raise HarnessError(
+            "could not read the plan archive in the pod, so whether the bot "
+            f"declined is unknown (rc={rc}): {err.strip()[-300:]}")
+    return [Decline(**d) for d in json.loads(lines[-1])]
+
+
 def _expect_after_rewrite(world, text: str) -> str:
     """The text the planner should see, after `_resolve_marked_area`.
 

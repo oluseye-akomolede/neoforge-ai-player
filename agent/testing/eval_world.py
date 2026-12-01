@@ -139,6 +139,15 @@ POD_DELETE_TIMEOUT_S = 180
 # retries ~195s). A bounded wait distinguishes "still booting" from "no DB".
 DB_READY_WAIT_S = 300
 
+# How long a trial waits for the bot to close its plan. A plan that is genuinely
+# working runs to its own timeout; this ceiling only bounds a bot that goes
+# silent. It used to be far larger, because a clarify/refuse was invisible: L3
+# declined without closing the plan, so the harness waited out the full ceiling
+# for a plan_close that could never come (store_in_chest smoke6: 1580s). The
+# agent now closes a declined plan at once (plan_orchestrator close-on-decline),
+# and the harness also stops on the decline itself -- see round_trip.wait_for_close.
+PLAN_CLOSE_WAIT_S = 900
+
 # Where the copies land on the host. Untracked (see .git/info/exclude): these
 # are evidence for one run, not source.
 TRIAL_LOG_DIR = Path("/tmp/eval-trial-logs")
@@ -1164,6 +1173,41 @@ class WorldReadingError(RuntimeError):
     """
 
 
+def read_inventory_counts(world: EvalWorld) -> dict[str, int]:
+    """The eval bot's end-of-trial inventory, as {item_id: count}.
+
+    This is the reading the criteria themselves use (`GET
+    /bot/<name>/inventory`), so it answers "how many did the bot actually end
+    with" in the same units the grader counted. It is evidence, not a verdict:
+    the verdict stays with the task's world check. Reading it beside a world
+    check is how a grader disagreement gets diagnosed instead of argued
+    (mine_stone, smoke6: the bot's checker accepted `minecraft:stone` while
+    the criterion names the drop `cobblestone`).
+
+    An unreadable inventory raises WorldReadingError: "could not read" must
+    never be reported as an empty backpack.
+    """
+    reply = _api_json(world, f"/bot/{world.bot_name}/inventory")
+    # Not a dict at all means the in-pod program failed; an unparsed or
+    # rc-carrying dict means it failed downstream. Either way the read is void.
+    if not isinstance(reply.get("inventory"), list):
+        raise WorldReadingError(
+            f"could not read the bot inventory: {str(reply)[:300]}")
+    counts: dict[str, int] = {}
+    for slot in reply.get("inventory") or []:
+        if not isinstance(slot, dict):
+            continue
+        item = str(slot.get("item") or slot.get("id") or "").strip()
+        if not item:
+            continue
+        try:
+            n = int(slot.get("count") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        counts[item] = counts.get(item, 0) + n
+    return counts
+
+
 def read_bot_position(world: EvalWorld, bot_name: str,
                       timeout_s: int = 180, poll_s: int = 5) -> dict:
     """The bot's live position, read through the product's own `api.status`.
@@ -1392,6 +1436,19 @@ def rcon_commands(world: EvalWorld, cmds: list[str],
     return [str(r) for r in results]
 
 
+def run_commands(world: EvalWorld, cmds: list[str], timeout: int = 10) -> list[str]:
+    """Run RCON commands that CHANGE the world (fill, setblock, give, clear).
+
+    Same transport as `rcon_commands`, named separately on purpose: that one is
+    documented read-only, and a probe that quietly wrote through it would make
+    "the harness never mutates the world during a trial" unreadable from the
+    call site. This is used ONLY by the perfect-build probe (lead 12-01 20:41Z
+    decision A), never on the trial path -- the trial's own RCON use must stay
+    read-only, or a check would be grading blocks the harness put there.
+    """
+    return rcon_commands(world, cmds, timeout=timeout)
+
+
 def _read_cells(world: EvalWorld, cells) -> dict[tuple[int, int, int], str | None]:
     """Air/non-air reading for each absolute cell, over one RCON round-trip."""
     cmds = [f"execute if block {x} {y} {z} minecraft:air" for (x, y, z) in cells]
@@ -1568,7 +1625,7 @@ def read_night_readings(world: EvalWorld, bot_name: str,
             "refusing to infer 'survived' from a missing reading")
     deaths = 1 if health <= 0 else 0
     return {"start_daytime": start_daytime, "end_daytime": end_daytime,
-            "deaths": deaths}
+            "deaths": deaths, "end_health": health}
 
 
 def _bot_health(status: dict):

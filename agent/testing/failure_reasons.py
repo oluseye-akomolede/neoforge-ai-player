@@ -143,6 +143,9 @@ def classify(records: list[dict], *, order_text: str | None = None,
     # 2. asked_to_clarify — the bot chose to ask rather than plan.
     kind = _declined(records)
     if kind:
+        # The source spec lists one cause for "the bot asked instead of
+        # planning"; a REFUSAL is the same decision (the bot declined the
+        # order) and takes the same cause, with its kind kept in the detail.
         return Why("asked_to_clarify", f"L3 returned kind={kind!r}")
 
     # 3. bad_plan — a plan was attempted and produced nothing usable.

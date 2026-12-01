@@ -108,6 +108,13 @@ class EvalTask:
     # reader can go read it. An unnamed magic number in a check is a tolerance
     # the report cannot defend.
     tolerances: tuple[tuple[str, float, str], ...] = ()
+    # Items the arena reset must GIVE the bot before the order, as
+    # [{"item_id": ..., "count": ...}] (the mod's /give shape). Empty means an
+    # empty backpack. A task whose order presupposes items ("store YOUR items")
+    # must state them here: otherwise the bot is asked to store nothing, and a
+    # correct "nothing to store" refusal is scored as a bot failure while
+    # really being an empty-setup bug (store_in_chest, smoke6).
+    setup_inventory: tuple[dict, ...] = ()
 
 
 def _arena_tolerances() -> tuple[tuple[str, float, str], ...]:
@@ -306,7 +313,11 @@ TASKS: tuple[EvalTask, ...] = (
         note="inventory goes DOWN when storing, so the inventory grammar "
              "cannot see it. world_checks.chest_stored_ok reads each nearby "
              "chest's Items over RCON and needs a total >= 1. An unread chest "
-             "raises; only chests actually read are passed.",
+             "raises; only chests actually read are passed. The order says "
+             "'YOUR items', so the arena reset GIVES the bot a stack to store: "
+             "an empty backpack made a correct 'nothing to store' refusal look "
+             "like a bot failure (smoke6).",
+        setup_inventory=({"item_id": "minecraft:cobblestone", "count": 16},),
         spec_order="store items in a chest",
     ),
     EvalTask(
@@ -415,7 +426,8 @@ def world_state_check(task: EvalTask, readings: dict) -> TaskOutcome:
         ok, reason = WC.survive_night_ok(
             start_daytime=readings["start_daytime"],
             end_daytime=readings["end_daytime"],
-            deaths=readings["deaths"])
+            deaths=readings["deaths"],
+            end_health=readings.get("end_health"))
     elif task.world_check == "come_to_me":
         ok, reason = WC.near_ok(readings["bot_pos"], readings["standin_pos"])
     elif task.world_check == "return_to_box":

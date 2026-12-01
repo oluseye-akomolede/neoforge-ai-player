@@ -1204,3 +1204,29 @@ class DestroyDeleteTimeoutTest(unittest.TestCase):
         self.assertEqual(pod_delete[0]["timeout"], EW.POD_DELETE_TIMEOUT_S)
         self.assertGreater(EW.POD_DELETE_TIMEOUT_S, 30,
                            "the fix is pointless unless it exceeds the 30s default")
+
+
+class InventoryCountsTest(unittest.TestCase):
+    """The end-of-trial inventory read is evidence: same endpoint the criteria
+    use, and an unreadable read must never look like an empty backpack."""
+
+    def _run(self, reply):
+        with mock.patch.object(EW, "_api_json", lambda *a, **k: reply):
+            return EW.read_inventory_counts(types.SimpleNamespace(
+                namespace="minecraft-test", pod_name="p", bot_name="B"))
+
+    def test_counts_are_summed_per_item(self):
+        got = self._run({"inventory": [
+            {"item": "minecraft:cobblestone", "count": 10},
+            {"item": "minecraft:cobblestone", "count": 6},
+            {"item": "minecraft:stone", "count": 3},
+        ]})
+        self.assertEqual(got["minecraft:cobblestone"], 16)
+        self.assertEqual(got["minecraft:stone"], 3)
+
+    def test_no_inventory_list_is_a_reading_error(self):
+        with self.assertRaises(EW.WorldReadingError):
+            self._run({"_rc": 1, "_err": "exec failed"})
+
+    def test_an_empty_inventory_reads_as_empty(self):
+        self.assertEqual(self._run({"inventory": []}), {})

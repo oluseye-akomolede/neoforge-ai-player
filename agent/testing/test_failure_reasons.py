@@ -152,3 +152,19 @@ class TestSummarise(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeclineIsOneCauseTest(unittest.TestCase):
+    """A refusal and a clarify are the same decision: the bot declined.
+
+    The spec's reason list names ONE cause for "the bot asked instead of
+    planning" (`asked_to_clarify`); adding a second name for a refusal would
+    put a value in the report that the spec's list does not contain. The kind
+    stays in the detail.
+    """
+
+    def test_a_refusal_uses_the_spec_cause_with_its_kind_kept(self):
+        w = classify([call(parsed={"kind": "refuse", "reason": "impossible"})])
+        self.assertIn(w.reason, REASONS)
+        self.assertEqual(w.reason, "asked_to_clarify")
+        self.assertIn("refuse", w.detail)

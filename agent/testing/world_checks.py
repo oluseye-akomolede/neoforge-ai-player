@@ -74,6 +74,8 @@ def _is_air(block_id: str) -> bool:
     return block_id in AIRBLOCKS
 
 
+
+
 def clear_area_ok(blocks: dict[tuple[int, int, int], str]) -> tuple[bool, str]:
     """Verdict from a full 5x5x5 map of block-id by absolute coordinate.
 
@@ -156,7 +158,8 @@ DAWN_TICK = 1000           # and ends at 1000 the next morning
 
 
 def survive_night_ok(*, start_daytime: int, end_daytime: int,
-                     deaths: int) -> tuple[bool, str]:
+                     deaths: int,
+                     end_health: float | None = None) -> tuple[bool, str]:
     """Did the bot span a night (dusk -> dawn) without dying?
 
     The harness records `start_daytime` when it begins watching, then
@@ -175,6 +178,14 @@ def survive_night_ok(*, start_daytime: int, end_daytime: int,
         return False, (f"never reached dusk (start daytime {start_daytime} "
                        f"< {DUSK_TICK}); a trial that did not span night cannot "
                        "pass by doing nothing")
+    # A survivor can stand at 0 hearts of damage taken but still be DEAD: a
+    # bot that died and respawned reads health 20, and one killed so the mod
+    # respawned it mid-tick can read 0 without the death counter noticing. The
+    # health reading is passed through so a 0 at the end is a death, never a
+    # survival, whatever the counter says.
+    if end_health is not None and end_health <= 0:
+        return False, (f"bot health is {end_health} at dawn — it is dead, "
+                       "whatever the death count says")
     # Wrapped past midnight: end is in the morning window after the start.
     if not (0 <= end_daytime < DAWN_TICK):
         return False, (f"did not reach dawn (end daytime {end_daytime}, "

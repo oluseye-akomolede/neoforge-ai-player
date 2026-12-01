@@ -50,6 +50,12 @@ class RoundTrip:
     plan_waited_s: float | None = None
     plan_close: dict | None = None
     close_status: str = ""
+    # Set when L3 declined (refused or asked a clarifying question) instead of
+    # planning. In an eval that IS the bot's answer to the order: terminal,
+    # counted against the bot, with the question kept as evidence.
+    declined: str = ""
+    decline_reason: str = ""
+    decline_waited_s: float | None = None
     settled: bool | None = None
     strategy: str | None = None
     strategy_matched: bool | None = None
@@ -113,6 +119,46 @@ def read_trajectory(world) -> list[dict]:
         except json.JSONDecodeError:
             records.append({"_unparsed": ln[:300]})
     return records
+
+
+def wait_for_close(world, bot: str, task_substring: str,
+                   timeout_s: int = 900, poll_s: int = 10) -> tuple[dict | None, "OP.Decline | None"]:
+    """Wait for the plan to settle: a `plan_close` OR a declined plan.
+
+    Why the decline is a terminal signal of its own: L3 refusing or asking a
+    clarifying question IS the bot's answer to the order, and in an eval there
+    is no player to answer a question. Waiting only for a plan_close made the
+    harness sit out its whole ceiling on a decision the bot had already made
+    and written to the plan archive (store_in_chest smoke6: 1580s for a
+    clarify that arrived in seconds). The archive read is the agent's own
+    record, not an inference from silence; silence is still not an answer, so
+    a timeout is still a timeout.
+
+    Returns (plan_close, decline); at most one is non-None. Raises
+    OP.HarnessError if the archive cannot be read -- an unreadable record must
+    not be reported as "no decision".
+    """
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        for rec in read_trajectory(world):
+            if (rec.get("type") == "plan_close"
+                    and str(rec.get("bot", "")).lower() == bot.lower()
+                    and _needle(task_substring) in str(rec.get("task", "")).lower()):
+                return rec, None
+        # Match the decline on the order text. The archived plan's task is the
+        # text the planner was handed, which for this path is unchanged by the
+        # marked-area rewrite (the rewrite happens before submission, and the
+        # needle is a prefix of both forms -- see _expect_after_rewrite).
+        needle = _needle(task_substring)
+        for d in OP.read_declines(world):
+            if needle and needle in d.task.lower():
+                return None, d
+        time.sleep(poll_s)
+    return None, None
+
+
+def _needle(task_substring: str) -> str:
+    return task_substring.strip().lower()[:60]
 
 
 def wait_for_plan_close(world, bot: str, task_substring: str,
@@ -209,8 +255,21 @@ def run_one(world, task: TS.EvalTask, trial: str = "t1",
 
     # Close is matched on the text the PLANNER saw (order.text_expected), which
     # is what l3_plan_created and plan_close both carry.
-    rt.plan_close = wait_for_plan_close(
+    _wait_started = time.time()
+    close, decline = wait_for_close(
         world, world.bot_name, order.text_expected, timeout_s=close_timeout_s)
+    rt.plan_close = close
+    if decline is not None:
+        # Terminal, and before settlement: an order the bot declined has no
+        # plan to settle. Evaluating criteria against a world the bot never
+        # worked on would be a criterion reading, not a task result.
+        rt.declined = decline.declined
+        rt.decline_reason = decline.reason
+        rt.decline_waited_s = round(time.time() - _wait_started, 1)
+        rt.close_status = "declined"
+        rt.errors.append(
+            f"L3 {decline.declined}: {decline.reason[:200]}")
+        return rt
     if rt.plan_close is None:
         rt.errors.append("no plan_close observed for this order's task text")
     else:

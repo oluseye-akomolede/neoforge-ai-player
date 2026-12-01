@@ -45,6 +45,13 @@ def _records_jsonl(records):
     return "\n".join(json.dumps(r) for r in records) + "\n"
 
 
+# The end-of-trial inventory is EVIDENCE the report carries, and it shells out
+# to kubectl like assert_db_reachable does. The report tests below stub it for
+# the same reason they stub the DB guard: they drive the report, not the pod.
+# What the reading does with a reply is pinned by InventoryCountsTest.
+INVENTORY_STUB = {"minecraft:oak_log": 5}
+
+
 class CloseMatchTest(unittest.TestCase):
     def _run(self, records, needle="take 5 oak_log"):
         out = _records_jsonl(records)
@@ -82,7 +89,7 @@ class CompletenessTest(unittest.TestCase):
              mock.patch.object(RT.OP, "wait_for_plan",
                                lambda *a, **k: {"found": True, "matched": True,
                                                 "line": "", "waited_s": 1.0}), \
-             mock.patch.object(RT, "wait_for_plan_close", lambda *a, **k: close), \
+             mock.patch.object(RT, "wait_for_close", lambda *a, **k: (close, None)), \
              mock.patch.object(RT, "settle_in_pod",
                                lambda *a, **k: (settled, strategy, "because")):
             return RT.run_one(_World(), task, "t1", plan_timeout_s=1, close_timeout_s=1)
@@ -132,9 +139,9 @@ class CompletenessTest(unittest.TestCase):
              mock.patch.object(RT.OP, "wait_for_plan",
                                lambda *a, **k: {"found": True, "matched": False,
                                                 "line": "", "waited_s": 1.0}), \
-             mock.patch.object(RT, "wait_for_plan_close",
-                               lambda *a, **k: {"type": "plan_close",
-                                                "status": "complete"}), \
+             mock.patch.object(RT, "wait_for_close",
+                               lambda *a, **k: ({"type": "plan_close",
+                                                 "status": "complete"}, None)), \
              mock.patch.object(RT, "settle_in_pod",
                                lambda *a, **k: (True, "world_state", "ok")):
             rt = RT.run_one(_World(), task, "t1", plan_timeout_s=1, close_timeout_s=1)
@@ -317,6 +324,8 @@ class ArenaResetIsEnforcedTest(unittest.TestCase):
                                           "SKILL_AUTHOR_ENABLED": False}), \
              mock.patch.object(EW, "assert_db_reachable",
                                lambda w: {"db_failures": 0, "healthy_lines": 1}), \
+             mock.patch.object(EW, "read_inventory_counts",
+                               lambda w: dict(INVENTORY_STUB)), \
              mock.patch.object(R, "_set_bot_model", lambda w, m: {"model": m}), \
              mock.patch.object(EW, "agent_startup_evidence",
                                lambda w: {"found": True, "line": "x"}), \
@@ -324,7 +333,7 @@ class ArenaResetIsEnforcedTest(unittest.TestCase):
                                lambda w, t: {"clean": True}), \
              mock.patch.object(R.RT, "world_placeholders",
                                lambda w, t: {"spawn": {"x": 1, "y": 1, "z": 1}}), \
-             mock.patch.object(EW, "reset_arena", lambda w, x, y, z: arena), \
+             mock.patch.object(EW, "reset_arena", lambda w, x, y, z, **k: arena), \
              mock.patch.object(R.RT, "read_trajectory", lambda w: []), \
              mock.patch.object(R.RT, "run_one") as run_one:
             run_one.return_value = types.SimpleNamespace(
@@ -332,6 +341,7 @@ class ArenaResetIsEnforcedTest(unittest.TestCase):
                 accepted=True, plan_found=False, plan_matched=False,
                 plan_close=None, settled=False, strategy=None,
                 strategy_matched=False, settle_reason="", plan_waited_s=0,
+                declined="", decline_reason="", decline_waited_s=None,
                 as_dict=lambda: {})
             rc = R.main(argv)
         return rc, destroyed, run_one
@@ -407,6 +417,8 @@ class DestroyOnFailureTest(unittest.TestCase):
                                           "SKILL_AUTHOR_ENABLED": False}), \
              mock.patch.object(EW, "assert_db_reachable",
                                lambda w: {"db_failures": 0, "healthy_lines": 1}), \
+             mock.patch.object(EW, "read_inventory_counts",
+                               lambda w: dict(INVENTORY_STUB)), \
              mock.patch.object(R, "_set_bot_model",
                                lambda w, m: {"model": m}), \
              mock.patch.object(EW, "agent_startup_evidence",
@@ -416,7 +428,7 @@ class DestroyOnFailureTest(unittest.TestCase):
              mock.patch.object(R.RT, "world_placeholders",
                                lambda w, t: {"spawn": {"x": 1, "y": 1, "z": 1}}), \
              mock.patch.object(EW, "reset_arena",
-                               lambda w, x, y, z: types.SimpleNamespace(
+                               lambda w, x, y, z, **k: types.SimpleNamespace(
                                    ok=True, failures=[], inventory_after={},
                                    position_after={})), \
              mock.patch.object(R.RT, "run_one",
@@ -481,6 +493,10 @@ class FailureCauseInReportTest(unittest.TestCase):
 
         class _RT:
             plan_found = True
+            # A stub standing in for round_trip.RoundTrip must carry EVERY
+            # field the runner reads, or a new branch silently turns into an
+            # AttributeError far from the field that was added.
+            declined = ""
             plan_close = close
             accepted = True
             settled = False
@@ -513,6 +529,8 @@ class FailureCauseInReportTest(unittest.TestCase):
                                lambda w: {"L4_ENABLED": False}), \
              mock.patch.object(EW, "assert_db_reachable",
                                lambda w: {"db_failures": 0, "healthy_lines": 1}), \
+             mock.patch.object(EW, "read_inventory_counts",
+                               lambda w: dict(INVENTORY_STUB)), \
              mock.patch.object(R, "_set_bot_model", lambda w, m: {"model": m}), \
              mock.patch.object(EW, "agent_startup_evidence",
                                lambda w: {"found": True, "line": "x"}), \
@@ -571,6 +589,7 @@ class PodLogsInReportTest(FailureCauseInReportTest):
 
         class _RT:
             plan_found = True
+            declined = ""
             plan_close = None
             accepted = True
             settled = False
@@ -612,6 +631,8 @@ class PodLogsInReportTest(FailureCauseInReportTest):
                                lambda w: {"L4_ENABLED": False}), \
              mock.patch.object(EW, "assert_db_reachable",
                                lambda w: {"db_failures": 0, "healthy_lines": 1}), \
+             mock.patch.object(EW, "read_inventory_counts",
+                               lambda w: dict(INVENTORY_STUB)), \
              mock.patch.object(R, "_set_bot_model", lambda w, m: {"model": m}), \
              mock.patch.object(EW, "agent_startup_evidence",
                                lambda w: {"found": True, "line": "x"}), \
@@ -765,6 +786,8 @@ class SaveReportDurablyTest(unittest.TestCase):
                                           "SKILL_AUTHOR_ENABLED": False}), \
              mock.patch.object(EW, "assert_db_reachable",
                                lambda w: {"db_failures": 0, "healthy_lines": 1}), \
+             mock.patch.object(EW, "read_inventory_counts",
+                               lambda w: dict(INVENTORY_STUB)), \
              mock.patch.object(R, "_set_bot_model", lambda w, m: {"model": m}), \
              mock.patch.object(EW, "agent_startup_evidence",
                                lambda w: {"found": True, "line": "x"}), \
@@ -772,7 +795,7 @@ class SaveReportDurablyTest(unittest.TestCase):
              mock.patch.object(R.RT, "world_placeholders",
                                lambda w, t: {"spawn": {"x": 1, "y": 1, "z": 1}}), \
              mock.patch.object(EW, "reset_arena",
-                               lambda w, x, y, z: types.SimpleNamespace(
+                               lambda w, x, y, z, **k: types.SimpleNamespace(
                                    ok=True, failures=[], inventory_after={},
                                    position_after={})), \
              mock.patch.object(R.RT, "run_one",
@@ -780,11 +803,14 @@ class SaveReportDurablyTest(unittest.TestCase):
              mock.patch.object(R, "_save_report_durably", save_spy), \
              mock.patch.object(R, "_run_against_world",
                                against or (lambda *a, **k: 1)):
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-                try:
+            try:
+                with contextlib.redirect_stdout(out), \
+                     contextlib.redirect_stderr(io.StringIO()):
                     R.main(argv)
-                except R.OP.OrderRejected:
-                    pass
+            except R.OP.OrderRejected:
+                # Not an expected stop: the drive meant to reach main's
+                # finally, and a rejection escaping main means it did not.
+                raise AssertionError("main let OrderRejected escape") from None
         return out.getvalue()
 
     def test_the_verdict_is_saved_before_a_raising_teardown(self):
@@ -1063,3 +1089,185 @@ class TestComeToMeSpawnsNoStandin(unittest.TestCase):
         self.assertEqual(spawned, [], "come_to_me must not spawn a stand-in")
         self.assertEqual(seen_player.get("player"), "eval-harness",
                          "the order must go through the player path as eval-harness")
+
+
+class DeclineEndsTheTrialTest(unittest.TestCase):
+    """A clarify/refusal is the bot's ANSWER, and in an eval no one can answer.
+
+    Measured (store_in_chest smoke6): the bot correctly asked "your inventory
+    is empty, nothing to store", L3 declined, and NO plan_close was written for
+    a plan that never existed -- so the harness sat out its whole close ceiling
+    (1580s) and reported an ERROR. The lead's ruling: a clarify is TERMINAL,
+    outcome fail, cause asked_to_clarify, question recorded, no long hang.
+
+    Mutants that must redden each test:
+      * drop the `rt.declined` branch in wait_for_close -> hang test times out
+        (kept short) and the outcome test sees "incomplete", not "NOT passed";
+      * fall through to `observed` in run_round_trip -> outcome becomes
+        "incomplete: ...", which is the wrong bucket;
+      * drop the question from the report -> the question assertion reddens.
+    """
+
+    def _wait(self, declines, close=None, timeout_s=1.0):
+        calls = {"n": 0}
+
+        def fake_read_declines(world):
+            calls["n"] += 1
+            return declines
+
+        recs = [close] if close else []
+        with mock.patch.object(RT, "read_trajectory", lambda w: recs), \
+             mock.patch.object(RT.OP, "read_declines", fake_read_declines):
+            return RT.wait_for_close(_World(), "Evaluator", "chop 10 oak logs",
+                                     timeout_s=timeout_s, poll_s=0.01), calls
+
+    def test_a_decline_ends_the_wait_at_once(self):
+        d = RT.OP.Decline(path="/tmp/x.json", declined="clarify",
+                          reason="which logs?", task="chop 10 oak logs")
+        (close, decline), calls = self._wait([d], timeout_s=30)
+        self.assertIsNone(close)
+        self.assertEqual(decline.declined, "clarify")
+        self.assertEqual(calls["n"], 1,
+                         "the decline must end the wait on the first read, not "
+                         "sit out the ceiling")
+
+    def test_a_close_still_wins_when_the_plan_ran(self):
+        close = {"type": "plan_close", "bot": "Evaluator",
+                 "task": "chop 10 oak logs", "status": "complete"}
+        (got, decline), _ = self._wait([], close=close, timeout_s=30)
+        self.assertEqual(got, close)
+        self.assertIsNone(decline)
+
+    def test_a_decline_for_another_task_is_not_this_trials(self):
+        d = RT.OP.Decline(path="/tmp/x.json", declined="clarify",
+                          reason="which?", task="build me a castle")
+        (close, decline), _ = self._wait([d], timeout_s=0.05)
+        self.assertIsNone(close, "another task's decline must not end this one")
+        self.assertIsNone(decline)
+
+    def test_an_unreadable_archive_is_a_harness_error(self):
+        def boom(world):
+            raise RT.OP.HarnessError("archive unreadable")
+        with mock.patch.object(RT, "read_trajectory", lambda w: []), \
+             mock.patch.object(RT.OP, "read_declines", boom):
+            with self.assertRaises(RT.OP.HarnessError):
+                RT.wait_for_close(_World(), "Evaluator", "chop", timeout_s=0.05)
+
+    def test_run_one_stops_at_the_decline_without_settling(self):
+        task = next(t for t in TS.TASKS if t.name == "give_and_count")
+        d = RT.OP.Decline(path="/tmp/x.json", declined="clarify",
+                          reason="What does 'survive' mean?",
+                          task="take 5 oak_log and tell me when you have them")
+
+        class _Order:
+            order_id = "42"
+            text_expected = "take 5 oak_log and tell me when you have them"
+
+        settled = []
+        with mock.patch.object(RT.OP, "submit_order", lambda *a, **k: _Order()), \
+             mock.patch.object(RT.OP, "wait_for_plan",
+                               lambda *a, **k: {"found": True, "matched": True,
+                                                "line": "", "waited_s": 1.0}), \
+             mock.patch.object(RT, "wait_for_close",
+                               lambda *a, **k: (None, d)), \
+             mock.patch.object(RT, "settle_in_pod",
+                               lambda *a, **k: settled.append(1) or (True, "x", "y")):
+            rt = RT.run_one(_World(), task, "t1", plan_timeout_s=1,
+                            close_timeout_s=1)
+        self.assertEqual(rt.declined, "clarify")
+        self.assertIn("survive", rt.decline_reason)
+        self.assertEqual(settled, [],
+                         "a declined order has no plan to settle; criteria must "
+                         "not be read against a world the bot never worked on")
+        self.assertFalse(rt.observed)
+        self.assertFalse(rt.passed)
+
+
+class DeclineInReportTest(unittest.TestCase):
+    """The report must say fail-with-cause, not incomplete (or error)."""
+
+    def _report(self, declined):
+        import run_round_trip as R
+
+        class _RT:
+            plan_found = True
+            plan_close = None
+            accepted = True
+            settled = None
+            strategy = None
+            strategy_matched = None
+            settle_reason = ""
+            passed = False
+            observed = False
+            order_id = "o1"
+            errors = ["L3 clarify: What does 'survive' mean?"]
+
+            def __init__(self, kind):
+                # A class body cannot close over a local, so the decline is
+                # set per instance.
+                self.declined = kind
+                self.decline_reason = ("What does 'survive' mean?" if kind else "")
+                self.decline_waited_s = 3.2 if kind else None
+
+            def as_dict(self):
+                return {"declined": self.declined}
+
+        captured = {}
+        with mock.patch.object(R.RT, "run_one", lambda *a, **k: _RT(declined)):
+            captured["report"] = self._run(R, "survive_night")
+        return captured["report"]
+
+    def _run(self, R, task_name):
+        import eval_world as EW
+        world = _World()
+        report = {}
+        with mock.patch.object(EW, "measure_boot",
+                               return_value={"memory_peak_bytes": 1}), \
+             mock.patch.object(R.OP, "assert_no_oom_kill",
+                               return_value={"memory.max": "1"}), \
+             mock.patch.object(EW, "mod_set_identity", return_value={}), \
+             mock.patch.object(EW, "assert_db_reachable", return_value={}), \
+             mock.patch.object(EW, "assert_scoring_flags", return_value={}), \
+             mock.patch.object(R, "_set_bot_model", return_value={"model": "m"}), \
+             mock.patch.object(EW, "agent_startup_evidence",
+                               return_value={"found": True}), \
+             mock.patch.object(EW, "reset_plan_memory",
+                               return_value={"clean": True}), \
+             mock.patch.object(RT, "world_placeholders",
+                               return_value={"spawn": {"x": 0, "y": 64, "z": 0}}), \
+             mock.patch.object(EW, "reset_arena",
+                               return_value=types.SimpleNamespace(
+                                   ok=True, failures=[],
+                                   __dict__={"ok": True, "failures": []})), \
+             mock.patch.object(EW, "rcon_commands", return_value=["1000"]), \
+             mock.patch.object(EW, "bot_status", return_value={"health": 20}), \
+             mock.patch.object(EW, "read_inventory_counts",
+                               return_value={"minecraft:oak_log": 5}), \
+             mock.patch.object(RT, "read_trajectory", return_value=[]), \
+             mock.patch.object(EW, "capture_pod_logs",
+                               return_value={"agent": [], "mc_server": []}):
+            args = types.SimpleNamespace(task=task_name, trial="t1", json=True,
+                                         plan_timeout=1, close_timeout=1,
+                                         model=None)
+            R._run_against_world(world, next(t for t in TS.TASKS
+                                             if t.name == task_name),
+                                 args, report, lambda n: {}, "x")
+        return report
+
+    def test_a_clarify_is_a_fail_with_its_cause_and_question(self):
+        report = self._report("clarify")
+        self.assertTrue(report["outcome"].startswith("observed but NOT passed"),
+                        report["outcome"])
+        self.assertIn("clarify", report["outcome"])
+        self.assertEqual(report["decline"]["kind"], "clarify")
+        self.assertIn("survive", report["decline"]["question"])
+        self.assertEqual(report["decline"]["waited_s"], 3.2)
+
+    def test_a_clarify_is_not_bucketed_as_incomplete(self):
+        report = self._report("clarify")
+        self.assertFalse(report["outcome"].startswith("incomplete"),
+                         "a model failure must not read as an unfinished trial")
+
+    def test_no_decline_keeps_the_old_incomplete_bucket(self):
+        report = self._report("")
+        self.assertTrue(report["outcome"].startswith("incomplete"), report["outcome"])

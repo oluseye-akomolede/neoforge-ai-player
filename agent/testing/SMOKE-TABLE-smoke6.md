@@ -16,7 +16,7 @@ Run: run_smoke_table --trial smoke6, one pod per task, one at a time.
 | mine_stone | fail | 247.6 | bot MINE'd `minecraft:stone` and its own check says "16/16 minecraft:stone"; trial criterion is >=16 **cobblestone**. Bot's world_state accepted `stone`, world needs the drop `cobblestone`. Real discrepancy. | 0 |
 | mine_iron | **pass** | 58.7 | criteria True 3/3 raw_iron | 1 |
 | craft_pickaxe | **pass** | 58.8 | criteria True | 0 |
-| smelt_iron | fail (timeout) | 632.6 | bot held 3 iron ingots (subtask1 True), but SKILL mine_and_smelt COMPLETED with `{}` (empty result) and subtask2 result_text saw a "failure token" -> re-failed -> 632s timeout. Semantics bug: successful SKILL returning {} reads as failure. | 0 |
+| smelt_iron | fail (incomplete) | 632.6 | **corrected 12-01**: bot SUCCEEDED — settled True, world_state read "holdings 3/3 of minecraft:iron_ingot (3 carried)". The failure is `no plan_close observed` for the order text: the plan never closed, so the harness waited its 632s ceiling and reported incomplete. NOT a "failure token"/`{}` issue (that detail was from an earlier run, not this report; the err log is empty). Subtask 2 is "announce completion in chat" (criterion "chat message sent"), which world_state cannot read. Real issue: missing plan_close, not grading. | 0 |
 | goto_coords | **pass** | 41.8 | criteria True | 0 |
 | placed_block | fail | 414.7 | bot placed `chest` at (1,118,0); wanted `crafting_table`. Real bot error (wrong block). | 0 |
 | come_to_me | not measured | 0.2 | dropped from v1: no real player on the eval server; bots cannot see other bots (BotPlayer.java:97-100) | - |
@@ -31,7 +31,7 @@ Totals: 5 pass, 6 fail, 1 error, 1 not measured, 1 not round-trippable.
 ## Honest split of the 6 "fail" + 1 "error"
 
 - **Real bot error (1):** placed_block (placed chest, wanted crafting_table).
-- **Real product discrepancy (2):** mine_stone (bot own-check accepts `stone`, world needs `cobblestone`); smelt_iron (successful SKILL returning `{}` reads as failure token).
+- **Real product discrepancy (1):** mine_stone (bot own-check accepts `stone`, world needs `cobblestone`). (smelt_iron was listed here earlier; corrected — see the row: the bot did the work, the plan simply never closed.)
 - **Harness/task-design (3):** clear_area (box-origin vs named anchor), build_hut (#4 centred-ring vs min-corner box), store_in_chest (clarify -> no plan_close -> 1580s ERROR).
 - **Vague order (1):** survive_night (planner clarify; belongs with spec 4.2 o1/o3, not a fixable bot run).
 

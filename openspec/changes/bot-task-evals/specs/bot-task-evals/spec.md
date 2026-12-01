@@ -119,6 +119,30 @@ The success verdict MUST come from the task's world-state check, not from the bo
 - THEN its outcome is `harness_error`, counted separately
 - AND it is not counted as a pass or a fail in the task's success rate
 
+### Requirement: A Success Check Must Pass a Perfect Build
+Every world-state success check MUST be shown to pass a world built directly into the state its order asks for, before any model trial relies on it. A check that rejects a perfect build is a harness bug and MUST be fixed or reported as such, never read as a bot failure. The probe MUST build the ideal world by server command (fill/setblock/give) on a live eval pod and MUST run the task's own check over it, so a passing build exercises the same reader and predicate the trial uses.
+
+#### Scenario: The perfect-build probe clears every world check
+- GIVEN an eval pod and a world-check task whose end state can be built directly
+- WHEN the probe fills that state by server command and runs the task's own check
+- THEN the check passes, and a failure is reported as a harness bug rather than a bot failure
+- AND a task graded by the bot's own criteria (not a world check) is reported as not probed, not as passed
+
+#### Scenario: The order and the check name one box
+- GIVEN a task whose order names absolute coordinates (for example a 5x5x5 area to clear)
+- WHEN the trial fills those coordinates and the check scans the cleared volume
+- THEN both use the same absolute box, derived from one anchor read before the order is submitted
+- AND a bot that clears a different box does not pass by having cleared its own
+
+### Requirement: A Slow Start Is Waited For, Not Refused
+A trial MUST NOT fail because the agent server was slow to finish booting. The harness MUST wait for the agent's database-ready line within a bounded window and report the wait; it MUST report an error only if that line never appears, with the time waited. A container that is Ready is not proof its databases are reachable.
+
+#### Scenario: A slow boot still grades
+- GIVEN an eval pod whose agent becomes Ready before its databases are reachable
+- WHEN the harness checks database reachability
+- THEN it waits up to its bounded window for the agent's ready line
+- AND it reports the wait, rather than refusing the trial at pod-Ready
+
 ### Requirement: Eval Report
 A run MUST produce a report giving, per task and arm: trials, success rate with a 95% interval, median time to pass, median calls and tokens, and failure-reason counts; plus an overall comparison and the cost of each arm. The report MUST state which playtest failures each task reproduces.
 

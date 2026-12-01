@@ -419,7 +419,8 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # arena and calling the number a bot result.
     spawn = RT.world_placeholders(world, task).get("spawn")
     if spawn:
-        arena = EW.reset_arena(world, x=spawn["x"], y=spawn["y"], z=spawn["z"])
+        arena = EW.reset_arena(world, x=spawn["x"], y=spawn["y"], z=spawn["z"],
+                               inventory=list(task.setup_inventory) or None)
         report["arena"] = arena.__dict__
         s = step("reset arena (inventory + position)")
         s["detail"] = arena.__dict__
@@ -465,6 +466,15 @@ def _run_against_world(world, task, args, report, step, name) -> int:
                     model=(report.get("model_resolved") or {}).get("model"),
                     player="eval-harness")
     report["round_trip"] = rt.as_dict()
+
+    # The bot's end-of-trial inventory, in the units the criteria count, so a
+    # disagreement between the bot's checker and the world check can be read
+    # from the report instead of re-run (mine_stone smoke6). Evidence only: the
+    # verdict below stays with the world check.
+    try:
+        report["inventory"] = EW.read_inventory_counts(world)
+    except EW.WorldReadingError as exc:
+        report["inventory"] = {"_unreadable": str(exc)[:300]}
 
     if task.world_check:
         s = step(f"world-check: {task.world_check}")
@@ -512,7 +522,22 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # failed the task, or settled by a strategy the task was not built for, is
     # not a success. `observed` is kept separately so the distinction shows.
     s["ok"] = rt.passed
-    if rt.passed:
+    if rt.declined:
+        # A DECLINED ORDER IS A FAILURE OF THE MODEL, NOT AN UNFINISHED TRIAL.
+        # There is no player in an eval to answer a clarifying question, so a
+        # clarify can never complete; and a refuse is a decision the bot made.
+        # Both are the bot's answer to the order, scored against the arm, with
+        # the question kept verbatim. Bucketed as "fail" (not harness error:
+        # the harness worked). This branch must come before `observed`, which
+        # is False for a declined plan by construction and would otherwise
+        # bury a model failure under "incomplete".
+        report["outcome"] = (f"observed but NOT passed: bot "
+                             f"{rt.declined} instead of planning: "
+                             f"{rt.decline_reason[:300]}")
+        report["decline"] = {"kind": rt.declined,
+                             "question": rt.decline_reason,
+                             "waited_s": rt.decline_waited_s}
+    elif rt.passed:
         report["outcome"] = "passed"
     elif rt.observed:
         report["outcome"] = ("observed but NOT passed: " + "; ".join(
