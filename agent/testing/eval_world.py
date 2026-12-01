@@ -1236,6 +1236,15 @@ RCON_EXEC_MARGIN_S = 30
 # whole exec within this bound and only then declare RCON unavailable.
 RCON_BOOT_WINDOW_S = 90
 RCON_BOOT_RETRY_S = 10
+# Per-reply socket budget for the interactive world-state reads (tp, data get
+# entity, data get block). The 10 s default that fits a `list` or a bare block
+# probe was too tight for `data get entity <name> Pos` on a 311-mod server
+# under load: the 12-01 come_to_me re-run connected and logged in, sent the tp,
+# then timed out waiting for the entity datum 10 s later
+# ('RCON_ERROR: TimeoutError: timed out'), which reads as a failed spawn but is
+# a slow reply. Entity queries walk the loaded chunk/entity tables, so give them
+# their own budget rather than widening every short command.
+RCON_ENTITY_TIMEOUT_S = 45
 
 
 def rcon_commands(world: EvalWorld, cmds: list[str],
@@ -1372,7 +1381,8 @@ def move_entity(world: EvalWorld, name: str, x: float, y: float, z: float) -> di
     near_ok would pass a bot that never travelled. RCON `tp` moves the real
     entity; we read the result back and refuse if it did not land.
     """
-    rcon_commands(world, [f"tp {name} {x} {y} {z}"])
+    rcon_commands(world, [f"tp {name} {x} {y} {z}"],
+                  timeout=RCON_ENTITY_TIMEOUT_S)
     after = read_entity_pos(world, name)
     # Read the position back and require it to be the one we asked for. A
     # silently-refused `tp` (no such entity, bad coords) would otherwise leave
@@ -1395,7 +1405,15 @@ def read_entity_pos(world: EvalWorld, name: str) -> dict:
     stand-in that failed to spawn must not read as position 0,0,0).
     """
     import world_checks as WC
-    (reply,) = rcon_commands(world, [f"data get entity {name} Pos"])
+    (reply,) = rcon_commands(world, [f"data get entity {name} Pos"],
+                             timeout=RCON_ENTITY_TIMEOUT_S)
+    # A socket timeout here means the command was sent but the reply did not
+    # arrive in budget — the server is slow, NOT that the entity is missing.
+    # Keep the two apart so a slow read is never reported as a failed spawn.
+    if reply.startswith("RCON_ERROR:"):
+        raise WorldReadingError(
+            f"entity position read for {name!r} got no reply in "
+            f"{RCON_ENTITY_TIMEOUT_S}s: {reply!r}")
     parsed = WC.parse_entity_pos(reply)
     if parsed is None:
         raise WorldReadingError(

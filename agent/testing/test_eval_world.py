@@ -916,6 +916,71 @@ class RconExecBudgetTest(unittest.TestCase):
         self.assertGreater(len(calls), 1)
 
 
+class EntityReadBudgetTest(unittest.TestCase):
+    """Entity reads must use their own, larger socket budget (2026-12-01).
+
+    The 12-01 come_to_me re-run connected, logged in, sent the tp, then timed
+    out 10 s later on `data get entity Pos` and was reported as "no position
+    ... (is it spawned?)" — a slow reply misread as a failed spawn. These
+    tests pin that the entity calls ask for RCON_ENTITY_TIMEOUT_S and that a
+    timeout reply is reported as a timeout, not as a missing entity.
+
+    KILLS:
+      * read_entity_pos using the 10 s default -> test_read_uses_entity_budget
+      * move_entity's tp using the 10 s default -> test_tp_uses_entity_budget
+      * a timeout reply reported as "not spawned" -> test_timeout_is_not_missing
+    """
+
+    def _drive(self, fn, *args):
+        """Run the REAL read through a kubectl that records the exec deadline."""
+        world = types.SimpleNamespace(namespace="ns", pod_name="pod")
+        seen = []
+
+        def fake_kubectl(*a, **k):
+            seen.append(k.get("timeout"))
+            return types.SimpleNamespace(
+                stdout='{"results": ["Evaluator has the following entity data: '
+                       '[1.0d, 2.0d, 3.0d]"]}', returncode=0)
+
+        orig = EW._kubectl
+        EW._kubectl = fake_kubectl
+        try:
+            fn(world, *args)
+        finally:
+            EW._kubectl = orig
+        return seen
+
+    def test_read_uses_entity_budget(self):
+        seen = self._drive(EW.read_entity_pos, "EvalStandin")
+        self.assertEqual(seen[0], EW.RCON_ENTITY_TIMEOUT_S + EW.RCON_EXEC_MARGIN_S)
+        self.assertGreater(EW.RCON_ENTITY_TIMEOUT_S, 10)
+
+    def test_tp_uses_entity_budget(self):
+        # move_entity's FIRST kubectl call is the tp; it must ask for the
+        # entity budget, not the 10 s default.
+        seen = self._drive(EW.move_entity, "EvalStandin", 1.0, 2.0, 3.0)
+        self.assertEqual(seen[0], EW.RCON_ENTITY_TIMEOUT_S + EW.RCON_EXEC_MARGIN_S)
+
+    def test_timeout_is_not_missing(self):
+        world = types.SimpleNamespace(namespace="ns", pod_name="pod")
+
+        def fake_kubectl(*a, **k):
+            return types.SimpleNamespace(
+                stdout='{"results": ["RCON_ERROR: TimeoutError: timed out"]}',
+                returncode=0)
+
+        orig = EW._kubectl
+        EW._kubectl = fake_kubectl
+        try:
+            with self.assertRaises(EW.WorldReadingError) as ctx:
+                EW.read_entity_pos(world, "EvalStandin")
+        finally:
+            EW._kubectl = orig
+        msg = str(ctx.exception)
+        self.assertIn("no reply", msg)
+        self.assertNotIn("is it spawned", msg)
+
+
 class KubectlBindsStdinTest(unittest.TestCase):
     """kubectl must never inherit the runner's stdin (2026-12-01).
 

@@ -58,20 +58,28 @@ class TestSpawnStandin(unittest.TestCase):
 
 class TestMoveEntity(unittest.TestCase):
     def test_a_landed_tp_returns_the_position(self):
+        seen = {}
+
+        def cap(w, c, **k):
+            seen["timeout"] = k.get("timeout")
+            return ["ok"]
+
         restore = _patched(
-            rcon_commands=lambda w, c: ["ok"],
+            rcon_commands=cap,
             read_entity_pos=lambda w, n: {"x": 3.0, "y": 64.0, "z": 3.0})
         try:
             after = EW.move_entity(_World(), "EvalStandin", 3, 64, 3)
         finally:
             restore()
         self.assertEqual((after["x"], after["z"]), (3.0, 3.0))
+        # The tp must ask for the entity budget, not the 10 s default.
+        self.assertEqual(seen["timeout"], EW.RCON_ENTITY_TIMEOUT_S)
 
     def test_a_tp_that_did_not_land_raises(self):
         # The entity stays where it was: a refused `tp` must not be graded as
         # if the stand-in moved.
         restore = _patched(
-            rcon_commands=lambda w, c: ["Unknown entity"],
+            rcon_commands=lambda w, c, **k: ["Unknown entity"],
             read_entity_pos=lambda w, n: {"x": 0.0, "y": 64.0, "z": 0.0})
         try:
             with self.assertRaises(WorldReadingError):
@@ -83,7 +91,7 @@ class TestMoveEntity(unittest.TestCase):
 class TestReadEntityPos(unittest.TestCase):
     def test_an_unparseable_reply_raises(self):
         restore = _patched(
-            rcon_commands=lambda w, c: ["No entity was found"])
+            rcon_commands=lambda w, c, **k: ["No entity was found"])
         try:
             with self.assertRaises(WorldReadingError):
                 EW.read_entity_pos(_World(), "Missing")
@@ -92,7 +100,7 @@ class TestReadEntityPos(unittest.TestCase):
 
     def test_a_parsed_reply_returns_coordinates(self):
         restore = _patched(
-            rcon_commands=lambda w, c: [
+            rcon_commands=lambda w, c, **k: [
                 "EvalStandin has the following entity data: [3.0d, 64.0d, 3.0d]"])
         try:
             pos = EW.read_entity_pos(_World(), "EvalStandin")
