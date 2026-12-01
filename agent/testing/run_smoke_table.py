@@ -13,7 +13,8 @@ WHAT IT DOES PER TASK
    in task N never contaminates task N+1. Printed with its own arithmetic.
 2. run `run_round_trip.py --task <t> --trial <tag> --json` in a subprocess, one
    at a time, capturing stdout (the JSON report) and stderr (the log).
-3. read the report's `ok` / `outcome` / `elapsed_s` / `trajectory.cause`.
+3. read the report's `outcome` (== "passed" means pass) / `elapsed_s` /
+   `trajectory.cause`. The runner has no top-level `ok` boolean.
 4. accumulate a row and move on. A task that crashes the runner (non-zero exit
    with no JSON) is a row too: "ERROR", with the tail of stderr as the cause.
 
@@ -97,7 +98,11 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
         row["cause"] = f"runner produced no JSON (rc={proc.returncode}); {tail}"
         row["seconds"] = wall
         return row
-    row["verdict"] = "pass" if report.get("ok") else "fail"
+    # The round-trip runner records success as outcome == "passed" (see
+    # run_round_trip.py: since {rt.passed} -> outcome "passed"). It has no
+    # top-level "ok" boolean, so reading one silently marked every genuine
+    # pass as "fail". Pass iff outcome is exactly "passed".
+    row["verdict"] = "pass" if report.get("outcome") == "passed" else "fail"
     cause = (report.get("trajectory") or {}).get("cause")
     if cause:
         row["cause"] = (cause.get("reason") if isinstance(cause, dict)
