@@ -135,10 +135,14 @@ def _exec_in_pod(world, cmd: str, timeout: int = 30,
     from; callers that are asking about a DIFFERENT container's resources must
     name it, since each container has its own cgroup.
     """
+    # stdin bound, not inherited: an inherited background stdin reaches the
+    # remote kubectl over ssh and blocks the call at EOF (see
+    # eval_world._kubectl, 2026-12-01). No exec here carries input.
     return subprocess.run(
         ["kubectl", "exec", "-n", world.namespace, world.pod_name,
          "-c", container, "--", "sh", "-c", cmd],
-        capture_output=True, text=True, timeout=timeout)
+        capture_output=True, stdin=subprocess.DEVNULL, text=True,
+        timeout=timeout)
 
 
 def submit_order(world, bot: str, text: str, player: str = "eval-harness") -> OrderResult:

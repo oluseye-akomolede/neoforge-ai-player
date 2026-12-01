@@ -121,3 +121,38 @@ class OomVerdictTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExecBindsStdinTest(unittest.TestCase):
+    """A no-input exec must not inherit the runner's stdin (2026-12-01).
+
+    The submit path runs in every trial. With stdin inherited, a background
+    runner's never-closed pipe reaches the remote kubectl over ssh and the
+    call blocks at EOF, which is how the 10:10Z come_to_me trial sat for 9
+    minutes before sweep_leftovers even returned.
+
+    KILLS: dropping stdin=DEVNULL from order_path._exec_in_pod -> reddens.
+    """
+
+    def test_no_input_exec_binds_devnull(self):
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append(kwargs)
+            return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+        with mock.patch("subprocess.run", fake_run):
+            OP._exec_in_pod(_World(), "echo ok")
+        self.assertIs(seen[0].get("stdin"), subprocess.DEVNULL,
+                      "order_path._exec_in_pod inherited stdin")
+
+    def test_script_delivery_still_sends_its_source(self):
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append(kwargs)
+            return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+        with mock.patch("subprocess.run", fake_run):
+            OP._run_python_in_pod(_World(), "print(1)")
+        self.assertEqual(seen[0].get("input"), "print(1)")

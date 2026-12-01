@@ -110,7 +110,7 @@ def _psql(sql: str, db: str = "botmemory") -> subprocess.CompletedProcess:
     return subprocess.run(
         ["kubectl", "exec", "-n", NAMESPACE, "deploy/pgvector", "--",
          "psql", "-U", PG_USER, "-d", db, "-c", sql],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=30,
     )
 
 

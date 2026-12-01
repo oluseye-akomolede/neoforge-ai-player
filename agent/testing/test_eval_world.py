@@ -961,6 +961,14 @@ class KubectlBindsStdinTest(unittest.TestCase):
                       "world._kubectl inherited stdin; create_test_db runs on "
                       "it and blocked the same way")
 
+    def test_psql_binds_devnull(self):
+        """world._psql runs on every DB create; it must not inherit stdin."""
+        calls, fake_run = self._captured_run()
+        with mock.patch("subprocess.run", fake_run):
+            W._psql("SELECT 1")
+        _, kwargs = calls[0]
+        self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
+
     def test_input_mode_still_delivers(self):
         """Binding stdin must not cut off exec -i's script.
 
