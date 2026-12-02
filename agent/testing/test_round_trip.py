@@ -21,6 +21,7 @@ KILLS:
 import contextlib
 import io
 import json
+import os
 import pathlib
 import sys
 import time
@@ -1438,7 +1439,7 @@ class EndStateIsKeptForRegrading(unittest.TestCase):
     re-graded, and this reddens.
     """
 
-    def _run(self, inventory_raises=False):
+    def _run(self, inventory_raises=False, startup=None):
         import types
         import eval_world as EW
         import run_round_trip as R
@@ -1481,7 +1482,7 @@ class EndStateIsKeptForRegrading(unittest.TestCase):
              mock.patch.object(EW, "assert_scoring_flags", return_value={}), \
              mock.patch.object(R, "_set_bot_model", return_value={"model": "m"}), \
              mock.patch.object(EW, "agent_startup_evidence",
-                               return_value={"found": True}), \
+                               return_value=startup or {"found": True}), \
              mock.patch.object(EW, "reset_plan_memory",
                                return_value={"clean": True}), \
              mock.patch.object(RT, "world_placeholders",
@@ -1592,3 +1593,29 @@ class EndStateIsKeptForRegrading(unittest.TestCase):
         self.assertIn("read_error", report["end_state"]["inventory"])
         self.assertNotIn("harness_error", report,
                          "an end-state read failure must not relabel the trial")
+
+    def test_arm_model_reads_the_pods_arm_not_the_harness_env(self):
+        """KILLS: deriving `arm_model.frontier` from os.getenv in the harness.
+
+        L3_FRONTIER_* in the harness process describe the HOST, not the pod. A
+        local harness driving a frontier pod (and the reverse) would be
+        labelled with the wrong arm, and a patched constant would show
+        frontier:true on a local run. The pod's own "L3 path on" line decides.
+        """
+        # A frontier pod: the pod's startup line says the L3 path is on.
+        report = self._run(startup={"found": True, "line": "[Evaluator] L3 path on"})
+        self.assertTrue(report["arm_model"]["frontier"])
+        self.assertEqual(report["arm_model"]["tag"], "m")
+
+        # Same pod, with the harness env set to the OPPOSITE of the pod. The
+        # report must follow the pod, not the harness.
+        with mock.patch.dict(os.environ, {"L3_FRONTIER_MODEL": "x",
+                                          "L3_FRONTIER_URL": "y"}):
+            local_pod = self._run(startup={"found": True,
+                                           "line": "[Evaluator] L3 path off"})
+        self.assertFalse(local_pod["arm_model"]["frontier"],
+                         "harness env leaked into the arm label")
+
+        # An unreadable arm must not borrow a default.
+        unread = self._run(startup={"found": False, "line": "(no line)"})
+        self.assertIsNone(unread["arm_model"]["frontier"])

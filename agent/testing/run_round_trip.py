@@ -424,19 +424,24 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     s["ok"] = bool(mr.get("model")) and (
         args.model is None or mr.get("model") == args.model)
     # The arm's model tag per trial (spec: "Same harness, different model").
-    # `tag` is what the pod was asked for; `frontier` says which arm answered,
-    # read from the pod env rather than assumed from the tag's spelling, so a
-    # half-configured pod (one var set) is visible as local, not as an arm.
-    report["arm_model"] = {
-        "tag": mr.get("model"),
-        "frontier": bool(os.getenv("L3_FRONTIER_MODEL")
-                         and os.getenv("L3_FRONTIER_URL")),
-    }
+    # `tag` is what the pod was asked for; `frontier` says which arm answered.
+    # It is filled in below from the POD's own "planning path" line: reading
+    # L3_FRONTIER_* from os.getenv here would describe the HOST running this
+    # harness, not the pod, so a local harness driving a frontier pod (or the
+    # reverse) would be labelled with the wrong arm.
+    report["arm_model"] = {"tag": mr.get("model"), "frontier": None}
 
     # 1.2: the eval bot must reach L3 the way prod's bots do. The agent prints
     # one "planning path:" line per bot from planner.l3_path_enabled, so this
     # is a readback of the product's own decision, not an env assumption.
     report["l3_path"] = EW.agent_startup_evidence(world)
+    # frontier = the pod itself said "L3 path on" in its startup line. None
+    # when the line is absent: an unread arm must not borrow a default.
+    _lp = report["l3_path"]
+    report["arm_model"]["frontier"] = (
+        ("L3 path on" in str(_lp.get("line", ""))) if _lp.get("found") else None
+    )
+
     s = step("L3 path for the eval bot")
     s["ok"] = bool(report["l3_path"].get("found"))
 

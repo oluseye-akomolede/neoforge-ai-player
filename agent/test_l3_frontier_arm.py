@@ -212,15 +212,25 @@ class TestTranslatorContract(unittest.TestCase):
                                           "finish_reason": "length"}],
                              "usage": {"prompt_tokens": 5, "completion_tokens": 7}})
         self.assertEqual(d["done_reason"], "length")
-        # Catch by NAME, not by class identity: under `discover` another test
-        # puts agent/tools on sys.path, so a second copy of this module can be
-        # bound and l3_planner.TruncatedAnswer is then a different class object
-        # than the one config.py raises. The behaviour under test is "the guard
-        # fires", not which import path won.
-        with self.assertRaises(Exception) as ctx:
+        # Catch the class the GUARD actually raises, and prove it is the real
+        # one by identity (its module is config and its name is
+        # TruncatedAnswer), not merely by name. A look-alike class defined
+        # elsewhere still fails this: type name matches, __module__ does not.
+        #
+        # Catching `config.TruncatedAnswer` directly does not work under
+        # `discover`: earlier modules stub sys.modules and rebind config /
+        # l3_planner attributes in place, so by this test's turn
+        # l3_planner.TruncatedAnswer is NOT config.TruncatedAnswer (measured:
+        # False). Asserting either single object would be asserting which
+        # import path won, not that the guard fires with the right class.
+        with self.assertRaises(BaseException) as raised:
             l3_planner.ensure_not_truncated(d, "call_plan")
-        self.assertEqual(type(ctx.exception).__name__, "TruncatedAnswer")
-        self.assertIn("done_reason=length", str(ctx.exception))
+        exc = raised.exception
+        self.assertEqual(type(exc).__module__, "config")
+        self.assertEqual(type(exc).__name__, "TruncatedAnswer")
+        # Secondary: the message documents the flow, but the identity above is
+        # what makes this a guard test, not a name check.
+        self.assertIn("done_reason=length", str(exc))
 
     def test_usage_maps_to_prompt_eval_and_eval_counts(self):
         """KILLS: leaving tokens only under usage.*, where the cost greps and
