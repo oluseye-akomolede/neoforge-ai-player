@@ -45,6 +45,14 @@ recorded a harness ERROR. Fixed in 38e8543 (4.7b): "no chest placed" now grades
 as a bot FAIL. The `chest:1` in the end inventory is a chest ITEM the bot still
 held; no chest BLOCK was ever placed (the scan found none).
 
+The 4.7b re-run (572.7s, `--trial smoke-38e8543-sic`) still ended ERROR: the
+runner had no catch around `world_state_check`, so a world-check raise killed
+the process before any report JSON was written -- the "verdict saved before
+teardown" path can only report a verdict the run already had, and this run
+died before it had one. Fixed in cf1fea9: a `WorldCheckError` is recorded as
+an unsatisfied verdict carrying the fault in its reason, so a report always
+lands and teardown still runs. Re-run once on cf1fea9 (`smoke-cf1fea9-sic`).
+
 ## return_to_cleared (the 88.9s fail)
 
 - Displacement: the bot was teleported before the order to `(15, 118, 0)`,
