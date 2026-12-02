@@ -1144,6 +1144,88 @@ class TestComeToMeSpawnsNoStandin(unittest.TestCase):
                          "the order must go through the player path as eval-harness")
 
 
+class WorldCheckErrorLandsAReport(unittest.TestCase):
+    """A WorldCheckError must become a recorded verdict, never a crash.
+
+    Measured (12-02 store_in_chest re-run at 572s): the bot placed no chest,
+    the fixed predicate returned a bot FAIL -- but a LATER world-check raise
+    (the same "world could not be read" class) still escaped
+    `_run_against_world`, so the process died, no report JSON landed and the
+    smoke logged an ERROR. The lead's (4): the harness error "must be fixed
+    before 5x"; a trial must always leave a report.
+
+    Mutants that must redden this test:
+      * remove the `except WC.WorldCheckError` around world_state_check ->
+        the raise escapes and the whole test errors;
+      * make the except re-raise -> same;
+      * return satisfied=True in the except -> the outcome stops saying NOT
+        passed and the world_check reason assertion reddens.
+    """
+
+    def test_a_raise_lands_into_outcome_not_a_crash(self):
+        import run_round_trip as R
+        import eval_world as EW
+        import order_path as OP
+        import round_trip as RT
+        import world_checks as WC
+
+        import types as _t
+        args = _t.SimpleNamespace(trial="t1", plan_timeout=1,
+                                  close_timeout=1, model=None)
+        task = next(t for t in TS.TASKS if t.name == "store_in_chest")
+        report = {"steps": [], "model_resolved": {"model": "m"}}
+
+        def step(label, value=None):
+            d = {"step": label}
+            report["steps"].append(d)
+            return d
+
+        world = _t.SimpleNamespace(bot_name="Evaluator")
+        # A real round-trip record whose plan completed (so the runner reaches
+        # the world check); the harness folds "not satisfied" into it.
+        rt = RT.RoundTrip(task=task.name, trial="t1", bot="Evaluator",
+                          order_text=task.order_text, order_id="o-1",
+                          accepted=True, plan_found=True, plan_matched=True,
+                          plan_close={"status": "complete"})
+
+        def raising_check(task, readings):
+            raise WC.WorldCheckError("store_in_chest: no chest contents were read")
+
+        with mock.patch.object(EW, "measure_boot",
+                               return_value={"memory_peak_bytes": 1}), \
+             mock.patch.object(OP, "assert_no_oom_kill",
+                               return_value={"memory.max": "1"}), \
+             mock.patch.object(EW, "mod_set_identity", return_value={}), \
+             mock.patch.object(EW, "assert_db_reachable", return_value={}), \
+             mock.patch.object(EW, "assert_scoring_flags", return_value={}), \
+             mock.patch.object(R, "_set_bot_model", return_value={"model": "m"}), \
+             mock.patch.object(EW, "agent_startup_evidence",
+                               return_value={"found": True}), \
+             mock.patch.object(EW, "reset_plan_memory",
+                               return_value={"clean": True}), \
+             mock.patch.object(RT, "world_placeholders",
+                               return_value={"spawn": {"x": 0, "y": 118, "z": 0}}), \
+             mock.patch.object(EW, "reset_arena",
+                               return_value=_t.SimpleNamespace(
+                                   ok=True, failures=[],
+                                   __dict__={"ok": True, "failures": []})), \
+             mock.patch.object(RT, "run_one", return_value=rt), \
+             mock.patch.object(EW, "read_inventory_counts", return_value={}), \
+             mock.patch.object(R, "_gather_world_readings", return_value={}), \
+             mock.patch.object(TS, "world_state_check",
+                               side_effect=raising_check), \
+             mock.patch.object(RT, "read_trajectory", return_value=[]):
+            rc = R._run_against_world(world, task, args, report, step, "x")
+
+        self.assertEqual(rc, 1, "an unread world is not a pass")
+        self.assertFalse(report["world_check"]["satisfied"])
+        self.assertIn("harness fault", report["world_check"]["reason"])
+        # The failure is carried on the round-trip record the report writes.
+        self.assertTrue(
+            any("world_check: world unreadable" in e for e in rt.errors),
+            f"the world-check reason must land in the report: {rt.errors}")
+
+
 class DeclineEndsTheTrialTest(unittest.TestCase):
     """A clarify/refusal is the bot's ANSWER, and in an eval no one can answer.
 

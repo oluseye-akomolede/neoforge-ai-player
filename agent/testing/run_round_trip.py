@@ -512,12 +512,23 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         report["inventory"] = {"_unreadable": str(exc)[:300]}
 
     if task.world_check:
+        import world_checks as WC
         s = step(f"world-check: {task.world_check}")
         anchor = world_anchor or RT.world_placeholders(world, task).get("spawn") or {}
         readings = _gather_world_readings(world, task, anchor, night_start,
                                           box=box,
                                           inventory_start=inventory_start)
-        wc = TS.world_state_check(task, readings)
+        try:
+            wc = TS.world_state_check(task, readings)
+        except WC.WorldCheckError as exc:
+            # A WorldCheckError means the world could not be read (harness
+            # fault), never "the bot did not do it". Record it so the report
+            # still lands and teardown still runs; the smoke will show it as a
+            # bot FAIL with the fault cause, not an unrunnable crash.
+            wc = TS.TaskOutcome(
+                task=task.name, satisfied=False, strategy="world_check",
+                reason=f"world unreadable (harness fault): {exc}",
+                expected_strategy=task.expects_strategy)
         report["world_check"] = {
             "kind": task.world_check, "satisfied": wc.satisfied,
             "reason": wc.reason,
