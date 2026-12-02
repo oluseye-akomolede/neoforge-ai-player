@@ -119,6 +119,12 @@ Each trial MUST record pass/fail, time to pass, model call count, tokens in and 
 - WHEN the bot replies with a clarifying question instead of acting
 - THEN the trial fails with reason `asked_to_clarify`
 
+#### Scenario: The reported cause has one source of truth
+- GIVEN a failed trial whose classifier names a reason (for example `bad_plan`)
+- WHEN the report is written and the table is rendered
+- THEN the report's top-level `cause` and the table's cause column show that same reason, never a table value with an empty JSON `cause` (one source of truth: the report, which the table renders)
+- AND a passing trial records no cause on either surface
+
 ### Requirement: Grading Is Trustworthy and Never Crashes
 The success verdict MUST come from the task's world-state check, not from the bot's own report of what it did; a bot's self-assessment is not ground truth. Every grading strategy MUST be able to run on any criterion without raising: the L3 fallback grader builds its prompt from a fixed template and MUST render that template correctly for any criterion text, including text that resembles a JSON example. If a grading step nevertheless fails, the trial MUST be reported as `harness_error` and excluded from success rates, never scored as a task failure.
 
@@ -188,7 +194,7 @@ A world-state success check MUST be shown to FAIL the untouched start state befo
 #### Scenario: A chest the bot never placed is a bot failure, not a harness error
 - GIVEN the store_in_chest scan finds NO chest block anywhere near the bot, so the item map is empty
 - WHEN the harness scores the order
-- THEN it records a bot FAILURE ("no chest was placed near the bot"), not a harness error
+- THEN it records a bot FAILURE naming the scan extent ("no chest within r=4 of (x,y,z)"), not a harness error and not a claim that no chest exists anywhere
 - AND only a chest that EXISTS but whose contents cannot be read is a harness error (the run has no verdict)
 - AND the empty map is never silently graded as a bot that stored nothing, nor raised as a harness fault when no chest existed at all
 

@@ -181,9 +181,21 @@ def hut_ok(region: dict[tuple[int, int, int], str]) -> tuple[bool, str]:
                   f"ring at {best_at} — a hut wall with height")
 
 
+def _scan_extent(scope: dict | None) -> str:
+    """A short, honest description of WHERE a chest scan looked."""
+    if not scope:
+        return "near the bot"
+    c = scope.get("centre")
+    r = scope.get("radius")
+    if c is not None and r is not None:
+        return f"within r={r} of ({c[0]},{c[1]},{c[2]})"
+    return "near the bot"
+
+
 def chest_stored_ok(items_per_chest: dict[tuple[int, int, int], int],
                     chests_found: int | None = None,
-                    scan_unreadable: str | None = None) -> tuple[bool, str]:
+                    scan_unreadable: str | None = None,
+                    scope: dict | None = None) -> tuple[bool, str]:
     """Verdict from {chest coordinate: total item count} across nearby chests.
 
     `scan_unreadable` = the scan itself failed (RCON could not run), a harness
@@ -206,7 +218,13 @@ def chest_stored_ok(items_per_chest: dict[tuple[int, int, int], int],
             f"store_in_chest: the chest scan itself failed: {scan_unreadable}")
     if not items_per_chest:
         if chests_found == 0:
-            return False, "store_in_chest: no chest was placed near the bot"
+            # Name the SCAN EXTENT, not "anywhere": a radius-4 scan cannot rule
+            # out a chest further away, so the report says "no chest within
+            # r=4 of (x,y,z)", never implying there is none in the world
+            # (lead, 12-02).
+            where = _scan_extent(scope)
+            return False, (f"store_in_chest: no chest {where} (the bot placed "
+                           "none in the scanned area)")
         raise WorldCheckError(
             f"store_in_chest: {chests_found} chest block(s) found but none "
             "could be read")

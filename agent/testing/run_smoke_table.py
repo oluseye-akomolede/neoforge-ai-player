@@ -156,7 +156,13 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
         row["verdict"] = "pass"
     else:
         row["verdict"] = "fail"
-    cause = (report.get("trajectory") or {}).get("cause")
+    # ONE SOURCE OF TRUTH (lead, 12-02): the runner now mirrors the cause to
+    # the report's top-level `cause` (from trajectory.cause / harness_error /
+    # outcome). Render that first so the table and the JSON can never disagree
+    # on the cause (was: table "bad_plan", JSON `cause` None).
+    cause = report.get("cause")
+    if not cause:
+        cause = (report.get("trajectory") or {}).get("cause")
     if cause:
         row["cause"] = (cause.get("reason") if isinstance(cause, dict)
                         else str(cause))

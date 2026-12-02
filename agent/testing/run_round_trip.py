@@ -586,6 +586,19 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # construction, rather than a "not really a failure" reason we then ignore.
     report["trajectory"]["cause"] = failure_cause_for(
         rt, records, task, classify=FR.classify)
+    # ONE SOURCE OF TRUTH (lead, 12-02): the table and the JSON must not
+    # disagree about the cause. The classifier result lives at
+    # trajectory.cause; mirror its reason to the top-level `cause` so any
+    # aggregator reading report["cause"] sees the same answer the table
+    # renders (was None while the table showed "bad_plan"). A pass records
+    # None on both, never a spurious reason.
+    _cause = report["trajectory"]["cause"]
+    if report.get("harness_error"):
+        report["cause"] = "harness_error"
+    elif isinstance(_cause, dict) and _cause.get("reason"):
+        report["cause"] = _cause["reason"]
+    elif not rt.passed and report.get("outcome"):
+        report["cause"] = report["outcome"]
     report["oom_after"] = OP.assert_no_oom_kill(world)
     report["elapsed_s"] = round(time.time() - t0, 1)
 

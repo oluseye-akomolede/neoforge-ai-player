@@ -461,7 +461,8 @@ def world_state_check(task: EvalTask, readings: dict) -> TaskOutcome:
         ok, reason = WC.chest_stored_ok(
             readings["items_per_chest"],
             chests_found=readings.get("chests_found"),
-            scan_unreadable=readings.get("unreadable"))
+            scan_unreadable=readings.get("unreadable"),
+            scope=readings.get("scope"))
     elif task.world_check == "survive_night":
         ok, reason = WC.survive_night_ok(
             start_daytime=readings["start_daytime"],

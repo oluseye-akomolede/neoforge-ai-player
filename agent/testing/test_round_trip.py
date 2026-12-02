@@ -619,6 +619,12 @@ class FailureCauseInReportTest(unittest.TestCase):
         self.assertIn(rep["trajectory"]["cause"]["reason"],
                       ("misread_order", "asked_to_clarify", "bad_plan",
                        "action_failed", "stuck", "timeout", "harness_error"))
+        # ONE SOURCE OF TRUTH (lead, 12-02): the top-level `cause` must agree
+        # with trajectory.cause, so an aggregator reading report["cause"] and
+        # the table (which renders it) never disagree. Was None while the
+        # table showed the reason.
+        self.assertEqual(rep.get("cause"), rep["trajectory"]["cause"]["reason"],
+                         "top-level cause must mirror trajectory.cause.reason")
 
 
 class PodLogsInReportTest(FailureCauseInReportTest):
