@@ -523,11 +523,13 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         except WC.WorldCheckError as exc:
             # A WorldCheckError means the world could not be read (harness
             # fault), never "the bot did not do it". Record it so the report
-            # still lands and teardown still runs; the smoke will show it as a
-            # bot FAIL with the fault cause, not an unrunnable crash.
+            # still lands and teardown still runs, instead of the process
+            # dying before any JSON was written. (Whether such a trial should
+            # be booked as a bot FAIL or a harness ERROR is the smoke's call;
+            # this only makes sure a report reaches it.)
             wc = TS.TaskOutcome(
                 task=task.name, satisfied=False, strategy="world_check",
-                reason=f"world unreadable (harness fault): {exc}",
+                reason=f"harness fault, world not read: {exc}",
                 expected_strategy=task.expects_strategy)
         report["world_check"] = {
             "kind": task.world_check, "satisfied": wc.satisfied,

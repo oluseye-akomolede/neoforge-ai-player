@@ -1222,7 +1222,7 @@ class WorldCheckErrorLandsAReport(unittest.TestCase):
         self.assertIn("harness fault", report["world_check"]["reason"])
         # The failure is carried on the round-trip record the report writes.
         self.assertTrue(
-            any("world_check: world unreadable" in e for e in rt.errors),
+            any("harness fault, world not read" in e for e in rt.errors),
             f"the world-check reason must land in the report: {rt.errors}")
 
 
