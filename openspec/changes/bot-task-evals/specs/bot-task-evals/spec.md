@@ -87,14 +87,22 @@ Every trial MUST start from a reset state: the arena restored, the bot's invento
 - AND the sweep reports what it deleted, and deletes nothing outside the eval label set
 
 ### Requirement: Model Arms Differ Only by Model
-An arm MUST be defined by a model tag alone. The agent code, prompts, image and config MUST be identical across arms. Model calls for a frontier arm MUST go through the llm-gateway, which routes a provider-prefixed tag to that provider and returns the same response envelope as for a local model. The envelope contract MUST hold for whichever provider backs the frontier arm, and MUST preserve, field by field: `done_reason` (mapped from the provider's finish/stop reason, so the agent's truncation guard still fires), `eval_count` (output tokens) and `prompt_eval_count` (input tokens, added to the envelope), JSON-mode (the agent's `format: "json"` mapped to the provider's structured-output field), `model` (the tag the client requested, not the deployment's configured model), and the `think` policy. Any request or response field the translator cannot map MUST be listed in the report as a known non-model difference.
+An arm MUST be defined by a model tag alone. The agent code, prompts, image and config MUST be identical across arms. Frontier model calls MAY go direct from the agent through an in-agent translator, in the SAME image as the local arm; where they do, that translator MUST satisfy the same field-by-field contract as a gateway, and nothing about the comparison may depend on where the translator lives. The contract MUST preserve, field by field: `done_reason` (mapped from the provider's finish/stop reason, so the agent's truncation guard still fires), `eval_count` (output tokens) and `prompt_eval_count` (input tokens), JSON-mode (the agent's `format: "json"` mapped to the provider's structured-output field), `model` (the tag the arm requested), the `think` policy (what the provider accepts, stated explicitly), and the served model string the provider returned, recorded per call. Any request or response field the translator cannot map MUST be listed in the report as a known non-model difference.
 
 #### Scenario: Same harness, different model
 - GIVEN arms `local` and `frontier`
 - WHEN the report is produced
 - THEN it shows one agent digest and one config hash for both arms
-- AND each trial records the model tag the gateway actually served (the requested tag, not the provider's configured model)
+- AND each trial records the arm's model tag
+- AND each L3 call records the model string the provider actually served
 - AND any field the frontier route could not map is listed as a known non-model difference
+
+#### Scenario: The in-agent translator preserves the envelope
+- GIVEN a frontier reply from an OpenAI-shaped provider
+- WHEN the translator normalises it
+- THEN `finish_reason: "length"` becomes `done_reason: "length"` and the truncation guard fires
+- AND `usage.prompt_tokens` and `usage.completion_tokens` become `prompt_eval_count` and `eval_count`
+- AND the served model string is recorded for that call
 
 #### Scenario: The frontier arm swaps only the L3 planner model and endpoint
 - GIVEN an eval pod configured for the frontier arm

@@ -164,6 +164,11 @@ def _normalise_frontier_reply(resp) -> None:
         d["prompt_eval_count"] = usage["prompt_tokens"]
     if usage.get("completion_tokens") is not None:
         d["eval_count"] = usage["completion_tokens"]
+    # The provider's own model string, kept apart from the tag we requested:
+    # a deployment may serve a different build behind the requested name, and
+    # the report must show which one actually answered the call.
+    if d.get("model"):
+        d["served_model"] = d["model"]
     # A length stop must stay visible: the plan/exec length checks key on this.
     if choice.get("finish_reason") == "length":
         d["done_reason"] = "length"
@@ -192,10 +197,12 @@ def log_usage(phase: str, bot_name: str, model: str, body: dict,
     if isinstance(usage, dict):
         pe = usage.get("prompt_tokens", pe)
         ev = usage.get("completion_tokens", ev)
-    log.info("[%s] L3 %s usage — model=%s arm=%s prompt_eval_count=%s "
-             "eval_count=%s", bot_name, phase,
-             L3_FRONTIER_MODEL if (arm == "frontier" and L3_FRONTIER_MODEL)
-             else model,
+    served = body.get("served_model") if isinstance(body, dict) else None
+    requested = (L3_FRONTIER_MODEL if (arm == "frontier" and L3_FRONTIER_MODEL)
+                 else model)
+    log.info("[%s] L3 %s usage — model=%s served=%s arm=%s "
+             "prompt_eval_count=%s eval_count=%s", bot_name, phase,
+             requested, served,
              arm or ("frontier" if frontier_enabled() else "local"), pe, ev)
 
 

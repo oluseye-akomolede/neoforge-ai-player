@@ -22,6 +22,7 @@ false, so the only model on the path is the cluster's own Ollama.
 
 import argparse
 import json
+import os
 import sys
 import time
 
@@ -422,6 +423,15 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     mr = report["model_resolved"] or {}
     s["ok"] = bool(mr.get("model")) and (
         args.model is None or mr.get("model") == args.model)
+    # The arm's model tag per trial (spec: "Same harness, different model").
+    # `tag` is what the pod was asked for; `frontier` says which arm answered,
+    # read from the pod env rather than assumed from the tag's spelling, so a
+    # half-configured pod (one var set) is visible as local, not as an arm.
+    report["arm_model"] = {
+        "tag": mr.get("model"),
+        "frontier": bool(os.getenv("L3_FRONTIER_MODEL")
+                         and os.getenv("L3_FRONTIER_URL")),
+    }
 
     # 1.2: the eval bot must reach L3 the way prod's bots do. The agent prints
     # one "planning path:" line per bot from planner.l3_path_enabled, so this

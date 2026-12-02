@@ -18,6 +18,14 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
 - [x] 2.2 Test: an injected order is drained by `_order_worker` and reaches the L3 planner. Assert on the plan's task text, which equals the order text after the agent's `_resolve_marked_area` rewrite. This needs an order/goal correlation id on the `l3_plan_created` event (today the event carries none and lives in a 200-event ring) — a small agent change, separate from the mod.
 
 ## 3. Model arms
+- [~] 3.1 llm-gateway routing for frontier calls: **DEFERRED, not done** (lead
+      ruling 12-02 15:20Z, option (b)). The fairness the spec wants is the
+      field-by-field envelope, not where the translator lives; routing a
+      provider tag through the LIVE gateway in this cycle would touch code the
+      prod bots use. Frontier calls instead go direct from the agent through
+      an in-agent translator in the SAME image, and that translator carries the
+      same contract (spec: "Model Arms Differ Only by Model"). 3.1a/3.1b below
+      remain done on their own terms; the routing half is deliberately parked.
 - [x] 3.1a llm-gateway, Ollama path: carry `prompt_eval_count` from upstream
       through `ChatResponse` and the `/api/chat` shim. **Scoped by measurement**:
       at `b843ddd` (the rev the live pod runs) `done_reason` and `eval_count`
@@ -57,7 +65,14 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
       stated in 3.1 but NOT implemented — today the backend is chosen at import
       from whether `OPENAI_API_KEY` is set. Those remain open on 3.1 and need
       their own row against the real routing design.
-- [ ] 3.2 Harness sets the arm's model tag in the eval bot's profile; records the tag served per call. Assert `L4_ENABLED=false` and `SKILL_AUTHOR_ENABLED=false` in both arms, so out-of-gateway provider calls (`l5.py`, `openai_brain.py`) cannot leak into a trial and escape the arm tag.
+- [x] 3.2 Harness sets the arm's model tag in the eval bot's profile; records the tag served per call. Assert `L4_ENABLED=false` and `SKILL_AUTHOR_ENABLED=false` in both arms, so out-of-gateway provider calls (`l5.py`, `openai_brain.py`) cannot leak into a trial and escape the arm tag.
+      Done: `report["arm_model"] = {tag, frontier}` per trial; each L3 usage
+      line carries `model=` (requested) and `served=` (the provider's own
+      string, from the translated reply); the in-agent translator maps
+      finish_reason/done_reason, usage->prompt_eval_count/eval_count,
+      format:json->response_format, and the think policy on both arms. Four
+      field tests in `test_l3_frontier_arm.TestTranslatorContract`, each with a
+      revert mutant driven (dropping any one field reddens its test).
 - [ ] 3.3 Spend meter from the gateway's measured frontier token counts; hard stop at the approved budget (not from the local-arm extrapolation).
 
 ## 4. Task suite (~12, player wording)

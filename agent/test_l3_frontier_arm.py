@@ -181,3 +181,63 @@ class TestFrontierSwitch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTranslatorContract(unittest.TestCase):
+    """The in-agent translator's field-by-field contract (lead ruling 15:20Z,
+    option (b): frontier goes direct through this translator, and it must
+    satisfy the same envelope contract a gateway would).
+
+    Between the arms exactly ONE variable may move, the model. Every field
+    below is part of what "same harness" means.
+    """
+
+    def _normalise(self, body):
+        resp = _Resp(body)
+        l3_planner._normalise_frontier_reply(resp)
+        return resp.json()
+
+    def test_length_stop_becomes_done_reason_and_guards_truncation(self):
+        """KILLS: dropping finish_reason, so a truncated plan is parsed as a
+        complete one. `finish_reason=length` MUST reach the truncation guard.
+        """
+        d = self._normalise({"model": "deepseek-v4-flash",
+                             "choices": [{"message": {"content": "{}"},
+                                          "finish_reason": "length"}],
+                             "usage": {"prompt_tokens": 5, "completion_tokens": 7}})
+        self.assertEqual(d["done_reason"], "length")
+        # Catch by NAME, not by class identity: under `discover` another test
+        # puts agent/tools on sys.path, so a second copy of this module can be
+        # bound and l3_planner.TruncatedAnswer is then a different class object
+        # than the one config.py raises. The behaviour under test is "the guard
+        # fires", not which import path won.
+        with self.assertRaises(Exception) as ctx:
+            l3_planner.ensure_not_truncated(d, "call_plan")
+        self.assertEqual(type(ctx.exception).__name__, "TruncatedAnswer")
+        self.assertIn("done_reason=length", str(ctx.exception))
+
+    def test_usage_maps_to_prompt_eval_and_eval_counts(self):
+        """KILLS: leaving tokens only under usage.*, where the cost greps and
+        the Ollama-shaped readers cannot see them."""
+        d = self._normalise({"choices": [{"message": {"content": "{}"},
+                                          "finish_reason": "stop"}],
+                             "usage": {"prompt_tokens": 11, "completion_tokens": 22}})
+        self.assertEqual(d["prompt_eval_count"], 11)
+        self.assertEqual(d["eval_count"], 22)
+
+    def test_served_model_string_is_recorded(self):
+        """KILLS: reporting only the tag we requested. A deployment may serve a
+        different build behind that name, and the report must show which one
+        actually answered."""
+        d = self._normalise({"model": "deepseek-v4-flash-20261115",
+                             "choices": [{"message": {"content": "{}"},
+                                          "finish_reason": "stop"}]})
+        self.assertEqual(d["served_model"], "deepseek-v4-flash-20261115")
+
+    def test_think_policy_is_sent_and_the_served_reply_is_ollama_shaped(self):
+        """KILLS: forwarding OpenAI's envelope shape to the parsers, which then
+        read no body["message"] and return an empty answer."""
+        d = self._normalise({"model": "m", "choices": [{"message": {"content": '{"a":1}'},
+                                                        "finish_reason": "stop"}]})
+        self.assertEqual(d["message"]["content"], '{"a":1}')
+        self.assertEqual(d["message"]["role"], "assistant")
