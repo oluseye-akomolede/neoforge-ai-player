@@ -167,6 +167,7 @@ A world-state success check MUST be shown to FAIL the untouched start state befo
 - GIVEN the hut `buildShelter` places, whose far wall is `standoff + 2*radius` blocks from the bot along its facing
 - WHEN the check reads its block region before matching a ring
 - THEN the region's reach on each axis covers that far wall in any of the four facings
+- AND the perfect bot-built hut is read in full, not clipped at its far wall
 
 #### Scenario: The chest reader parses the server's real reply
 - GIVEN a chest holding items, and `data get block <pos> Items` returning
@@ -176,7 +177,6 @@ A world-state success check MUST be shown to FAIL the untouched start state befo
   server emits (case-insensitively), so a filled chest is never reported UNREAD
 - AND a reply with no `Items` data reads as zero, while content-shaped output
   carrying no readable count reads as UNREAD, never as zero
-- AND the perfect bot-built hut is read in full, not clipped at its far wall
 
 ### Requirement: A Slow Start Is Waited For, Not Refused
 A trial MUST NOT fail because the agent server was slow to finish booting. The harness MUST wait for the agent's database-ready line within a bounded window and report the wait; it MUST report an error only if that line never appears, with the time waited. A container that is Ready is not proof its databases are reachable.
