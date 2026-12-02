@@ -136,18 +136,25 @@ def _build_perfect(task, world, ctx) -> tuple[dict, list[str]]:
         return {"night_start": start}, cmds
     if task.world_check == "return_to_box":
         box = ctx["box"]
-        s = box["surface_y"]
         # Teleport the bot back INSIDE the box centre to make the perfect end
         # state. Use the product's own API teleport, NOT RCON `tp <bot>`: an
         # eval bot is a player, and RCON tp by name silently did not move it
         # (o3: both cases read the displaced (15,118,0) after `tp 0.5 118 0.5`).
         # displace_for_return uses this same API route and moves the bot.
+        #
+        # The y is the position the bot ACTUALLY stood at when it lived that
+        # task, not the block coordinate the box was built from: the lead's
+        # 14:32Z condition (1) — the real bot stood at y=114.4 on this terrain,
+        # and a perfect case at y=118 would pass the pre-e3870a7 check too, so
+        # it would prove nothing. Use the live read-back position.
+        pos = EW.read_bot_position(world, world.bot_name, timeout_s=60)
+        s = float(pos["y"])
         bcx = (box["box_x0"] + box["box_x1"]) // 2
         bcz = (box["box_z0"] + box["box_z1"]) // 2
         cmds.append(f"POST /bot/{world.bot_name}/teleport "
                     f"{{{bcx}, {s}, {bcz}}}")
         EW._api_json(world, f"/bot/{world.bot_name}/teleport",
-                     {"x": float(bcx), "y": float(s), "z": float(bcz)}, "POST")
+                     {"x": float(bcx), "y": s, "z": float(bcz)}, "POST")
         # The teleport is applied asynchronously; read back until it lands so
         # the check is not run against the pre-teleport position.
         EW.read_bot_position(world, world.bot_name, timeout_s=60)
@@ -164,6 +171,20 @@ def _build_perfect(task, world, ctx) -> tuple[dict, list[str]]:
         cmds.append(f"POST /bot/{world.bot_name}/give cobblestone x{WC.MINE_MIN}")
         return {"inventory_start": start}, cmds
     raise RuntimeError(f"unprobed world_check {task.world_check!r}")
+
+
+def _safe_position(world) -> dict | None:
+    try:
+        return EW.read_bot_position(world, world.bot_name, timeout_s=30)
+    except Exception as exc:
+        return {"read_error": f"{type(exc).__name__}: {exc}"}
+
+
+def _safe_inventory(world) -> dict | None:
+    try:
+        return EW.read_inventory_counts(world)
+    except Exception as exc:
+        return {"read_error": f"{type(exc).__name__}: {exc}"}
 
 
 def probe_one(task, *, seed: int, agent_digest: str) -> dict:
@@ -205,6 +226,8 @@ def probe_one(task, *, seed: int, agent_digest: str) -> dict:
                                 night_start=ctx.get("night_start"),
                                 inventory_start=ctx.get("inventory_start"),
                                 anchor=ctx.get("anchor"))
+        rec["do_nothing_position"] = _safe_position(world)
+        rec["do_nothing_inventory"] = _safe_inventory(world)
         rec["cases"].append({"case": "do_nothing", "ok": ok, "reason": reason,
                              "must": False})
 
@@ -214,6 +237,11 @@ def probe_one(task, *, seed: int, agent_digest: str) -> dict:
                                   night_start=ctx2.get("night_start"),
                                   inventory_start=ctx2.get("inventory_start"),
                                   anchor=ctx2.get("anchor"))
+        # End state, kept so a check fix can be re-graded host-side from this
+        # record without re-running the pod (lead 14:32Z condition 3).
+        rec["perfect_position"] = _safe_position(world)
+        rec["perfect_inventory"] = _safe_inventory(world)
+        rec["perfect_box"] = ctx2.get("box")
         rec["cases"].append({"case": "perfect", "ok": ok2, "reason": reason2,
                              "must": True})
     except Exception as exc:  # a broken probe is reported, not swallowed
