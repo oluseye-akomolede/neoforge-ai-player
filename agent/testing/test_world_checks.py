@@ -185,6 +185,24 @@ class TestChest(unittest.TestCase):
         with self.assertRaises(W.WorldCheckError):
             W.chest_stored_ok({}, chests_found=2)
 
+    def test_a_failed_scan_is_a_harness_fault_not_a_bot_verdict(self):
+        # Lead call (4)(b), 12-02: a read that RAISED is unread, never a bot
+        # verdict. Even if the counts happen to be empty, a scan that could
+        # not run must raise, and the reason must say the SCAN failed (not
+        # "no chest was placed", which would blame the bot).
+        with self.assertRaises(W.WorldCheckError) as cm:
+            W.chest_stored_ok({}, chests_found=0,
+                              scan_unreadable="RCON exec returned nothing")
+        self.assertIn("scan itself failed", str(cm.exception))
+
+    def test_found_but_unread_names_the_count(self):
+        # Evidence for the next chase: a raise must say HOW MANY chest blocks
+        # were seen but unread, so "in the box but unreadable" is not
+        # indistinguishable from "no chest at all".
+        with self.assertRaises(W.WorldCheckError) as cm:
+            W.chest_stored_ok({}, chests_found=3)
+        self.assertIn("3 chest block(s)", str(cm.exception))
+
 
 class TestParsers(unittest.TestCase):
     def test_chest_counts_sum(self):

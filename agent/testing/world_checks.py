@@ -182,8 +182,13 @@ def hut_ok(region: dict[tuple[int, int, int], str]) -> tuple[bool, str]:
 
 
 def chest_stored_ok(items_per_chest: dict[tuple[int, int, int], int],
-                    chests_found: int | None = None) -> tuple[bool, str]:
+                    chests_found: int | None = None,
+                    scan_unreadable: str | None = None) -> tuple[bool, str]:
     """Verdict from {chest coordinate: total item count} across nearby chests.
+
+    `scan_unreadable` = the scan itself failed (RCON could not run), a harness
+    fault whatever the counts say: lead's (4)(b) call, 12-02 — a read that
+    RAISED is unread, never a bot verdict.
 
     A chest whose `Items` could not be read must NOT appear here as 0 — the
     caller passes only chests it actually read. An all-zero map is "no chest
@@ -196,10 +201,15 @@ def chest_stored_ok(items_per_chest: dict[tuple[int, int, int], int],
     The default `None` keeps the strict old behaviour (raise on an empty map) so
     a caller that never counted chests cannot silently grade it as a bot miss.
     """
+    if scan_unreadable:
+        raise WorldCheckError(
+            f"store_in_chest: the chest scan itself failed: {scan_unreadable}")
     if not items_per_chest:
         if chests_found == 0:
             return False, "store_in_chest: no chest was placed near the bot"
-        raise WorldCheckError("store_in_chest: no chest contents were read")
+        raise WorldCheckError(
+            f"store_in_chest: {chests_found} chest block(s) found but none "
+            "could be read")
     total = sum(items_per_chest.values())
     if total < STORE_MIN:
         return False, f"no chest holds >= {STORE_MIN} item(s) (total {total})"

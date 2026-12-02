@@ -1230,3 +1230,57 @@ class InventoryCountsTest(unittest.TestCase):
 
     def test_an_empty_inventory_reads_as_empty(self):
         self.assertEqual(self._run({"inventory": []}), {})
+
+
+class ScopedChestReadTest(unittest.TestCase):
+    """`read_chests_scoped` is the evidence-preserving variant of read_chests.
+
+    Built for the 12-02 store_in_chest chase: the bot self-checked a chest at
+    the anchor while the near-anchor scan found none, and the old scan RAISED,
+    losing any partial evidence. This one must never raise; a failed scan
+    comes back as `unreadable` (the runner books it as a harness fault), with
+    the scope and every chest cell it saw.
+
+    Mutants that must redden:
+      * let the rcon_commands failure escape -> the failure test errors;
+      * return `chests_found` as the items dict length -> the found-count test
+        reddens (a found-but-unread chest would be invisible).
+    """
+
+    def _world(self):
+        return types.SimpleNamespace(bot_name="Evaluator")
+
+    def test_failure_is_recorded_not_raised(self):
+        with mock.patch.object(EW, "rcon_commands",
+                               side_effect=EW.WorldReadingError("RCON down")):
+            out = EW.read_chests_scoped(self._world(), 0, 118, 0)
+        self.assertIsNotNone(out["unreadable"])
+        self.assertIn("RCON down", out["unreadable"])
+        self.assertEqual(out["scope"]["centre"], [0, 118, 0])
+        self.assertEqual(out["chests_found"], None)
+
+    def test_a_chest_outside_the_old_band_is_found_by_the_wider_band(self):
+        # A chest one block ABOVE the old y band (cy+2) is invisible to
+        # read_chests (cy-1..cy+1) and must be found when the band is widened.
+        cells_y = [114, 115, 116, 117, 118, 119, 120, 121]   # extra_half_height=1 -> 116..120
+        target = (0, 119, 0)
+
+        def fake_rcon(world, cmds, timeout=10):
+            out = []
+            for c in cmds:
+                if c.startswith("execute if block"):
+                    out.append("Test passed" if f"{target[0]} {target[1]} {target[2]}"
+                               in c else "Test failed")
+                else:
+                    out.append("0, 119, 0 has the following block data: "
+                               "[{count: 4, Slot: 0b, id: \"minecraft:stone\"}]")
+            return out
+
+        with mock.patch.object(EW, "rcon_commands", side_effect=fake_rcon):
+            out = EW.read_chests_scoped(self._world(), 0, 118, 0,
+                                        extra_half_height=1)
+        self.assertEqual(out["chests_found"], 1)
+        self.assertEqual(out["chest_cells"], [[0, 119, 0]])
+        self.assertEqual(out["items_per_chest"], {(0, 119, 0): 4})
+        self.assertIn(119, range(out["scope"]["y_range"][0],
+                                 out["scope"]["y_range"][1] + 1))

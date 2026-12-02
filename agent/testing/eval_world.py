@@ -1670,6 +1670,63 @@ def read_chests(world: EvalWorld, cx: int, cy: int, cz: int,
     return {"items_per_chest": items, "chests_found": len(chest_cells)}
 
 
+def read_chests_scoped(world: EvalWorld, cx: int, cy: int, cz: int,
+                       search_radius: int = 4,
+                       extra_half_height: int = 0) -> dict:
+    """`read_chests`, never raising, plus WHERE each chest actually was.
+
+    Built for the 12-02 store_in_chest chase (lead call (4)(b)): the bot's own
+    CONTAINER_PLACE self-check read a chest at (0,118,0) six lines before its
+    duplicate-id placement failed, while the near-anchor scan found none. A
+    raise there tells us nothing about whether the chest exists OUTSIDE the
+    scan box, so this variant:
+
+      * reports the scan scope (centre, the cell list's min/max) with the result;
+      * on any RCON failure records `unreadable`: None, never raises, so the
+        runner can book a harness error AND still print the evidence;
+      * optionally widens the y range (`extra_half_height`) so a chest at a
+        different level is found and its coordinate reported, not guessed.
+
+    `chests_found` keeps `read_chests`' meaning ("chest BLOCKS seen"); the
+    spelled-out `chest_cells` are the evidence the verdict omits. `unreadable`
+    is a full-read failure (the scan itself could not run), which is the
+    harness-fault case; a per-cell Items read that returns nothing stays
+    "unread chest" as in `read_chests`.
+    """
+    scope = {
+        "centre": [cx, cy, cz], "radius": search_radius,
+        "y_range": [cy - 1 - extra_half_height, cy + 1 + extra_half_height],
+    }
+    out = {"items_per_chest": {}, "chests_found": None,
+           "chest_cells": [], "scope": scope, "unreadable": None}
+    try:
+        cells = [(x, y, z)
+                 for x in range(cx - search_radius, cx + search_radius + 1)
+                 for z in range(cz - search_radius, cz + search_radius + 1)
+                 for y in range(cy - 1 - extra_half_height,
+                                cy + 2 + extra_half_height)]
+        probes = [f"execute if block {x} {y} {z} minecraft:chest"
+                  for (x, y, z) in cells]
+        is_chest = [("test passed" in r.lower())
+                    for r in rcon_commands(world, probes)]
+        chest_cells = [list(c) for c, yes in zip(cells, is_chest) if yes]
+        out["chest_cells"] = chest_cells
+        out["chests_found"] = len(chest_cells)
+        import world_checks as WC
+        items: dict[tuple[int, int, int], int] = {}
+        if chest_cells:
+            gets = [f"data get block {x} {y} {z} Items"
+                    for (x, y, z) in chest_cells]
+            for cell, reply in zip(chest_cells, rcon_commands(world, gets)):
+                n = WC.parse_chest_items(reply)
+                if n is not None:
+                    items[tuple(cell)] = n
+        out["items_per_chest"] = items
+    except WorldReadingError as exc:
+        out["unreadable"] = str(exc)
+    return out
+
+
 def read_night_readings(world: EvalWorld, bot_name: str,
                         start_daytime: int) -> dict:
     """Daytime + death count for survive_night.

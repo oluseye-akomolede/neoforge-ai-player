@@ -192,6 +192,13 @@ A world-state success check MUST be shown to FAIL the untouched start state befo
 - AND only a chest that EXISTS but whose contents cannot be read is a harness error (the run has no verdict)
 - AND the empty map is never silently graded as a bot that stored nothing, nor raised as a harness fault when no chest existed at all
 
+#### Scenario: A chest scan that fails is a harness fault that keeps its evidence
+- GIVEN the store_in_chest scan's `execute if block`/`data get block` read fails (RCON error)
+- WHEN the harness scores the order
+- THEN the run is booked a harness fault (no bot verdict), never a bare bot miss
+- AND the report records the scan's scope and every chest block the scan saw before it failed, so a chest placed outside the scanned box can be told apart from "no chest at all"
+- AND a chest block that exists but whose contents cannot be read is likewise a harness fault, not a bot that stored nothing
+
 ### Requirement: A Slow Start Is Waited For, Not Refused
 A trial MUST NOT fail because the agent server was slow to finish booting. The harness MUST wait for the agent's database-ready line within a bounded window and report the wait; it MUST report an error only if that line never appears, with the time waited. A container that is Ready is not proof its databases are reachable.
 

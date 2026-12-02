@@ -334,7 +334,16 @@ def _gather_world_readings(world, task, anchor, night_start, box=None,
     if task.world_check == "build_hut":
         return EW.read_hut_regions(world, x, y, z)
     if task.world_check == "store_in_chest":
-        return EW.read_chests(world, x, y, z)
+        # The scoped read never raises: a failed scan comes back as
+        # `unreadable`, which the caller books as a harness error (lead call
+        # (4)(b), 12-02), with the scan's own scope and any chest it found, so
+        # the next run says whether the chest is out-of-box instead of just
+        # raising. A chest BLOCK with an unreadable Items read keeps
+        # read_chests' old meaning (found, contents unread).
+        # The result is handed back EVEN WHEN THE SCAN FAILED, so the report
+        # carries the chest cells found before the failure; only the verdict
+        # is withheld (the check treats it as a harness fault).
+        return EW.read_chests_scoped(world, x, y, z, extra_half_height=1)
     if task.world_check == "survive_night":
         if night_start is None:
             raise OP.HarnessError(
@@ -518,6 +527,14 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         readings = _gather_world_readings(world, task, anchor, night_start,
                                           box=box,
                                           inventory_start=inventory_start)
+        if isinstance(readings, dict) and "chest_cells" in readings:
+            # Where the scan looked and every chest block it saw, kept even
+            # when the verdict is withheld: the 12-02 chase needs to answer
+            # "was the chest placed outside the box?" from the report.
+            report["chest_scan"] = {
+                k: readings.get(k) for k in
+                ("scope", "chest_cells", "chests_found", "items_per_chest",
+                 "unreadable")}
         try:
             wc = TS.world_state_check(task, readings)
         except WC.WorldCheckError as exc:

@@ -171,6 +171,7 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
       and the filled chest now parses to 32 (the earlier `verdict` falsely read
       PASS on a do-nothing-only row — fixed in `_row`, see 4.3).
 - [x] 4.7b store_in_chest: "no chest placed" must grade as a bot fail, not a
+- [x] 4.7c store_in_chest scan: a failed scan (or a found-but-unreadable chest) is a HARNESS FAULT, not a bot miss; the report keeps the scan scope + chest cells so an out-of-box chest is distinguishable from no chest (lead (4)(b), 12-02)
       harness ERROR (2026-12-02, found in the live 16-task smoke). In the smoke
       the bot FAILED to place a chest at (0,117,0) — a `minecraft:cherry_leaves`
       tree occupied the spot and a pod-side `container_registry_pkey` duplicate-key
