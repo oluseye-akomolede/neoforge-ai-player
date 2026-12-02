@@ -70,14 +70,14 @@ def _run_check(task, world, *, box=None, night_start=None,
         elif task.world_check == "mined":
             readings = {"start_inventory": inventory_start,
                         "end_inventory": EW.read_inventory_counts(world)}
+        elif task.world_check == "survive_night":
+            readings = EW.read_night_readings(world, world.bot_name,
+                                              night_start)
         else:
             x, y, z = anchor
             if task.world_check == "store_in_chest":
                 readings = EW.read_chests_scoped(world, x, y, z,
                                                  extra_half_height=1)
-            elif task.world_check == "survive_night":
-                readings = EW.read_night_readings(world, world.bot_name,
-                                                  night_start)
             else:
                 raise RuntimeError(f"unprobed world_check {task.world_check!r}")
         out = TS.world_state_check(task, readings)
@@ -94,6 +94,11 @@ def _donothing_context(task, world):
         cx, cy, cz = _anchor(world)
         box = _box_for(cx, cy, cz)
         disp = EW.displace_for_return(world, x=cx, y=cy, z=cz, box=box)
+        # The teleport is applied asynchronously; a single read-back can catch
+        # the bot before it moved (return_to_cleared: read (0.5,118,0.5) right
+        # after asking for (15,118,0)). Re-issue once if it did not land.
+        if not disp.get("ok") and not disp.get("checks", {}).get("moved"):
+            disp = EW.displace_for_return(world, x=cx, y=cy, z=cz, box=box)
         return {"box": box}, disp
     if task.world_check == "mined":
         return {"inventory_start": EW.read_inventory_counts(world)}, None
@@ -130,15 +135,22 @@ def _build_perfect(task, world, ctx) -> tuple[dict, list[str]]:
         EW.rcon_commands(world, cmds[-1:])
         return {"night_start": start}, cmds
     if task.world_check == "return_to_box":
-        box, disp = ctx["box"], ctx.get("displacement")
+        box = ctx["box"]
         s = box["surface_y"]
-        # Teleport to the BOX CENTRE, not the world origin: the box is anchored
-        # on the bot's displaced start, so its centre is the start x/z. A fixed
-        # 0.5,0.5 only lands inside when the start happens to be the origin.
-        bcx = (box["box_x0"] + box["box_x1"]) / 2 + 0.5
-        bcz = (box["box_z0"] + box["box_z1"]) / 2 + 0.5
-        cmds.append(f"tp {world.bot_name} {bcx:g} {s} {bcz:g}")
-        EW.rcon_commands(world, cmds)
+        # Teleport the bot back INSIDE the box centre to make the perfect end
+        # state. Use the product's own API teleport, NOT RCON `tp <bot>`: an
+        # eval bot is a player, and RCON tp by name silently did not move it
+        # (o3: both cases read the displaced (15,118,0) after `tp 0.5 118 0.5`).
+        # displace_for_return uses this same API route and moves the bot.
+        bcx = (box["box_x0"] + box["box_x1"]) // 2
+        bcz = (box["box_z0"] + box["box_z1"]) // 2
+        cmds.append(f"POST /bot/{world.bot_name}/teleport "
+                    f"{{{bcx}, {s}, {bcz}}}")
+        EW._api_json(world, f"/bot/{world.bot_name}/teleport",
+                     {"x": float(bcx), "y": float(s), "z": float(bcz)}, "POST")
+        # The teleport is applied asynchronously; read back until it lands so
+        # the check is not run against the pre-teleport position.
+        EW.read_bot_position(world, world.bot_name, timeout_s=60)
         return {"box": box}, cmds
     if task.world_check == "mined":
         start = ctx["inventory_start"]
@@ -158,6 +170,24 @@ def probe_one(task, *, seed: int, agent_digest: str) -> dict:
                                  agent_digest=agent_digest)
     rec["pod"] = world.pod_name
     try:
+        # Wait for every container ready before reading: a fresh pod's agent
+        # API on :3100 is not listening until boot completes, so an early
+        # read_bot_position fails with "connection refused". run_round_trip
+        # gets this via measure_boot; the probe must wait explicitly.
+        rec["booted"] = EW.wait_booted(world, timeout_s=900)
+        if not rec["booted"]:
+            rec["error"] = "pod did not reach all-containers-ready within 900s"
+            return rec
+        # Containers-ready is NOT bot-spawned: the eval bot registers a little
+        # later, and a bot-reading task (survive_night, o1) that reads too early
+        # gets "Bot not found". Gate on the bot answering read_bot_position
+        # (which polls) before touching any check, so "late" waits and "absent"
+        # fails as an explicit harness fault instead of mid-check.
+        try:
+            EW.read_bot_position(world, world.bot_name, timeout_s=240)
+        except EW.WorldReadingError as exc:
+            rec["error"] = f"bot never became readable: {exc}"
+            return rec
         ctx, disp = _donothing_context(task, world)
         if disp is not None:
             rec["displacement"] = disp
