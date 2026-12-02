@@ -96,15 +96,18 @@ def _donothing_context(task, world):
         # The bot's REAL y (118.0), not the block-coord cy: a perfect teleport
         # to a block y of 114 would prove nothing about e3870a7's surface
         # anchoring. The run derives its box from the same read.
+        # The real run builds the box from the bot's template spawn y (a FLOAT:
+        # run_round_trip.py:517 `"surface_y": cy`), so keep the float, not a
+        # block coordinate.
         lived_y = float(EW.read_bot_position(world, world.bot_name)["y"])
-        box["surface_y"] = int(lived_y)
+        box["surface_y"] = lived_y
         disp = EW.displace_for_return(world, x=cx, y=cy, z=cz, box=box)
         # The teleport is applied asynchronously; a single read-back can catch
         # the bot before it moved (return_to_cleared: read (0.5,118,0.5) right
         # after asking for (15,118,0)). Re-issue once if it did not land.
         if not disp.get("ok") and not disp.get("checks", {}).get("moved"):
             disp = EW.displace_for_return(world, x=cx, y=cy, z=cz, box=box)
-        return {"box": box, "lived_y": lived_y}, disp
+        return {"box": box}, disp
     if task.world_check == "mined":
         return {"inventory_start": EW.read_inventory_counts(world)}, None
     if task.world_check == "survive_night":
@@ -141,32 +144,30 @@ def _build_perfect(task, world, ctx) -> tuple[dict, list[str]]:
         return {"night_start": start}, cmds
     if task.world_check == "return_to_box":
         box = ctx["box"]
-        # Teleport the bot back INSIDE the box centre to make the perfect end
-        # state. Use the product's own API teleport, NOT RCON `tp <bot>`: an
-        # eval bot is a player, and RCON tp by name silently did not move it
-        # (o3: both cases read the displaced (15,118,0) after `tp 0.5 118 0.5`).
-        # displace_for_return uses this same API route and moves the bot.
+        # Teleport the bot to the EXACT position the real bot was read at when
+        # this check failed (lead 12-02 14:39Z), not to a point of our choosing.
+        # The figure is the world check's own reading, not invented:
+        # /tmp/eval-trial-logs/smoke-c6afad2-return_to_cleared/report.json
+        # lines 94/147/249/303 and SMOKE-TABLE-2026-12-02.md:62 --
+        # 'bot at (1.3, 114.4, 0.0) is not back in the cleared box x[-2,2]
+        #  y[116,120] z[-2,2]'. That is the pre-e3870a7 verdict, so putting the
+        # bot back THERE and reading our check both proves e3870a7's surface
+        # anchoring and reproduces the real failure.
         #
-        # The y is the LIVE read-back position, not the box's block
-        # coordinate: the lead's 14:32Z condition (1) — a real bot's y can
-        # differ from the block y the box was built from (114.4 vs 114), and a
-        # perfect case at a block y would pass the pre-e3870a7 check too, so
-        # it would prove nothing.
-        pos = EW.read_bot_position(world, world.bot_name, timeout_s=60)
-        s = float(pos["y"])
-        # Record the y the bot ACTUALLY stood at, so the record shows the
-        # perfect case was on the surface and not the box's block y.
-        ctx["lived_y"] = s
-        bcx = (box["box_x0"] + box["box_x1"]) // 2
-        bcz = (box["box_z0"] + box["box_z1"]) // 2
+        # Use the product's own API teleport, NOT RCON `tp <bot>`: an eval bot
+        # is a player, and RCON tp by name silently did not move it (o3: both
+        # cases read the displaced (15,118,0) after `tp 0.5 118 0.5`).
         cmds.append(f"POST /bot/{world.bot_name}/teleport "
-                    f"{{{bcx}, {s}, {bcz}}}")
+                    f"{{1.3, 114.4, 0.0}}")
         EW._api_json(world, f"/bot/{world.bot_name}/teleport",
-                     {"x": float(bcx), "y": s, "z": float(bcz)}, "POST")
-        # The teleport is applied asynchronously; read back until it lands so
-        # the check is not run against the pre-teleport position.
-        EW.read_bot_position(world, world.bot_name, timeout_s=60)
-        return {"box": box, "lived_y": ctx.get("lived_y")}, cmds
+                     {"x": 1.3, "y": 114.4, "z": 0.0}, "POST")
+        # Record the y the CHECK then READS, never the y we asked for: if the
+        # bot cannot hold 114.4 (it falls or snaps to the block it stands on)
+        # the record must show that, and it is reported as a failure of the
+        # probe rather than papered over.
+        pos = EW.read_bot_position(world, world.bot_name, timeout_s=60)
+        return {"box": box, "asked_y": 114.4, "read_y": float(pos["y"]),
+                "read_pos": pos}, cmds
     if task.world_check == "mined":
         start = ctx["inventory_start"]
         # Give the bot mining drops through the MOD's give API, the same route
@@ -250,8 +251,10 @@ def probe_one(task, *, seed: int, agent_digest: str) -> dict:
         rec["perfect_position"] = _safe_position(world)
         rec["perfect_inventory"] = _safe_inventory(world)
         rec["perfect_box"] = ctx2.get("box")
-        if ctx2.get("lived_y") is not None:
-            rec["perfect_lived_y"] = ctx2["lived_y"]
+        if ctx2.get("read_y") is not None:
+            rec["perfect_asked_y"] = ctx2.get("asked_y")
+            rec["perfect_read_y"] = ctx2.get("read_y")
+            rec["perfect_read_pos"] = ctx2.get("read_pos")
         rec["cases"].append({"case": "perfect", "ok": ok2, "reason": reason2,
                              "must": True})
     except Exception as exc:  # a broken probe is reported, not swallowed
