@@ -292,10 +292,24 @@ def _probe_build_hut(world, task, ax, ay, az) -> dict:
                 "geometry": "bot(buildShelter) full", "facing": list(facing),
                 "cases": cases, "why": f"RCON write failed (full): {err}"}
     readings = _reader_for(task, world, ax, ay, az)
-    ring = readings.get("ring", {}) or {}
-    above = readings.get("above", {}) or {}
-    ring_solid = sum(1 for v in ring.values() if v not in (None, "minecraft:air"))
-    above_solid = sum(1 for v in above.values() if v not in (None, "minecraft:air"))
+    # Diagnose from the SAME region the check reads. `read_hut_regions` returns
+    # {"region": {cell: block}}, so the old `ring`/`above` keys no longer exist
+    # (they read 0/0 and hid whether the build wrote anything). Report two
+    # counts that make a false pass visible: total solid in the whole region,
+    # and solid INSIDE the builder's own hut footprint. If the footprint count
+    # is high but the check also passes the untouched world, the ring the check
+    # found is somewhere else (the far-corner false ring) -- exactly the case
+    # this diagnostic must expose.
+    region = readings.get("region", {}) or {}
+    fdx, fdz = facing
+    ox, oz = ax + WC.HUT_STANDOFF * fdx, az + WC.HUT_STANDOFF * fdz
+    fp = {(x, y, z)
+          for x in range(ox, ox + 2 * WC.CLEAR_RADIUS + 1)
+          for z in range(oz, oz + 2 * WC.CLEAR_RADIUS + 1)
+          for y in range(ay, ay + WC.HUT_WALL_TOP + 1)}
+    solid_all = {c for c, b in region.items() if not WC._is_air(b) if b is not None}
+    solid_fp = {c for c in fp if c in region and not WC._is_air(region[c])
+                and region[c] is not None}
     ok, reason = _grade(task, readings)
     cases.append(_case("perfect_full_hut", ok, reason, must=True))
 
@@ -303,8 +317,8 @@ def _probe_build_hut(world, task, ax, ay, az) -> dict:
                 extra={"geometry": "bot(buildShelter): origin=bot+2*facing, "
                                    "offsets 0..4, roof +3",
                        "facing": list(facing),
-                       "ring_solid": f"{ring_solid}/{len(ring)}",
-                       "above_solid": f"{above_solid}/{len(above)}"})
+                       "region_solid": f"{len(solid_all)}/{len(region)}",
+                       "footprint_solid": f"{len(solid_fp)}/{len(fp)}"})
 
 
 def _row(task, ax, ay, az, cases, extra=None) -> dict:

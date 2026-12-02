@@ -51,6 +51,14 @@ class TestClearArea(unittest.TestCase):
         with self.assertRaises(W.WorldCheckError):
             W.clear_area_ok({})
 
+    def test_any_unread_cell_raises_not_fails_or_passes(self):
+        # An unreadable cell (None) must not be graded as solid (a false fail)
+        # nor as air (a false pass): refuse the verdict.
+        v = volume()
+        v[(0, 0, 0)] = None
+        with self.assertRaises(W.WorldCheckError):
+            W.clear_area_ok(v)
+
 
 class TestHut(unittest.TestCase):
     def _region(self, ox=0, oz=0, walls=16, roof=4, size=9, top=2):
@@ -73,6 +81,26 @@ class TestHut(unittest.TestCase):
     def test_full_ring_passes(self):
         ok, why = W.hut_ok(self._region())
         self.assertTrue(ok, why)
+
+    def test_unread_cells_do_not_count_as_walls(self):
+        # THE FAR-CORNER FALSE RING: on a big read box, cells whose reply never
+        # parsed come back None. Counting them as solid let an EMPTY world read
+        # as a full hut and passed do-nothing. Build an all-air region and set a
+        # 5x5 perimeter to None: old code -> 16 "solid" -> PASS; new -> no ring.
+        r = self._region(walls=0, roof=0, size=13)
+        ring = [(x, 0, z) for x in range(5) for z in range(5)
+                if x in (0, 4) or z in (0, 4)]
+        for c in ring:
+            r[c] = None
+        ok, why = W.hut_ok(r)
+        self.assertFalse(ok, why)
+
+    def test_mostly_unread_region_raises_not_verdicts(self):
+        # If a large share is unreadable the region is untrustworthy: raise.
+        r = {c: None for c in
+             [(x, y, z) for x in range(9) for z in range(9) for y in range(3)]}
+        with self.assertRaises(W.WorldCheckError):
+            W.hut_ok(r)
 
     def test_offset_bot_built_hut_passes(self):
         # THE #4 REGRESSION: buildShelter puts the hut at an offset from the

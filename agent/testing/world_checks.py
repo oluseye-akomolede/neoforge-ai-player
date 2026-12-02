@@ -102,6 +102,12 @@ def clear_area_ok(blocks: dict[tuple[int, int, int], str]) -> tuple[bool, str]:
     """
     if not blocks:
         raise WorldCheckError("clear_area: no blocks were read")
+    unread = [(c, b) for c, b in blocks.items() if b is None]
+    if unread:
+        c = unread[0][0]
+        raise WorldCheckError(
+            f"clear_area: {len(unread)}/{len(blocks)} cells were unreadable "
+            f"(first at {c}); refusing a verdict from a partly-read volume")
     solid = [(c, b) for c, b in blocks.items() if not _is_air(b)]
     if solid:
         (x, y, z), b = solid[0]
@@ -127,7 +133,18 @@ def hut_ok(region: dict[tuple[int, int, int], str]) -> tuple[bool, str]:
     """
     if not region:
         raise WorldCheckError("hut: build region was not read")
-    solid = {c for c, b in region.items() if not _is_air(b)}
+    # An UNREAD cell (None) is not a wall. Counting it as solid is how a large
+    # read box can manufacture a false ring out of cells whose reply never
+    # parsed (e.g. an RCON reply desync on a big batch): every None became a
+    # "solid" block, and a 5x5 of them scored as a hut in an EMPTY world. So
+    # None cells are neither air nor solid; if too many are unread the region is
+    # not trustworthy and we must raise rather than reach a verdict.
+    unread = sum(1 for b in region.values() if b is None)
+    if unread and unread * 100 >= len(region) * 5:      # >5% unread
+        raise WorldCheckError(
+            f"hut: {unread}/{len(region)} cells in the build region were "
+            f"unreadable; refusing a verdict from a partly-read region")
+    solid = {c for c, b in region.items() if b is not None and not _is_air(b)}
     xyz = list(region)
     xs = sorted({x for (x, _y, _z) in xyz})
     zs = sorted({z for (_x, _y, z) in xyz})
