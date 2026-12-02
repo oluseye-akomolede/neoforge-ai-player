@@ -167,6 +167,15 @@ A world-state success check MUST be shown to FAIL the untouched start state befo
 - GIVEN the hut `buildShelter` places, whose far wall is `standoff + 2*radius` blocks from the bot along its facing
 - WHEN the check reads its block region before matching a ring
 - THEN the region's reach on each axis covers that far wall in any of the four facings
+
+#### Scenario: The chest reader parses the server's real reply
+- GIVEN a chest holding items, and `data get block <pos> Items` returning
+  `1, 118, 0 has the following block data: [{count: 32, Slot: 0b, id: "minecraft:cobblestone"}]`
+- WHEN the store_in_chest reader parses that reply
+- THEN it reads the total item count (32), matching the `count:` key the shipped
+  server emits (case-insensitively), so a filled chest is never reported UNREAD
+- AND a reply with no `Items` data reads as zero, while content-shaped output
+  carrying no readable count reads as UNREAD, never as zero
 - AND the perfect bot-built hut is read in full, not clipped at its far wall
 
 ### Requirement: A Slow Start Is Waited For, Not Refused

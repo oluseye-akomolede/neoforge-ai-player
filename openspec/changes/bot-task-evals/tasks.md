@@ -107,18 +107,25 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
       (`TestDisplaceForReturn`: outside→ok, still-inside→refuse, unreadable→refuse).
       The smoke6 `return_to_cleared` PASS is now re-run WITH displacement; only that run's
       verdict counts as evidence of travel.
-- [x] 4.7 store_in_chest probe placement FIXED (was UNREAD). Two causes, both in
-      the probe builder: (a) `setblock chest` and `item replace ... container.0`
-      were in the SAME RCON batch, so the chest's block entity did not exist yet
-      and the item replace silently no-op'd; (b) the chest could land on the bot's
-      own feet column, where a chest cannot be placed. Fix: the builder now returns
-      SEPARATE rounds — clear space, setblock the chest, THEN (next round) item
-      replace it — and it teleports the bot off the anchor before placing. Chest is
-      at (ax+1, ay, az), inside `read_chests`' scan band (x,z ±4, y cy±1). Proven
-      host-side in `test_probe_perfect_build.py` (chest cell covered by the read
-      band, setblock before item replace, bot moved off anchor; and the do-nothing
-      empty chest map grades FAIL, not UNREAD — a chest that EXISTS but is
-      unreadable stays UNREAD). Live both-ways confirm pending in the smoke probe.
+- [x] 4.7 store_in_chest probe FIXED and proven both ways on a live pod
+      (2026-12-02). The real root cause was NOT the write batches — it was the
+      READER: `world_checks.parse_chest_items` matched only camel-case `Count:`,
+      but 1.21.1 prints the lowercase `count:` inside a block-data array
+      (`1, 118, 0 has the following block data: [{count: 32, Slot: 0b, id:
+      "minecraft:cobblestone"}]`). A genuinely filled chest therefore read as
+      UNREAD, so ANY correct bot that stored items would have been graded
+      UNREAD/fail. The old unit fixture used the same wrong camel-case spelling,
+      so the test agreed with the bug instead of the server. Fix: match `count:`
+      case-insensitively; fixture replaced with the exact live reply, plus a
+      multi-slot lowercase case and a camel-case compat case (mutant-proved:
+      lowercase tests redden against the old regex). TWO further write-side
+      fixes were also needed and remain: `item replace ... container.0` no-ops
+      against a chest whose block entity was set the same tick (so the probe now
+      writes via `data merge block`, with `item replace` as fallback, polling
+      `data get` and reporting the real reply), and the bot is teleported off
+      the anchor so the chest cell is free. Live both-ways: do-nothing FAILs,
+      and the filled chest now parses to 32 (the earlier `verdict` falsely read
+      PASS on a do-nothing-only row — fixed in `_row`, see 4.3).
 
 
 ## 5. Metrics, reasons, report
