@@ -192,6 +192,13 @@ A world-state success check MUST be shown to FAIL the untouched start state befo
 - AND only a chest that EXISTS but whose contents cannot be read is a harness error (the run has no verdict)
 - AND the empty map is never silently graded as a bot that stored nothing, nor raised as a harness fault when no chest existed at all
 
+#### Scenario: The clear-box reach band is anchored on the terrain surface
+- GIVEN a clear_area box `CLEAR_RADIUS` wide and `CLEAR_HEIGHT` tall around the displaced start, handed to return_to_cleared as the bounds the bot must return inside
+- AND the bot's `y` is its FEET position while the box's `y` bounds are block coordinates starting one below the feet
+- WHEN the check tests whether the bot is back inside the box
+- THEN standing on the same terrain surface it started on counts as inside — the reach band is anchored so that the return position the bot actually occupies on that terrain is accepted
+- AND a bot displaced away from the box (well outside its x/z extent) still FAILS, so anchoring never admits a bot that did not return
+
 #### Scenario: A chest scan that fails is a harness fault that keeps its evidence
 - GIVEN the store_in_chest scan's `execute if block`/`data get block` read fails (RCON error)
 - WHEN the harness scores the order

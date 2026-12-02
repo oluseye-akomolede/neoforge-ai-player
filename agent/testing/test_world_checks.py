@@ -319,3 +319,48 @@ class SurviveNightTest(unittest.TestCase):
                                      deaths=0, end_health=20.0)
         self.assertFalse(ok)
         self.assertIn("dusk", why)
+
+
+class InBoxTest(unittest.TestCase):
+    """return_to_cleared / return_to_box verdict (`in_box_ok`).
+
+    The 12-02 trial had the bot back dead-centre on its own start terrain at
+    y=114.4, x/z inside the box, and was graded a miss because the box was
+    built from y=116: the box holds BLOCK coordinates, the bot's y is its FEET,
+    and a clear height != 2 made `box_y0 <= feet` false on the surface the bot
+    started on. Anchor the y band on `surface_y` (the start feet position) and
+    the same bot passes, while a bot displaced out in x/z still fails.
+
+    Mutants that must redden:
+      * ignore `surface_y` and keep `box_y0 - 1` (the exact 12-02 bug) ->
+        `test_back_on_its_own_surface_counts_as_in`;
+      * drop the x/z bound (anchor admits anything) ->
+        `test_a_bot_displaced_away_still_fails`.
+    """
+
+    BOX = {"box_x0": -2, "box_y0": 116, "box_z0": -2,
+           "box_x1": 2, "box_y1": 120, "box_z1": 2,
+           "surface_y": 114.4}
+
+    def test_back_on_its_own_surface_counts_as_in(self):
+        ok, _ = W.in_box_ok({"x": 1.3, "y": 114.4, "z": 0.0}, self.BOX,
+                            surface_y=self.BOX["surface_y"])
+        self.assertTrue(ok)
+
+    def test_without_surface_y_the_old_behaviour_is_kept(self):
+        # No anchor supplied: the box's own band is used, which is the strict
+        # old check. This keeps a caller that never captured a surface honest.
+        ok, _ = W.in_box_ok({"x": 1.3, "y": 114.4, "z": 0.0}, self.BOX)
+        self.assertFalse(ok)
+
+    def test_a_bot_displaced_away_still_fails(self):
+        ok, reason = W.in_box_ok({"x": 15.0, "y": 118.0, "z": 0.0}, self.BOX,
+                                 surface_y=self.BOX["surface_y"])
+        self.assertFalse(ok)
+        self.assertIn("not back in the cleared box", reason)
+
+    def test_below_the_cleared_floor_still_fails(self):
+        # Dropping well under the surface (a hole, not the floor) is a miss.
+        ok, _ = W.in_box_ok({"x": 0.0, "y": 100.0, "z": 0.0}, self.BOX,
+                            surface_y=self.BOX["surface_y"])
+        self.assertFalse(ok)

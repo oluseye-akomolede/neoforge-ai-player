@@ -471,7 +471,8 @@ def world_state_check(task: EvalTask, readings: dict) -> TaskOutcome:
     elif task.world_check == "come_to_me":
         ok, reason = WC.near_ok(readings["bot_pos"], readings["standin_pos"])
     elif task.world_check == "return_to_box":
-        ok, reason = WC.in_box_ok(readings["bot_pos"], readings["box"])
+        ok, reason = WC.in_box_ok(readings["bot_pos"], readings["box"],
+                                  surface_y=readings["box"].get("surface_y"))
     elif task.world_check == "mined":
         ok, reason = WC.mined_ok(readings["start_inventory"],
                                  readings["end_inventory"])

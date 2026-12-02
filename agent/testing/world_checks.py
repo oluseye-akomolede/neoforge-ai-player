@@ -359,18 +359,32 @@ def near_ok(bot_pos: dict, standin_pos: dict) -> tuple[bool, str]:
     return True, f"bot reached within {d:.1f} blocks of the sender"
 
 
-def in_box_ok(bot_pos: dict, box: dict) -> tuple[bool, str]:
+def in_box_ok(bot_pos: dict, box: dict,
+              surface_y: float | None = None) -> tuple[bool, str]:
     """return_to_cleared verdict: the bot is back inside the cleared box.
 
     `box` has the six bounds the clear_area order named (box_x0/y0/z0 ..
-    box_x1/y1/z1). The bot's live position must lie within them, with one
-    block of forgiveness on Y so standing on the cleared floor (feet at
-    box_y0) counts as inside rather than one block below it.
+    box_x1/y1/z1).
+
+    The y band is anchored on the TERRAIN SURFACE, not on the box's block
+    coordinates alone: the bot's `y` is its feet, while a block's coordinate is
+    the block BELOW those feet. The box may be built with any height, so
+    `box_y0 <= y` only holds when the box's height happens to match the
+    surface; it rejected a bot standing dead-centre on its own start terrain at
+    y=114.4 against a box built from 116 (lead, 12-02). So the caller passes
+    `surface_y`, the y the bot would occupy standing on the start surface: the
+    band is one block under it (the bot may drop into the cleared floor) up to
+    `box_y1` (headroom). Without `surface_y` the box's own `box_y0`-1 band is
+    used, which is the old behaviour and is still a real check.
+
+    x/z are unchanged, so a bot displaced away from the box still fails:
+    anchoring fixes the surface, not the location.
     """
     x, y, z = bot_pos["x"], bot_pos["y"], bot_pos["z"]
+    bottom = (box["box_y0"] - 1 if surface_y is None else surface_y - 1)
     inside = (box["box_x0"] <= x <= box["box_x1"] + 1
               and box["box_z0"] <= z <= box["box_z1"] + 1
-              and box["box_y0"] - 1 <= y <= box["box_y1"])
+              and bottom <= y <= box["box_y1"])
     if not inside:
         return False, (f"bot at ({x:.1f}, {y:.1f}, {z:.1f}) is not back in the "
                        f"cleared box x[{box['box_x0']},{box['box_x1']}] "
