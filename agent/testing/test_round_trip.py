@@ -1518,6 +1518,75 @@ class EndStateIsKeptForRegrading(unittest.TestCase):
         self.assertEqual(report["world_check"]["readings"]["box"]["surface_y"],
                          114.4, "the check's own readings must be re-gradable")
 
+    def test_the_REAL_reading_shapes_serialise_to_disk(self):
+        """F-1 (reviewer 12-02 14:37Z): the MOCKED shape above has no tuple
+        keys, so it passed while the real store_in_chest/build_hut readings --
+        keyed by (x, y, z) -- made json.dumps raise "keys must be str", so NO
+        report file was written for exactly the tasks end_state exists for.
+
+        Feed the REAL producers' output, not a twin of it: read_chests_scoped
+        and read_hut_regions are driven with stubbed RCON replies, and their
+        dicts go into the report and through the real _save_report_durably.
+        """
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        import eval_world as EW
+        import run_round_trip as R
+
+        world = type("W", (), {"pod_name": "p", "bot_name": "Evaluator"})()
+        # A 3x3x3 scan: one chest, one air cell elsewhere. RCON is stubbed at
+        # the leaves, so the real scanning/parsing code is what runs.
+        def fake_rcon(w, cmds):
+            if isinstance(cmds, str):
+                cmds = [cmds]
+            out = []
+            for c in cmds:
+                if "minecraft:chest" in c and "execute if block -1 118 1" in c:
+                    out.append("Test passed")
+                elif "execute if block" in c:
+                    out.append("Test failed")
+                elif c.startswith("data get block"):
+                    out.append("block has the following block data: "
+                               "{Items: [{Slot: 0b, id: \"minecraft:stone\", "
+                               "count: 16b}]}")
+                else:
+                    out.append("")
+            return out
+
+        with mock.patch.object(EW, "rcon_commands", side_effect=fake_rcon):
+            chests = EW.read_chests_scoped(world, 0, 118, 0,
+                                           extra_half_height=1)
+            huts = EW.read_hut_regions(world, 0, 118, 0)
+
+        # The premise: these ARE tuple-keyed, which the mocked test never was.
+        self.assertTrue(chests["items_per_chest"], "scan found no chest")
+        self.assertTrue(all(isinstance(k, tuple)
+                            for k in chests["items_per_chest"]))
+        self.assertTrue(all(isinstance(k, tuple)
+                            for k in huts["region"]))
+
+        report = {"world_check": {"kind": "store_in_chest",
+                                  "readings": chests},
+                  "end_state": {"bot_pos": {"x": 0.5, "y": 118.0, "z": 0.5}},
+                  "hut": huts}
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(EW, "TRIAL_LOG_DIR", Path(td)):
+                path = R._save_report_durably(report, "f1-trial")
+            # Still inside the tempdir's life: read it before it is removed.
+            self.assertTrue(Path(path).exists(), "no report file written")
+            saved = json.loads(Path(path).read_text())
+        # The tuple key survived as a readable "x,y,z", not as "[(..)]" noise.
+        self.assertIn("-1,118,1", saved["world_check"]["readings"]
+                      ["items_per_chest"])
+        self.assertEqual(saved["world_check"]["readings"]
+                         ["items_per_chest"]["-1,118,1"], 16)
+        # And the stdout dump uses the same normalisation, so it cannot raise
+        # where the file succeeded.
+        blob = json.dumps(R._json_safe(report), indent=2)
+        self.assertIn("-1,118,1", blob)
+
     def test_an_unreadable_inventory_does_not_crash_a_settled_trial(self):
         report = self._run(inventory_raises=True)
         self.assertIn("read_error", report["end_state"]["inventory"])

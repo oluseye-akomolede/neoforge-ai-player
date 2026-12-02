@@ -194,7 +194,7 @@ A world-state success check MUST be shown to FAIL the untouched start state befo
 #### Scenario: A chest the bot never placed is a bot failure, not a harness error
 - GIVEN the store_in_chest scan finds NO chest block anywhere near the bot, so the item map is empty
 - WHEN the harness scores the order
-- THEN it records a bot FAILURE naming the scan extent ("no chest within r=4 of (x,y,z)"), not a harness error and not a claim that no chest exists anywhere
+- THEN it records a bot FAILURE naming the scan extent ("no chest within +-4 in x/z around (x,y,z)"), not a harness error and not a claim that no chest exists anywhere
 - AND only a chest that EXISTS but whose contents cannot be read is a harness error (the run has no verdict)
 - AND the empty map is never silently graded as a bot that stored nothing, nor raised as a harness fault when no chest existed at all
 
@@ -233,6 +233,13 @@ For a task whose success is judged on the world (strategy `world_state`), the re
 
 ### Requirement: Eval Report
 A run MUST produce a report giving, per task and arm: trials, success rate with a 95% interval, median time to pass, median calls and tokens, and failure-reason counts; plus an overall comparison and the cost of each arm. The report MUST state which playtest failures each task reproduces.
+
+#### Scenario: A trial's report is written to disk whatever the world held
+- GIVEN a trial whose world readings are keyed by cell or block coordinate (store_in_chest's per-chest item map, build_hut's hut region)
+- WHEN the report is saved durably and printed
+- THEN the world readings are normalised to JSON-safe keys and both write and print succeed
+- AND no trial that measured its end state is left without a report file, because a later check fix must be re-gradable from the saved JSON without re-running the pod
+- AND this is tested against the REAL readers' output, not a stand-in with a different shape
 
 #### Scenario: Report compares arms per task
 - GIVEN a completed run with two arms

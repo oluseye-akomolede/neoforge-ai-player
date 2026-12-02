@@ -188,7 +188,11 @@ def _scan_extent(scope: dict | None) -> str:
     c = scope.get("centre")
     r = scope.get("radius")
     if c is not None and r is not None:
-        return f"within r={r} of ({c[0]},{c[1]},{c[2]})"
+        # The scan is a SQUARE column in x/z, not a disc: a corner (+-r,+-r) is
+        # r*sqrt(2) away and IS read (reviewer N-1, 12-02 14:37Z). Say the box,
+        # so the extent names what was actually scanned.
+        return (f"within +-{r} in x/z (a {(2 * r + 1)}x{(2 * r + 1)} column) "
+                f"around ({c[0]},{c[1]},{c[2]})")
     return "near the bot"
 
 
@@ -218,10 +222,10 @@ def chest_stored_ok(items_per_chest: dict[tuple[int, int, int], int],
             f"store_in_chest: the chest scan itself failed: {scan_unreadable}")
     if not items_per_chest:
         if chests_found == 0:
-            # Name the SCAN EXTENT, not "anywhere": a radius-4 scan cannot rule
+            # Name the SCAN EXTENT, not "anywhere": a +-4 column cannot rule
             # out a chest further away, so the report says "no chest within
-            # r=4 of (x,y,z)", never implying there is none in the world
-            # (lead, 12-02).
+            # +-4 in x/z", never implying there is none in the world
+            # (lead, 12-02; square-not-disc wording from reviewer N-1).
             where = _scan_extent(scope)
             return False, (f"store_in_chest: no chest {where} (the bot placed "
                            "none in the scanned area)")

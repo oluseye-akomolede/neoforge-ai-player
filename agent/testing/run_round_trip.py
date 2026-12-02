@@ -95,6 +95,26 @@ def _set_bot_model(world, model: str) -> dict:
     return got
 
 
+def _json_safe(obj):
+    """Return `obj` with every dict key a str and every container JSON-safe.
+
+    json.dumps(default=str) only converts VALUES, never dict KEYS, so the raw
+    world readings -- keyed by (x, y, z) tuples for store_in_chest and
+    build_hut (_read_cells) -- raised "keys must be str" and NO report file was
+    written for exactly the tasks the end-state block exists for. Tuple keys
+    become "x,y,z"; tuples elsewhere become lists. Never raises.
+    """
+    if isinstance(obj, dict):
+        return {(k if isinstance(k, str) else ",".join(str(p) for p in k)
+                 if isinstance(k, tuple) else str(k)): _json_safe(v)
+                for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    return str(obj)
+
+
 def _save_report_durably(report: dict, name: str) -> str:
     """Write the trial report to TRIAL_LOG_DIR/<name>/report.json, fsync'd.
 
@@ -109,7 +129,8 @@ def _save_report_durably(report: dict, name: str) -> str:
     path = out_dir / "report.json"
     # Marshal first, so a non-serialisable object fails here (and is recorded)
     # rather than leaving a half-written file.
-    blob = json.dumps(report, indent=2, sort_keys=True, default=str)
+    blob = json.dumps(_json_safe(report), indent=2, sort_keys=True,
+                     default=str)
     with open(path, "w", encoding="utf-8") as f:
         f.write(blob)
         f.write("\n")
@@ -255,7 +276,9 @@ def main(argv=None) -> int:
     # output. Printing inside the body (where the steps are built) would omit
     # both -- a report that silently lacks the evidence it was added to carry.
     if args.json:
-        print(json.dumps(report, indent=2))
+        # Same normalisation as the on-disk save: without it this print --
+        # outside any try -- raised on tuple keys and killed the process.
+        print(json.dumps(_json_safe(report), indent=2))
     else:
         _print_report(report, task, args, name)
     return rc
@@ -556,7 +579,7 @@ def _run_against_world(world, task, args, report, step, name) -> int:
                 expected_strategy=task.expects_strategy)
         report["world_check"] = {
             "kind": task.world_check, "satisfied": wc.satisfied,
-            "reason": wc.reason, "readings": readings,
+            "reason": wc.reason, "readings": _json_safe(readings),
         }
         # The END state the check graded, kept in the report so a later check
         # fix can be re-graded host-side from this JSON without re-running the

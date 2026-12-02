@@ -179,14 +179,17 @@ class TestChest(unittest.TestCase):
         self.assertIn("no chest", why)
 
     def test_no_chest_reason_names_the_scan_extent_not_the_whole_world(self):
-        # Lead, 12-02: a radius-4 scan cannot rule out a chest further away, so
-        # the reason must say WHERE it looked ("within r=4 of (0,118,0)"), not
-        # imply there is no chest anywhere.
+        # Lead, 12-02: a +-4 scan cannot rule out a chest further away, so the
+        # reason must say WHERE it looked, not imply there is no chest anywhere.
+        # Reviewer N-1 (12-02 14:37Z): it is a SQUARE column in x/z, so the
+        # extent is "+-4 in x/z", not "r=4" (a corner is 5.66 away and IS read).
         ok, why = W.chest_stored_ok(
             {}, chests_found=0,
             scope={"centre": [0, 118, 0], "radius": 4, "y_range": [116, 120]})
         self.assertFalse(ok)
-        self.assertIn("within r=4 of (0,118,0)", why)
+        self.assertIn("within +-4 in x/z", why)
+        self.assertIn("9x9", why)
+        self.assertNotIn("r=4", why)
 
     def test_chest_exists_but_unreadable_still_raises(self):
         # A chest that EXISTS but whose Items could not be read is still a
