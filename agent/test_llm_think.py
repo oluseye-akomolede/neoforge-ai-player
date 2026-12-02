@@ -66,7 +66,12 @@ def chat_sites():
                 continue
             f = node.func
             fname = getattr(f, "attr", getattr(f, "id", "?"))
-            if fname not in ("post", "urlopen", "Request"):
+            # `l3_post` is the shared planner transport: its own
+            # requests.post builds the URL from a suffix, so the census cannot
+            # see the literal there. Counting the helper itself keeps the four
+            # planner callers represented after they were routed through it
+            # (each caller passes the "/api/chat" suffix).
+            if fname not in ("post", "urlopen", "Request", "l3_post"):
                 continue
             found.append((name, node.lineno))
     return found

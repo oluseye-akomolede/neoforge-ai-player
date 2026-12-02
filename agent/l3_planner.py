@@ -109,7 +109,12 @@ def l3_post(url_suffix: str, payload: dict, *, timeout: float):
     or token ceiling and invalidate the comparison.
     """
     if not frontier_enabled():
-        return requests.post(f"{OLLAMA_URL}{url_suffix}", json=payload,
+        # The URL literal lives in the call itself so the census sees this
+        # site: it is the one /api/chat post the four planner callers route
+        # through, and a site the guard cannot see is a site it cannot guard
+        # (test_llm_think.test_every_chat_site_is_counted).
+        return requests.post(f"{OLLAMA_URL}{url_suffix}",
+                             json={**think_field(), **payload},
                              timeout=timeout)
     body = {
         "model": L3_FRONTIER_MODEL,
@@ -119,6 +124,12 @@ def l3_post(url_suffix: str, payload: dict, *, timeout: float):
         "temperature": (payload.get("options") or {}).get("temperature", 0.2),
         "max_tokens": (payload.get("options") or {}).get("num_predict"),
         "response_format": {"type": "json_object"},
+        # The reasoning switch is a property of the CALL, not of one arm: a
+        # frontier pod must be able to set it too, or the arms differ by two
+        # variables (reviewer F-1 on e7c36b9). Splatted FIRST so an explicit
+        # `think` built into the call payload still wins over the env default.
+        **think_field(),
+        **({"think": payload["think"]} if "think" in payload else {}),
     }
     headers = {"Content-Type": "application/json"}
     if L3_FRONTIER_KEY:

@@ -101,6 +101,21 @@ class TestFrontierSwitch(unittest.TestCase):
         url = post.call_args[0][0]
         self.assertTrue(url.endswith("/api/chat"), url)
 
+    def test_local_arm_still_carries_think(self):
+        """KILLS: routing the planner payload through l3_post verbatim, which
+        dropped the `**think_field()` splat the call sites used to build. A
+        pod with AIBOT_LLM_THINK=true was then silently ignored (reviewer
+        F-1 part two, e7c36b9)."""
+        with mock.patch.object(l3_planner, "L3_FRONTIER_MODEL", ""), \
+             mock.patch.object(l3_planner, "L3_FRONTIER_URL", ""), \
+             mock.patch.object(l3_planner, "think_field",
+                               return_value={"think": True}), \
+             mock.patch.object(l3_planner.requests, "post") as post:
+            post.return_value = _Resp({})
+            l3_planner.l3_post("/api/chat",
+                               {"model": "qwen3-coder", "messages": []}, timeout=1)
+        self.assertEqual(post.call_args[1]["json"]["think"], True)
+
     def test_on_posts_to_the_frontier_endpoint_with_translated_shape(self):
         """KILLS: forwarding Ollama's `options`/`format` verbatim. A provider
         that ignores them drops the temperature and the token ceiling, which
@@ -120,7 +135,10 @@ class TestFrontierSwitch(unittest.TestCase):
         kw = post.call_args[1]
         self.assertEqual(url, "https://api.example/chat/completions")
         self.assertNotIn("options", kw["json"])
-        self.assertNotIn("think", kw["json"])
+        # The reasoning switch is a property of the CALL, not of one arm. It
+        # was dropped on this arm once, so a frontier pod could not set it at
+        # all and the arms differed by two variables (reviewer F-1, e7c36b9).
+        self.assertEqual(kw["json"]["think"], True)
         self.assertEqual(kw["json"]["model"], "deepseek-v4-flash")
         self.assertEqual(kw["json"]["temperature"], 0.2)
         self.assertEqual(kw["json"]["max_tokens"], 512)
