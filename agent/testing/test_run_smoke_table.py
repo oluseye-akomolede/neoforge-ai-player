@@ -127,6 +127,61 @@ class RecoverVerdictFromDiskTest(unittest.TestCase):
         self.assertEqual(row["verdict"], "ERROR")
 
 
+class NotMeasuredExcludesFromRunTest(unittest.TestCase):
+    """A --not-measured task must get ONE row, not two.
+
+    2026-12-02: build_hut passed --not-measured, but the run loop still ran it,
+    so the table listed build_hut as both "not measured" and "pass" and the
+    footer said 17 tasks for 16. The stub must be the only row.
+    """
+
+    def test_excluded_task_is_removed_from_the_order(self):
+        order = ["mine_stone", "build_hut", "clear_area"]
+        got = RST._exclude_not_measured(order, ["build_hut:check unproven"])
+        self.assertEqual(got, ["mine_stone", "clear_area"])
+
+    def test_other_tasks_are_untouched(self):
+        order = ["mine_stone", "build_hut", "clear_area"]
+        got = RST._exclude_not_measured(order, ["build_hut:x"])
+        self.assertIn("mine_stone", got)
+        self.assertIn("clear_area", got)
+
+    def test_no_not_measured_keeps_the_whole_order(self):
+        order = ["a", "b"]
+        self.assertEqual(RST._exclude_not_measured(order, []), ["a", "b"])
+
+
+class RecoveredReportWithoutOutcomeTest(unittest.TestCase):
+    """A recovered report with NO outcome must name the teardown cause, not "-".
+
+    2026-12-02 store_in_chest: the subprocess died mid-teardown, report.json on
+    disk had no "outcome", so the row was correctly ERROR (harness) but the
+    cause printed a bare "-", hiding why. The cause_extra must surface.
+    """
+
+    def test_no_outcome_with_teardown_note_surfaces_the_cause(self):
+        from unittest import mock
+        orig_run = RST.subprocess.run
+        RST.subprocess.run = lambda *a, **k: _Proc(
+            stdout="", stderr="timed out", returncode=1)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                logdir = pathlib.Path(d) / "logs"
+                trial_dir = logdir / "t1-t"
+                trial_dir.mkdir(parents=True)
+                # A partial report: inventory read, but no outcome/grade.
+                (trial_dir / "report.json").write_text(json.dumps(
+                    {"task": "t", "inventory": {"minecraft:cobblestone": 16}}))
+                with mock.patch.object(RST.EW, "TRIAL_LOG_DIR", logdir):
+                    row = RST._run_one("t", "t1", 10, 10, pathlib.Path(d))
+        finally:
+            RST.subprocess.run = orig_run
+        self.assertEqual(row["verdict"], "ERROR", row)
+        self.assertEqual(row["cause"],
+                         "verdict recovered from disk after teardown error",
+                         "a bare '-' hides why the row needed disk recovery")
+
+
 class HarnessOutcomeIsNotAFailTest(unittest.TestCase):
     """F-1 (reviewer, 12-01 18:25Z): a harness/infra failure is not a bot
     failure. run_round_trip emits "harness error: <msg>" (harness broke, no

@@ -162,6 +162,12 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
                         else str(cause))
     else:
         row["cause"] = "-" if row["verdict"] == "pass" else (outcome or "-")
+    # Surface WHY a row needed disk recovery: a teardown error can lose the
+    # stdout JSON while the durable report.json still holds a partial grade.
+    # Without this the row reads a bare "-" and looks like an unexplained
+    # harness ERROR (seen on store_in_chest, 2026-12-02).
+    if row.get("cause_extra") and row.get("cause") in (None, "-"):
+        row["cause"] = row["cause_extra"]
     row["seconds"] = report.get("elapsed_s", wall)
     row["outcome"] = report.get("outcome", "-")
     # F (lead 12-01 20:41Z): the bot's OWN end-of-trial inventory read is the
@@ -216,6 +222,20 @@ def _inventory_cause(inv: dict) -> str:
     if not parts:
         return "inventory: (no criterion item)"
     return "inventory: " + " ".join(parts)
+
+
+def _exclude_not_measured(order, not_measured):
+    """Drop any task named in --not-measured from the run order.
+
+    A --not-measured task already gets a stub row (so it is never silently
+    omitted). If it were also left in `order` the loop would run it and append
+    a SECOND, real row, and the table would list the task twice and miscount the
+    footer (build_hut, 2026-12-02: rendered "not measured" AND "pass", 17 tasks
+    for 16). Exclusion makes the stub the only row.
+    """
+    excluded = {s.split(":", 1)[0].strip() for s in not_measured
+                if ":" in s or s.strip()}
+    return [t for t in order if t not in excluded]
 
 
 def _is_harness_outcome(outcome) -> bool:
@@ -353,6 +373,12 @@ def main(argv=None) -> int:
                      "verdict": "not measured", "seconds": "-",
                      "cause": nm_reason.strip()})
         print(f"[{nm_task}] not measured: {nm_reason.strip()}", file=sys.stderr)
+
+    # A --not-measured task is EXCLUDED from scoring: do not run it, or the
+    # loop appends a second, real row for the same task and the table shows it
+    # twice (seen on 2026-12-02: build_hut rendered as both "not measured" and
+    # "pass", and the footer counted 17 tasks for 16).
+    order = _exclude_not_measured(order, args.not_measured)
 
     for task in order:
         before = _sweep()
