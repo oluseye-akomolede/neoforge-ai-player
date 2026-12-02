@@ -83,6 +83,10 @@ boolean will read a local trial as "unknown". Fix when a table reads it: drive
 the **real** `agent_startup_evidence` for an off line and assert `False`, and use
 `assertIs(False)`, not `assertFalse`.
 
+**CLOSED at `0aa4066`** — see `REVIEW-0aa4066.md`: the three-state branch and a
+test that drives the real producer with `assertIs`; both the local-`False`->`None`
+mutant and the unread-`None`->`False` mutant redden.
+
 ## Verified correct in this range
 
 - **Four translator field mutants redden their tests.** Reverting each of the
