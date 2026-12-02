@@ -185,6 +185,13 @@ A world-state success check MUST be shown to FAIL the untouched start state befo
 - AND a reply with no `Items` data reads as zero, while content-shaped output
   carrying no readable count reads as UNREAD, never as zero
 
+#### Scenario: A chest the bot never placed is a bot failure, not a harness error
+- GIVEN the store_in_chest scan finds NO chest block anywhere near the bot, so the item map is empty
+- WHEN the harness scores the order
+- THEN it records a bot FAILURE ("no chest was placed near the bot"), not a harness error
+- AND only a chest that EXISTS but whose contents cannot be read is a harness error (the run has no verdict)
+- AND the empty map is never silently graded as a bot that stored nothing, nor raised as a harness fault when no chest existed at all
+
 ### Requirement: A Slow Start Is Waited For, Not Refused
 A trial MUST NOT fail because the agent server was slow to finish booting. The harness MUST wait for the agent's database-ready line within a bounded window and report the wait; it MUST report an error only if that line never appears, with the time waited. A container that is Ready is not proof its databases are reachable.
 

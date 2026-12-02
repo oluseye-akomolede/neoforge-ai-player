@@ -458,7 +458,9 @@ def world_state_check(task: EvalTask, readings: dict) -> TaskOutcome:
     elif task.world_check == "build_hut":
         ok, reason = WC.hut_ok(readings["region"])
     elif task.world_check == "store_in_chest":
-        ok, reason = WC.chest_stored_ok(readings["items_per_chest"])
+        ok, reason = WC.chest_stored_ok(
+            readings["items_per_chest"],
+            chests_found=readings.get("chests_found"))
     elif task.world_check == "survive_night":
         ok, reason = WC.survive_night_ok(
             start_daytime=readings["start_daytime"],

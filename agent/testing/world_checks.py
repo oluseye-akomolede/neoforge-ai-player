@@ -181,14 +181,24 @@ def hut_ok(region: dict[tuple[int, int, int], str]) -> tuple[bool, str]:
                   f"ring at {best_at} — a hut wall with height")
 
 
-def chest_stored_ok(items_per_chest: dict[tuple[int, int, int], int]) -> tuple[bool, str]:
+def chest_stored_ok(items_per_chest: dict[tuple[int, int, int], int],
+                    chests_found: int | None = None) -> tuple[bool, str]:
     """Verdict from {chest coordinate: total item count} across nearby chests.
 
     A chest whose `Items` could not be read must NOT appear here as 0 — the
     caller passes only chests it actually read. An all-zero map is "no chest
     held anything"; an EMPTY map is "no chest read", which is not the same.
+
+    `chests_found` tells those two kinds of empty map apart, which matters for
+    the ORDER's verdict: if no chest block exists near the bot at all, the bot
+    simply never placed one — a bot FAILURE, not a harness fault. Only a chest
+    that exists but whose contents could not be read is a harness error (raise).
+    The default `None` keeps the strict old behaviour (raise on an empty map) so
+    a caller that never counted chests cannot silently grade it as a bot miss.
     """
     if not items_per_chest:
+        if chests_found == 0:
+            return False, "store_in_chest: no chest was placed near the bot"
         raise WorldCheckError("store_in_chest: no chest contents were read")
     total = sum(items_per_chest.values())
     if total < STORE_MIN:

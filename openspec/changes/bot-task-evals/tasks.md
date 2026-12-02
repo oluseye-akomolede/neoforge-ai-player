@@ -170,6 +170,22 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
       the anchor so the chest cell is free. Live both-ways: do-nothing FAILs,
       and the filled chest now parses to 32 (the earlier `verdict` falsely read
       PASS on a do-nothing-only row — fixed in `_row`, see 4.3).
+- [x] 4.7b store_in_chest: "no chest placed" must grade as a bot fail, not a
+      harness ERROR (2026-12-02, found in the live 16-task smoke). In the smoke
+      the bot FAILED to place a chest at (0,117,0) — a `minecraft:cherry_leaves`
+      tree occupied the spot and a pod-side `container_registry_pkey` duplicate-key
+      DB error broke container registration — then exhausted its replans. The
+      plan finalized "failed", but the harness scan found no chest near the
+      anchor, `read_chests` returned an empty item map, and `chest_stored_ok`
+      RAISED `WorldCheckError("no chest contents were read")`. A raise there
+      aborts the trial with no report JSON, so the smoke recorded a 804s harness
+      ERROR instead of a bot miss. Fix: `read_chests` now returns `chests_found`
+      (count of chest blocks found), and `chest_stored_ok(..., chests_found)`
+      returns a bot FAIL ("no chest was placed near the bot") when
+      `chests_found == 0`, while still raising only when a chest EXISTS but its
+      contents are unreadable (the strict default `chests_found=None` preserves
+      the old raise). Mutant-proved: removing the `chests_found == 0` branch
+      reddens `test_no_chest_placed_is_a_bot_fail_not_a_harness_error`.
 
 
 ## 5. Metrics, reasons, report

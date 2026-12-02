@@ -163,9 +163,27 @@ class TestChest(unittest.TestCase):
         self.assertFalse(ok)
 
     def test_no_chest_read_raises_not_fails(self):
-        # "no chest read" is a harness fault, not a bot failure.
+        # "no chest read" with no evidence of whether a chest existed is a
+        # harness fault, not a bot failure -- the strict default (chests_found
+        # unknown) must keep raising.
         with self.assertRaises(W.WorldCheckError):
             W.chest_stored_ok({})
+
+    def test_no_chest_placed_is_a_bot_fail_not_a_harness_error(self):
+        # THE live 16-task smoke bug: the bot never placed a chest, the scan
+        # found no chest block, and the empty map was raised as a harness ERROR
+        # (rc=1, no JSON) instead of scored as a bot miss. A scan that counted
+        # chests and found NONE must grade it as a failure, not raise.
+        ok, why = W.chest_stored_ok({}, chests_found=0)
+        self.assertFalse(ok)
+        self.assertIn("no chest was placed", why)
+
+    def test_chest_exists_but_unreadable_still_raises(self):
+        # A chest that EXISTS but whose Items could not be read is still a
+        # harness fault: an empty item map with chests_found > 0 must raise,
+        # not be graded as a bot that stored nothing.
+        with self.assertRaises(W.WorldCheckError):
+            W.chest_stored_ok({}, chests_found=2)
 
 
 class TestParsers(unittest.TestCase):

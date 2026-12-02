@@ -1662,7 +1662,12 @@ def read_chests(world: EvalWorld, cx: int, cy: int, cz: int,
             n = WC.parse_chest_items(reply)
             if n is not None:
                 items[cell] = n
-    return {"items_per_chest": items}
+    # chests_found lets the verdict tell "the bot never placed a chest" (a bot
+    # failure) from "a chest exists but its Items could not be read" (a harness
+    # fault). The live 16-task smoke hit the first: the bot failed to place a
+    # chest, the near-anchor scan found none, and the empty map was mistakenly
+    # raised as a harness error instead of scored as a miss.
+    return {"items_per_chest": items, "chests_found": len(chest_cells)}
 
 
 def read_night_readings(world: EvalWorld, bot_name: str,
