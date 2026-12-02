@@ -117,3 +117,12 @@ for this change.
 ## Not blocking
 The 16-task smoke + 4.3 both-ways table on digest `13f02e2e` may proceed. S-1 is a
 docs correction that must land before `openspec archive bot-task-evals`.
+
+## Follow-up: S-1 closed at fb01eb6
+Builder fixed S-1 in `fb01eb6`. Re-verified independently from a clean archive of that
+rev: the diff is exactly the move (the `- AND the perfect bot-built hut …` bullet added
+back under "The hut read box reaches the whole hut", removed from the chest scenario,
+nothing else touched); the parsed hut scenario now ends on its own far-wall AND, the
+chest scenario holds only its own lines; `openspec validate --strict` valid (rc 0); and
+the image-code diff `b4b9653..fb01eb6` is still empty, so the digest stands. S-1 is closed.
+N-1 remains a noted non-blocker (crafted named-item edge only).
