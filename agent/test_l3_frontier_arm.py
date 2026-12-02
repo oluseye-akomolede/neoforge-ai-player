@@ -123,13 +123,19 @@ class TestFrontierSwitch(unittest.TestCase):
         with mock.patch.object(l3_planner, "L3_FRONTIER_MODEL", "deepseek-v4-flash"), \
              mock.patch.object(l3_planner, "L3_FRONTIER_URL", "https://api.example"), \
              mock.patch.object(l3_planner, "L3_FRONTIER_KEY", "k"), \
+             mock.patch.object(l3_planner, "think_field",
+                               return_value={"think": True}), \
              mock.patch.object(l3_planner.requests, "post") as post:
             post.return_value = _Resp({})
             l3_planner.l3_post(
                 "/api/chat",
+                # NO "think" in the payload: think_field() must be the only
+                # source. Hard-coding it here made this test survive the very
+                # mutant it claims to kill -- the explicit value rode through
+                # after the splat was dropped (reviewer M-1, 3b5e29c).
                 {"model": "qwen3-coder", "messages": [{"role": "user", "content": "hi"}],
                  "options": {"temperature": 0.2, "num_predict": 512},
-                 "format": "json", "think": True},
+                 "format": "json"},
                 timeout=7)
         url = post.call_args[0][0]
         kw = post.call_args[1]
