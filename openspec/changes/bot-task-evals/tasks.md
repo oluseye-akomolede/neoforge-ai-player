@@ -104,11 +104,29 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
       no height/roof requirement — `HUT_HEIGHT_ABOVE` is defined but never used.
       So build_hut is the 4.6 free-pass class in disguise: it passes an untouched
       world. The SPEC is correct (spec.md:161 "a partial build still fails");
-      the implementation regressed from it. Fix = make `hut_ok` require the ring
-      at the bot's build standoff AND a block above head (and/or non-natural
-      material). The live probe's do-nothing/partial both-PASS is the evidence;
-      host-side 4.4 "two-wall reads 10/16 FAIL" held only for a hand-placed
-      region centred on the build, not the full read box the runner uses.
+      the implementation regressed from it. The live probe's do-nothing/partial
+      both-PASS is the evidence; host-side 4.4 "two-wall reads 10/16 FAIL" held
+      only for a hand-placed region centred on the build, not the full read box
+      the runner uses.
+
+      FIX ACTUALLY SHIPPED (bf1aa35): `hut_ok` now scores each candidate footprint
+      by the MIN solid ring-count across ALL read wall layers (y 118..120), not the
+      per-layer max — the "it needs height" half of the docstring. A single flat
+      ring (the terrain surface, 16/16 at y=118 but 9/16 and 3/16 above) now
+      FAILS; a real three-layer hut wall (16/16 at all three) PASSES; a two-wall
+      partial (10/16) FAILS. Verified on the captured live 507-cell region: old
+      `hut_ok` True at (-5,118,-6), new False at 5/16. It does NOT add a material
+      filter or a standoff re-anchor: the height requirement alone closes the
+      terrain free-pass, so the fix is the smallest that does. (The docstring's
+      "non-natural material"/"at the anchor" clauses remain unimplemented; that is
+      acceptable because min-across-layers already rejects untouched terrain.)
+
+      TRANSCRIPT/CODE-NAME FIX (bf1aa35 → review F-1): `_probe_build_hut` emitted
+      case names `partial_two_walls`/`perfect_full_hut` while `_row` required
+      `{"do_nothing","partial","perfect"}`, so every build_hut row printed a
+      spurious FAIL-HARNESS-BUG even when all three cases held. Renamed the probe's
+      cases to `partial`/`perfect` and added a test driving `_row` with the exact
+      names the probe emits.
 
 - [ ] 4.5 (finding, not fixed — needs the lead's call) smelt_iron's smoke6 failure is
       NOT the "COMPLETED skill returns empty {}" story. The trial record shows the bot

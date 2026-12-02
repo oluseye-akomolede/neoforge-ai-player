@@ -283,7 +283,7 @@ def _probe_build_hut(world, task, ax, ay, az) -> dict:
                 "geometry": "bot(buildShelter) partial", "facing": list(facing),
                 "cases": cases, "why": f"RCON write failed (partial): {err}"}
     ok, reason = _grade(task, _reader_for(task, world, ax, ay, az))
-    cases.append(_case("partial_two_walls", ok, reason, must=False))
+    cases.append(_case("partial", ok, reason, must=False))
 
     # (3) PERFECT (full bot-faithful hut) must PASS.
     err = _run_rounds(world, _build_hut_botshelter_cmds(ax, ay, az, facing=facing))
@@ -311,7 +311,7 @@ def _probe_build_hut(world, task, ax, ay, az) -> dict:
     solid_fp = {c for c in fp if c in region and not WC._is_air(region[c])
                 and region[c] is not None}
     ok, reason = _grade(task, readings)
-    cases.append(_case("perfect_full_hut", ok, reason, must=True))
+    cases.append(_case("perfect", ok, reason, must=True))
 
     return _row(task, ax, ay, az, cases,
                 extra={"geometry": "bot(buildShelter): origin=bot+2*facing, "

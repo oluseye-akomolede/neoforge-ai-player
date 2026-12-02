@@ -182,6 +182,18 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
     if traj.get("strategy") is not None or traj.get("settled") is not None:
         row["goal_met_in_world"] = (traj.get("settled") is True)
         row["plan_closed"] = (traj.get("close_status") == "complete")
+    # SPAWN GUARD (lead 12-02 10:33Z): each trial's start terrain is seed-fixed,
+    # but the spawn is the bot's reported position, not a pinned coordinate. If a
+    # trial spawned somewhere other than the reference (0,118,0) it faced a
+    # possibly different world; flag it so the table never compares trials across
+    # worlds without saying so. This does not change the verdict -- it annotates.
+    spawn = report.get("start_spawn")
+    if isinstance(spawn, dict):
+        row["start_spawn"] = [spawn.get("x"), spawn.get("y"), spawn.get("z")]
+        row["spawn_ok"] = (row["start_spawn"] == [0, 118, 0])
+        if not row["spawn_ok"]:
+            row["spawn_note"] = (f"spawn {row['start_spawn']} != reference "
+                                 f"[0, 118, 0]: different start world")
     return row
 
 
@@ -267,6 +279,8 @@ def _fmt_table(rows: list[dict]) -> str:
         inv = _inventory_cause(r.get("inventory"))
         if inv:
             cause = f"{cause}  |  {inv}"
+        if r.get("spawn_ok") is False:
+            cause = f"{cause}  |  SPAWN DIVERGED: {r.get('spawn_note', '')}"
         lines.append(f"{r['task']:20s} {r['verdict']:20s} {str(r['seconds']):>8s}  {cause}")
     npass = sum(1 for r in rows if r["verdict"] == "pass")
     nfail = sum(1 for r in rows if r["verdict"] == "fail")
@@ -279,6 +293,9 @@ def _fmt_table(rows: list[dict]) -> str:
         tail += f", {nnm} not measured"
     if nrt:
         tail += f", {nrt} not round-trippable"
+    ndiv = sum(1 for r in rows if r.get("spawn_ok") is False)
+    if ndiv:
+        tail += f", {ndiv} spawned off-reference (0,118,0)"
     lines.append(tail)
     return "\n".join(lines)
 

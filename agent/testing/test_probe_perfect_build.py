@@ -281,6 +281,34 @@ class TestRowVerdictNeedsBothWays(unittest.TestCase):
         self.assertFalse(row["held"])
         self.assertIn("partial", row["verdict"])
 
+    def test_build_hut_row_passes_with_the_names_the_probe_emits(self):
+        # THE F-1 REGRESSION: _row's build_hut needs were {"do_nothing","partial",
+        # "perfect"} but _probe_build_hut emitted "partial_two_walls" and
+        # "perfect_full_hut", so shape_ok was ALWAYS False and every perfectly
+        # built hut printed FAIL-HARNESS-BUG. Drive _row with the exact strings
+        # _probe_build_hut appends (not hand-retyped ones) and require a PASS.
+        src = pathlib.Path(P.__file__).read_text()
+        for name in ("partial", "perfect"):
+            self.assertIn(f'_case("{name}"', src,
+                          f"probe must emit a case named {name!r} for build_hut")
+        row = P._row(self._task("build_hut"), 0, 64, 0,
+                     [P._case("do_nothing", False, "terrain ring", must=False),
+                      P._case("partial", False, "two walls", must=False),
+                      P._case("perfect", True, "full hut", must=True)])
+        self.assertTrue(row["held"], row["verdict"])
+        self.assertIn("PASS", row["verdict"])
+
+    def test_build_hut_row_fails_on_a_non_canonical_case_name(self):
+        # A spelling _row does not know must not be silently accepted: this is
+        # what let "partial_two_walls" masquerade as coverage. Third case named
+        # "partial_two_walls" is not in needs -> shape_ok False -> not a pass.
+        row = P._row(self._task("build_hut"), 0, 64, 0,
+                     [P._case("do_nothing", False, "terrain ring", must=False),
+                      P._case("partial_two_walls", False, "two walls", must=False),
+                      P._case("perfect", True, "full hut", must=True)])
+        self.assertFalse(row["held"])
+        self.assertIn("partial", row["verdict"])
+
 
 if __name__ == "__main__":
     unittest.main()

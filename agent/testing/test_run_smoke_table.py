@@ -285,6 +285,45 @@ class GoalVsPlanFieldsTest(unittest.TestCase):
         self.assertNotIn("goal_met_in_world", row)
 
 
+class SpawnGuardTest(unittest.TestCase):
+    """Lead 12-02 10:33Z: record each trial's start spawn and flag any trial
+    whose spawn differs from the reference (0,118,0). This is an annotation, not
+    a verdict change: a pass at a different spawn still reads pass, but the row
+    and the tail say the start world differed, so trials are never silently
+    compared across worlds."""
+
+    def test_reference_spawn_is_not_flagged(self):
+        rep = {"task": "t", "outcome": "passed", "elapsed_s": 1.0,
+               "start_spawn": {"x": 0, "y": 118, "z": 0}}
+        row = _run_with(json.dumps(rep))
+        self.assertEqual(row["start_spawn"], [0, 118, 0])
+        self.assertTrue(row["spawn_ok"])
+        self.assertNotIn("spawn_note", row)
+
+    def test_a_different_spawn_is_flagged_but_keeps_the_verdict(self):
+        rep = {"task": "t", "outcome": "passed", "elapsed_s": 1.0,
+               "start_spawn": {"x": 7, "y": 118, "z": -3}}
+        row = _run_with(json.dumps(rep))
+        self.assertEqual(row["verdict"], "pass")
+        self.assertFalse(row["spawn_ok"])
+        self.assertIn("[7, 118, -3]", row["spawn_note"])
+
+    def test_absent_start_spawn_sets_no_flag(self):
+        # Older reports (before this change) carry no start_spawn: do not invent
+        # a divergence and do not claim spawn_ok True from a missing reading.
+        rep = {"task": "t", "outcome": "passed", "elapsed_s": 1.0}
+        row = _run_with(json.dumps(rep))
+        self.assertNotIn("spawn_ok", row)
+        self.assertNotIn("spawn_note", row)
+
+    def test_table_surfaces_a_diverged_spawn_in_the_row(self):
+        from run_smoke_table import _fmt_table
+        txt = _fmt_table([{"task": "x", "verdict": "pass", "seconds": 1,
+                           "cause": "-", "spawn_ok": False,
+                           "spawn_note": "spawn [7, 118, -3] != reference"}])
+        self.assertIn("SPAWN DIVERGED", txt)
+
+
 class DigestHeaderTest(unittest.TestCase):
     """The table names the exact image it ran against (lead: include the digest)."""
 

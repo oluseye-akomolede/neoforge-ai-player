@@ -426,6 +426,13 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # arena and calling the number a bot result.
     spawn = RT.world_placeholders(world, task).get("spawn")
     if spawn:
+        # Record the trial's ACTUAL start spawn (lead 12-02 10:33Z): the 5x run
+        # flags any trial whose spawn differs from the reference (0,118,0), so a
+        # task judged on a differently-spawned world is visible rather than
+        # silently compared across worlds. This is the position the arena reset
+        # teleports to AND the anchor the world checks centre on.
+        report["start_spawn"] = {"x": spawn["x"], "y": spawn["y"],
+                                 "z": spawn["z"]}
         arena = EW.reset_arena(world, x=spawn["x"], y=spawn["y"], z=spawn["z"],
                                inventory=list(task.setup_inventory) or None)
         report["arena"] = arena.__dict__
