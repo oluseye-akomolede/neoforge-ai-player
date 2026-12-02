@@ -1224,6 +1224,18 @@ class WorldCheckErrorLandsAReport(unittest.TestCase):
         self.assertTrue(
             any("harness fault, world not read" in e for e in rt.errors),
             f"the world-check reason must land in the report: {rt.errors}")
+        # REVIEWER S-1 (must-fix): the spec says a failed scan is "booked a
+        # harness fault (no bot verdict), never a bare bot miss", but the code
+        # booked it as a bot FAIL. Drive the booking, not just the reason: the
+        # report outcome must be a harness error and the smoke's classifier must
+        # agree, so an infra scan failure is never counted as a bot failure.
+        self.assertTrue(report["outcome"].startswith("harness error:"),
+                        f"a failed scan must book as harness ERROR: {report['outcome']!r}")
+        self.assertEqual(report["harness_error"],
+                         "world_check: store_in_chest: no chest contents were read")
+        import run_smoke_table as ST
+        self.assertTrue(ST._is_harness_outcome(report["outcome"]),
+                        "the smoke must count a failed scan as a harness outcome")
 
 
 class DeclineEndsTheTrialTest(unittest.TestCase):

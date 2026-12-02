@@ -544,11 +544,12 @@ def _run_against_world(world, task, args, report, step, name) -> int:
             wc = TS.world_state_check(task, readings)
         except WC.WorldCheckError as exc:
             # A WorldCheckError means the world could not be read (harness
-            # fault), never "the bot did not do it". Record it so the report
-            # still lands and teardown still runs, instead of the process
-            # dying before any JSON was written. (Whether such a trial should
-            # be booked as a bot FAIL or a harness ERROR is the smoke's call;
-            # this only makes sure a report reaches it.)
+            # fault), never "the bot did not do it". Book it as a harness
+            # error (not a bot FAIL) via the same report fields the boot-fault
+            # path sets, so _is_harness_outcome books ERROR, and so a report
+            # still lands and teardown still runs instead of the process dying.
+            report["harness_error"] = f"world_check: {exc}"
+            report["outcome"] = "harness error: " + report["harness_error"]
             wc = TS.TaskOutcome(
                 task=task.name, satisfied=False, strategy="world_check",
                 reason=f"harness fault, world not read: {exc}",
@@ -593,7 +594,14 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # failed the task, or settled by a strategy the task was not built for, is
     # not a success. `observed` is kept separately so the distinction shows.
     s["ok"] = rt.passed
-    if rt.declined:
+    if report.get("harness_error"):
+        # The world could not be read (a WorldCheckError above): this is a
+        # harness ERROR, not a bot verdict. Keep the "harness error: ..."
+        # outcome so _is_harness_outcome books it as such, rather than letting
+        # the settle block relabel it "observed but NOT passed" (a bot miss).
+        # Lead call (4)(b): a raised read is a harness error, never a bot FAIL.
+        pass
+    elif rt.declined:
         # A DECLINED ORDER IS A FAILURE OF THE MODEL, NOT AN UNFINISHED TRIAL.
         # There is no player in an eval to answer a clarifying question, so a
         # clarify can never complete; and a refuse is a decision the bot made.

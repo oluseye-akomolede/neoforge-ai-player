@@ -202,7 +202,7 @@ A world-state success check MUST be shown to FAIL the untouched start state befo
 #### Scenario: A chest scan that fails is a harness fault that keeps its evidence
 - GIVEN the store_in_chest scan's `execute if block`/`data get block` read fails (RCON error)
 - WHEN the harness scores the order
-- THEN the run is booked a harness fault (no bot verdict), never a bare bot miss
+- THEN the run is booked a harness fault (no bot verdict), never a bare bot miss — the report's outcome reads as a harness error, so the smoke counts it as an ERROR rather than a failed bot trial
 - AND the report records the scan's scope and every chest block the scan saw before it failed, so a chest placed outside the scanned box can be told apart from "no chest at all"
 - AND a chest block that exists but whose contents cannot be read is likewise a harness fault, not a bot that stored nothing
 
