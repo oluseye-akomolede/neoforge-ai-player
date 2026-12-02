@@ -166,6 +166,13 @@ def _build_perfect(task, world, ctx) -> tuple[dict, list[str]]:
         # the record must show that, and it is reported as a failure of the
         # probe rather than papered over.
         pos = EW.read_bot_position(world, world.bot_name, timeout_s=60)
+        # The box's surface must be the surface the bot is ACTUALLY standing on
+        # (the y we just read), not the spawn y inherited from _donothing_context:
+        # a bot spawned at 118 and teleported onto a 114.4 surface was graded
+        # against a 117..120 band and failed for the probe's own bookkeeping
+        # (rbox3, lead 15:06Z run). The real run sets surface_y from the
+        # template spawn, which is this same surface for it.
+        box = dict(box, surface_y=float(pos["y"]))
         return {"box": box, "asked_y": 114.4, "read_y": float(pos["y"]),
                 "read_pos": pos}, cmds
     if task.world_check == "mined":
