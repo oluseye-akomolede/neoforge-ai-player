@@ -80,9 +80,35 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
       `+- (R+PAD) = +-4`, but the hut's FAR wall is `PAD + 2R = 6` blocks out along
       facing, so the read clipped the far wall (z 5..6) and read 7/16 — it did not
       even match its own docstring. Fix: half-extent is now `PAD + 2R` (=6), so the
-      hut is read in full at any of the four facings. Proven host-side: a full
-      bot-faithful hut reads 16/16 ring and PASSES at facing ±X and ±Z; a two-wall
-      partial reads 10/16 and FAILS. Live re-confirm pending in the smoke probe run.
+      hut is read in full at any of the four facings — CORRECT but INCOMPLETE; the
+      live probe (10:22Z, digest 13f02e2e) shows it does NOT make the partial fail.
+
+      **LIVE FINDING (10:22Z, supersedes the "proven host-side" claim above).** A
+      live both-ways probe of build_hut read `do_nothing`, `partial_two_walls` and
+      `perfect_full_hut` ALL as `PASS`, every one reporting the identical
+      `16 wall block(s) in a 5x5 ring at (-5, 118, -6)`. The check is scoring a
+      ring at the far NEGATIVE corner of its 13-wide read box — the opposite side
+      from where `buildShelter` builds (`+2..+6`). `hut_ok` (world_checks.py:156)
+      scans a 5x5 ring at EVERY x0/z0 in the box and keeps the max; with `>` (strict)
+      the lowest-x corner wins any tie, so a 16-ring that is ALREADY in the
+      untouched world is reported no matter what the bot builds. Reproduced
+      host-side: feeding `hut_ok` only the corner ring returns `(True, "16 wall
+      block(s) at (-5,0,-6)")`; adding a real built ring does NOT move it.
+
+      Root cause is that `hut_ok` does not implement its OWN definition
+      (world_checks.py:23-29): that says "WALL_MIN solid, **non-natural** blocks ...
+      in a 5-wide footprint ring **at the anchor**, and at least one block **ABOVE
+      head height** (a roof or wall top) ... a hollow one-layer ring does not pass."
+      The code applies NONE of the three: (1) no material filter, so natural
+      terrain counts; (2) ring matched ANYWHERE in the box, not at the anchor; (3)
+      no height/roof requirement — `HUT_HEIGHT_ABOVE` is defined but never used.
+      So build_hut is the 4.6 free-pass class in disguise: it passes an untouched
+      world. The SPEC is correct (spec.md:161 "a partial build still fails");
+      the implementation regressed from it. Fix = make `hut_ok` require the ring
+      at the bot's build standoff AND a block above head (and/or non-natural
+      material). The live probe's do-nothing/partial both-PASS is the evidence;
+      host-side 4.4 "two-wall reads 10/16 FAIL" held only for a hand-placed
+      region centred on the build, not the full read box the runner uses.
 
 - [ ] 4.5 (finding, not fixed — needs the lead's call) smelt_iron's smoke6 failure is
       NOT the "COMPLETED skill returns empty {}" story. The trial record shows the bot

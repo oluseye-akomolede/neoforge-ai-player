@@ -119,6 +119,34 @@ class TestHut(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("wall", why)
 
+    def test_single_layer_ring_fails_it_needs_height(self):
+        # THE 2026-12-02 LIVE BUG: the bot spawns on natural hillside terrain
+        # (normal world). Its surface filled a 16/16 perimeter at y=118 only
+        # (9/16 at 119, 3/16 at 120), and the OLD per-layer-max check passed the
+        # do-nothing world as a hut. A flat ring with no wall height must FAIL.
+        # Build a perfect-height region, then keep only the y=0 layer solid.
+        region = self._region(walls=0, roof=0)
+        ring = [(ox + dx, 0, oz + dz) for ox in (4,) for oz in (4,)
+                for dx in range(5) for dz in range(5)
+                if dx in (0, 4) or dz in (0, 4)]
+        for c in ring:
+            region[c] = STONE
+        ok, why = W.hut_ok(region)
+        self.assertFalse(ok, f"a single-layer ring must not pass: {why}")
+
+    def test_three_layer_wall_passes_not_just_a_surface(self):
+        # The complement: the same ring solid at every read wall layer is a real
+        # hut wall and MUST pass. This is what stops the single-layer fix from
+        # being a blanket "always fail".
+        region = self._region(walls=0, roof=0)
+        for y in range(3):          # all three read layers (walls 0..2)
+            for dx in range(5):
+                for dz in range(5):
+                    if dx in (0, 4) or dz in (0, 4):
+                        region[(4 + dx, y, 4 + dz)] = STONE
+        ok, why = W.hut_ok(region)
+        self.assertTrue(ok, why)
+
     def test_missing_region_raises(self):
         with self.assertRaises(W.WorldCheckError):
             W.hut_ok({})

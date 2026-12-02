@@ -150,23 +150,35 @@ def hut_ok(region: dict[tuple[int, int, int], str]) -> tuple[bool, str]:
     zs = sorted({z for (_x, _y, z) in xyz})
     ys = sorted({y for (_x, y, _z) in xyz})
     best, best_at = 0, None
-    # Score each horizontal layer's footprint ring separately; a hut has a full
-    # wall ring in at least ONE layer. Summing across layers would let a sparse
-    # stack of blocks pass, so the count is per layer.
-    for y in ys:
-        for x0 in xs:
-            for z0 in zs:
+    # A hut WALL has HEIGHT, not just a single flat ring. The docstring promises
+    # "a hollow one-layer ring does not pass (it needs height)", but the old code
+    # scored each layer independently and kept the best single layer -- so a
+    # single flat ring anywhere in the box passed. On a live eval the bot spawns
+    # on natural hillside terrain (LEVEL_TYPE=minecraft:normal), whose surface
+    # happens to be a 16-cell 5x5 perimeter at y=118 (16/16 there, but only
+    # 9/16 at y=119 and 3/16 at y=120): the do-nothing world PASSED build_hut
+    # (the 4.6 free-pass class, found 2026-12-02). The real bot hut, by contrast,
+    # is solid at ALL read wall layers. So score a footprint by the LEAST it
+    # reaches across the read y-layers (min, not per-layer max): the perimeter
+    # must be solid at the whole wall height for the footprint to count, which
+    # terrain cannot fake and a two-wall partial (10/16 per layer) still fails.
+    for x0 in xs:
+        for z0 in zs:
+            per_layer = []
+            for y in ys:
                 ring = [(x0 + dx, y, z0 + dz)
                         for dz in range(0, 2 * CLEAR_RADIUS + 1)
                         for dx in range(0, 2 * CLEAR_RADIUS + 1)
                         if dx in (0, 2 * CLEAR_RADIUS) or dz in (0, 2 * CLEAR_RADIUS)]
-                n = sum(1 for c in ring if c in solid)
-                if n > best:
-                    best, best_at = n, (x0, y, z0)
+                per_layer.append(sum(1 for c in ring if c in solid))
+            n = min(per_layer) if per_layer else 0
+            if n > best:
+                best, best_at = n, (x0, z0)
     if best < WALL_MIN:
-        return False, (f"best 5x5 wall ring in the build region has {best} solid "
-                       f"block(s), need >= {WALL_MIN} for a hut wall")
-    return True, (f"{best} wall block(s) in a 5x5 ring at {best_at} — hut-shaped")
+        return False, (f"best full-height 5x5 wall ring in the build region is "
+                       f"{best}/16 solid at its weakest layer, need >= {WALL_MIN}")
+    return True, (f"{best} wall block(s) at ALL {len(ys)} wall layers in a 5x5 "
+                  f"ring at {best_at} — a hut wall with height")
 
 
 def chest_stored_ok(items_per_chest: dict[tuple[int, int, int], int]) -> tuple[bool, str]:

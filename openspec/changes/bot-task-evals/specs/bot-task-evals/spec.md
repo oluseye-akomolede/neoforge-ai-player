@@ -163,6 +163,13 @@ A world-state success check MUST be shown to FAIL the untouched start state befo
 - WHEN the probe builds only a partial hut (two of the four walls) inside that box
 - THEN the check fails, so the re-anchoring did not make the check accept anything ring-shaped
 
+#### Scenario: A hut wall needs height, not a flat ring on terrain
+- GIVEN the eval world is `minecraft:normal` terrain, so the bot's untouched start state is hillside ground, not empty space
+- AND a hillside's surface can already be a full 5x5 perimeter ring at one layer under the bot
+- WHEN the check scores a candidate hut
+- THEN it requires the perimeter ring to be solid across the whole read wall height (every read y-layer), not at a single layer
+- AND the untouched terrain start state FAILS while a real three-layer wall PASSES (a flat one-layer ring does not pass)
+
 #### Scenario: The hut read box reaches the whole hut
 - GIVEN the hut `buildShelter` places, whose far wall is `standoff + 2*radius` blocks from the bot along its facing
 - WHEN the check reads its block region before matching a ring
