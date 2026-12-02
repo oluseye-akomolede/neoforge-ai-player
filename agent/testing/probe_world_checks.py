@@ -154,10 +154,14 @@ def _build_perfect(task, world, ctx) -> tuple[dict, list[str]]:
         return {"box": box}, cmds
     if task.world_check == "mined":
         start = ctx["inventory_start"]
-        # Give the bot mining drops so the count rises by >= MINE_MIN.
-        item = "minecraft:cobblestone"
-        cmds.append(f"give {world.bot_name} {item} {WC.MINE_MIN}")
-        EW.rcon_commands(world, cmds)
+        # Give the bot mining drops through the MOD's give API, the same route
+        # reset_arena uses and the same units read_inventory_counts reads.
+        # rcon_commands is read-only; an RCON `give` is a write and never
+        # reached the bot's inventory (o1 read gained: none after 16 given).
+        EW._api_json(world, f"/bot/{world.bot_name}/give",
+                     {"items": [{"item_id": "minecraft:cobblestone",
+                                 "count": WC.MINE_MIN}]}, "POST")
+        cmds.append(f"POST /bot/{world.bot_name}/give cobblestone x{WC.MINE_MIN}")
         return {"inventory_start": start}, cmds
     raise RuntimeError(f"unprobed world_check {task.world_check!r}")
 
