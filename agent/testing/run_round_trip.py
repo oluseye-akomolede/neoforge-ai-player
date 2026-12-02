@@ -556,8 +556,24 @@ def _run_against_world(world, task, args, report, step, name) -> int:
                 expected_strategy=task.expects_strategy)
         report["world_check"] = {
             "kind": task.world_check, "satisfied": wc.satisfied,
-            "reason": wc.reason,
+            "reason": wc.reason, "readings": readings,
         }
+        # The END state the check graded, kept in the report so a later check
+        # fix can be re-graded host-side from this JSON without re-running the
+        # pod (lead 12-02 14:32Z, for the 5x tables). Never-raise: a failed
+        # read here must not turn a settled trial into a crashed one.
+        report["end_state"] = {}
+        try:
+            report["end_state"]["bot_pos"] = EW.read_bot_position(
+                world, world.bot_name, timeout_s=60)
+        except Exception as exc:
+            report["end_state"]["bot_pos"] = {
+                "read_error": f"{type(exc).__name__}: {exc}"}
+        try:
+            report["end_state"]["inventory"] = EW.read_inventory_counts(world)
+        except Exception as exc:
+            report["end_state"]["inventory"] = {
+                "read_error": f"{type(exc).__name__}: {exc}"}
         # Fold the harness verdict into the round-trip result so the rest of the
         # report (passed/outcome/cause) speaks one language. `passed` is a
         # computed property: set the fields it reads, not `passed` itself.

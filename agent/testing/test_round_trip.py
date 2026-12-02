@@ -1424,3 +1424,102 @@ class DeclineInReportTest(unittest.TestCase):
     def test_no_decline_keeps_the_old_incomplete_bucket(self):
         report = self._report("")
         self.assertTrue(report["outcome"].startswith("incomplete"), report["outcome"])
+
+
+class EndStateIsKeptForRegrading(unittest.TestCase):
+    _BOX = {"box_x0": -2, "box_y0": 116, "box_z0": -2,
+            "box_x1": 2, "box_y1": 120, "box_z1": 2, "surface_y": 114}
+
+    """The report must carry the graded END state (lead 12-02 14:32Z).
+
+    A check fix discovered after a 5x run must be re-gradable host-side from the
+    saved JSON: the position, the inventory and the readings the check consumed.
+    Mutant: drop the `report["end_state"]` block -> the report can no longer be
+    re-graded, and this reddens.
+    """
+
+    def _run(self, inventory_raises=False):
+        import types
+        import eval_world as EW
+        import run_round_trip as R
+        import round_trip as RT
+        import task_suite as TS
+        from unittest import mock
+
+        world = types.SimpleNamespace(bot_name="Evaluator")
+        task = next(t for t in TS.TASKS if t.name == "return_to_cleared")
+        report = {"steps": []}
+
+        def step(label, value=None):
+            d = {"step": label}
+            report["steps"].append(d)
+            return d
+
+        def raising_inventory(world, **k):
+            if inventory_raises:
+                raise EW.WorldReadingError("inventory unreadable")
+            return {"minecraft:cobblestone": 3}
+
+        from round_trip import RoundTrip as _RT
+        rt = _RT(task=task.name, trial="t1", bot="Evaluator",
+                 order_text=task.order_text)
+        rt.settled = False
+        rt.strategy = "world_check"
+        rt.strategy_matched = True
+        readings = {"bot_pos": {"x": 0.5, "y": 114.4, "z": 0.5},
+                    "box": {"box_x0": -2, "box_y0": 116, "box_z0": -2,
+                            "box_x1": 2, "box_y1": 120, "box_z1": 2,
+                            "surface_y": 114.4}}
+        args = types.SimpleNamespace(trial="t1", plan_timeout=1,
+                                     close_timeout=1, model=None)
+        with mock.patch.object(EW, "measure_boot",
+                               return_value={"memory_peak_bytes": 1}), \
+             mock.patch.object(R.OP, "assert_no_oom_kill",
+                               return_value={"memory.max": "1"}), \
+             mock.patch.object(EW, "mod_set_identity", return_value={}), \
+             mock.patch.object(EW, "assert_db_reachable", return_value={}), \
+             mock.patch.object(EW, "assert_scoring_flags", return_value={}), \
+             mock.patch.object(R, "_set_bot_model", return_value={"model": "m"}), \
+             mock.patch.object(EW, "agent_startup_evidence",
+                               return_value={"found": True}), \
+             mock.patch.object(EW, "reset_plan_memory",
+                               return_value={"clean": True}), \
+             mock.patch.object(RT, "world_placeholders",
+                               return_value={"spawn": {"x": 0, "y": 114,
+                                                       "z": 0},
+                                             **{k: v for k, v in
+                                                self._BOX.items()
+                                                if k != "surface_y"}}), \
+             mock.patch.object(EW, "displace_for_return",
+                               return_value={"ok": True, "checks": {}}), \
+             mock.patch.object(EW, "reset_arena",
+                               return_value=types.SimpleNamespace(
+                                   ok=True, failures=[],
+                                   __dict__={"ok": True, "failures": []})), \
+             mock.patch.object(RT, "run_one", return_value=rt), \
+             mock.patch.object(EW, "read_bot_position",
+                               return_value={"x": 0.5, "y": 114.4, "z": 0.5}), \
+             mock.patch.object(EW, "read_inventory_counts",
+                               side_effect=raising_inventory), \
+             mock.patch.object(R, "_gather_world_readings",
+                               return_value=dict(readings)), \
+             mock.patch.object(RT, "read_trajectory", return_value=[]), \
+             mock.patch.object(EW, "capture_pod_logs",
+                               return_value={"agent": [], "mc_server": []}):
+            R._run_against_world(world, task, args, report, step, "x")
+        return report
+
+    def test_the_end_position_and_inventory_are_in_the_report(self):
+        report = self._run()
+        es = report.get("end_state") or {}
+        self.assertEqual(es.get("bot_pos"),
+                         {"x": 0.5, "y": 114.4, "z": 0.5})
+        self.assertEqual(es.get("inventory"), {"minecraft:cobblestone": 3})
+        self.assertEqual(report["world_check"]["readings"]["box"]["surface_y"],
+                         114.4, "the check's own readings must be re-gradable")
+
+    def test_an_unreadable_inventory_does_not_crash_a_settled_trial(self):
+        report = self._run(inventory_raises=True)
+        self.assertIn("read_error", report["end_state"]["inventory"])
+        self.assertNotIn("harness_error", report,
+                         "an end-state read failure must not relabel the trial")
