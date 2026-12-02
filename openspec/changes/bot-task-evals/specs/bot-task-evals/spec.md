@@ -96,6 +96,19 @@ An arm MUST be defined by a model tag alone. The agent code, prompts, image and 
 - AND each trial records the model tag the gateway actually served (the requested tag, not the provider's configured model)
 - AND any field the frontier route could not map is listed as a known non-model difference
 
+#### Scenario: The frontier arm swaps only the L3 planner model and endpoint
+- GIVEN an eval pod configured for the frontier arm
+- WHEN its L3 planner is called
+- THEN the planner's model id and endpoint are the frontier ones and nothing else differs: the same prompts, tools, task set, seed and image digest, with L4 escalation and the off-loop skill author both off
+- AND the pod's existing local-planner settings are unchanged when the frontier switch is absent, so a local run cannot silently become a frontier run
+- AND every trial report records the model id each arm actually served
+
+#### Scenario: The frontier credential is referenced, never materialised
+- GIVEN the frontier arm needs a provider key on the eval pod
+- WHEN the pod template is configured
+- THEN the key comes from an existing Kubernetes secret through `valueFrom`, by name only
+- AND no key value is printed, copied into the repo, or written into a report, a log or a queue row
+
 #### Scenario: Token counts are present on both arms
 - GIVEN a completed trial on each arm
 - WHEN its metrics are recorded
