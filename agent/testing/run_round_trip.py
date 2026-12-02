@@ -435,12 +435,20 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # one "planning path:" line per bot from planner.l3_path_enabled, so this
     # is a readback of the product's own decision, not an env assumption.
     report["l3_path"] = EW.agent_startup_evidence(world)
-    # frontier = the pod itself said "L3 path on" in its startup line. None
-    # when the line is absent: an unread arm must not borrow a default.
+    # frontier = the pod itself said "L3 path on" in its startup line.
+    # Three states, not two: "on" -> True; a planning-path line seen that does
+    # NOT say on -> False (the pod is provably local); no such line at all ->
+    # None (unread; an unread arm must not borrow a default). agent_startup_
+    # evidence returns found=False for BOTH the off line and the absent line,
+    # so distinguish them on the line text, which it always carries.
     _lp = report["l3_path"]
-    report["arm_model"]["frontier"] = (
-        ("L3 path on" in str(_lp.get("line", ""))) if _lp.get("found") else None
-    )
+    _ln = str(_lp.get("line", ""))
+    if _lp.get("found"):
+        report["arm_model"]["frontier"] = True
+    elif "planning path" in _ln:
+        report["arm_model"]["frontier"] = False   # line says off: provably local
+    else:
+        report["arm_model"]["frontier"] = None    # no line: unread
 
     s = step("L3 path for the eval bot")
     s["ok"] = bool(report["l3_path"].get("found"))

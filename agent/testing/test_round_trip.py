@@ -1439,7 +1439,26 @@ class EndStateIsKeptForRegrading(unittest.TestCase):
     re-graded, and this reddens.
     """
 
-    def _run(self, inventory_raises=False, startup=None):
+    @staticmethod
+    def _startup_patch(EW, startup, agent_log, types):
+        """Patch the startup evidence the way each test needs it.
+
+        startup=    -> return that dict from agent_startup_evidence (a mocked
+                       shape: use only when the shape itself is under test).
+        agent_log=  -> leave agent_startup_evidence REAL and patch only the
+                       kubectl read it parses, so the producer's own found/line
+                       shape is what the test sees.
+        """
+        from unittest import mock
+        if startup is not None:
+            return mock.patch.object(EW, "agent_startup_evidence",
+                                     return_value=startup)
+        return mock.patch.object(
+            EW, "_kubectl",
+            return_value=types.SimpleNamespace(stdout=agent_log or "",
+                                               stderr="", returncode=0))
+
+    def _run(self, inventory_raises=False, startup=None, agent_log=None):
         import types
         import eval_world as EW
         import run_round_trip as R
@@ -1447,7 +1466,8 @@ class EndStateIsKeptForRegrading(unittest.TestCase):
         import task_suite as TS
         from unittest import mock
 
-        world = types.SimpleNamespace(bot_name="Evaluator")
+        world = types.SimpleNamespace(bot_name="Evaluator", pod_name="p",
+                                      namespace="ns")
         task = next(t for t in TS.TASKS if t.name == "return_to_cleared")
         report = {"steps": []}
 
@@ -1481,8 +1501,7 @@ class EndStateIsKeptForRegrading(unittest.TestCase):
              mock.patch.object(EW, "assert_db_reachable", return_value={}), \
              mock.patch.object(EW, "assert_scoring_flags", return_value={}), \
              mock.patch.object(R, "_set_bot_model", return_value={"model": "m"}), \
-             mock.patch.object(EW, "agent_startup_evidence",
-                               return_value=startup or {"found": True}), \
+             self._startup_patch(EW, startup, agent_log, types), \
              mock.patch.object(EW, "reset_plan_memory",
                                return_value={"clean": True}), \
              mock.patch.object(RT, "world_placeholders",
@@ -1607,15 +1626,24 @@ class EndStateIsKeptForRegrading(unittest.TestCase):
         self.assertTrue(report["arm_model"]["frontier"])
         self.assertEqual(report["arm_model"]["tag"], "m")
 
-        # Same pod, with the harness env set to the OPPOSITE of the pod. The
-        # report must follow the pod, not the harness.
+        # A provably-LOCAL pod, driven through the REAL producer: the agent log
+        # carries a planning-path line that does not say "on". agent_startup_
+        # evidence returns found=False for that line, but the line text is
+        # present, so the arm is known LOCAL -- False, never None. is False,
+        # not assertFalse: assertFalse(None) passes and would hide exactly this.
+        off_line = "[Evaluator] planning path: L3 path off (heuristic)"
         with mock.patch.dict(os.environ, {"L3_FRONTIER_MODEL": "x",
                                           "L3_FRONTIER_URL": "y"}):
-            local_pod = self._run(startup={"found": True,
-                                           "line": "[Evaluator] L3 path off"})
-        self.assertFalse(local_pod["arm_model"]["frontier"],
-                         "harness env leaked into the arm label")
+            local_pod = self._run(agent_log=off_line)
+            self.assertEqual(local_pod["l3_path"],
+                             {"found": False, "line": off_line},
+                             "driving the real producer, not a mocked shape")
+        self.assertIs(local_pod["arm_model"]["frontier"], False,
+                      "a pod whose line says off is provably LOCAL, not unread")
+        self.assertIs(local_pod["arm_model"]["frontier"], False,
+                      "harness env leaked into the arm label")
 
-        # An unreadable arm must not borrow a default.
-        unread = self._run(startup={"found": False, "line": "(no line)"})
-        self.assertIsNone(unread["arm_model"]["frontier"])
+        # An unreadable arm must not borrow a default: no planning-path line at
+        # all, through the real producer, is the ONLY None case.
+        unread = self._run(agent_log="[Evaluator] hi\n[Evaluator] bye")
+        self.assertIs(unread["arm_model"]["frontier"], None)
