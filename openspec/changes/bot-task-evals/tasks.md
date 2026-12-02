@@ -187,6 +187,20 @@ harness. Every run is a bounded k8s Job, never on the VM or sigma-control1.
       the old raise). Mutant-proved: removing the `chests_found == 0` branch
       reddens `test_no_chest_placed_is_a_bot_fail_not_a_harness_error`.
 
+- [x] 4.3b Both-ways coverage of every world_check task (lead 12-15Z ask).
+      The RCON perfect-build probe builds clear_area, build_hut (with partial)
+      and store_in_chest. The remaining world_check tasks have no block volume
+      to build — come_to_me (RCON distance to a stand-in), survive_night (time
+      and deaths), return_to_box (return_to_cleared AND o3, same predicate),
+      o1 (inventory increase) — so their both-ways proof is host-side against
+      the same predicate the runner calls: `test_probe_perfect_build.py::
+      TestNonVolumeChecksBothWays`, 10 tests, each do-nothing/idle case FAIL
+      and its arrived case PASS, every test mutant-proved (assertion flipped ->
+      red). One of them pins that o3 and return_to_cleared share
+      `world_check="return_to_box"`. NOT a live RCON build: named as a scope
+      limit, not claimed as live. placed_block, smelt_iron etc. are graded by
+      criteria, not a world check, so 4.3's both-ways rule does not apply.
+
 
 ## 5. Metrics, reasons, report
 - [ ] 5.1 Per-trial record (spec: Trial Metrics and Failure Reasons; tokens in/out depend on 3.1a); failure reason classified from agent log markers, not by an LLM.

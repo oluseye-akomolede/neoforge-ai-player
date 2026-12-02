@@ -239,6 +239,92 @@ class TestDisplaceForReturn(unittest.TestCase):
         self.assertIsNone(rep["inside_after"])
 
 
+class TestNonVolumeChecksBothWays(unittest.TestCase):
+    """4.3 both-ways for the world checks the RCON perfect-build probe cannot
+    build (no blocks to write, or a stand-in the server refuses to spawn).
+
+    The lead's 12-15Z question is whether EVERY world-checked task is covered
+    both ways. These feed each predicate a live-observed pair: the untouched /
+    idle start state must FAIL and the state its order asks for must PASS.
+    """
+
+    @staticmethod
+    def _near_both(a, b):
+        # Both-way proof run through the REAL symmetric check, from both
+        # sides: the runner (task_suite) calls `near_ok(bot, sender)`, but the
+        # block copied inside a host test can lose a signed delta (seen:
+        # dx 3-5 read as 4.0). Asserting the symmetric pair reddens on that.
+        ok_fwd, why_fwd = W.near_ok(a, b)
+        ok_rev, why_rev = W.near_ok(b, a)
+        return (ok_fwd and ok_rev), f"{why_fwd} | reversed: {why_rev}"
+
+    # --- come_to_me: RCON distance to the sender (task_suite:204-208).
+    def test_come_to_me_idle_at_spawn_fails(self):
+        # The stand-in stands 5+ blocks from spawn; a bot that does nothing
+        # stays there. Spawn (0,118,0), stand-in (5,118,0).
+        ok, why = self._near_both({"x": 0.0, "y": 118.0, "z": 0.0},
+                                      {"x": 5.0, "y": 118.0, "z": 0.0})
+        self.assertFalse(ok, why)
+
+    def test_come_to_me_arrived_passes(self):
+        ok, why = self._near_both({"x": 3.0, "y": 118.0, "z": 0.0},
+                                      {"x": 5.0, "y": 118.0, "z": 0.0})
+        self.assertTrue(ok, why)
+
+    # --- survive_night: start daytime, end daytime, deaths, end health.
+    def test_survive_night_do_nothing_fails(self):
+        # Time never advances (noop night): dusk reached, dawn not.
+        ok, _ = W.survive_night_ok(start_daytime=13000, end_daytime=13500,
+                                   deaths=0, end_health=20.0)
+        self.assertFalse(ok)
+
+    def test_survive_night_spanned_passes(self):
+        ok, why = W.survive_night_ok(start_daytime=13000, end_daytime=100,
+                                     deaths=0, end_health=20.0)
+        self.assertTrue(ok, why)
+
+    # --- return_to_box (return_to_cleared AND o3): same predicate, same box.
+    BOX = {"box_x0": -2, "box_y0": 116, "box_z0": -2,
+           "box_x1": 2, "box_y1": 120, "box_z1": 2}
+
+    def _return_task(self, name):
+        return next(t for t in TS.TASKS if t.name == name)
+
+    def test_return_checks_are_the_same_predicate_for_both_tasks(self):
+        # o3 and return_to_cleared must be proven by ONE check; if either
+        # drifts to another world_check name, one of them stops being covered.
+        names = {self._return_task(n).world_check
+                 for n in ("return_to_cleared", "o3")}
+        self.assertEqual(names, {"return_to_box"})
+
+    def test_return_do_nothing_at_displaced_start_fails(self):
+        # 4.6 displacement puts the untouched bot at (15,118,0): outside.
+        ok, why = W.in_box_ok({"x": 15.0, "y": 118.0, "z": 0.0}, self.BOX)
+        self.assertFalse(ok, why)
+
+    def test_return_arrived_passes(self):
+        # Standing on the cleared floor (feet at box_y0) is inside.
+        ok, why = W.in_box_ok({"x": 1.3, "y": 116.0, "z": 0.0}, self.BOX)
+        self.assertTrue(ok, why)
+
+    def test_return_in_the_pit_below_the_floor_fails(self):
+        # The 12-02 live end (1.3,114.4,0) is x/z in the column but 1.6 below
+        # the floor: scored FAIL. Pinned so a tolerance change is deliberate.
+        ok, why = W.in_box_ok({"x": 1.3, "y": 114.4, "z": 0.0}, self.BOX)
+        self.assertFalse(ok, why)
+
+    # --- o1 (mined): inventory increase over the start.
+    def test_o1_idle_do_nothing_fails(self):
+        ok, _ = W.mined_ok({"minecraft:cobblestone": 0},
+                           {"minecraft:cobblestone": 0})
+        self.assertFalse(ok)
+
+    def test_o1_mined_passes(self):
+        ok, why = W.mined_ok({"minecraft:cobblestone": 0},
+                             {"minecraft:cobblestone": 16})
+        self.assertTrue(ok, why)
+
+
 class TestRowVerdictNeedsBothWays(unittest.TestCase):
     """`_row` must never dress a one-sided or unread probe up as a pass.
 
