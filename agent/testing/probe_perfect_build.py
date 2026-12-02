@@ -308,26 +308,128 @@ def _probe_build_hut(world, task, ax, ay, az) -> dict:
 
 
 def _row(task, ax, ay, az, cases, extra=None) -> dict:
-    held = all(c["held"] for c in cases)
+    # "proven both ways" needs BOTH directions actually exercised: a
+    # must-FAIL case and a must-PASS case. A row that ran only the do-nothing
+    # (e.g. the perfect build could not be placed) has NOT proven the check --
+    # and an `unread`/`why` means it could not be read, which must never be
+    # dressed up as a pass. `all([])` is True, so an empty/short case list would
+    # otherwise report PASS; guard the shape, not just the booleans.
+    kinds = {c["case"] for c in cases}
+    needs = {"do_nothing", "perfect"}
+    if task.name == "build_hut":
+        needs = {"do_nothing", "partial", "perfect"}
+    shape_ok = needs <= kinds and all(c["held"] for c in cases)
+    extra = dict(extra or {})
+    unread = extra.get("unread") or extra.get("why")
+    if unread or not shape_ok:
+        held = False
+        missing = sorted(needs - kinds)
+        if unread:
+            verdict = f"NOT PROVEN - UNREAD: {unread}"
+        else:
+            verdict = ("FAIL - HARNESS BUG: a case did not hold ("
+                       + "; ".join(c["case"] for c in cases if not c["held"])
+                       + (f"; missing {','.join(missing)}" if missing else "")
+                       + ")")
+    else:
+        held = True
+        verdict = "PASS - check proven both ways"
     row = {"task": task.name, "probed": True, "anchor": [ax, ay, az],
-           "cases": cases, "held": held,
-           "verdict": ("PASS - check proven both ways"
-                       if held else
-                       "FAIL - HARNESS BUG: a case did not hold "
-                       "(" + "; ".join(c["case"] for c in cases if not c["held"])
-                       + ")")}
+           "cases": cases, "held": held, "verdict": verdict}
     if extra:
         row.update(extra)
     return row
 
 
+def _probe_store_in_chest(world, task, ax, ay, az) -> dict:
+    """Place a chest with items and PROVE it before grading.
+
+    The one-batch builder (4.7) failed because RCON round-trips do not
+    guarantee a server tick between them: `setblock chest` and the
+    `item replace` into it can land in the same tick, so the chest's block
+    entity does not exist yet and the replace no-ops, leaving an empty chest
+    that `read_chests` rightly reports as "no contents". Rather than hope a
+    round boundary is a tick, this writes in steps and READS EACH STEP BACK:
+    clear space, confirm air; set the chest, confirm the block is a chest;
+    fill it, then poll `data get` until the Items appear (bounded). If any
+    step cannot be confirmed the row is UNREAD with the reason -- never a
+    silent pass.
+    """
+    cases = []
+    ok, reason = _grade_do_nothing(task, _reader_for(task, world, ax, ay, az))
+    cases.append(_case("do_nothing", ok, reason, must=False))
+
+    bx, by, bz = int(ax), int(ay), int(az)
+    cx, cy, cz = bx + 1, by, bz          # offset from the bot's anchor cell
+    # 1. Free the bot from its anchor and clear the chest's 3x2x3 space, then
+    #    confirm the chest cell is air (a setblock into a solid/occupied cell
+    #    fails silently).
+    if world.bot_name:
+        EW.run_commands(world, [f"tp {world.bot_name} {bx} {by} {bz + 3}"])
+    EW.run_commands(world, [f"fill {cx-1} {cy} {cz-1} {cx+1} {cy+1} {cz+1} "
+                            f"minecraft:air"])
+    (reply,) = EW.rcon_commands(world, [f"execute if block {cx} {cy} {cz} "
+                                        f"minecraft:air"])
+    if "test passed" not in reply.lower():
+        return _row(task, ax, ay, az, cases,
+                    extra={"unread": f"chest cell not cleared: {reply[:120]}"})
+    # 2. Place the chest and CONFIRM the block entity exists.
+    EW.run_commands(world, [f"setblock {cx} {cy} {cz} minecraft:chest"])
+    (reply,) = EW.rcon_commands(world, [f"execute if block {cx} {cy} {cz} "
+                                        f"minecraft:chest"])
+    if "test passed" not in reply.lower():
+        return _row(task, ax, ay, az, cases,
+                    extra={"unread": f"chest not placed: {reply[:120]}"})
+    # 3. Fill it, then poll `data get` until the items are readable. This is the
+    #    tick the old builder raced: the block entity may take a tick to be
+    #    queryable, so verify rather than assume.
+    # 3. Fill it and VERIFY the items are actually readable before grading.
+    #    `item replace ... container.0` proved unreliable here: a freshly
+    #    setblocked chest's block entity may not resolve the container slot in
+    #    the same tick, so the replace no-ops and the chest reads empty. A
+    #    direct NBT `data merge` writes the Items tag itself and does not depend
+    #    on slot resolution. Try the merge first, fall back to item replace, and
+    #    report the real `data get` reply if neither yields readable items --
+    #    never a silent pass.
+    fill_cmds = [
+        "data merge block {x} {y} {z} {{Items:[{{Slot:0b,id:"
+        "\"minecraft:cobblestone\",Count:{n}b}}]}}".format(
+            x=cx, y=cy, z=cz, n=STORE_ITEMS),
+        f"item replace block {cx} {cy} {cz} container.0 "
+        f"with minecraft:cobblestone {STORE_ITEMS}",
+    ]
+    for fc in fill_cmds:
+        EW.run_commands(world, [fc])
+        for _ in range(6):
+            (reply,) = EW.rcon_commands(world, [f"data get block {cx} {cy} {cz} "
+                                                f"Items"])
+            n = WC.parse_chest_items(reply)
+            if n and n >= STORE_ITEMS:
+                break
+            time.sleep(1.0)
+        else:
+            continue
+        break
+    else:
+        return _row(task, ax, ay, az, cases,
+                    extra={"unread": f"chest placed but items unreadable; "
+                                     f"data get said {reply[:140]!r}"})
+
+    readings = _reader_for(task, world, ax, ay, az)
+    ok, reason = _grade(task, readings)
+    cases.append(_case("perfect", ok, reason, must=True))
+    return _row(task, ax, ay, az, cases, extra={"wrote": 3})
+
+
 def probe(world, task) -> dict:
+    ax, ay, az = _anchor(world)
+    if task.name == "store_in_chest":
+        return _probe_store_in_chest(world, task, ax, ay, az)
     builder = BUILDERS[task.name]
     if builder is None:
         return {"task": task.name, "probed": False, "held": None,
                 "why": "no world-state reader: graded by criteria, not a "
                        "world_check (nothing for a perfect build to satisfy)"}
-    ax, ay, az = _anchor(world)
     if task.name == "build_hut":
         return _probe_build_hut(world, task, ax, ay, az)
 

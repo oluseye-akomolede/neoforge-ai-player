@@ -239,5 +239,48 @@ class TestDisplaceForReturn(unittest.TestCase):
         self.assertIsNone(rep["inside_after"])
 
 
+class TestRowVerdictNeedsBothWays(unittest.TestCase):
+    """`_row` must never dress a one-sided or unread probe up as a pass.
+
+    Live bug this locks in: the store_in_chest probe returned a row whose only
+    case was do_nothing (the perfect build could not place its items) plus an
+    `unread` note -- and `_row` printed "PASS - check proven both ways" because
+    `all([held])` was True. A null reading must not reach a verdict.
+    """
+
+    def _task(self, name):
+        return next(t for t in TS.TASKS if t.name == name)
+
+    def test_do_nothing_alone_is_not_proven(self):
+        row = P._row(self._task("clear_area"), 0, 64, 0,
+                     [P._case("do_nothing", False, "clean", must=False)])
+        self.assertFalse(row["held"])
+        self.assertNotIn("PASS", row["verdict"])
+
+    def test_both_cases_holding_is_pass(self):
+        row = P._row(self._task("clear_area"), 0, 64, 0,
+                     [P._case("do_nothing", False, "clean", must=False),
+                      P._case("perfect", True, "clear", must=True)])
+        self.assertTrue(row["held"])
+        self.assertIn("PASS", row["verdict"])
+
+    def test_unread_blocks_pass_even_with_cases_flag(self):
+        # An `unread` note means the world could not be fully written/read.
+        row = P._row(self._task("store_in_chest"), 0, 64, 0,
+                     [P._case("do_nothing", False, "clean", must=False)],
+                     extra={"unread": "items never readable"})
+        self.assertFalse(row["held"])
+        self.assertIn("NOT PROVEN", row["verdict"])
+
+    def test_build_hut_needs_partial_case_too(self):
+        # build_hut's contract is three cases; do_nothing+perfect without the
+        # partial is not the full proof.
+        row = P._row(self._task("build_hut"), 0, 64, 0,
+                     [P._case("do_nothing", False, "clean", must=False),
+                      P._case("perfect", True, "ring", must=True)])
+        self.assertFalse(row["held"])
+        self.assertIn("partial", row["verdict"])
+
+
 if __name__ == "__main__":
     unittest.main()
