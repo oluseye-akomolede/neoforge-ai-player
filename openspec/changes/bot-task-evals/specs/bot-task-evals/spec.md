@@ -115,6 +115,19 @@ An arm MUST be defined by a model tag alone. The agent code, prompts, image and 
 - THEN both arms report `prompt_eval_count` (tokens in) and `eval_count` (tokens out)
 - AND a frontier reply that was truncated is reported with `done_reason` set, so a truncation is not misread as an empty answer
 
+#### Scenario: Every L3 call logs its usage, on success and on failure
+- GIVEN an L3 planner call whose reply is truncated, non-JSON, or otherwise unusable
+- WHEN the call returns
+- THEN its usage line is logged before the reply is parsed or rejected, so a failed call still contributes its tokens to the cost accounting
+- AND the line names the served model id and the arm, so a cost table can attribute every call without reading a pod's env
+- AND a field the provider did not send is logged as absent rather than as a zero
+
+#### Scenario: The usage line understands both providers' vocabularies
+- GIVEN the local arm reports `prompt_eval_count`/`eval_count` and the frontier arm reports `usage.prompt_tokens`/`usage.completion_tokens`
+- WHEN the usage line is written
+- THEN it carries the same two numbers whichever arm served the call
+- AND a frontier reply is normalised into the shape the existing parsers read, so one parser handles both arms and a `finish_reason` of `length` still surfaces as a length stop
+
 ### Requirement: Frontier Spend Is Approved First
 A frontier arm MUST NOT run until the owner has been sent a dollar estimate and has approved it. The estimate MAY be derived from the local arm's measured tokens, but MUST say so and MUST treat that as a proxy (prompt tokenisation differs across providers). The run MUST stop when the gateway's measured frontier usage reaches the approved amount; the hard stop is priced from measured frontier token counts, not from the local-arm extrapolation.
 

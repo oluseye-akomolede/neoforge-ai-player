@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import os
 import re
 import time
 from typing import Any
@@ -72,6 +73,119 @@ _PRIMARY_DIMS = {"minecraft:overworld", "minecraft:the_nether", "minecraft:the_e
 # timeout closed the connection, which cancelled the in-progress load). 420s
 # rides out a full cold start; warm calls are unaffected.
 _OLLAMA_TIMEOUT = 420.0
+
+# --- Frontier arm: an eval-only switch on the L3 planner --------------------
+# Off by default, so the image behaves byte-for-byte as it did before this
+# switch existed unless an eval pod sets the env. When on, ONLY the planner's
+# endpoint and model change: prompts, tools, task set, seed and image digest are
+# untouched, and L4/skill-author stay off on that pod. The point is that a
+# frontier trial and a local trial differ in exactly one variable.
+#
+# The key is read from the environment the pod template fills via valueFrom.
+# It is never logged, printed, or written to a report.
+L3_FRONTIER_MODEL = os.getenv("L3_FRONTIER_MODEL", "")
+L3_FRONTIER_URL = os.getenv("L3_FRONTIER_URL", "")
+L3_FRONTIER_KEY = os.getenv("L3_FRONTIER_KEY", "")
+
+
+def frontier_enabled() -> bool:
+    """True only when the eval pod asked for the frontier planner."""
+    return bool(L3_FRONTIER_MODEL and L3_FRONTIER_URL)
+
+
+def l3_post(url_suffix: str, payload: dict, *, timeout: float):
+    """POST one L3 planner chat call, to whichever arm is configured.
+
+    This is the ONE place the arms diverge, and it is deliberately narrow: it
+    is called ONLY by call_plan/call_exec/call_replan, so a frontier trial
+    changes the planner and nothing else. L4 escalation, the off-loop skill
+    author and the script surface still post to Ollama on both arms.
+
+    The local arm sends the payload as built (Ollama /api/chat). The frontier
+    arm sends the same messages to an OpenAI-shaped endpoint: `model` becomes
+    the frontier model, `stream` stays false, and Ollama-only keys (`options`,
+    `think`, `format`) are translated rather than forwarded, because a
+    provider that ignored them would silently run with a different temperature
+    or token ceiling and invalidate the comparison.
+    """
+    if not frontier_enabled():
+        return requests.post(f"{OLLAMA_URL}{url_suffix}", json=payload,
+                             timeout=timeout)
+    body = {
+        "model": L3_FRONTIER_MODEL,
+        "messages": payload.get("messages") or [],
+        "stream": False,
+        # Ollama sets these under `options`; OpenAI names them at top level.
+        "temperature": (payload.get("options") or {}).get("temperature", 0.2),
+        "max_tokens": (payload.get("options") or {}).get("num_predict"),
+        "response_format": {"type": "json_object"},
+    }
+    headers = {"Content-Type": "application/json"}
+    if L3_FRONTIER_KEY:
+        headers["Authorization"] = f"Bearer {L3_FRONTIER_KEY}"
+    resp = requests.post(f"{L3_FRONTIER_URL}/chat/completions", json=body,
+                         headers=headers, timeout=timeout)
+    _normalise_frontier_reply(resp)
+    return resp
+
+
+def _normalise_frontier_reply(resp) -> None:
+    """Rewrite an OpenAI-shaped reply into Ollama's shape, in place.
+
+    Every caller below (answer_text, ensure_not_truncated, the length check)
+    reads Ollama fields: message.content, eval_count, done_reason. Rewriting
+    the one reply object here keeps all of them unchanged and testable, rather
+    than teaching three parsers a second vocabulary. A body that is not JSON
+    (an error page) is left alone so the caller's own handling runs.
+    """
+    try:
+        d = resp.json()
+    except Exception:
+        return
+    if not isinstance(d, dict) or "choices" not in d:
+        return
+    choice = (d.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    usage = d.get("usage") or {}
+    d["message"] = {"role": msg.get("role", "assistant"),
+                    "content": msg.get("content") or ""}
+    if usage.get("prompt_tokens") is not None:
+        d["prompt_eval_count"] = usage["prompt_tokens"]
+    if usage.get("completion_tokens") is not None:
+        d["eval_count"] = usage["completion_tokens"]
+    # A length stop must stay visible: the plan/exec length checks key on this.
+    if choice.get("finish_reason") == "length":
+        d["done_reason"] = "length"
+    try:
+        resp._content = json.dumps(d).encode()
+    except Exception:  # a shape we could not serialise is left as it arrived
+        pass
+
+
+def log_usage(phase: str, bot_name: str, model: str, body: dict,
+              *, arm: str | None = None) -> None:
+    """Log one L3 call's served model and token counts, on EVERY path.
+
+    Two vocabularies, because the two arms report differently: Ollama returns
+    prompt_eval_count/eval_count, OpenAI returns usage.prompt_tokens/
+    completion_tokens. Either may be absent (an error body), so each is
+    logged as None rather than omitted: a missing field must be visible as a
+    gap in the cost table, not silently read as zero.
+
+    This runs BEFORE any parse or length check, so a truncated or non-JSON
+    reply still contributes its tokens to the accounting.
+    """
+    usage = body.get("usage") if isinstance(body, dict) else None
+    pe = body.get("prompt_eval_count") if isinstance(body, dict) else None
+    ev = body.get("eval_count") if isinstance(body, dict) else None
+    if isinstance(usage, dict):
+        pe = usage.get("prompt_tokens", pe)
+        ev = usage.get("completion_tokens", ev)
+    log.info("[%s] L3 %s usage — model=%s arm=%s prompt_eval_count=%s "
+             "eval_count=%s", bot_name, phase,
+             L3_FRONTIER_MODEL if (arm == "frontier" and L3_FRONTIER_MODEL)
+             else model,
+             arm or ("frontier" if frontier_enabled() else "local"), pe, ev)
 
 
 def _dim_lines(dimensions: list[str] | None) -> str:
@@ -569,9 +683,7 @@ def call_plan(model: str, bot_name: str, task: str,
     user = f"World state: {world_state_summary}\n\nTask: {task}" if world_state_summary else task
 
     with ollama_lock:
-        resp = requests.post(
-            f"{OLLAMA_URL}/api/chat",
-            json={
+        resp = l3_post("/api/chat", {
                 **think_field(),
                 "model": model,
                 "messages": [
@@ -587,11 +699,11 @@ def call_plan(model: str, bot_name: str, task: str,
                 # wants_script, and only then is a second, non-JSON call made.
                 "format": "json",
                 "options": {"temperature": 0.2, "num_predict": _PLAN_NUM_PREDICT},
-            },
-            timeout=_OLLAMA_TIMEOUT,
-        )
+        }, timeout=_OLLAMA_TIMEOUT)
     resp.raise_for_status()
     body = resp.json()
+    # Before any parse or length check, so a truncated reply still counts.
+    log_usage("PLAN", bot_name, model, body)
     # A length stop is decided BEFORE parsing, and before answer_text.
     #
     # answer_text raises TruncatedAnswer only when the content is EMPTY. A
@@ -1160,9 +1272,7 @@ def call_exec(model: str, plan: Plan, subtask: Subtask,
     )
     user = f"Execute subtask {subtask.id}: {subtask.description}"
     with ollama_lock:
-        resp = requests.post(
-            f"{OLLAMA_URL}/api/chat",
-            json={
+        resp = l3_post("/api/chat", {
                 **think_field(),
                 "model": model,
                 "messages": [
@@ -1172,11 +1282,10 @@ def call_exec(model: str, plan: Plan, subtask: Subtask,
                 "stream": False,
                 "format": "json",
                 "options": {"temperature": 0.2, "num_predict": _EXEC_NUM_PREDICT},
-            },
-            timeout=_OLLAMA_TIMEOUT,
-        )
+        }, timeout=_OLLAMA_TIMEOUT)
     resp.raise_for_status()
     _body = resp.json()
+    log_usage("EXEC", plan.bot, model, _body)
     ensure_not_truncated(_body, "call_exec")
     raw = _strip_codefence(answer_text(_body))
     plan_ref = getattr(plan, "created_at", None)
@@ -1258,9 +1367,7 @@ def call_replan(model: str, plan: Plan, failed_subtask: Subtask) -> Subtask:
     )
     user = "Revise the failed subtask."
     with ollama_lock:
-        resp = requests.post(
-            f"{OLLAMA_URL}/api/chat",
-            json={
+        resp = l3_post("/api/chat", {
                 **think_field(),
                 "model": model,
                 "messages": [
@@ -1270,11 +1377,10 @@ def call_replan(model: str, plan: Plan, failed_subtask: Subtask) -> Subtask:
                 "stream": False,
                 "format": "json",
                 "options": {"temperature": 0.3, "num_predict": 384},
-            },
-            timeout=_OLLAMA_TIMEOUT,
-        )
+        }, timeout=_OLLAMA_TIMEOUT)
     resp.raise_for_status()
     _body = resp.json()
+    log_usage("REPLAN", plan.bot, model, _body)
     ensure_not_truncated(_body, "call_replan")
     raw = _strip_codefence(answer_text(_body))
     plan_ref = getattr(plan, "created_at", None)

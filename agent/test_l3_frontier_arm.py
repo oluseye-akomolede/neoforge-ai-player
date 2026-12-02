@@ -1,0 +1,165 @@
+"""Frontier arm: one planner variable, and usage logged on every path.
+
+Spec: bot-task-evals "Token counts are present on both arms", "Every L3 call
+logs its usage, on success and on failure", "The usage line understands both
+providers' vocabularies", "The frontier arm swaps only the L3 planner model and
+endpoint".
+
+Each test carries a KILLS: comment naming the wrong implementation it catches.
+"""
+
+import json
+import os
+import sys
+import types
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_agent_script_branch  # noqa: F401  (installs agent.py's stub imports)
+import l3_planner
+
+
+class _Resp:
+    """The smallest thing the planner calls .json()/.raise_for_status() on."""
+
+    def __init__(self, body, status=200):
+        self._content = json.dumps(body).encode()
+        self.status_code = status
+
+    def json(self):
+        return json.loads(self._content)
+
+    def raise_for_status(self):
+        return None
+
+
+class TestUsageLine(unittest.TestCase):
+
+    def test_local_vocabulary_is_logged(self):
+        """KILLS: a usage line that reads only usage.prompt_tokens, which the
+        local Ollama arm never sends -- every local trial would log None/None."""
+        with self.assertLogs("aibot.l3-planner", "INFO") as cm:
+            l3_planner.log_usage("PLAN", "Evaluator", "qwen3-coder",
+                                 {"prompt_eval_count": 812, "eval_count": 96},
+                                 arm="local")
+        line = "\n".join(cm.output)
+        self.assertIn("prompt_eval_count=812", line)
+        self.assertIn("eval_count=96", line)
+        self.assertIn("arm=local", line)
+
+    def test_frontier_vocabulary_is_logged(self):
+        """KILLS: a usage line that only knows eval_count, so the DeepSeek arm
+        (usage.prompt_tokens/completion_tokens) logs two Nones and the cost
+        table prices the frontier run at zero."""
+        with self.assertLogs("aibot.l3-planner", "INFO") as cm:
+            l3_planner.log_usage("EXEC", "Evaluator", "ignored",
+                                 {"usage": {"prompt_tokens": 1300,
+                                            "completion_tokens": 210}},
+                                 arm="frontier")
+        line = "\n".join(cm.output)
+        self.assertIn("prompt_eval_count=1300", line)
+        self.assertIn("eval_count=210", line)
+
+    def test_missing_field_is_logged_as_none_not_zero(self):
+        """KILLS: defaulting an absent count to 0, which makes a provider that
+        omits usage look like a free call instead of a measurement gap."""
+        with self.assertLogs("aibot.l3-planner", "INFO") as cm:
+            l3_planner.log_usage("PLAN", "Evaluator", "m", {}, arm="local")
+        line = "\n".join(cm.output)
+        self.assertIn("prompt_eval_count=None", line)
+        self.assertIn("eval_count=None", line)
+
+    def test_usage_is_logged_before_the_reply_is_rejected(self):
+        """KILLS: logging usage only on the success path -- a truncated reply
+        then contributes no tokens, undercounting exactly the expensive calls.
+        Drives the REAL call_plan with a length-stopped body."""
+        body = {"done_reason": "length", "eval_count": 768,
+                "prompt_eval_count": 2400,
+                "message": {"content": '{"task": "x", "subtasks": ['}}
+        with mock.patch.object(l3_planner, "l3_post", return_value=_Resp(body)), \
+             mock.patch.object(l3_planner, "script_mode",
+                               return_value=(False, "no")), \
+             self.assertLogs("aibot.l3-planner", "INFO") as cm:
+            with self.assertRaises(l3_planner.TruncatedAnswer):
+                l3_planner.call_plan("qwen3-coder", "Evaluator", "do it")
+        line = "\n".join(cm.output)
+        self.assertIn("eval_count=768", line)
+        self.assertIn("prompt_eval_count=2400", line)
+
+
+class TestFrontierSwitch(unittest.TestCase):
+
+    def test_off_by_default_posts_to_ollama(self):
+        """KILLS: making the frontier the default, so an ordinary local trial
+        silently runs on a paid endpoint."""
+        with mock.patch.object(l3_planner, "L3_FRONTIER_MODEL", ""), \
+             mock.patch.object(l3_planner, "L3_FRONTIER_URL", ""), \
+             mock.patch.object(l3_planner.requests, "post") as post:
+            post.return_value = _Resp({})
+            l3_planner.l3_post("/api/chat", {"messages": []}, timeout=1)
+        url = post.call_args[0][0]
+        self.assertTrue(url.endswith("/api/chat"), url)
+
+    def test_on_posts_to_the_frontier_endpoint_with_translated_shape(self):
+        """KILLS: forwarding Ollama's `options`/`format` verbatim. A provider
+        that ignores them drops the temperature and the token ceiling, which
+        silently changes the thing under comparison."""
+        with mock.patch.object(l3_planner, "L3_FRONTIER_MODEL", "deepseek-v4-flash"), \
+             mock.patch.object(l3_planner, "L3_FRONTIER_URL", "https://api.example"), \
+             mock.patch.object(l3_planner, "L3_FRONTIER_KEY", "k"), \
+             mock.patch.object(l3_planner.requests, "post") as post:
+            post.return_value = _Resp({})
+            l3_planner.l3_post(
+                "/api/chat",
+                {"model": "qwen3-coder", "messages": [{"role": "user", "content": "hi"}],
+                 "options": {"temperature": 0.2, "num_predict": 512},
+                 "format": "json", "think": True},
+                timeout=7)
+        url = post.call_args[0][0]
+        kw = post.call_args[1]
+        self.assertEqual(url, "https://api.example/chat/completions")
+        self.assertNotIn("options", kw["json"])
+        self.assertNotIn("think", kw["json"])
+        self.assertEqual(kw["json"]["model"], "deepseek-v4-flash")
+        self.assertEqual(kw["json"]["temperature"], 0.2)
+        self.assertEqual(kw["json"]["max_tokens"], 512)
+        self.assertEqual(kw["json"]["response_format"], {"type": "json_object"})
+        self.assertEqual(kw["headers"]["Authorization"], "Bearer k")
+
+    def test_frontier_reply_is_normalised_to_ollama_shape(self):
+        """KILLS: leaving the OpenAI shape in place -- answer_text then returns
+        "" because there is no body["message"], and a length stop is lost."""
+        resp = _Resp({"choices": [{"message": {"content": '{"ok": 1}'},
+                                   "finish_reason": "length"}],
+                      "usage": {"prompt_tokens": 11, "completion_tokens": 22}})
+        l3_planner._normalise_frontier_reply(resp)
+        d = resp.json()
+        self.assertEqual(d["message"]["content"], '{"ok": 1}')
+        self.assertEqual(d["prompt_eval_count"], 11)
+        self.assertEqual(d["eval_count"], 22)
+        self.assertEqual(d["done_reason"], "length")
+
+    def test_non_planner_calls_stay_local_even_when_frontier_is_on(self):
+        """KILLS: routing every POST in the module through l3_post. The point of
+        the arm is ONE swapped variable; letting L4, the skill author or the
+        script surface move too would confound it."""
+        import inspect
+        src = inspect.getsource(l3_planner)
+        # Only the three planner functions may call l3_post.
+        callers = set()
+        import ast
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                for sub in ast.walk(node):
+                    if (isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Name)
+                            and sub.func.id == "l3_post"):
+                        callers.add(node.name)
+        self.assertEqual(callers, {"call_plan", "call_exec", "call_replan"},
+                         callers)
+
+
+if __name__ == "__main__":
+    unittest.main()
