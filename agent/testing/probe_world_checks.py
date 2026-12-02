@@ -149,6 +149,9 @@ def _build_perfect(task, world, ctx) -> tuple[dict, list[str]]:
         # it would prove nothing. Use the live read-back position.
         pos = EW.read_bot_position(world, world.bot_name, timeout_s=60)
         s = float(pos["y"])
+        # Record the y the bot ACTUALLY stood at (114.4 on this terrain) so the
+        # perfect case is visibly on the surface, not the box's block y=118.
+        ctx["lived_y"] = s
         bcx = (box["box_x0"] + box["box_x1"]) // 2
         bcz = (box["box_z0"] + box["box_z1"]) // 2
         cmds.append(f"POST /bot/{world.bot_name}/teleport "
@@ -158,7 +161,7 @@ def _build_perfect(task, world, ctx) -> tuple[dict, list[str]]:
         # The teleport is applied asynchronously; read back until it lands so
         # the check is not run against the pre-teleport position.
         EW.read_bot_position(world, world.bot_name, timeout_s=60)
-        return {"box": box}, cmds
+        return {"box": box, "lived_y": ctx.get("lived_y")}, cmds
     if task.world_check == "mined":
         start = ctx["inventory_start"]
         # Give the bot mining drops through the MOD's give API, the same route
@@ -242,6 +245,8 @@ def probe_one(task, *, seed: int, agent_digest: str) -> dict:
         rec["perfect_position"] = _safe_position(world)
         rec["perfect_inventory"] = _safe_inventory(world)
         rec["perfect_box"] = ctx2.get("box")
+        if ctx2.get("lived_y") is not None:
+            rec["perfect_lived_y"] = ctx2["lived_y"]
         rec["cases"].append({"case": "perfect", "ok": ok2, "reason": reason2,
                              "must": True})
     except Exception as exc:  # a broken probe is reported, not swallowed
