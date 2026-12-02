@@ -114,6 +114,25 @@ class TestChest(unittest.TestCase):
 
 class TestParsers(unittest.TestCase):
     def test_chest_counts_sum(self):
+        # The exact reply shape Minecraft 1.21.1 emits for `data get block ...
+        # Items` -- captured live 2026-12-02 from a chest filled via
+        # `data merge`. Lowercase `count:`, a block-data wrapper, and an Items
+        # ARRAY. The old fixture used camel-case `Count:` in a compound, which
+        # the real server never prints, so a filled chest read as UNREAD and a
+        # perfect build was failed (the 4.7 bug). This pins the real format.
+        out = ('1, 118, 0 has the following block data: [{count: 32, Slot: 0b, '
+               'id: "minecraft:cobblestone"}]\n')
+        self.assertEqual(W.parse_chest_items(out), 32)
+
+    def test_chest_counts_sum_multi_slot_lowercase(self):
+        out = ('1, 118, 0 has the following block data: '
+               '[{count: 3, Slot: 0b, id: "minecraft:oak_log"}, '
+               '{count: 5, Slot: 1b, id: "minecraft:stone"}]')
+        self.assertEqual(W.parse_chest_items(out), 8)
+
+    def test_chest_counts_sum_capital_still_accepted(self):
+        # A hand-written or older reply with camel-case `Count:` must also sum,
+        # so the parser is case-insensitive rather than pinning one spelling.
         out = ('Cheh has the following block data: {Items: [{Count: 3b, id: '
                '"minecraft:oak_log"}, {Count: 5b, id: "minecraft:stone"}]}')
         self.assertEqual(W.parse_chest_items(out), 8)

@@ -171,18 +171,27 @@ def chest_stored_ok(items_per_chest: dict[tuple[int, int, int], int]) -> tuple[b
 def parse_chest_items(rcon_output: str) -> int | None:
     """Total item count from `data get block <x> <y> <z> Items` output.
 
-    The server prints either "no NBT data" (no Items tag) or a compound with an
-    `id` and a `Count`, repeated per slot. We sum every `Count:` we see. Returns
-    None when the line is not parseable, so the caller can treat it as unread
-    rather than as a zero.
+    The server prints either "no NBT data"/"does not have" (no Items tag) or a
+    container's block-data listing a count and id per slot. Two real-format
+    traps this parser must survive:
+      * 1.21.1 prints the key in LOWERCASE with a block-data wrapper --
+        `1, 118, 0 has the following block data: [{count: 32, Slot: 0b,
+        id: "minecraft:cobblestone"}]` -- not the camel-case `Count:` a
+        hand-written fixture once used. Matching only `Count:` made a filled
+        chest read as unread and would fail a perfect build (the 4.7 bug).
+      * `Items` is an ARRAY, not a compound: the tag is `Items:[{...},{...}]`,
+        so a container reply carries the bracket form, not `Items: {`.
+    We therefore sum every `count:`/`Count:` case-insensitively. Returns None
+    when there is content-shaped output but no count we can read, so the caller
+    treats it as UNREAD rather than as a zero.
     """
     import re
     low = rcon_output.lower()
     if "no nbt" in low or "does not have" in low:
         return 0
-    counts = re.findall(r"\bCount:\s*(\d+)\w?", rcon_output)
+    counts = re.findall(r"\bcount:\s*(\d+)\w?", rcon_output, re.IGNORECASE)
     if not counts:
-        # A Compound with Items but an unparseable shape: unread, not zero.
+        # A container with content but an unparseable shape: unread, not zero.
         return None
     return sum(int(c) for c in counts)
 
