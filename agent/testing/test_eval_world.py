@@ -1284,3 +1284,53 @@ class ScopedChestReadTest(unittest.TestCase):
         self.assertEqual(out["items_per_chest"], {(0, 119, 0): 4})
         self.assertIn(119, range(out["scope"]["y_range"][0],
                                  out["scope"]["y_range"][1] + 1))
+
+    # --- unparsed reply retention (lead call, 21:33Z) ---------------------
+    #
+    # p3 of the 12-03 5x found a chest at (1,118,0) and stored 16 items, yet
+    # the scan reported items_per_chest == {} with unreadable == None: the
+    # raw Items reply was thrown away when parse_chest_items returned None,
+    # so an unreadable chest and a genuinely empty one were indistinguishable
+    # in the report. These tests pin the raw reply surviving for diagnosis.
+
+    CELL = "3 118 0"
+
+    def _reply_world(self, reply):
+        """One chest, at CELL, answering `reply` to its Items read."""
+        def fake_rcon(world, cmds, timeout=10):
+            out = []
+            for c in cmds:
+                if c.startswith("execute if block"):
+                    out.append("Test passed" if f"block {self.CELL} " in c
+                               else "Test failed")
+                else:
+                    out.append(reply)
+            return out
+        return mock.patch.object(EW, "rcon_commands", side_effect=fake_rcon)
+
+    def test_an_unparsed_reply_is_retained_for_diagnosis(self):
+        reply = '3, 118, 0 has the following block data: something unexpected'
+        with self._reply_world(reply):
+            out = EW.read_chests_scoped(self._world(), 0, 118, 0)
+        self.assertEqual(out["chests_found"], 1)
+        # The cell is NOT in items_per_chest: unread must never look like zero.
+        self.assertEqual(out["items_per_chest"], {})
+        # ...and the raw reply IS retained, keyed by the cell.
+        self.assertIn((3, 118, 0), out["unparsed"])
+        self.assertEqual(out["unparsed"][(3, 118, 0)], reply)
+
+    def test_the_retained_reply_is_capped_at_500_chars(self):
+        reply = "x" * 1200
+        with self._reply_world(reply):
+            out = EW.read_chests_scoped(self._world(), 0, 118, 0)
+        kept = out["unparsed"][(3, 118, 0)]
+        self.assertEqual(len(kept), 500)
+        self.assertTrue(reply.startswith(kept))
+
+    def test_a_parsed_chest_populates_no_unparsed_entry(self):
+        reply = ('3, 118, 0 has the following block data: '
+                 '[{count: 16, Slot: 0b, id: "minecraft:cobblestone"}]')
+        with self._reply_world(reply):
+            out = EW.read_chests_scoped(self._world(), 0, 118, 0)
+        self.assertEqual(out["unparsed"], {})
+        self.assertEqual(out["items_per_chest"], {(3, 118, 0): 16})

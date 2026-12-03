@@ -1756,13 +1756,14 @@ def read_chests_scoped(world: EvalWorld, cx: int, cy: int, cz: int,
     spelled-out `chest_cells` are the evidence the verdict omits. `unreadable`
     is a full-read failure (the scan itself could not run), which is the
     harness-fault case; a per-cell Items read that returns nothing stays
-    "unread chest" as in `read_chests`.
+    "unread chest" as in `read_chests`. `unparsed` carries the first 500 chars
+    of an unparsed Items reply for diagnosis.
     """
     scope = {
         "centre": [cx, cy, cz], "radius": search_radius,
         "y_range": [cy - 1 - extra_half_height, cy + 1 + extra_half_height],
     }
-    out = {"items_per_chest": {}, "chests_found": None,
+    out = {"items_per_chest": {}, "unparsed": {}, "chests_found": None,
            "chest_cells": [], "scope": scope, "unreadable": None}
     try:
         cells = [(x, y, z)
@@ -1786,6 +1787,8 @@ def read_chests_scoped(world: EvalWorld, cx: int, cy: int, cz: int,
                 n = WC.parse_chest_items(reply)
                 if n is not None:
                     items[tuple(cell)] = n
+                else:
+                    out["unparsed"][tuple(cell)] = reply[:500]
         out["items_per_chest"] = items
     except WorldReadingError as exc:
         out["unreadable"] = str(exc)
