@@ -123,14 +123,14 @@ class TestFrontierSwitch(unittest.TestCase):
         with mock.patch.object(l3_planner, "L3_FRONTIER_MODEL", "deepseek-v4-flash"), \
              mock.patch.object(l3_planner, "L3_FRONTIER_URL", "https://api.example"), \
              mock.patch.object(l3_planner, "L3_FRONTIER_KEY", "k"), \
-             mock.patch.object(l3_planner, "think_field",
-                               return_value={"think": True}), \
+             mock.patch.object(l3_planner, "frontier_thinking_field",
+                               return_value={"thinking": {"type": "enabled"}}), \
              mock.patch.object(l3_planner.requests, "post") as post:
             post.return_value = _Resp({})
             l3_planner.l3_post(
                 "/api/chat",
-                # NO "think" in the payload: think_field() must be the only
-                # source. Hard-coding it here made this test survive the very
+                # NO "think" in the payload: the thinking field must be the
+                # only source. Hard-coding it here made a test survive the very
                 # mutant it claims to kill -- the explicit value rode through
                 # after the splat was dropped (reviewer M-1, 3b5e29c).
                 {"model": "qwen3-coder", "messages": [{"role": "user", "content": "hi"}],
@@ -144,7 +144,11 @@ class TestFrontierSwitch(unittest.TestCase):
         # The reasoning switch is a property of the CALL, not of one arm. It
         # was dropped on this arm once, so a frontier pod could not set it at
         # all and the arms differed by two variables (reviewer F-1, e7c36b9).
-        self.assertEqual(kw["json"]["think"], True)
+        # It must be DeepSeek's `thinking` OBJECT, not Ollama's `think`: DeepSeek
+        # ignores the latter silently and defaults to thinking ENABLED, while
+        # the local arm ran with it off on every 5x pass.
+        self.assertEqual(kw["json"]["thinking"], {"type": "enabled"})
+        self.assertNotIn("think", kw["json"])
         self.assertEqual(kw["json"]["model"], "deepseek-v4-flash")
         self.assertEqual(kw["json"]["temperature"], 0.2)
         self.assertEqual(kw["json"]["max_tokens"], 512)
@@ -257,3 +261,109 @@ class TestTranslatorContract(unittest.TestCase):
                                                         "finish_reason": "stop"}]})
         self.assertEqual(d["message"]["content"], '{"a":1}')
         self.assertEqual(d["message"]["role"], "assistant")
+
+
+class TestDeepSeekThinkingAndSpendCap(unittest.TestCase):
+    """The DeepSeek field the arms must not differ on, and the owner's cap.
+
+    The lead (12-03 00:45Z) ruled: name DeepSeek's own thinking field, verified
+    against their docs, with a test proving the request carries it; keep
+    reasoning tokens separate; and make the $5 cap real in code.
+    """
+
+    def test_frontier_body_carries_deepseek_thinking_not_ollama_think(self):
+        """KILLS the exact bug the translation prevents: forwarding Ollama's
+        `think` to DeepSeek, which ignores it silently and runs with thinking
+        ENABLED (its documented default) while the local arm ran with it off.
+        The request must carry `thinking.type` and must NOT carry `think`."""
+        with mock.patch.object(l3_planner, "frontier_enabled", return_value=True), \
+             mock.patch.object(l3_planner, "L3_FRONTIER_MODEL", "deepseek-flash"), \
+             mock.patch.object(l3_planner, "L3_FRONTIER_URL", "https://api.deepseek.com/v1"), \
+             mock.patch.object(l3_planner, "L3_FRONTIER_KEY", ""), \
+             mock.patch("config.LLM_THINK", False), \
+             mock.patch.object(l3_planner.requests, "post",
+                               return_value=_Resp({"choices": []})) as post:
+            l3_planner.l3_post("/api/chat", {"messages": []}, timeout=5)
+        sent = post.call_args[1]["json"]
+        self.assertEqual(sent["thinking"], {"type": "disabled"},
+                         "thinking must be sent explicitly as disabled")
+        self.assertNotIn("think", sent,
+                         "Ollama's `think` must not be forwarded to DeepSeek")
+
+    def test_thinking_enabled_when_the_switch_is_on(self):
+        """The complement: the field genuinely tracks the switch, so the test
+        above is not passing on a hardcoded value."""
+        import config
+        with mock.patch.object(config, "LLM_THINK", True):
+            self.assertEqual(l3_planner.frontier_thinking_field(),
+                             {"thinking": {"type": "enabled"}})
+        with mock.patch.object(config, "LLM_THINK", False):
+            self.assertEqual(l3_planner.frontier_thinking_field(),
+                             {"thinking": {"type": "disabled"}})
+
+    def test_reasoning_tokens_are_logged_separately_not_added(self):
+        """KILLS double-counting: completion_tokens already INCLUDES reasoning,
+        so adding them would inflate the count the cap is priced from and stop
+        the run early."""
+        body = {"usage": {"prompt_tokens": 1000, "completion_tokens": 500,
+                          "prompt_cache_hit_tokens": 0,
+                          "completion_tokens_details": {"reasoning_tokens": 300}}}
+        with mock.patch.object(l3_planner, "frontier_enabled", return_value=True), \
+             self.assertLogs("aibot.l3-planner", level="INFO") as cm:
+            l3_planner.log_usage("PLAN", "b", "deepseek-flash", body, arm="frontier")
+        line = "\n".join(cm.output)
+        self.assertIn("eval_count=500", line)
+        self.assertIn("reasoning=300", line)
+        self.assertNotIn("eval_count=800", line)
+
+    def test_reasoning_tokens_are_not_charged_as_extra_output(self):
+        """KILLS double-charging reasoning: completion_tokens already includes
+        it, so charging output+reasoning inflates every call and stops the run
+        early. The log-line test above missed this because it never checked the
+        CHARGE -- this asserts the money."""
+        start = l3_planner.spend_snapshot()["usd"]
+        r = l3_planner._FRONTIER_RATES_USD_PER_MTOK
+        l3_planner.charge_call(phase="PLAN", bot="b", served="m",
+                               prompt_tokens=0, completion_tokens=1_000_000,
+                               cached_tokens=0, reasoning_tokens=500_000)
+        got = l3_planner.spend_snapshot()["usd"] - start
+        self.assertAlmostEqual(got, r["output"], places=9,
+                               msg="1M output incl. 500k reasoning must cost "
+                                   "1M output, not 1.5M")
+
+    def test_a_call_charges_at_the_pinned_rates(self):
+        """The arithmetic itself, against the pinned table."""
+        start = l3_planner.spend_snapshot()["usd"]
+        r = l3_planner._FRONTIER_RATES_USD_PER_MTOK
+        l3_planner.charge_call(phase="PLAN", bot="b", served="m",
+                               prompt_tokens=1_000_000, completion_tokens=0,
+                               cached_tokens=0, reasoning_tokens=0)
+        got = l3_planner.spend_snapshot()["usd"] - start
+        self.assertAlmostEqual(got, r["prompt_miss"], places=9)
+
+    def test_cache_hits_are_billed_at_the_cache_rate(self):
+        """KILLS charging a cache hit at the miss rate: it silently inflates
+        every cached call, which is most of the prompt on a repeated task."""
+        start = l3_planner.spend_snapshot()["usd"]
+        r = l3_planner._FRONTIER_RATES_USD_PER_MTOK
+        l3_planner.charge_call(phase="PLAN", bot="b", served="m",
+                               prompt_tokens=1_000_000, completion_tokens=0,
+                               cached_tokens=1_000_000, reasoning_tokens=0)
+        got = l3_planner.spend_snapshot()["usd"] - start
+        self.assertAlmostEqual(got, r["prompt_cache_hit"], places=9)
+
+    def test_the_gate_refuses_to_start_a_trial_at_the_stop_mark(self):
+        """KILLS a cap that only reports: at the stop mark the gate must RAISE,
+        and below it must allow."""
+        with mock.patch.object(l3_planner, "_SPEND",
+                               {"usd": 0.0, "calls": 0, "prompt_tokens": 0,
+                                "completion_tokens": 0, "reasoning_tokens": 0}):
+            l3_planner.assert_can_start_trial()          # below: allowed
+            l3_planner._SPEND["usd"] = l3_planner.FRONTIER_STOP_USD
+            with self.assertRaises(l3_planner.SpendCapReached):
+                l3_planner.assert_can_start_trial()
+
+    def test_the_stop_mark_is_below_the_owner_cap(self):
+        """KILLS setting the stop mark AT the cap: then a trial in flight can
+        breach the cap it was supposed to protect."""
+        self.assertLess(l3_planner.FRONTIER_STOP_USD, l3_planner.FRONTIER_CAP_USD)

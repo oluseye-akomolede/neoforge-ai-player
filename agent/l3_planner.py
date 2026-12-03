@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any
 
@@ -25,7 +26,8 @@ import api
 import trajectory_log
 from brain import ollama_lock
 from config import (OLLAMA_URL, TruncatedAnswer, answer_text,
-                     ensure_not_truncated, think_field)
+                     ensure_not_truncated, frontier_thinking_field,
+                     think_field)
 from plan_schema import Plan, PlanValidationError, Subtask, validate_plan_dict, validate_subtask_dict
 # One source of truth for the script API surface: the L3 script prompt and the
 # legacy planner's script section must not drift apart (gap seen live 2026-11-21).
@@ -124,12 +126,15 @@ def l3_post(url_suffix: str, payload: dict, *, timeout: float):
         "temperature": (payload.get("options") or {}).get("temperature", 0.2),
         "max_tokens": (payload.get("options") or {}).get("num_predict"),
         "response_format": {"type": "json_object"},
-        # The reasoning switch is a property of the CALL, not of one arm: a
-        # frontier pod must be able to set it too, or the arms differ by two
-        # variables (reviewer F-1 on e7c36b9). Splatted FIRST so an explicit
-        # `think` built into the call payload still wins over the env default.
-        **think_field(),
-        **({"think": payload["think"]} if "think" in payload else {}),
+        # The reasoning switch, in DeepSeek's own vocabulary. `think` is
+        # Ollama's field and DeepSeek ignores it silently, leaving thinking at
+        # its default of ENABLED while the local arm ran with it off -- the
+        # arms would have differed by the one variable this eval controls.
+        # The payload's `think` (Ollama) is translated to `thinking` here, not
+        # forwarded.
+        **frontier_thinking_field(),
+        **({"thinking": {"type": "enabled" if payload["think"]
+                         else "disabled"}} if "think" in payload else {}),
     }
     headers = {"Content-Type": "application/json"}
     if L3_FRONTIER_KEY:
@@ -178,6 +183,91 @@ def _normalise_frontier_reply(resp) -> None:
         pass
 
 
+# --- Frontier spend cap (lead 12-03 00:45Z) -------------------------------
+# The owner set a $5 cap on the DeepSeek arm with "ask again near the cap".
+# A cap that lives only in a conversation is not a cap, so it lives here and
+# stops the run in code.
+#
+# Rates are PINNED in one place, with the source and the date it was read, so
+# there is exactly one definition to update and no second copy to drift.
+# Published per 1M tokens. Re-verify before quoting a figure from this table.
+_FRONTIER_RATES_USD_PER_MTOK = {
+    # https://api-docs.deepseek.com/quick_start/pricing, read 2026-12-03.
+    # Input misses the cache; a cache hit is billed at the cheaper rate.
+    "prompt_miss": 0.28,
+    "prompt_cache_hit": 0.028,
+    "output": 0.42,
+}
+# Stop BEFORE starting a trial once spend reaches this. Deliberately below the
+# owner's $5: the margin is the cost of a trial in flight, so the cap cannot
+# be breached by a trial that starts just under it.
+FRONTIER_STOP_USD = float(os.getenv("L3_FRONTIER_STOP_USD", "4.0"))
+FRONTIER_CAP_USD = float(os.getenv("L3_FRONTIER_CAP_USD", "5.0"))
+
+_spend_lock = threading.Lock()
+_SPEND = {"usd": 0.0, "calls": 0, "prompt_tokens": 0,
+          "completion_tokens": 0, "reasoning_tokens": 0}
+
+
+def charge_call(*, phase: str, bot: str, served, prompt_tokens,
+                completion_tokens, cached_tokens=None,
+                reasoning_tokens=None) -> float:
+    """Add one call's cost to the running total and return the new total.
+
+    Charges on EVERY path, including errors: a call that failed after the
+    provider billed it still costs money, so a meter that only saw successes
+    would leak exactly where spend is invisible. Missing counts are treated as
+    zero FOR THIS CALL but the gap stays visible in the usage log line, so an
+    undercount can be seen rather than assumed away.
+    """
+    r = _FRONTIER_RATES_USD_PER_MTOK
+    pt = prompt_tokens if isinstance(prompt_tokens, int) else 0
+    ct = completion_tokens if isinstance(completion_tokens, int) else 0
+    cached = cached_tokens if isinstance(cached_tokens, int) else 0
+    rt = reasoning_tokens if isinstance(reasoning_tokens, int) else 0
+    unreasoned = max(0, pt - cached)
+    cost = ((unreasoned / 1_000_000) * r["prompt_miss"]
+            + (cached / 1_000_000) * r["prompt_cache_hit"]
+            + (ct / 1_000_000) * r["output"])
+    with _spend_lock:
+        _SPEND["usd"] += cost
+        _SPEND["calls"] += 1
+        _SPEND["prompt_tokens"] += pt
+        _SPEND["completion_tokens"] += ct
+        _SPEND["reasoning_tokens"] += rt
+        total = _SPEND["usd"]
+    log.info("[%s] L3 %s COST $%.6f (call) cumulative=$%.4f of cap $%.2f",
+             bot, phase, cost, total, FRONTIER_CAP_USD)
+    return total
+
+
+def spend_snapshot() -> dict:
+    """The running frontier spend, for the trial report."""
+    with _spend_lock:
+        return dict(_SPEND, cap_usd=FRONTIER_CAP_USD,
+                    stop_usd=FRONTIER_STOP_USD)
+
+
+class SpendCapReached(RuntimeError):
+    """Refusal to start a trial that would risk breaching the owner's cap."""
+
+
+def assert_can_start_trial() -> None:
+    """Pre-trial gate: refuse to start once spend reaches the stop mark.
+
+    Deliberately a PRE-trial check, not a mid-trial abort. Killing a trial
+    part-way wastes the tokens already spent and leaves a half-graded result;
+    refusing to start the next one stops cleanly at a trial boundary.
+    """
+    with _spend_lock:
+        spent = _SPEND["usd"]
+    if spent >= FRONTIER_STOP_USD:
+        raise SpendCapReached(
+            f"frontier spend ${spent:.4f} has reached the stop mark "
+            f"${FRONTIER_STOP_USD:.2f} (owner cap ${FRONTIER_CAP_USD:.2f}); "
+            f"refusing to start another trial without a fresh OK")
+
+
 def log_usage(phase: str, bot_name: str, model: str, body: dict,
               *, arm: str | None = None) -> None:
     """Log one L3 call's served model and token counts, on EVERY path.
@@ -194,16 +284,31 @@ def log_usage(phase: str, bot_name: str, model: str, body: dict,
     usage = body.get("usage") if isinstance(body, dict) else None
     pe = body.get("prompt_eval_count") if isinstance(body, dict) else None
     ev = body.get("eval_count") if isinstance(body, dict) else None
+    cached = None
+    reasoning = None
     if isinstance(usage, dict):
         pe = usage.get("prompt_tokens", pe)
         ev = usage.get("completion_tokens", ev)
+        cached = usage.get("prompt_cache_hit_tokens")
+        details = usage.get("completion_tokens_details")
+        if isinstance(details, dict):
+            # Reported SEPARATELY, never added to eval_count. DeepSeek's
+            # completion_tokens already INCLUDES the reasoning tokens, so
+            # "output plus reasoning" would double-count and trip the spend cap
+            # early -- the safe-looking arithmetic is the expensive mistake.
+            reasoning = details.get("reasoning_tokens")
     served = body.get("served_model") if isinstance(body, dict) else None
     requested = (L3_FRONTIER_MODEL if (arm == "frontier" and L3_FRONTIER_MODEL)
                  else model)
+    resolved_arm = arm or ("frontier" if frontier_enabled() else "local")
     log.info("[%s] L3 %s usage — model=%s served=%s arm=%s "
-             "prompt_eval_count=%s eval_count=%s", bot_name, phase,
-             requested, served,
-             arm or ("frontier" if frontier_enabled() else "local"), pe, ev)
+             "prompt_eval_count=%s eval_count=%s cached=%s reasoning=%s",
+             bot_name, phase, requested, served, resolved_arm,
+             pe, ev, cached, reasoning)
+    if resolved_arm == "frontier":
+        charge_call(phase=phase, bot=bot_name, served=served,
+                    prompt_tokens=pe, completion_tokens=ev,
+                    cached_tokens=cached, reasoning_tokens=reasoning)
 
 
 def _dim_lines(dimensions: list[str] | None) -> str:

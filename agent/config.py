@@ -189,6 +189,25 @@ def think_field():
     return {"think": LLM_THINK}
 
 
+def frontier_thinking_field():
+    """The thinking switch for a DeepSeek (OpenAI-shaped) body.
+
+    NOT the same field as the local arm's `think`, and this is the bug the
+    translation exists to prevent. `think` is Ollama's spelling. DeepSeek
+    ignores an unknown key silently, so forwarding `think` would leave the
+    arm at DeepSeek's default -- which is thinking ENABLED (verified against
+    https://api-docs.deepseek.com/api/create-chat-completion, 2026-12-03:
+    "When thinking is omitted or null ... thinking is enabled"). The local arm
+    runs with LLM_THINK=false -- and did so on all five 5x passes -- so the
+    arms would have differed by exactly the variable the eval controls.
+
+    DeepSeek takes an object with a required `type` of enabled|disabled. It
+    takes precedence over `reasoning_effort` when present, so setting this one
+    field is sufficient and unambiguous.
+    """
+    return {"thinking": {"type": "enabled" if LLM_THINK else "disabled"}}
+
+
 class TruncatedAnswer(RuntimeError):
     """The model stopped at the token limit with nothing to parse.
 
