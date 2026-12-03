@@ -28,9 +28,20 @@ import re
 import sys
 import time
 
+# `l3_planner` lives in the PARENT directory (agent/), while this module and the
+# rest of the runner's imports live here in agent/testing/. The live 5x driver
+# runs `cd agent/testing && python3 run_smoke_table.py`, so the parent is NOT on
+# sys.path there. Without this, a bare `import l3_planner` only resolves when the
+# process happens to be started from the repo root -- which is exactly how a
+# stale host worktree and the shipped image came to disagree during the
+# 2026-12-03 5x. Put the parent on the path explicitly, independent of cwd.
+_AGENT_DIR = str(pathlib.Path(__file__).resolve().parent.parent)
+if _AGENT_DIR not in sys.path:
+    sys.path.insert(0, _AGENT_DIR)
+
 import eval_world as EW
 import failure_reasons as FR
-import l3_planner as _L3
+import l3_planner as _L3  # noqa: E402  (needs _AGENT_DIR on sys.path first)
 import metrics as M
 import order_path as OP
 import round_trip as RT
