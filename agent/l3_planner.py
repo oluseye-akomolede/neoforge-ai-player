@@ -100,7 +100,8 @@ def frontier_enabled() -> bool:
     return bool(L3_FRONTIER_MODEL and L3_FRONTIER_URL)
 
 
-def l3_post(url_suffix: str, payload: dict, *, timeout: float):
+def l3_post(url_suffix: str, payload: dict, *, timeout: float,
+            phase: str | None = None, bot_name: str | None = None):
     """POST one L3 planner chat call, to whichever arm is configured.
 
     This is the ONE place the arms diverge, and it is deliberately narrow: it
@@ -150,6 +151,19 @@ def l3_post(url_suffix: str, payload: dict, *, timeout: float):
     resp = requests.post(f"{L3_FRONTIER_URL}/chat/completions", json=body,
                          headers=headers, timeout=timeout)
     _normalise_frontier_reply(resp)
+    # Log the served model and the token counts on the FRONTIER path too. The
+    # three planner call sites log the LOCAL reply themselves, but they never
+    # see this one -- without this, a frontier trial writes no usage line, the
+    # spend cap never accrues, and the per-call record the lead asked for does
+    # not exist. An error body still contributes (None fields, not zeros).
+    try:
+        _reply = resp.json()
+    except Exception:
+        _reply = {}
+    if not isinstance(_reply, dict):
+        _reply = {}
+    log_usage(phase or "PLAN", bot_name or "?", L3_FRONTIER_MODEL, _reply,
+              arm="frontier")
     return resp
 
 
@@ -830,7 +844,8 @@ def call_plan(model: str, bot_name: str, task: str,
                 # wants_script, and only then is a second, non-JSON call made.
                 "format": "json",
                 "options": {"temperature": 0.2, "num_predict": _PLAN_NUM_PREDICT},
-        }, timeout=_OLLAMA_TIMEOUT)
+        }, timeout=_OLLAMA_TIMEOUT,
+                    phase="PLAN", bot_name=bot_name)
     resp.raise_for_status()
     body = resp.json()
     # Before any parse or length check, so a truncated reply still counts.
@@ -1413,7 +1428,8 @@ def call_exec(model: str, plan: Plan, subtask: Subtask,
                 "stream": False,
                 "format": "json",
                 "options": {"temperature": 0.2, "num_predict": _EXEC_NUM_PREDICT},
-        }, timeout=_OLLAMA_TIMEOUT)
+        }, timeout=_OLLAMA_TIMEOUT,
+                    phase="EXEC", bot_name=plan.bot)
     resp.raise_for_status()
     _body = resp.json()
     log_usage("EXEC", plan.bot, model, _body)
@@ -1508,7 +1524,8 @@ def call_replan(model: str, plan: Plan, failed_subtask: Subtask) -> Subtask:
                 "stream": False,
                 "format": "json",
                 "options": {"temperature": 0.3, "num_predict": 384},
-        }, timeout=_OLLAMA_TIMEOUT)
+        }, timeout=_OLLAMA_TIMEOUT,
+                    phase="REPLAN", bot_name=plan.bot)
     resp.raise_for_status()
     _body = resp.json()
     log_usage("REPLAN", plan.bot, model, _body)

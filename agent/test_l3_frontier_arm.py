@@ -431,3 +431,66 @@ class TheTemplateKeyAuthenticates(unittest.TestCase):
              "L3_FRONTIER_MODEL": "deepseek-flash",
              "L3_FRONTIER_URL": "https://api.example"})
         self.assertEqual(headers.get("Authorization"), "Bearer arm-key")
+
+
+class FrontierCallsLogTheirUsage(unittest.TestCase):
+    """A frontier call must write the same per-call usage record the local arm
+    does, and it must accrue spend. Without this the frontier arm has no
+    usage line at all, so the spend cap is inert and the lead's per-call
+    record does not exist.
+
+    Mutant that must redden: delete the log_usage(...) call at the end of
+    l3_post's frontier branch -> no line, no accrual.
+    """
+
+    def test_frontier_call_logs_usage_and_accrues_spend(self):
+        import importlib, io, logging
+        from unittest import mock
+        env = {"L3_FRONTIER_MODEL": "deepseek-flash",
+               "L3_FRONTIER_URL": "https://api.deepseek.com/v1",
+               "L3_FRONTIER_KEY": "template-key"}
+        reply = {"model": "deepseek-flash",
+                 "choices": [{"message": {"content": '{"ok": true}'},
+                              "finish_reason": "stop"}],
+                 "usage": {"prompt_tokens": 1000, "completion_tokens": 100,
+                           "completion_tokens_details": {"reasoning_tokens": 40}}}
+        fake = mock.Mock()
+        fake.json.return_value = reply
+        fake.raise_for_status.return_value = None
+        with mock.patch.dict(os.environ, env):
+            import l3_planner
+            importlib.reload(l3_planner)
+            self.addCleanup(self._restore)
+            buf = io.StringIO()
+            h = logging.StreamHandler(buf)
+            l3_planner.log.addHandler(h)
+            old_level = l3_planner.log.level
+            # The module logger defaults to WARNING; the pod raises it to INFO.
+            # Set it here so the assertion sees what production writes.
+            l3_planner.log.setLevel(logging.INFO)
+
+            def _unhook():
+                l3_planner.log.removeHandler(h)
+                l3_planner.log.setLevel(old_level)
+            self.addCleanup(_unhook)
+            before = l3_planner.spend_snapshot()["usd"]
+            with mock.patch.object(l3_planner.requests, "post", return_value=fake):
+                l3_planner.l3_post("/api/chat", {"messages": []},
+                                   timeout=5, phase="PLAN", bot_name="bot")
+            after = l3_planner.spend_snapshot()["usd"]
+            text = buf.getvalue()
+            self.assertIn("arm=frontier", text, f"no frontier usage line: {text!r}")
+            self.assertIn("model=deepseek-flash", text)
+            self.assertIn("served=deepseek-flash", text,
+                          "served model must be recorded separately")
+            self.assertIn("reasoning=40", text)
+            self.assertGreater(after, before,
+                               "frontier call did not accrue spend")
+
+    @staticmethod
+    def _restore():
+        import importlib
+        import l3_planner
+        for k in ("L3_FRONTIER_MODEL", "L3_FRONTIER_URL", "L3_FRONTIER_KEY"):
+            os.environ.pop(k, None)
+        importlib.reload(l3_planner)
