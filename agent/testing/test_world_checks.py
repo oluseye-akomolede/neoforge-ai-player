@@ -279,6 +279,25 @@ class TestParsers(unittest.TestCase):
             W.parse_chest_items(
                 "1, 118, 0 has the following block data: Items:[]"), 0)
 
+    def test_chest_bare_empty_block_data_is_zero(self):
+        # The THIRD 1.21.1 empty shape (12-03 store_in_chest gap), captured
+        # live on image 240efca1: an empty chest's whole block-data is `[]`,
+        # with no `Items:` key. The SAME cell filled with 16 cobblestone
+        # printed `[{count: 16, ...}]` (see chest_counts_sum). Before this
+        # case existed, `[]` read as UNREAD and every store trial graded as a
+        # harness error. It is an empty chest -> 0.
+        self.assertEqual(
+            W.parse_chest_items(
+                "2, 119, 0 has the following block data: []\n"), 0)
+
+    def test_chest_bare_empty_mid_reply_is_not_zero(self):
+        # The `[]` must be the WHOLE block-data value (end-anchored). A reply
+        # that merely contains `block data: []` followed by more content is
+        # not a simple empty chest and must NOT be silently read as 0.
+        self.assertIsNone(
+            W.parse_chest_items(
+                "x has the following block data: [] and then more text"))
+
     def test_chest_counts_win_over_empty_words(self):
         # A reply that somehow carries BOTH an empty-detection word and real
         # counts must total the counts: a filled chest can never be read as 0.

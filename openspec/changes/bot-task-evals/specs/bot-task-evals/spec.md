@@ -225,6 +225,23 @@ A world-state success check MUST be shown to FAIL the untouched start state befo
 - AND a reply with no `Items` data reads as zero, while content-shaped output
   carrying no readable count reads as UNREAD, never as zero
 
+#### Scenario: An empty chest reads as zero in each of the server's empty shapes
+- GIVEN `data get block <pos> Items` on an empty chest returns one of the
+  server's empty-container shapes: `Found no elements matching Items`,
+  `...has the following block data: Items:[]`, or
+  `...has the following block data: []` (the whole block-data is an empty list,
+  with no `Items` key at all — the shape an empty chest actually printed on
+  image 240efca1)
+- WHEN the store_in_chest reader parses that reply
+- THEN it reads zero in every case, so an empty chest is a bot FAILURE ("no
+  chest holds >= 1 item(s)"), not a whole-scan harness error
+- AND the bare `[]` shape is only matched when it is the entire block-data value
+  (a reply that merely contains `block data: []` followed by further text is
+  not read as zero)
+- AND a chest whose contents truly cannot be read still reads as UNREAD and is
+  booked a harness fault, as before — the third empty shape does not widen
+  "unreadable" into "empty"
+
 #### Scenario: A chest the bot never placed is a bot failure, not a harness error
 - GIVEN the store_in_chest scan finds NO chest block anywhere near the bot, so the item map is empty
 - WHEN the harness scores the order

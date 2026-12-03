@@ -265,10 +265,17 @@ def parse_chest_items(rcon_output: str) -> int | None:
     if counts:
         return sum(int(c) for c in counts)
     # No counts => the container is empty ONLY IF the reply describes an
-    # empty container. 1.21.1's two genuinely-empty shapes (read out of the
-    # decompiled DataCommands / NbtPathArgument):
+    # empty container. 1.21.1's THREE genuinely-empty shapes (the first two
+    # read out of the decompiled DataCommands / NbtPathArgument, the third
+    # captured live on image 240efca1, 2026-12-03):
     #   "Found no elements matching Items"   -- empty container / all air
     #   "...block data: Items:[]"            -- tag present, zero slots
+    #   "...block data: []"                  -- whole block-data is an empty
+    #                                           list (no Items key at all)
+    # The third was the 12-03 store_in_chest gap: an empty chest printed `[]`,
+    # matched none of the above, and read as UNREAD -> a whole-scan harness
+    # error on every store trial. A filled chest at the SAME cell prints
+    # `[{count: N, ...}]`, which the count branch reads, proving `[]` is empty.
     # The pre-1.13 shapes ("no NBT data", "does not have") are kept for
     # older servers, but they DO NOT OCCUR in 1.21.1: relying on them alone
     # made every empty chest read as UNREAD (the 12-03 bug).
@@ -285,6 +292,17 @@ def parse_chest_items(rcon_output: str) -> int | None:
         or "does not have" in low
         or "found no elements" in low
         or re.search(r"items:\s*\[\s*\]", rcon_output, re.IGNORECASE)
+        # 1.21.1's THIRD empty shape: a chest whose whole block-data is an
+        # empty list prints `...has the following block data: []` -- no
+        # `Items:` key at all, so the `items:[]` regex above misses it.
+        # Proven live 2026-12-03 (probe pod, image 240efca1): an empty chest
+        # replies `2, 119, 0 has the following block data: []`, and the SAME
+        # cell filled with 16 cobblestone replies `...block data: [{count: 16,
+        # ...}]`. So the bare `[]` IS the empty list -> ZERO, not UNREAD.
+        # Anchored to end-of-line so a reply that merely STARTS with `[]`
+        # (never seen, but possible) does not match; only the whole empty list.
+        or re.search(r"block data:\s*\[\s*\]\s*$", rcon_output,
+                     re.IGNORECASE | re.MULTILINE)
     ):
         return 0
     # Content-shaped output with no count we can read: UNREAD, not zero.
