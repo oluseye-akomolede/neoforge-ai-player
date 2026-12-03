@@ -1832,3 +1832,139 @@ class EndStateIsKeptForRegrading(unittest.TestCase):
                                           "L3_FRONTIER_URL": "y"}):
             local_pod = self._run(agent_log=off_line)
         self.assertEqual(local_pod["arm_model"]["frontier"], "pending")
+
+
+
+
+class TheSpendCapIsEnforcedAtTheTrialBoundary(unittest.TestCase):
+    """Reviewer F-1 (12-03): `assert_can_start_trial` had NO production caller.
+
+    The predicate was correct and its unit test was green, so the "$4 gate"
+    advertisement was satisfied while a frontier run could spend straight past
+    the owner's cap. A predicate nothing calls is not a cap. These drive the
+    real trial entry point, not the predicate.
+
+    Mutant that must redden: remove `_L3.assert_can_start_trial()` from
+    _run_against_world -> `test_a_trial_over_the_stop_mark_never_starts`.
+    """
+
+    def _drive(self, spent_usd, stop_usd=4.0, cap_usd=5.0):
+        """Run one real trial through _run_against_world with a given spend."""
+        import contextlib
+        import types
+        import eval_world as EW
+        import l3_planner as L3
+        import run_round_trip as R
+        import round_trip as RT
+        import task_suite as TS
+        from unittest import mock
+
+        world = types.SimpleNamespace(bot_name="Evaluator", pod_name="p",
+                                      namespace="ns")
+        task = next(t for t in TS.TASKS if t.name == "return_to_cleared")
+        report = {"steps": []}
+
+        def step(label, value=None):
+            d = {"step": label}
+            report["steps"].append(d)
+            return d
+
+        started = {"order_submitted": False}
+
+        def mark_submitted(*a, **k):
+            started["order_submitted"] = True
+            rt = RT.RoundTrip(task=task.name, trial="t1", bot="Evaluator",
+                              order_text=task.order_text)
+            rt.settled = False
+            rt.strategy = "world_check"
+            rt.strategy_matched = True
+            return rt
+
+        args = types.SimpleNamespace(trial="t1", plan_timeout=1,
+                                     close_timeout=1, model=None)
+        # ExitStack, not a `with a, b, c, ...` chain: ~20 patches in one chain
+        # trips CPython's "too many statically nested blocks" at compile time.
+        with contextlib.ExitStack() as st:
+            st.enter_context(mock.patch.dict(L3._SPEND, {"usd": spent_usd},
+                                             clear=True))
+            st.enter_context(mock.patch.object(L3, "FRONTIER_STOP_USD", stop_usd))
+            st.enter_context(mock.patch.object(L3, "FRONTIER_CAP_USD", cap_usd))
+            st.enter_context(mock.patch.object(
+                EW, "measure_boot", return_value={"memory_peak_bytes": 1}))
+            st.enter_context(mock.patch.object(
+                R.OP, "assert_no_oom_kill", return_value={"memory.max": "1"}))
+            st.enter_context(mock.patch.object(EW, "mod_set_identity",
+                                               return_value={}))
+            st.enter_context(mock.patch.object(EW, "assert_db_reachable",
+                                               return_value={}))
+            st.enter_context(mock.patch.object(EW, "assert_scoring_flags",
+                                               return_value={}))
+            st.enter_context(mock.patch.object(
+                R, "_set_bot_model", return_value={"model": "m"}))
+            st.enter_context(mock.patch.object(
+                EW, "agent_startup_evidence",
+                return_value={"found": False, "line": ""}))
+            st.enter_context(mock.patch.object(
+                EW, "reset_plan_memory", return_value={"clean": True}))
+            # The box placeholders are REQUIRED by task_suite.fill: a missing
+            # one raises UnfilledPlaceholder before the trial can start, so a
+            # stub without them tests the filler, not the gate.
+            st.enter_context(mock.patch.object(
+                RT, "world_placeholders",
+                return_value={"spawn": {"x": 0, "y": 114, "z": 0},
+                              "box_x0": -2, "box_y0": 116, "box_z0": -2,
+                              "box_x1": 2, "box_y1": 120, "box_z1": 2,
+                              "surface_y": 114}))
+            st.enter_context(mock.patch.object(
+                EW, "displace_for_return", return_value={"ok": True, "checks": {}}))
+            st.enter_context(mock.patch.object(
+                EW, "reset_arena",
+                return_value=types.SimpleNamespace(
+                    ok=True, failures=[],
+                    __dict__={"ok": True, "failures": []})))
+            st.enter_context(mock.patch.object(RT, "run_one",
+                                               side_effect=mark_submitted))
+            st.enter_context(mock.patch.object(
+                EW, "read_bot_position",
+                return_value={"x": 0.5, "y": 114.4, "z": 0.5}))
+            st.enter_context(mock.patch.object(EW, "read_surface_y",
+                                               return_value=114.0))
+            st.enter_context(mock.patch.object(
+                EW, "read_inventory_counts",
+                return_value={"minecraft:cobblestone": 3}))
+            st.enter_context(mock.patch.object(
+                R, "_gather_world_readings",
+                return_value={"bot_pos": {"x": 0.5, "y": 114.4, "z": 0.5},
+                              "box": {"box_x0": -2, "box_y0": 116,
+                                      "box_z0": -2, "box_x1": 2,
+                                      "box_y1": 120, "box_z1": 2,
+                                      "surface_y": 114.4}}))
+            st.enter_context(mock.patch.object(RT, "read_trajectory",
+                                               return_value=[]))
+            st.enter_context(mock.patch.object(
+                EW, "capture_pod_logs",
+                return_value={"agent": [], "mc_server": []}))
+            try:
+                R._run_against_world(world, task, args, report, step, "x")
+                refused = None
+            except L3.SpendCapReached as e:
+                refused = e
+        return refused, started, report
+
+    def test_a_trial_over_the_stop_mark_never_starts(self):
+        refused, started, _ = self._drive(spent_usd=4.01)
+        self.assertIsNotNone(refused, "a trial past the $4 stop must refuse")
+        self.assertIn("stop mark", str(refused))
+        self.assertFalse(started["order_submitted"],
+                         "no order may be submitted once the cap is reached")
+
+    def test_a_trial_under_the_stop_mark_runs(self):
+        refused, started, _ = self._drive(spent_usd=0.63)
+        self.assertIsNone(refused)
+        self.assertTrue(started["order_submitted"])
+
+    def test_the_local_arm_is_not_stopped(self):
+        """Spend only accrues on the frontier arm, so the local 5x cannot be
+        halted by this gate -- the reason it is safe to land mid-run."""
+        import l3_planner as L3
+        self.assertEqual(L3.spend_snapshot()["usd"], 0.0)

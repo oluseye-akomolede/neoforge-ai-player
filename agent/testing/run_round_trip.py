@@ -556,6 +556,19 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # did not create. reset_arena reads both back and names any miss; a miss
     # is a harness fault, so the trial stops here instead of measuring a stale
     # arena and calling the number a bot result.
+    # The owner's cost cap, enforced AT THE TRIAL BOUNDARY (reviewer F-1,
+    # 12-03): assert_can_start_trial existed but had no production caller, so
+    # the "$4 gate" was inert and a frontier run could spend past the cap.
+    # It is checked here, before the arena is reset, so a refused trial stops
+    # cleanly without disturbing the world or submitting an order. On the
+    # local arm it is a no-op (only frontier spend accrues), so this cannot
+    # stop the 5x.
+    import l3_planner as _L3
+    _L3.assert_can_start_trial()
+    s = step("frontier spend cap")
+    s["detail"] = _L3.spend_snapshot()
+    s["ok"] = True
+
     spawn = RT.world_placeholders(world, task).get("spawn")
     if spawn:
         # Record the trial's ACTUAL start spawn (lead 12-02 10:33Z): the 5x run

@@ -87,7 +87,12 @@ _OLLAMA_TIMEOUT = 420.0
 # It is never logged, printed, or written to a report.
 L3_FRONTIER_MODEL = os.getenv("L3_FRONTIER_MODEL", "")
 L3_FRONTIER_URL = os.getenv("L3_FRONTIER_URL", "")
-L3_FRONTIER_KEY = os.getenv("L3_FRONTIER_KEY", "")
+# The pod template supplies the key as DEEPSEEK_API_KEY (valueFrom the
+# codesystem-deepseek secret); L3_FRONTIER_KEY is the arm-specific override.
+# Reading only the latter meant a correctly-provisioned frontier pod sent NO
+# Authorization header at all and its 401s graded as model failures.
+L3_FRONTIER_KEY = (os.getenv("L3_FRONTIER_KEY", "")
+                   or os.getenv("DEEPSEEK_API_KEY", ""))
 
 
 def frontier_enabled() -> bool:
@@ -132,9 +137,12 @@ def l3_post(url_suffix: str, payload: dict, *, timeout: float):
         # arms would have differed by the one variable this eval controls.
         # The payload's `think` (Ollama) is translated to `thinking` here, not
         # forwarded.
+        # frontier_thinking_field() is the ONLY source of the thinking switch.
+        # An earlier version splatted it and then let a payload-derived
+        # "thinking" key override it, which made the config function dead on
+        # every real call (call_plan always sets `think`) -- the same
+        # looks-set-never-applied shape as the bug this translation fixes.
         **frontier_thinking_field(),
-        **({"thinking": {"type": "enabled" if payload["think"]
-                         else "disabled"}} if "think" in payload else {}),
     }
     headers = {"Content-Type": "application/json"}
     if L3_FRONTIER_KEY:

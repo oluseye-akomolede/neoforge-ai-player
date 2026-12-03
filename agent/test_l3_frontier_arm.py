@@ -367,3 +367,52 @@ class TestDeepSeekThinkingAndSpendCap(unittest.TestCase):
         """KILLS setting the stop mark AT the cap: then a trial in flight can
         breach the cap it was supposed to protect."""
         self.assertLess(l3_planner.FRONTIER_STOP_USD, l3_planner.FRONTIER_CAP_USD)
+
+
+class TheTemplateKeyAuthenticates(unittest.TestCase):
+    """Reviewer F-2 (12-03): the pod template sets DEEPSEEK_API_KEY, but
+    l3_planner read only L3_FRONTIER_KEY -- so a correctly-provisioned frontier
+    pod sent NO Authorization header and every call came back 401, which the
+    harness books as a model failure. The trial would have "run" and measured
+    the bot against an auth error.
+
+    Drives l3_post with the env vars the TEMPLATE actually sets (see
+    testing/pod-template.yaml), not the ones the code happens to want.
+
+    Mutant that must redden: drop the DEEPSEEK_API_KEY fallback in
+    l3_planner -> `test_the_template_env_var_sends_the_header`.
+    """
+
+    def _post_with_env(self, env):
+        """Re-import l3_planner with `env` in place, as a fresh pod would."""
+        import importlib
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(l3_planner.requests, "post") as post:
+            post.return_value = _Resp({})
+            patched = importlib.reload(l3_planner)
+            try:
+                patched.l3_post(
+                    "/api/chat",
+                    {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                    timeout=5)
+                return dict(post.call_args[1].get("headers") or {})
+            finally:
+                importlib.reload(l3_planner)
+
+    def test_the_template_env_var_sends_the_header(self):
+        headers = self._post_with_env(
+            {"DEEPSEEK_API_KEY": "template-key",
+             "L3_FRONTIER_MODEL": "deepseek-flash",
+             "L3_FRONTIER_URL": "https://api.example"})
+        self.assertEqual(headers.get("Authorization"), "Bearer template-key",
+                         "the template's key must reach the request")
+
+    def test_the_arm_specific_override_still_wins(self):
+        headers = self._post_with_env(
+            {"DEEPSEEK_API_KEY": "template-key",
+             "L3_FRONTIER_KEY": "arm-key",
+             "L3_FRONTIER_MODEL": "deepseek-flash",
+             "L3_FRONTIER_URL": "https://api.example"})
+        self.assertEqual(headers.get("Authorization"), "Bearer arm-key")
