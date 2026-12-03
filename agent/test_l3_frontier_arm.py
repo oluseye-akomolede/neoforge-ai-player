@@ -383,6 +383,21 @@ class TheTemplateKeyAuthenticates(unittest.TestCase):
     l3_planner -> `test_the_template_env_var_sends_the_header`.
     """
 
+    def setUp(self):
+        # Reviewer must-fix (12-03): the reloads below run inside the patched
+        # environment, so the module can survive the test holding frontier
+        # config. frontier_enabled() would then be True for every later test in
+        # the same process -- 7 test_l3_script_path tests go red when the broad
+        # discover loads this module first. The class owns that cleanup; moving
+        # the reload outside the `with` was measured insufficient.
+        def _restore():
+            import importlib
+            import os
+            for k in ("L3_FRONTIER_MODEL", "L3_FRONTIER_URL", "L3_FRONTIER_KEY"):
+                os.environ.pop(k, None)
+            importlib.reload(l3_planner)
+        self.addCleanup(_restore)
+
     def _post_with_env(self, env):
         """Re-import l3_planner with `env` in place, as a fresh pod would."""
         import importlib
