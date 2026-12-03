@@ -35,6 +35,7 @@ and a PLAN minimum is already covered by any trial that reaches an exec. PLAN
 usage is still printed for the record.
 """
 import argparse
+import json
 import os
 import sys
 
@@ -121,6 +122,41 @@ def _logs(report_dir, log_root, suite=None):
     return found, missing
 
 
+def _runner_not_measured(report_dir):
+    """Trials the RUNNER ITSELF recorded as verdict=="not measured".
+
+    `come_to_me` is a real round-trippable task (task_suite: needs_world=True,
+    world_state, decidable=False). It is unmeasured here only because this eval
+    server has no second real player -- an ENVIRONMENT property, not a property
+    of the task. Excluding it by name or by shape would silently discard a
+    genuine task everywhere, so the exclusion is read from the runner's own
+    verdict instead (reviewer 2026-12-03 13:06Z).
+
+    Safe by construction, checked not assumed: crashed and errored trials carry
+    verdict "fail" or "ERROR", never "not measured", so this cannot hide a
+    crash. A missing log WITHOUT this verdict still stops the verdict below.
+    """
+    path = os.path.join(report_dir, "table.json")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path) as f:
+            rows = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    out = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        if r.get("verdict") == "not measured":
+            trial = r.get("trial") or r.get("task")
+            if trial:
+                out[trial] = r.get("cause") or "not measured"
+    return out
+
+
 def _count(paths, needle):
     n = 0
     for p in paths:
@@ -169,6 +205,32 @@ def main(argv=None):
     for t in dropped:
         print(f"  not round-trippable by construction, excluded: {t}")
 
+    # Environment-limited trials: leave the denominator, but only on the
+    # runner's OWN verdict, and only after naming them. A missing log with no
+    # such verdict falls through to the refusal below.
+    env_limited = _runner_not_measured(a.report_dir)
+    still_missing = []
+    excluded_trials = set()
+    for m in missing:
+        # Match the EXACT trial only. A task-name fallback here would exclude a
+        # trial merely because its task appears in some OTHER trial's verdict:
+        # a missing log with no verdict of its own would be silently dropped
+        # from the denominator and the run would PASS unmeasured. Measured on a
+        # fixture and it did exactly that (2026-12-03 13:2xZ).
+        key = m
+        cause = env_limited.get(key)
+        if cause is not None:
+            print(f"  not measured on this server, excluded: {key} ({cause})")
+            excluded_trials.add(m)
+        else:
+            still_missing.append(m)
+    missing = still_missing
+    # Out of the denominator, so "N of N" counts only trials this server could
+    # actually run (reviewer 2026-12-03 13:06Z: a complete run must be able to
+    # PASS; a gate that always refuses is as useless as one that always passes).
+    if excluded_trials:
+        trials = [t for t in trials if t not in excluded_trials]
+
     # A trial we could not measure is NOT a trial that passed. A missing or
     # zero-byte log is the signature of a pod that died before writing - the
     # very case this gate exists to catch - so it must stop the verdict rather
@@ -194,8 +256,12 @@ def main(argv=None):
     ru = counts["REPLAN"][1]
     print("=== VERDICT ===")
     if eu >= 1 and ru >= 1 and crashes == 0:
+        excluded_n = len(env_limited)
         print(f"PASS: {len(logs)} of {len(trials)} trials measured; "
               f"exec_usage={eu}>=1, replan_usage={ru}>=1, crashes=0")
+        if excluded_n:
+            names = ", ".join(f"{t}: {c}" for t, c in sorted(env_limited.items()))
+            print(f"  excluded: {excluded_n} not measured on this server ({names})")
         return 0
     print(f"FAIL: exec_usage={eu}, replan_usage={ru}, crashes={crashes} "
           f"(need exec>=1, replan>=1, crashes=0)")
