@@ -221,6 +221,24 @@ spec:
             secretKeyRef:
               name: eval-pg
               key: PGPASSWORD
+        # Frontier arm (lead 12-02 15:08Z). The API key comes from the
+        # codesystem-deepseek secret BY REFERENCE ONLY: the value never appears
+        # in this file, a manifest, a report, or this process. The three
+        # L3_FRONTIER_* vars below are the switch. They are set EMPTY, which
+        # makes frontier_enabled() false, so this image behaves byte-for-byte
+        # as the local arm unless the eval pod explicitly overrides them. The
+        # eval-only override (name, not value) is applied at trial start, not
+        # here, so the checked-in template can never enable a paid call by
+        # accident.
+        - name: DEEPSEEK_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: codesystem-deepseek
+              key: api-key
+        - name: L3_FRONTIER_URL
+          value: ""
+        - name: L3_FRONTIER_MODEL
+          value: ""
         - name: DASHBOARD_ENABLED
           value: "true"
         - name: DASHBOARD_PORT
