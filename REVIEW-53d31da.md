@@ -2,15 +2,18 @@
 
 Reviewer: minecraft-reviewer. Rev `53d31da` (builder). Parent `53d31da^` = `f102298`.
 All evidence driven from clean `git archive` extracts at `/tmp/rv-53d31da` (tip) and
-`/tmp/rv-53par` (parent), plus the real 5x reports under `/tmp/smoke-5x/` and the real
-agent logs under `/tmp/eval-trial-logs/`.
+`/tmp/rv-53par` (parent), plus the real reports under `/tmp/5x-96c1312/` (the run the commit
+cites, image `240efca1`) and the agent logs under `/tmp/eval-trial-logs/`.
 
-## Verdict: PASS on the code. CHANGES NEEDED on the stated facts.
+## Verdict: PASS, with one required change (derive the marker). The stated facts are correct.
 
-The gate does what it should and is safe in the direction that matters. The docstring's
-identification of its motivating trials is wrong, and the correction it advertises is itself
-wrong. That matters because a docstring that names the wrong trials is how the next person
-misreads a run.
+An earlier version of this review called the docstring's trial list wrong. **That was my
+error** — I derived it from a different run on the same box and attached it to the wrong
+commit; see "CORRECTED" below. The docstring's p3+p4 claim is right for the run it cites.
+I have checked, and I am not carrying that charge.
+
+The gate does what it should and is safe in the direction that matters. The one real defect
+is the pinned bot name in the marker, which the builder has accepted as fix 3.
 
 ## What it does (verified)
 
@@ -28,15 +31,16 @@ misreads a run.
 `print(f"[{bot}/orders] {oid}: {text[:80]}")`, and `run_round_trip.py:269` defaults
 `--bot` to `Evaluator`, so the prefix really is `[Evaluator/orders]` by default.
 
-Grep of the five real logs (`/tmp/eval-trial-logs/5x-p{1..5}-return_to_cleared/agent.log`):
+Grep of the five real logs from the cited run
+(`/tmp/eval-trial-logs/p{1..4}-return_to_cleared/agent.log`; on `240efca1` the task tags are
+`pN-`, not `5x-pN-`):
 
-| pass | `[Evaluator/orders]` hits | distinct order prefixes |
+| pass | `[Evaluator/orders]` hits | `received` |
 |---|---|---|
-| p1 | 1 | `[Evaluator/orders]` |
-| p2 | 0 | none |
-| p3 | 0 | none |
-| p4 | 1 | `[Evaluator/orders]` |
-| p5 | 1 | `[Evaluator/orders]` |
+| p1 | 1 | True |
+| p2 | 1 | True |
+| p3 | 0 | False |
+| p4 | 0 | False |
 
 So the marker string is right and bites, and there is exactly one emitter form.
 
@@ -48,42 +52,43 @@ overridden in a smoke driver, this gate quietly becomes a no-op for correct reas
 distinguish. Recommend deriving the marker from the configured bot name rather than pinning
 `Evaluator`.
 
-## Where the builder's facts are wrong (drive, don't trust)
+## CORRECTED 19:52Z — my first version of this section was wrong
 
-The docstring states the ONLY `received=False` trials are **p3- and p4-return_to_cleared**.
-Driving the real reports says otherwise.
+I originally wrote that p2 and p3 were `received=False` on "the 5x the commit cites" and that the
+docstring's p3+p4 claim was wrong. **That was my error, and the builder's text is correct.** The
+premise I never checked: *which* run `53d31da` cites. It cites `240efca1`, and `240efca1` is not
+the run I had been reading.
 
-**Read the path out of the report, not off the task name — there are two runs on this box.**
-`/tmp/eval-trial-logs/` holds two directory sets per pass, and both are named plausibly:
+| run dir | agent image digest | task prefix | reports reference |
+|---|---|---|---|
+| `/tmp/smoke-5x/N/` (12-02) | `ef2806f2…` | `5x-pN-` | `5x-pN-return_to_cleared` |
+| `/tmp/5x-96c1312/N/` (12-03) | **`240efca1…`** | `pN-` | `pN-return_to_cleared` |
 
-| set | mtime | reports referencing it |
-|---|---|---|
-| `5x-pN-return_to_cleared/` | 2026-12-02 | the five `/tmp/smoke-5x/N/*.json` reports under review |
-| `pN-return_to_cleared/` | 2026-12-03 (p1 14:34Z .. p4 19:15Z, no p5) | none of them -- a separate, later run |
+The docstring says "Measured on the 5x (240efca1)". That is the **12-03** run. Read from its own
+reports, `pod_logs.agent.path`:
 
-The builder's p2 row (`86 lines`, marker at `:58`, ends `plan finalized: complete`) is the
-**2026-12-03** file. The 12-02 5x p2 report records `pod_logs.agent.path` =
-`/tmp/eval-trial-logs/5x-p2-return_to_cleared/agent.log`, which is **58 lines, no marker**, and
-ends at `[schemas] pushed 33 directive kinds`. `grep -r "eval-trial-logs/p[0-9]-return"` over
-`/tmp/smoke-5x/` returns nothing: no 5x report references the bare form. So the builder's table
-is not a misreading — it is a faithful derivation **over the 12-03 run**, while the reports
-under review are the 12-02 five.
+| pass | 240efca1 (cited) lines | marker | `received` |
+|---|---|---|---|
+| p1 | 87 | 1 | True |
+| p2 | 86 | 1 | **True** |
+| p3 | 59 | 0 | **False** |
+| p4 | 58 | 0 | **False** |
 
-Read from each report's own `pod_logs["agent"]["path"]` (the key `_agent_received_order` uses):
+So on the run the commit actually cites, the `received=False` trials are **p3 and p4** — exactly
+what the docstring says. **No docstring change is owed.** My p2/p3 table was a faithful
+derivation over the *other* run; I then attached it to the wrong commit. The builder's rule is
+the right one and I am adopting it: read `report["pod_logs"]["agent"]["path"]`, never match a
+task by name.
 
-| pass | 5x log lines | marker | `received` | real on-disk outcome |
-|---|---|---|---|---|
-| p1 | 88 | 1 | True | `observed but NOT passed: world_check: bot at (1.3, 114.4, 0.0) is not back ...` |
-| p2 | 58 | 0 | **False** | `harness refusal: bot could not be placed outside the return box ...` |
-| p3 | 59 | 0 | False | same displacement refusal |
-| p4 | 88 | 1 | **True** | `observed but NOT passed: world_check: bot at (1.3, 114.4, 0.0) is not back ...` |
-| p5 | 88 | 1 | True | same world_check |
+### What survives, and it is the more useful point
 
-**On the 12-02 5x that `53d31da`'s commit message cites (`Measured on the 5x (240efca1)`),
-p2 and p3 are `received=False`; p4 receives its order.** The docstring's claim and the
-"correction" paragraph in it are both wrong for that run. The same inversion repeats on p4 in
-the other run (`p4-return_to_cleared/` is 58 lines, no marker), which is what makes the swap
-so easy to make and why the path must be printed, not globbed.
+The two runs disagree about *which* passes are unreadied, so this is not a fixed property of the
+task. On the older image (`ef2806f2`) p2's log is genuinely 58 lines with no marker — not a
+truncated tail, a real never-reached-the-order. On `240efca1` p2 reaches a full plan and it is p4
+that does not. **Any revision that hard-codes a pass list from one image is stale at the next.**
+That is a stronger reason to compute `received` at runtime and assert only the runtime rule, which
+is what the code does.
+
 
 This does not break the gate: it keys on the file the report names, so on the 12-02 data it
 correctly voids p2 and p3 and leaves p1/p4/p5. But the docstring hard-codes a false claim about
@@ -125,26 +130,27 @@ Broad discover, clean archives, `python3 -m unittest discover -s . -t .` from `a
 1. **Does not re-grade the already-running 5x.** Agreed. Rewriting on-disk verdicts of a run
    produced by different code would destroy the provenance that makes the run citable. Pass 5
    grading the old way is the honest cost.
-2. **Voids but does not fix the cause.** Agreed, and correctly scoped: p2/p3 refuse at
+2. **Voids but does not fix the cause.** Agreed, and correctly scoped: p3/p4 refuse at
    displacement. `707aa28` makes that legible; nothing here gets the bot out of the box.
    The real fix is the displacement failure itself, which is a separate row.
 
 ## Required changes before this can be called done
 
-1. Fix the docstring: on the 12-02 5x the commit cites, the `received=False` trials are **p2 and
-   p3**, not p3 and p4. Delete the "correction" paragraph, which corrects a claim only the draft
-   made. (See the run-directory note above: the builder's opposite table is a correct reading of
-   the *other* run on this box, so this is a path-discipline error, not a careless one.)
-2. State that the gate only refines the *outcome text* over trials already `harness_error`,
-   rather than implying it caught a misgraded bot verdict.
-3. Either derive `ORDER_RECEIVED_MARKER` from the configured bot name, or add a test asserting
-   the constant matches `--bot`'s default so the coupling can't rot silently.
-4. Whichever run it is decided on, re-derivations must read `pod_logs.agent.path` out of the
-   report rather than glob `/tmp/eval-trial-logs/` by task name. Two sets exist under the same
-   task name a day apart, and that is how both seats arrived at opposite tables.
+1. **(withdrawn)** The docstring is correct for the run it cites. My earlier demand to change it
+   to "p2 and p3" was based on the wrong run and is withdrawn — see "CORRECTED" above.
+2. **(withdrawn as a code change)** The docstring's own "NOT a motivating case" note already
+   says the gate refines verdicts on trials that already carried `harness_error`. The builder
+   accepted the point anyway and will carry it in the revival note; no edit is needed here.
+3. **Standing — derive `ORDER_RECEIVED_MARKER` from the configured bot name**, or add a test
+   asserting the constant matches `--bot`'s default, so the coupling cannot rot silently. The
+   builder has accepted this. It is a silent no-op path on any `--bot` override.
+4. **Standing — path discipline for any re-derivation:** read `pod_logs.agent.path` out of the
+   report, never glob `/tmp/eval-trial-logs/` by task name. Two sets exist under the same task
+   name, on two images, a day apart, and they disagree about which passes are unreadied. Both
+   seats arrived at opposite tables that way. The builder has adopted this verbatim.
 
-None of the three changes the gate's behaviour on the current data; (1) and (2) are truth
-corrections in the source, (3) removes a silent-disable path.
+Only (3) changes code. (4) is a method rule for whoever revives this.
+
 
 ## What this does not do
 
