@@ -243,7 +243,48 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(W.parse_chest_items(out), 8)
 
     def test_chest_no_nbt_is_zero(self):
+        # KEPT for older servers, but this string does NOT occur in 1.21.1
+        # ("no NBT data" is the pre-1.13 shape). The real 1.21.1 empty shapes
+        # are pinned by the test_chest_empty_1_21_1_* tests below; this one
+        # guards the legacy branch only and must not be read as evidence of
+        # what this server emits.
         self.assertEqual(W.parse_chest_items("That block has no NBT data"), 0)
+
+    # --- Real EMPTY-chat reply shapes in 1.21.1 (the 12-03 bug) ----------
+    # Every string below was read out of the decompiled 1.21.1 sources
+    # (DataCommands / NbtPathArgument) plus the client jar's en_us.json.
+    # The parser used to match ONLY "no nbt"/"does not have" -- pre-1.13
+    # shapes that do not occur in 1.21.1 -- so an empty chest read as UNREAD
+    # (None) and the caller reported a whole-scan harness fault. These pin
+    # each real empty shape to ZERO.
+
+    def test_chest_empty_1_21_1_is_zero(self):
+        # Empty container: NbtPathArgument's "found no elements".
+        self.assertEqual(
+            W.parse_chest_items("Found no elements matching Items"), 0)
+
+    def test_chest_not_a_block_entity_is_none_scan_fault(self):
+        # NOT zero. "not a block entity" is the 4.7 block-entity-resolves-a-
+        # tick-late HARNESS race (probe_perfect_build.py:398). The consumer
+        # gates `if n is not None: items[cell] = n`, so 0 would put the cell
+        # in the map and grade a harness race as a BOT FAILURE. None keeps it
+        # out of the map -> "none could be read" -> harness fault, the honest
+        # direction. This assertion exists so the race cannot silently regress
+        # into a bot-fail grader.
+        self.assertIsNone(
+            W.parse_chest_items("The target block is not a block entity"))
+
+    def test_chest_items_present_but_empty_is_zero(self):
+        self.assertEqual(
+            W.parse_chest_items(
+                "1, 118, 0 has the following block data: Items:[]"), 0)
+
+    def test_chest_counts_win_over_empty_words(self):
+        # A reply that somehow carries BOTH an empty-detection word and real
+        # counts must total the counts: a filled chest can never be read as 0.
+        self.assertEqual(
+            W.parse_chest_items("Block has does not have, count: 5, count: 7"),
+            12)
 
     def test_chest_unparseable_is_none_not_zero(self):
         self.assertIsNone(W.parse_chest_items("some unrelated text"))

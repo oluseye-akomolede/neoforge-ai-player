@@ -258,13 +258,37 @@ def parse_chest_items(rcon_output: str) -> int | None:
     """
     import re
     low = rcon_output.lower()
-    if "no nbt" in low or "does not have" in low:
-        return 0
+    # A FILLED chest prints its counts, so check those FIRST. Every
+    # empty-detection string below would otherwise be free to match a
+    # wrapper that also happens to contain one of them.
     counts = re.findall(r"\bcount:\s*(\d+)\w?", rcon_output, re.IGNORECASE)
-    if not counts:
-        # A container with content but an unparseable shape: unread, not zero.
-        return None
-    return sum(int(c) for c in counts)
+    if counts:
+        return sum(int(c) for c in counts)
+    # No counts => the container is empty ONLY IF the reply describes an
+    # empty container. 1.21.1's two genuinely-empty shapes (read out of the
+    # decompiled DataCommands / NbtPathArgument):
+    #   "Found no elements matching Items"   -- empty container / all air
+    #   "...block data: Items:[]"            -- tag present, zero slots
+    # The pre-1.13 shapes ("no NBT data", "does not have") are kept for
+    # older servers, but they DO NOT OCCUR in 1.21.1: relying on them alone
+    # made every empty chest read as UNREAD (the 12-03 bug).
+    #
+    # DELIBERATELY NOT a zero: "The target block is not a block entity".
+    # That is the 4.7 block-entity-resolves-a-tick-late HARNESS race
+    # (documented at probe_perfect_build.py:398). The consumer gates on
+    # `if n is not None: items[cell] = n` (eval_world.py:1727/:1786), so
+    # returning 0 would enter the cell into the map and grade a harness race
+    # as a BOT failure -- hiding a harness defect behind a bot miss. It falls
+    # through to None (scan fault), which is the honest reading.
+    if (
+        "no nbt" in low
+        or "does not have" in low
+        or "found no elements" in low
+        or re.search(r"items:\s*\[\s*\]", rcon_output, re.IGNORECASE)
+    ):
+        return 0
+    # Content-shaped output with no count we can read: UNREAD, not zero.
+    return None
 
 
 # "survive one night": dusk begins when the sun is low; a full day is 24000
