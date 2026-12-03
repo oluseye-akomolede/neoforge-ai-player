@@ -1618,6 +1618,64 @@ class TheBoxAnchorsOnTheSurfaceTheWorldReads(unittest.TestCase):
                 EW.read_surface_y(world, "Evaluator", 0, 118, 0)
 
 
+class TheBoxAnchorsOnTheLowestFootprintSurface(unittest.TestCase):
+    """F-2 (12-03 grid): the y band must reach the LOWEST footprint column.
+
+    The 12-03 grid read 25 columns over x,z in [-2,2] from y=118 and found a
+    spread of 5 (min 114, max 119). The box was anchored on ONE column's
+    surface (the spawn column), so a bot back at (1.3, 114.4, 0.0) -- dead
+    centre of the box's own terrain, on a column whose floor is 114 -- was
+    booked "not back in the cleared box". `read_footprint_min_surface_y` reads
+    every footprint column and returns the minimum, so the check's band
+    [min - 1, box_y1] admits a bot on any column of the box's terrain while
+    x/z are untouched.
+
+    Mutants that must redden `test_the_footprint_min_is_the_lowest_column`:
+      * return the spawn column's surface instead of the minimum (the live bug);
+      * read only column (0,0) -> same.
+    """
+
+    def _floor(self, floors):
+        """Standing surface per (x, z): floor block y, feet are one above."""
+        import types
+        from unittest import mock
+        import eval_world as EW
+        world = types.SimpleNamespace(bot_name="Evaluator", pod_name="p",
+                                      namespace="ns")
+
+        def fake_block(_w, _b, x, y, z):
+            f = floors.get((x, z))
+            if f is None:
+                return "minecraft:air"
+            return "minecraft:stone" if y <= f else "minecraft:air"
+        with mock.patch.object(EW, "read_block_at", side_effect=fake_block):
+            return EW.read_footprint_min_surface_y(world, "Evaluator", 0, 118, 0, 2)
+
+    def test_the_footprint_min_is_the_lowest_column(self):
+        # Spawn column (0,0) floor 117 (feet 118); column (1,0) floor 113
+        # (feet 114, the sub-block 114.4 the bot actually stood at); the rest
+        # at floor 118 (feet 119). The minimum standing surface is 114.
+        floors = {(dx, dz): 118 for dx in range(-2, 3) for dz in range(-2, 3)}
+        floors[(0, 0)] = 117
+        floors[(1, 0)] = 113
+        self.assertEqual(self._floor(floors), 114.0)
+
+    def test_a_flat_footprint_reads_that_surface(self):
+        floors = {(dx, dz): 117 for dx in range(-2, 3) for dz in range(-2, 3)}
+        self.assertEqual(self._floor(floors), 118.0)
+
+    def test_an_unreadable_column_raises_rather_than_mis_anchoring(self):
+        import types
+        from unittest import mock
+        import eval_world as EW
+        world = types.SimpleNamespace(bot_name="Evaluator", pod_name="p",
+                                      namespace="ns")
+        with mock.patch.object(EW, "read_block_at",
+                               return_value="minecraft:air"):
+            with self.assertRaises(EW.WorldReadingError):
+                EW.read_footprint_min_surface_y(world, "Evaluator", 0, 118, 0, 2)
+
+
 class EndStateIsKeptForRegrading(unittest.TestCase):
     _BOX = {"box_x0": -2, "box_y0": 116, "box_z0": -2,
             "box_x1": 2, "box_y1": 120, "box_z1": 2, "surface_y": 114}

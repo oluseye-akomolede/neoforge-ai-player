@@ -642,14 +642,24 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         # back on its own start surface. Anchor on the surface the WORLD reads
         # under that column instead, so the box and the bot describe one place.
         cy = EW.read_surface_y(world, world.bot_name, cx, cy, cz)
-        # `surface_y` is the feet position on the start surface (cy): the check
-        # anchors its y band on this, because the box's block coordinates are
-        # not the bot's feet and a clear height != 2 made `box_y0 <= feet` false
-        # on the very terrain the bot started on (lead, 12-02).
+        # The y band is anchored on the LOWEST surface over the whole footprint,
+        # not just the spawn column (12-03 5x grid: spread 5, min 114, max 119).
+        # Anchoring on one column rejected a bot standing at 114.4 on another
+        # column of the SAME box. box_y1 stays at the top (cy + h) so a bot that
+        # returned on the higher columns is still inside; only the band's BOTTOM
+        # moves down to min - 1 (in_box_ok computes that from `surface_y`).
+        print(f"  surface_source: anchor column read {cy}; measuring footprint "
+              f"radius {r} for the lowest surface")
+        footprint_min = EW.read_footprint_min_surface_y(
+            world, world.bot_name, cx, cy, cz, r)
+        # `surface_y` is the feet position the check anchors its y band on:
+        # band [surface_y - 1, box_y1]. Use the footprint minimum so every
+        # returned position on the box's own terrain is accepted.
         box = {"box_x0": cx - r, "box_y0": cy - h, "box_z0": cz - r,
                "box_x1": cx + r, "box_y1": cy + h, "box_z1": cz + r,
-               "surface_y": cy}
-        report["surface_source"] = {"reported_y": sp.get("y"), "read_y": cy}
+               "surface_y": footprint_min}
+        report["surface_source"] = {"reported_y": sp.get("y"), "read_y": cy,
+                                    "footprint_min_y": footprint_min}
         report["box"] = box
 
     # 4.6: return_to_box is trivially passable if the bot starts INSIDE the box

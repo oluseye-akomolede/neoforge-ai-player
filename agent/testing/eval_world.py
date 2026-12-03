@@ -1417,6 +1417,32 @@ def read_surface_y(world: EvalWorld, bot_name: str, x: int, y: int, z: int,
         "would be misplaced")
 
 
+def read_footprint_min_surface_y(world: EvalWorld, bot_name: str,
+                                 cx: int, cy: int, cz: int, radius: int,
+                                 max_drop: int = 16) -> float:
+    """The LOWEST standing surface over the clear-box footprint, read from the world.
+
+    The 12-03 5x grid read 25 columns over x,z in [-2,2] from y=118 and found a
+    spread of 5 blocks (min 114, max 119): a box anchored on ONE column's
+    surface (the spawn column) rejected a bot standing at 114.4 on another
+    column of the SAME footprint -- the trial was graded a miss for terrain that
+    is inside the box. So the check anchors its y band on the MINIMUM footprint
+    surface (lead ruling, 12-03): band [min - 1, box_y1]. Clamping the bottom to
+    the lowest column a bot can stand on admits every returned position on that
+    terrain, while x/z are untouched so a bot displaced away still fails.
+
+    Reads every column in the (2*radius+1)^2 footprint through `read_surface_y`
+    and returns the minimum; raises (like `read_surface_y`) if any column has no
+    readable floor within `max_drop`, rather than silently mis-anchoring.
+    """
+    ys = []
+    for dx in range(-radius, radius + 1):
+        for dz in range(-radius, radius + 1):
+            ys.append(read_surface_y(world, bot_name, cx + dx, cy, cz + dz,
+                                     max_drop=max_drop))
+    return min(ys)
+
+
 # ── RCON: reading the world for checks criteria_eval cannot grade ───────────
 # Lead ruling 2: clear_area / build_hut / store_in_chest / survive_night are
 # judged from the LIVE world over RCON. The connection runs INSIDE the agent
