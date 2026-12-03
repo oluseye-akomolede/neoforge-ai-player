@@ -30,6 +30,7 @@ import time
 
 import eval_world as EW
 import failure_reasons as FR
+import l3_planner as _L3
 import metrics as M
 import order_path as OP
 import round_trip as RT
@@ -271,6 +272,16 @@ def main(argv=None) -> int:
     # deadline still bounds the leak, and refusing to run would trade a
     # cluster-hygiene problem for a lost trial.
     s["ok"] = True
+
+    # Reviewer note (12-03): the spend gate was called inside _run_against_world,
+    # i.e. AFTER this line -- so a refusal still stood up a 10Gi pod and its
+    # databases before stopping. "Don't start the next trial" means before the
+    # world exists. Raised here it still runs after the sweep, so a refusal
+    # leaves the cluster cleaner than it found it.
+    _L3.assert_can_start_trial()
+    s = step("frontier spend gate")
+    s["ok"] = True
+    s["detail"] = _L3.spend_snapshot()
 
     world = EW.create_eval_world(
         name, args.bot, seed=args.seed,
@@ -556,18 +567,11 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # did not create. reset_arena reads both back and names any miss; a miss
     # is a harness fault, so the trial stops here instead of measuring a stale
     # arena and calling the number a bot result.
-    # The owner's cost cap, enforced AT THE TRIAL BOUNDARY (reviewer F-1,
-    # 12-03): assert_can_start_trial existed but had no production caller, so
-    # the "$4 gate" was inert and a frontier run could spend past the cap.
-    # It is checked here, before the arena is reset, so a refused trial stops
-    # cleanly without disturbing the world or submitting an order. On the
-    # local arm it is a no-op (only frontier spend accrues), so this cannot
-    # stop the 5x.
-    import l3_planner as _L3
-    _L3.assert_can_start_trial()
-    s = step("frontier spend cap")
-    s["detail"] = _L3.spend_snapshot()
-    s["ok"] = True
+    # The owner's cost cap now runs at the earlier trial boundary, before
+    # create_eval_world (reviewer note 12-03): a refusal there means no pod and
+    # no databases are ever stood up. It is deliberately NOT repeated here --
+    # one gate, one place, so a reordering cannot leave the check on a path
+    # that a later early-return skips.
 
     spawn = RT.world_placeholders(world, task).get("spawn")
     if spawn:

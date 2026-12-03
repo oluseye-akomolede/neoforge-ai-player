@@ -1952,11 +1952,39 @@ class TheSpendCapIsEnforcedAtTheTrialBoundary(unittest.TestCase):
         return refused, started, report
 
     def test_a_trial_over_the_stop_mark_never_starts(self):
-        refused, started, _ = self._drive(spent_usd=4.01)
-        self.assertIsNotNone(refused, "a trial past the $4 stop must refuse")
-        self.assertIn("stop mark", str(refused))
-        self.assertFalse(started["order_submitted"],
-                         "no order may be submitted once the cap is reached")
+        """The gate must fire BEFORE the world is created.
+
+        Reviewer note (12-03): when the check sat inside _run_against_world it
+        ran after create_eval_world, so a refusal still stood up a 10Gi pod and
+        its databases and only then stopped. That is not "don't start the next
+        trial". This drives main() itself and asserts create_eval_world is
+        never called -- a predicate test cannot see that ordering.
+        """
+        import contextlib
+        import l3_planner as L3
+        import eval_world as EW
+        import run_round_trip as R
+        from unittest import mock
+        created = {"called": False}
+
+        def _no_world(*a, **k):
+            created["called"] = True
+            raise AssertionError("create_eval_world must not run once the cap is hit")
+
+        with contextlib.ExitStack() as st:
+            st.enter_context(mock.patch.dict(L3._SPEND, {"usd": 4.01}, clear=True))
+            st.enter_context(mock.patch.object(L3, "FRONTIER_STOP_USD", 4.0))
+            st.enter_context(mock.patch.object(L3, "FRONTIER_CAP_USD", 5.0))
+            st.enter_context(mock.patch.object(EW, "sweep_leftovers",
+                                               return_value={"pods_found": []}))
+            st.enter_context(mock.patch.object(EW, "create_eval_world",
+                                               side_effect=_no_world))
+            with self.assertRaises(L3.SpendCapReached) as cm:
+                R.main(["--task", "give_and_count", "--trial", "t1",
+                        "--json"])
+        self.assertIn("stop mark", str(cm.exception))
+        self.assertFalse(created["called"],
+                         "the pod must not be created when the cap is reached")
 
     def test_a_trial_under_the_stop_mark_runs(self):
         refused, started, _ = self._drive(spent_usd=0.63)
