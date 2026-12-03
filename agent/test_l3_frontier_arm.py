@@ -439,8 +439,18 @@ class FrontierCallsLogTheirUsage(unittest.TestCase):
     usage line at all, so the spend cap is inert and the lead's per-call
     record does not exist.
 
-    Mutant that must redden: delete the log_usage(...) call at the end of
-    l3_post's frontier branch -> no line, no accrual.
+    It drives call_plan, NOT l3_post, because that is the real caller and the
+    real caller is where the charge is made. A test that called l3_post
+    directly could only ever see one log, and so could not see the defect it
+    was written to guard: an earlier version logged inside l3_post as well,
+    which made every frontier call log and charge TWICE (cap metering at 2x
+    real spend, refusing at ~$2 instead of $4).
+
+    Mutants that must redden:
+      * delete the log_usage(...) call at the PLAN call site -> no line, no
+        accrual;
+      * add a second log_usage inside l3_post's frontier branch -> calls
+        delta 2 and a doubled charge, which the == 1 assertions catch.
     """
 
     def test_frontier_call_logs_usage_and_accrues_spend(self):
@@ -449,8 +459,14 @@ class FrontierCallsLogTheirUsage(unittest.TestCase):
         env = {"L3_FRONTIER_MODEL": "deepseek-flash",
                "L3_FRONTIER_URL": "https://api.deepseek.com/v1",
                "L3_FRONTIER_KEY": "template-key"}
+        # A real minimal step-list plan: call_plan validates the reply, so a
+        # placeholder like {"ok": true} would fail on the fixture, not the
+        # feature under test.
+        plan = {"task": "mine some stone",
+                "subtasks": [{"id": 1, "description": "mine stone",
+                              "criteria": ["have cobblestone"]}]}
         reply = {"model": "deepseek-flash",
-                 "choices": [{"message": {"content": '{"ok": true}'},
+                 "choices": [{"message": {"content": json.dumps(plan)},
                               "finish_reason": "stop"}],
                  "usage": {"prompt_tokens": 1000, "completion_tokens": 100,
                            "completion_tokens_details": {"reasoning_tokens": 40}}}
@@ -473,19 +489,29 @@ class FrontierCallsLogTheirUsage(unittest.TestCase):
                 l3_planner.log.removeHandler(h)
                 l3_planner.log.setLevel(old_level)
             self.addCleanup(_unhook)
-            before = l3_planner.spend_snapshot()["usd"]
+            before = l3_planner.spend_snapshot()
             with mock.patch.object(l3_planner.requests, "post", return_value=fake):
-                l3_planner.l3_post("/api/chat", {"messages": []},
-                                   timeout=5, phase="PLAN", bot_name="bot")
-            after = l3_planner.spend_snapshot()["usd"]
+                l3_planner.call_plan("local-model:1b", "bot", "mine some stone")
+            after = l3_planner.spend_snapshot()
             text = buf.getvalue()
-            self.assertIn("arm=frontier", text, f"no frontier usage line: {text!r}")
-            self.assertIn("model=deepseek-flash", text)
+            lines = [ln for ln in text.splitlines() if "arm=frontier" in ln]
+            self.assertEqual(len(lines), 1,
+                             f"exactly ONE frontier usage line per call, got "
+                             f"{len(lines)} (double-logging meters the cap at "
+                             f"2x): {text!r}")
+            self.assertIn("model=deepseek-flash", text,
+                          "model= is the tag the arm REQUESTED")
             self.assertIn("served=deepseek-flash", text,
                           "served model must be recorded separately")
             self.assertIn("reasoning=40", text)
-            self.assertGreater(after, before,
-                               "frontier call did not accrue spend")
+            # The charge, not just the line: one call bills once.
+            self.assertEqual(after["calls"] - before["calls"], 1,
+                             f"one call must charge exactly once, got "
+                             f"{after['calls'] - before['calls']}")
+            delta = after["usd"] - before["usd"]
+            # 1000 prompt + 100 completion at the pinned peak rates.
+            self.assertAlmostEqual(delta, 0.000322, places=6,
+                                   msg=f"charge must be the single cost, got {delta}")
 
     @staticmethod
     def _restore():

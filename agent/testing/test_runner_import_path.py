@@ -38,8 +38,12 @@ class RunnerImportsIndependentOfCwd(unittest.TestCase):
         # anything containing `agent/` as a script dir. PYTHONPATH is cleared so
         # the only entries are what the test adds -- exactly the live shape.
         #
-        # We import through `run_smoke_table`, the module the driver actually
-        # executes, because that is what pulls run_round_trip in.
+        # We import `run_round_trip` directly. The driver executes
+        # `run_smoke_table.py`, which is a SCRIPT (top-level code that runs the
+        # table), so importing it here would start a trial rather than test an
+        # import. `run_round_trip` is the module whose bare `import l3_planner`
+        # broke, and the script pulls it in via this same sys.path shape, so
+        # reproducing the import is what covers the live failure.
         code = (
             "import sys, pathlib\n"
             f"sys.path[:] = [{str(HERE)!r}] + [p for p in sys.path "

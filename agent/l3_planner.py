@@ -100,8 +100,7 @@ def frontier_enabled() -> bool:
     return bool(L3_FRONTIER_MODEL and L3_FRONTIER_URL)
 
 
-def l3_post(url_suffix: str, payload: dict, *, timeout: float,
-            phase: str | None = None, bot_name: str | None = None):
+def l3_post(url_suffix: str, payload: dict, *, timeout: float):
     """POST one L3 planner chat call, to whichever arm is configured.
 
     This is the ONE place the arms diverge, and it is deliberately narrow: it
@@ -151,19 +150,13 @@ def l3_post(url_suffix: str, payload: dict, *, timeout: float,
     resp = requests.post(f"{L3_FRONTIER_URL}/chat/completions", json=body,
                          headers=headers, timeout=timeout)
     _normalise_frontier_reply(resp)
-    # Log the served model and the token counts on the FRONTIER path too. The
-    # three planner call sites log the LOCAL reply themselves, but they never
-    # see this one -- without this, a frontier trial writes no usage line, the
-    # spend cap never accrues, and the per-call record the lead asked for does
-    # not exist. An error body still contributes (None fields, not zeros).
-    try:
-        _reply = resp.json()
-    except Exception:
-        _reply = {}
-    if not isinstance(_reply, dict):
-        _reply = {}
-    log_usage(phase or "PLAN", bot_name or "?", L3_FRONTIER_MODEL, _reply,
-              arm="frontier")
+    # Do NOT call log_usage here. The three planner call sites (PLAN/EXEC/
+    # REPLAN) already call it on the reply they get back from this function,
+    # and _normalise_frontier_reply has rewritten that reply into Ollama's
+    # shape, so they log and charge the frontier call once. Logging here as
+    # well made every frontier call accrue twice: the $ cap metered at 2x real
+    # spend and refused at ~$2 instead of $4. l3_post is the transport; the
+    # call sites are the single logger for both arms.
     return resp
 
 
@@ -320,9 +313,14 @@ def log_usage(phase: str, bot_name: str, model: str, body: dict,
             # early -- the safe-looking arithmetic is the expensive mistake.
             reasoning = details.get("reasoning_tokens")
     served = body.get("served_model") if isinstance(body, dict) else None
-    requested = (L3_FRONTIER_MODEL if (arm == "frontier" and L3_FRONTIER_MODEL)
-                 else model)
+    # Resolve the arm ONCE from the switch, then derive the requested tag from
+    # it. Deriving `requested` from the `arm` PARAMETER instead was wrong: the
+    # planner call sites do not pass `arm` (the switch decides it), so the
+    # frontier arm logged model=<local tag> while arm=frontier -- the requested
+    # tag silently misreported on exactly the arm it was added to describe.
     resolved_arm = arm or ("frontier" if frontier_enabled() else "local")
+    requested = (L3_FRONTIER_MODEL if (resolved_arm == "frontier" and L3_FRONTIER_MODEL)
+                 else model)
     log.info("[%s] L3 %s usage — model=%s served=%s arm=%s "
              "prompt_eval_count=%s eval_count=%s cached=%s reasoning=%s",
              bot_name, phase, requested, served, resolved_arm,
@@ -844,11 +842,13 @@ def call_plan(model: str, bot_name: str, task: str,
                 # wants_script, and only then is a second, non-JSON call made.
                 "format": "json",
                 "options": {"temperature": 0.2, "num_predict": _PLAN_NUM_PREDICT},
-        }, timeout=_OLLAMA_TIMEOUT,
-                    phase="PLAN", bot_name=bot_name)
+        }, timeout=_OLLAMA_TIMEOUT)
     resp.raise_for_status()
     body = resp.json()
     # Before any parse or length check, so a truncated reply still counts.
+    # The single logger for BOTH arms: on the frontier path this reply has been
+    # normalised in place, so `model` here is the tag the caller requested and
+    # the served model comes from the reply. l3_post must not log as well.
     log_usage("PLAN", bot_name, model, body)
     # A length stop is decided BEFORE parsing, and before answer_text.
     #
