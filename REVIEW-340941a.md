@@ -7,7 +7,14 @@ Method: clean `git archive` of `bba68ca` and `340941a`; broad discover
 (`python3 -m unittest discover -s agent -t agent` from the tree root); mutants on
 clean copies; seam driven by hand.
 
-## Verdict: PASS, with one should-fix (not gating the 5x or the smoke)
+## Verdict: CHANGES NEEDED — amends my own PASS of 05:32Z
+
+> **Amendment (05:36Z).** My first pass on T2 stopped at the unit test the builder
+> wrote, which calls `l3_post` directly and so sees exactly one log. Driving the real
+> caller (`call_plan`) shows **every frontier call is logged and charged TWICE**:
+> one POST, two accruals, two `arm=frontier` usage lines. T2 as committed makes the
+> spend cap trip early and the per-call record double-count. Must-fix; see below.
+> The T1 section and the regression numbers stand.
 
 Both commits do what they say, each is pinned by a mutant I built that reddens on
 removal, and the broad-discover red set is byte-for-byte unchanged. One should-fix:
@@ -69,6 +76,80 @@ Mutants, both on clean `340941a`:
   fails: `'arm=frontier' not found in ''`.
 - **disable frontier accrual** (`if resolved_arm == "frontier":` → `if False:`) →
   same test fails: `0.0 not greater than 0.0 : frontier call did not accrue spend`.
+
+The unit test proves the frontier line EXISTS. It does not prove there is exactly one.
+
+---
+
+## F-1 (must-fix): a frontier call is logged and charged TWICE
+
+The three planner call sites already call `log_usage` on the reply themselves:
+
+- `l3_planner.py:852`  `log_usage("PLAN", bot_name, model, body)`
+- `l3_planner.py:1435` `log_usage("EXEC", plan.bot, model, _body)`
+- `l3_planner.py:1531` `log_usage("REPLAN", plan.bot, model, _body)`
+
+`340941a` adds a fourth call inside `l3_post` itself (`:165`). On the LOCAL arm that
+inner call is excluded from accrual (`resolved_arm == "local"` skips `charge_call`),
+so the local arm is unchanged. On the FRONTIER arm BOTH fire, against the SAME
+normalised reply.
+
+Driven on a clean `340941a` archive, patching `requests.post` to a frontier reply
+(model DeepSeek-V4.1, 1000 prompt / 100 completion tokens) and calling the real
+`call_plan("m", "bot", "feed the furnace")`:
+
+```
+POSTs              1
+_spend calls delta 2        # two charge_call, one HTTP call
+_spend usd delta   0.000644 # 2 x (1000/1e6*0.28 + 100/1e6*0.42) = 2 x 0.000322
+```
+
+So the cap meters at double the real cost (it will refuse a trial at $4 of real
+spend after ~$2), and the per-call record the lead asked for has two `arm=frontier`
+lines per call. The builder's own certification measured a single `l3_post` call, so
+it saw one charge and missed this.
+
+Why the 5x is unaffected (as measured) but the smoke is not: local arm does not
+accrue, so local trials stay at 0.0. The defect only bites the first frontier call.
+
+### Fix (either is fine; (a) is smaller)
+
+(a) Keep the single log in `l3_post` and DELETE the three call-site `log_usage`
+    lines (:852, :1435, :1531) — but then the LOCAL arm needs `l3_post` to also read
+    the local reply and log it, so the local logging that works today moves into
+    `l3_post`. Larger change, but "one place logs" is the honest shape.
+
+(b) Keep the three call sites as the loggers (they already cover local AND see the
+    normalised frontier reply after `l3_post` returns) and DELETE the log added at
+    `:165`. This is the minimal, correct fix. **Proven:** with the `:165` call removed,
+    driving `call_plan` on a frontier reply gives `calls delta 1`, `usd delta 0.000322`
+    (one call's cost), and exactly ONE line:
+    `L3 PLAN usage — model=m served=DeepSeek-V4.1 arm=frontier prompt_eval_count=1000
+    eval_count=100 cached=None reasoning=None`. So the frontier line, with the
+    provider's served model, survives the deletion.
+
+    Caveat inside (b): the existing line shows `model=m` (the tag the CALLER was
+    passed), not the requested frontier tag; the requested tag is the argument
+    `call_plan` received, which on a frontier trial is the frontier model name, so in
+    practice it reads `model=deepseek-flash`. Worth one sentence in the code so a
+    reader does not think `model=` is the served model — `served=` already is.
+
+Either way, add a test that drives the REAL caller (`call_plan`) and asserts the
+spend delta equals ONE call's cost, not two — the current test's direct `l3_post`
+call cannot see the duplication.
+
+Under fix (b) specifically, the existing `FrontierCallsLogTheirUsage` test calls
+`l3_post` directly, so with the `:165` log removed it goes RED (no line). Retarget it
+to drive `call_plan` (which logs) rather than delete it — the assertion content
+(line present, `served=` from the provider, accrual > 0) is right; only the entry
+point is wrong. That retargeted test is also the test that catches the double-charge
+(`assertEqual(calls_delta, 1)`).
+
+---
+
+## Related should-fix (same class): two new import tests, one wrong target
+
+(The T1 should-fix from my first pass, unchanged and still not gating.)
 
 ---
 
