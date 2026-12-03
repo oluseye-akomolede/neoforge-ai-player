@@ -1061,7 +1061,8 @@ def reset_arena(world: EvalWorld, *, x: float, y: float, z: float,
         if not checks["inventory_given"]:
             failures.append(f"inventory_given: {gave.get('error') or gave}")
 
-    _api_json(world, f"/bot/{world.bot_name}/teleport", {"x": x, "y": y, "z": z}, "POST")
+    teleport_resp = _api_json(world, f"/bot/{world.bot_name}/teleport",
+                              {"x": x, "y": y, "z": z}, "POST")
     # Read the position through the SAME tested reader every other caller uses.
     # `bot_status` is the raw cached map and does not promise x/y/z at the top
     # level; reading it here reported (None,None,None) for a teleport that had
@@ -1075,8 +1076,21 @@ def reset_arena(world: EvalWorld, *, x: float, y: float, z: float,
                               and abs(bx - x) < ResetReport.TOLERANCE_HORIZONTAL
                               and abs(by - y) < ResetReport.TOLERANCE_VERTICAL
                               and abs(bz - z) < ResetReport.TOLERANCE_HORIZONTAL)
+    checks["teleport_rc"] = teleport_resp.get("_rc")
     if not checks["bot_position"]:
-        failures.append(f"bot_position: wanted≈({x:.0f},{y:.0f},{z:.0f}) got ({bx},{by},{bz})")
+        # Carry the POST outcome: _api_json reports refusals as {"_rc","_err"}
+        # and never raises, so dropping it here loses the reason the bot never
+        # moved (2026-12-03 return_to_cleared, live: sent (15,118,0), read
+        # back the untouched spawn (0,118,0)).
+        detail = ""
+        if teleport_resp.get("_rc") not in (None, 0) or "_err" in teleport_resp:
+            detail = (f"; teleport POST failed rc={teleport_resp.get('_rc')} "
+                      f"err={(teleport_resp.get('_err') or '')[:200]}")
+        elif "_unparsed" in teleport_resp:
+            detail = f"; teleport POST unparsed: {teleport_resp['_unparsed'][:200]}"
+        failures.append(
+            f"bot_position: wanted≈({x:.0f},{y:.0f},{z:.0f}) got ({bx},{by},{bz})"
+            + detail)
 
     return ResetReport(ok=not failures, checks=checks, failures=failures)
 
@@ -1104,8 +1118,13 @@ def displace_for_return(world: EvalWorld, *, x: float, y: float, z: float,
     # +X keeps it simple; `distance` = 15 is well beyond the box half-extent (2),
     # so the bot lands outside in any axis convention.
     tx, ty, tz = float(x) + distance, float(y), float(z)
-    _api_json(world, f"/bot/{world.bot_name}/teleport",
-              {"x": tx, "y": ty, "z": tz}, "POST")
+    # The POST response MUST be kept: _api_json never raises, it returns
+    # {"_rc", "_err"} on failure. Discarding it made a refused teleport
+    # indistinguishable from a bot that would not move, and the harness could
+    # only report "wanted vs got" (2026-12-03 return_to_cleared, live: sent
+    # (15,118,0), read back the untouched spawn (0,118,0)).
+    teleport_resp = _api_json(world, f"/bot/{world.bot_name}/teleport",
+                              {"x": tx, "y": ty, "z": tz}, "POST")
     try:
         pos = read_bot_position(world, world.bot_name, timeout_s=30, poll_s=1)
         bx, by, bz = float(pos["x"]), float(pos["y"]), float(pos["z"])
@@ -1115,9 +1134,19 @@ def displace_for_return(world: EvalWorld, *, x: float, y: float, z: float,
              and abs(bx - tx) < ResetReport.TOLERANCE_HORIZONTAL * 4
              and abs(bz - tz) < ResetReport.TOLERANCE_HORIZONTAL * 4)
     checks["moved"] = moved
+    checks["teleport_rc"] = teleport_resp.get("_rc")
     if not moved:
+        detail = ""
+        if teleport_resp.get("_rc") not in (None, 0) or "_err" in teleport_resp:
+            detail = (f"; teleport POST failed rc={teleport_resp.get('_rc')} "
+                      f"err={(teleport_resp.get('_err') or '')[:200]}")
+        elif "_unparsed" in teleport_resp:
+            detail = f"; teleport POST unparsed: {teleport_resp['_unparsed'][:200]}"
+        else:
+            detail = f"; teleport POST replied {json.dumps(teleport_resp)[:200]}"
         failures.append(
-            f"displace: wanted≈({tx:.0f},{ty:.0f},{tz:.0f}) got ({bx},{by},{bz})")
+            f"displace: wanted≈({tx:.0f},{ty:.0f},{tz:.0f}) got ({bx},{by},{bz})"
+            + detail)
     # The point of displacing: the bot must NOT be inside the box after.
     inside = None
     if bx is not None:

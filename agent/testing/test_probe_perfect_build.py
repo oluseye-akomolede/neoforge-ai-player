@@ -238,6 +238,36 @@ class TestDisplaceForReturn(unittest.TestCase):
         self.assertFalse(rep["ok"], "unreadable read-back must refuse")
         self.assertIsNone(rep["inside_after"])
 
+    def test_a_refused_teleport_reports_the_post_outcome(self):
+        """_api_json never raises: it returns {"_rc", "_err"} on failure. When
+        the teleport POST is refused the failure text MUST carry that, or an
+        unmoved bot is indistinguishable from a rejected order. Live case
+        2026-12-03: sent (15,118,0), read back the untouched spawn."""
+        import testing.eval_world as E
+        orig_api, orig_pos = E._api_json, E.read_bot_position
+        sent = {}
+
+        def refusing_api(world, path, body=None, method="POST"):
+            sent["body"] = body
+            return {"_rc": 1, "_err": "bot not ready (still spawning)"}
+
+        def unchanged_pos(world, bot, timeout_s=0, poll_s=0):
+            return {"x": 0.0, "y": 64.0, "z": 0.0}
+
+        E._api_json, E.read_bot_position = refusing_api, unchanged_pos
+        try:
+            rep = E.displace_for_return(
+                type("W", (), {"bot_name": "Evaluator"})(),
+                x=0, y=64, z=0, box=self.BOX)
+        finally:
+            E._api_json, E.read_bot_position = orig_api, orig_pos
+        self.assertFalse(rep["ok"], "a refused teleport must refuse")
+        text = " ".join(rep["failures"])
+        self.assertIn("teleport POST failed", text)
+        self.assertIn("rc=1", text)
+        self.assertIn("still spawning", text)
+        self.assertEqual(rep["checks"]["teleport_rc"], 1)
+
 
 class TestNonVolumeChecksBothWays(unittest.TestCase):
     """4.3 both-ways for the world checks the RCON perfect-build probe cannot
