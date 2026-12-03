@@ -1427,6 +1427,81 @@ class DeclineInReportTest(unittest.TestCase):
         self.assertTrue(report["outcome"].startswith("incomplete"), report["outcome"])
 
 
+class TheArmComesFromTheCallsThatServed(unittest.TestCase):
+    """(b) lead ruling 12-03: the arm is what SERVED the calls.
+
+    `USE_L3_PLAN_LAYER` / "L3 path on" says L3 is REACHABLE, not which model
+    answered. All five 5x passes printed that line while every call logged
+    arm=local, so the old derivation labelled local runs frontier:true.
+
+    Mutants that must redden:
+      * derive from the startup line again -> `test_a_local_only_trial_is_false`
+        (its log says "L3 path on" while every call says arm=local);
+      * treat "no calls" or a mix as False instead of None ->
+        `test_no_calls_is_none_not_false`, `test_mixed_calls_is_none_and_flagged`.
+    """
+
+    LOCAL = ("[E] L3 PLAN usage — model=m served=None arm=local "
+             "prompt_eval_count=10 eval_count=2\n"
+             "[E] L3 EXEC usage — model=m served=None arm=local "
+             "prompt_eval_count=20 eval_count=3\n")
+    FRONTIER = ("[E] L3 PLAN usage — model=deepseek-flash served=DeepSeek-V4.1 "
+                "arm=frontier prompt_eval_count=10 eval_count=2\n")
+
+    def test_a_local_only_trial_is_false(self):
+        import run_round_trip as R
+        frontier, ev = R._arm_from_call_records(self.LOCAL)
+        self.assertIs(frontier, False, "assertIs, not assertFalse: None passes "
+                                       "assertFalse and would hide an unread arm")
+        self.assertEqual(ev["calls"], 2)
+        self.assertEqual(ev["frontier"], 0)
+
+    def test_a_frontier_only_trial_is_true(self):
+        import run_round_trip as R
+        frontier, ev = R._arm_from_call_records(self.FRONTIER)
+        self.assertIs(frontier, True)
+        self.assertEqual(ev["frontier"], 1)
+        self.assertEqual(ev["local"], 0)
+
+    def test_no_calls_is_none_not_false(self):
+        import run_round_trip as R
+        frontier, ev = R._arm_from_call_records("[E] nothing happened\n")
+        self.assertIs(frontier, None)
+        self.assertEqual(ev["calls"], 0)
+        self.assertIn("no L3 call", ev["why"])
+
+    def test_mixed_calls_is_none_and_flagged(self):
+        import run_round_trip as R
+        frontier, ev = R._arm_from_call_records(self.LOCAL + self.FRONTIER)
+        self.assertIs(frontier, None)
+        self.assertIn("mixed", ev["why"])
+
+    def test_the_label_is_read_from_the_captured_log_file(self):
+        """The end of the chain: report + pod_logs path -> a labelled arm."""
+        import json as _json
+        import tempfile
+        from pathlib import Path
+        import run_round_trip as R
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "agent.log"
+            p.write_text(self.LOCAL)
+            report = {"arm_model": {"tag": "m", "frontier": R._ARM_PENDING},
+                      "pod_logs": {"agent": {"ok": True, "path": str(p)}}}
+            R._label_arm_from_calls(report)
+        self.assertIs(report["arm_model"]["frontier"], False)
+        self.assertEqual(report["arm_model"]["arm_evidence"]["calls"], 2)
+        # the tag we ASKED for is preserved beside the arm that answered
+        self.assertEqual(report["arm_model"]["tag"], "m")
+
+    def test_a_missing_log_is_none_not_a_guess(self):
+        import run_round_trip as R
+        report = {"arm_model": {"tag": "m", "frontier": R._ARM_PENDING},
+                  "pod_logs": {"error": "capture raised: boom"}}
+        R._label_arm_from_calls(report)
+        self.assertIs(report["arm_model"]["frontier"], None)
+        self.assertIn("no agent log", report["arm_model"]["arm_evidence"]["why"])
+
+
 class ReturnBoxKeepsItsSurfaceAnchor(unittest.TestCase):
     """F-1 (12-03): the check must receive the ANCHORED box on the live path.
 
@@ -1676,37 +1751,30 @@ class EndStateIsKeptForRegrading(unittest.TestCase):
         self.assertNotIn("harness_error", report,
                          "an end-state read failure must not relabel the trial")
 
-    def test_arm_model_reads_the_pods_arm_not_the_harness_env(self):
-        """KILLS: deriving `arm_model.frontier` from os.getenv in the harness.
+    def test_the_startup_line_does_NOT_decide_the_arm(self):
+        """KILLS: deriving the arm from the startup line or the harness env.
 
-        L3_FRONTIER_* in the harness process describe the HOST, not the pod. A
-        local harness driving a frontier pod (and the reverse) would be
-        labelled with the wrong arm, and a patched constant would show
-        frontier:true on a local run. The pod's own "L3 path on" line decides.
+        Lead ruling 12-03 (b): `USE_L3_PLAN_LAYER` / "L3 path on" says the L3
+        layer is REACHABLE, not which model served it. Every one of the five
+        5x passes printed "L3 path on: USE_L3_PLAN_LAYER is set deployment-
+        wide" while all 228 L3 calls logged arm=local. The old derivation
+        called those runs frontier:true.
+
+        The arm now comes from the call records (TheArmComesFromTheCallsThat
+        Served); here we assert the startup line can no longer move it, and
+        that the harness env cannot either.
         """
-        # A frontier pod: the pod's startup line says the L3 path is on.
+        # A pod whose line says "L3 path on": still pending until the calls are
+        # read. It must NOT be labelled frontier by the line alone.
         report = self._run(startup={"found": True, "line": "[Evaluator] L3 path on"})
-        self.assertTrue(report["arm_model"]["frontier"])
+        self.assertEqual(report["arm_model"]["frontier"], "pending",
+                         "the startup line must not label the arm")
         self.assertEqual(report["arm_model"]["tag"], "m")
 
-        # A provably-LOCAL pod, driven through the REAL producer: the agent log
-        # carries a planning-path line that does not say "on". agent_startup_
-        # evidence returns found=False for that line, but the line text is
-        # present, so the arm is known LOCAL -- False, never None. is False,
-        # not assertFalse: assertFalse(None) passes and would hide exactly this.
+        # Harness env must not leak into the label either (it describes the
+        # HOST, not the pod).
         off_line = "[Evaluator] planning path: L3 path off (heuristic)"
         with mock.patch.dict(os.environ, {"L3_FRONTIER_MODEL": "x",
                                           "L3_FRONTIER_URL": "y"}):
             local_pod = self._run(agent_log=off_line)
-            self.assertEqual(local_pod["l3_path"],
-                             {"found": False, "line": off_line},
-                             "driving the real producer, not a mocked shape")
-        self.assertIs(local_pod["arm_model"]["frontier"], False,
-                      "a pod whose line says off is provably LOCAL, not unread")
-        self.assertIs(local_pod["arm_model"]["frontier"], False,
-                      "harness env leaked into the arm label")
-
-        # An unreadable arm must not borrow a default: no planning-path line at
-        # all, through the real producer, is the ONLY None case.
-        unread = self._run(agent_log="[Evaluator] hi\n[Evaluator] bye")
-        self.assertIs(unread["arm_model"]["frontier"], None)
+        self.assertEqual(local_pod["arm_model"]["frontier"], "pending")

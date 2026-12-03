@@ -23,6 +23,8 @@ false, so the only model on the path is the cluster's own Ollama.
 import argparse
 import json
 import os
+import pathlib
+import re
 import sys
 import time
 
@@ -114,6 +116,65 @@ def _json_safe(obj):
     if isinstance(obj, (str, int, float, bool)) or obj is None:
         return obj
     return str(obj)
+
+
+# `frontier` is a verdict, not a default: a trial that has not been labelled
+# from its own call records must not read as either arm.
+_ARM_PENDING = "pending"
+
+# The per-call usage line l3_planner.log_usage writes for every L3 call, on
+# success and on error. Kept as ONE pattern: the log producer and this reader
+# disagreeing is how a trial gets labelled from a line that no longer exists.
+_L3_USAGE_LINE = re.compile(
+    r"L3 (?P<phase>PLAN|EXEC|REPLAN) usage .*?arm=(?P<arm>frontier|local)\b")
+
+
+def _arm_from_call_records(log_text: str) -> tuple[bool | None, dict]:
+    """The arm that SERVED this trial's L3 calls, from the calls themselves.
+
+    Returns `(frontier, evidence)`. The lead's rule (12-03):
+
+      * every call served local            -> False
+      * every call served by the frontier  -> True
+      * any mix of the two                 -> None, flagged
+      * no L3 call at all                  -> None, flagged
+
+    `None` is "we could not say", and the caller must keep it that way: an
+    unlabelled trial that borrowed a default is the bug this replaces.
+    """
+    arms = [m.group("arm") for m in _L3_USAGE_LINE.finditer(log_text or "")]
+    ev = {"calls": len(arms),
+          "local": arms.count("local"),
+          "frontier": arms.count("frontier")}
+    if not arms:
+        return None, {**ev, "why": "no L3 call in this trial's log"}
+    if ev["local"] and ev["frontier"]:
+        return None, {**ev, "why": "mixed: both arms served L3 calls"}
+    return (ev["frontier"] > 0), ev
+
+
+def _label_arm_from_calls(report: dict) -> None:
+    """Fold the served arm into `report["arm_model"]` from the pod's own log.
+
+    Reads the captured log FILE (pod_logs points at a path; the text is not in
+    the report), and never invents a label when the log is missing.
+    """
+    am = report.get("arm_model") or {}
+    logs = report.get("pod_logs") or {}
+    info = logs.get("agent") if isinstance(logs, dict) else None
+    path = info.get("path") if isinstance(info, dict) else None
+    if not path:
+        report["arm_model"] = {**am, "frontier": None,
+                               "arm_evidence": {"why": "no agent log to read"}}
+        return
+    try:
+        text = pathlib.Path(path).read_text(errors="replace")
+    except OSError as exc:
+        report["arm_model"] = {**am, "frontier": None,
+                               "arm_evidence": {"why": f"log unreadable: {exc}"}}
+        return
+    frontier, ev = _arm_from_call_records(text)
+    report["arm_model"] = {**am, "frontier": frontier, "arm_evidence": ev}
 
 
 def _save_report_durably(report: dict, name: str) -> str:
@@ -241,6 +302,17 @@ def main(argv=None) -> int:
             report["pod_logs"] = EW.capture_pod_logs(world, name)
         except Exception as exc:  # log capture must never block teardown
             report["pod_logs"] = {"error": f"capture raised: {exc}"}
+        # The ARM is folded in HERE, before the save, because it is derived
+        # from the same pod log that was just captured (lead ruling 12-03:
+        # take it from what SERVED the calls, never from the env or the
+        # startup line). Doing it before _save_report_durably means the
+        # verdict on disk is the labelled one, not a pending placeholder.
+        try:
+            _label_arm_from_calls(report)
+        except Exception as exc:  # a label failure must not lose the report
+            report["arm_model"] = {"tag": (report.get("arm_model") or {}).get("tag"),
+                                   "frontier": None,
+                                   "arm_error": f"{type(exc).__name__}: {exc}"}
         # THE VERDICT IS SAVED BEFORE TEARDOWN. Before this, the report lived
         # only in memory and was printed to stdout after the finally -- so a
         # teardown that raised (clear_area smoke5: `kubectl delete pod` timed out
@@ -439,26 +511,21 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # L3_FRONTIER_* from os.getenv here would describe the HOST running this
     # harness, not the pod, so a local harness driving a frontier pod (or the
     # reverse) would be labelled with the wrong arm.
-    report["arm_model"] = {"tag": mr.get("model"), "frontier": None}
+    report["arm_model"] = {"tag": mr.get("model"), "frontier": _ARM_PENDING}
 
     # 1.2: the eval bot must reach L3 the way prod's bots do. The agent prints
     # one "planning path:" line per bot from planner.l3_path_enabled, so this
     # is a readback of the product's own decision, not an env assumption.
     report["l3_path"] = EW.agent_startup_evidence(world)
-    # frontier = the pod itself said "L3 path on" in its startup line.
-    # Three states, not two: "on" -> True; a planning-path line seen that does
-    # NOT say on -> False (the pod is provably local); no such line at all ->
-    # None (unread; an unread arm must not borrow a default). agent_startup_
-    # evidence returns found=False for BOTH the off line and the absent line,
-    # so distinguish them on the line text, which it always carries.
-    _lp = report["l3_path"]
-    _ln = str(_lp.get("line", ""))
-    if _lp.get("found"):
-        report["arm_model"]["frontier"] = True
-    elif "planning path" in _ln:
-        report["arm_model"]["frontier"] = False   # line says off: provably local
-    else:
-        report["arm_model"]["frontier"] = None    # no line: unread
+    # The arm is NOT derivable from the startup line (lead ruling, 12-03):
+    # "L3 path on: USE_L3_PLAN_LAYER is set deployment-wide" says the L3 layer
+    # is REACHABLE, not which model served it. All five 5x passes printed that
+    # line while every call logged arm=local, so the old derivation labelled
+    # them frontier:true -- the exact conflation the lead named.
+    #
+    # `frontier` is now folded in AFTER the run from the per-call usage records
+    # this trial's own pod log carries (see _arm_from_call_records). Until
+    # then it is `_ARM_PENDING`, which is not a verdict.
 
     s = step("L3 path for the eval bot")
     s["ok"] = bool(report["l3_path"].get("found"))
