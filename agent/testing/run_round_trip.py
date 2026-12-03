@@ -608,6 +608,12 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         sp = RT.world_placeholders(world, task).get("spawn") or {}
         r, h = WC.CLEAR_RADIUS, WC.CLEAR_HEIGHT
         cx, cy, cz = sp.get("x", 0), sp.get("y", 64), sp.get("z", 0)
+        # `spawn` is the bot's REPORTED position, which a freshly joined bot
+        # gives before falling onto the terrain: pass 1 reported y=118 over a
+        # column that reads 114.4, and anchoring there rejected the bot standing
+        # back on its own start surface. Anchor on the surface the WORLD reads
+        # under that column instead, so the box and the bot describe one place.
+        cy = EW.read_surface_y(world, world.bot_name, cx, cy, cz)
         # `surface_y` is the feet position on the start surface (cy): the check
         # anchors its y band on this, because the box's block coordinates are
         # not the bot's feet and a clear height != 2 made `box_y0 <= feet` false
@@ -615,6 +621,7 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         box = {"box_x0": cx - r, "box_y0": cy - h, "box_z0": cz - r,
                "box_x1": cx + r, "box_y1": cy + h, "box_z1": cz + r,
                "surface_y": cy}
+        report["surface_source"] = {"reported_y": sp.get("y"), "read_y": cy}
         report["box"] = box
 
     # 4.6: return_to_box is trivially passable if the bot starts INSIDE the box

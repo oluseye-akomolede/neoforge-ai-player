@@ -1565,6 +1565,59 @@ class ReturnBoxKeepsItsSurfaceAnchor(unittest.TestCase):
         self.assertTrue(ok, why)
 
 
+class TheBoxAnchorsOnTheSurfaceTheWorldReads(unittest.TestCase):
+    """F-1, second half: the anchor must be the surface, not the stale report.
+
+    Fixing the wiring alone was not enough. The retained box from all three
+    usable 5x trials carries `surface_y: 118` -- the bot's REPORTED y at
+    box-build time -- while the bot actually stands at 114.4. A just-joined bot
+    reports its position before physics settles it onto the terrain, so the box
+    was anchored on a height the bot does not occupy, and the re-grade from
+    `end_state` with the fixed check still failed every usable trial.
+
+    Anchor on the first non-air cell below the reported y, read from the world.
+
+    Mutants that must redden:
+      * use the reported y directly (the live bug) ->
+        `test_the_anchor_is_the_read_surface_not_the_reported_y`;
+      * return the floor cell instead of the cell above it (off by one) ->
+        the same test.
+    """
+
+    def _surface(self, reported_y, floor_y):
+        import types
+        from unittest import mock
+        import eval_world as EW
+
+        world = types.SimpleNamespace(bot_name="Evaluator", pod_name="p",
+                                      namespace="ns")
+        def fake_block(_w, _b, x, y, z):
+            return "minecraft:stone" if y <= floor_y else "minecraft:air"
+        with mock.patch.object(EW, "read_block_at", side_effect=fake_block):
+            return EW.read_surface_y(world, "Evaluator", 0, reported_y, 0)
+
+    def test_the_anchor_is_the_read_surface_not_the_reported_y(self):
+        # 118 reported over a column whose surface is 114 -> feet at 114.4 is
+        # the floor cell 114 plus one; the float in the real log is the mod's
+        # sub-block resolution, and the integer cell is what the box needs.
+        self.assertEqual(self._surface(reported_y=118, floor_y=113), 114.0)
+
+    def test_a_bot_already_settled_reads_its_own_feet(self):
+        # No drop: the bot stands on the cell below it, anchor == reported y.
+        self.assertEqual(self._surface(reported_y=114, floor_y=113), 114.0)
+
+    def test_no_floor_within_reach_raises_rather_than_guessing(self):
+        import types
+        from unittest import mock
+        import eval_world as EW
+        world = types.SimpleNamespace(bot_name="Evaluator", pod_name="p",
+                                      namespace="ns")
+        with mock.patch.object(EW, "read_block_at",
+                               return_value="minecraft:air"):
+            with self.assertRaises(EW.WorldReadingError):
+                EW.read_surface_y(world, "Evaluator", 0, 118, 0)
+
+
 class EndStateIsKeptForRegrading(unittest.TestCase):
     _BOX = {"box_x0": -2, "box_y0": 116, "box_z0": -2,
             "box_x1": 2, "box_y1": 120, "box_z1": 2, "surface_y": 114}
@@ -1657,6 +1710,7 @@ class EndStateIsKeptForRegrading(unittest.TestCase):
              mock.patch.object(RT, "run_one", return_value=rt), \
              mock.patch.object(EW, "read_bot_position",
                                return_value={"x": 0.5, "y": 114.4, "z": 0.5}), \
+             mock.patch.object(EW, "read_surface_y", return_value=114.0), \
              mock.patch.object(EW, "read_inventory_counts",
                                side_effect=raising_inventory), \
              mock.patch.object(R, "_gather_world_readings",

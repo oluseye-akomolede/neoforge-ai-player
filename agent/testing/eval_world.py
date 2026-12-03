@@ -1352,6 +1352,37 @@ def read_block_at(world: EvalWorld, bot_name: str, x: int, y: int, z: int) -> st
     return block
 
 
+def read_surface_y(world: EvalWorld, bot_name: str, x: int, y: int, z: int,
+                   max_drop: int = 16) -> float:
+    """The Y a bot at (x,y,z) would STAND on, read from the world.
+
+    A just-joined bot reports its position before physics settles it: pass-1 of
+    the 5x run reported y=118 above a column whose surface is 114.4, and the
+    box built from 118 then rejected the bot standing back at exactly 114.4 --
+    the trial was graded a miss for the very terrain it started on.
+
+    So walk DOWN from the reported y to the first non-air cell and return the
+    cell above it: the feet position the world supports. Air is "minecraft:air",
+    "minecraft:cave_air" or "minecraft:void_air"; anything else -- water, lava,
+    a slab -- is solid enough to stand on, which is what the check needs.
+
+    Raises rather than guessing when no floor is found within `max_drop`: a
+    fabricated surface would silently mis-place the box, which is the bug this
+    function exists to remove.
+    """
+    airs = ("minecraft:air", "minecraft:cave_air", "minecraft:void_air")
+    for dy in range(max_drop + 1):
+        yy = y - dy
+        if yy < -64:
+            break
+        if read_block_at(world, bot_name, x, yy, z) not in airs:
+            return float(yy + 1)
+    raise WorldReadingError(
+        f"no surface within {max_drop} blocks below ({x},{y},{z}); the bot's "
+        "anti-fall position is not a readable floor and a box built on it "
+        "would be misplaced")
+
+
 # ── RCON: reading the world for checks criteria_eval cannot grade ───────────
 # Lead ruling 2: clear_area / build_hut / store_in_chest / survive_night are
 # judged from the LIVE world over RCON. The connection runs INSIDE the agent
