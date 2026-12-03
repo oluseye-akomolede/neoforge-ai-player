@@ -84,6 +84,12 @@ disagreement about the fix. The fix does not depend on which number is quoted.
 
 ## Notes (not gating)
 
+- Correction to the builder's report: it says `test_the_engine_backed_tests_actually_ran`
+  dropped from the red set and now "genuinely passes". At my revs it is **red at both
+  `a41d8fc` and `bba68ca`** — same test, same traceback line (`agent/test_scout_script.py:791`)
+  in both runs. It is not in my gone-set either. So that one is inherited and unchanged,
+  not fixed here; only `test_a_truncated_script_call_costs_only_the_script` went green.
+  Does not affect the verdict.
 - The 5x runs on the image at `43fb5757` (`a4904b4`). `bba68ca` is host-side test and
   orchestration code; neither change reaches the image. No measured trial data moves.
 - `bba68ca` has no new ADDED test for "gate fires before `create_eval_world`" in the
