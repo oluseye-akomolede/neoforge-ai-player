@@ -1,0 +1,132 @@
+# Review: 53d31da — void a trial the agent was never given an order for
+
+Reviewer: minecraft-reviewer. Rev `53d31da` (builder). Parent `53d31da^` = `f102298`.
+All evidence driven from clean `git archive` extracts at `/tmp/rv-53d31da` (tip) and
+`/tmp/rv-53par` (parent), plus the real 5x reports under `/tmp/smoke-5x/` and the real
+agent logs under `/tmp/eval-trial-logs/`.
+
+## Verdict: PASS on the code. CHANGES NEEDED on the stated facts.
+
+The gate does what it should and is safe in the direction that matters. The docstring's
+identification of its motivating trials is wrong, and the correction it advertises is itself
+wrong. That matters because a docstring that names the wrong trials is how the next person
+misreads a run.
+
+## What it does (verified)
+
+`_agent_received_order(report)` returns `True`/`False`/`None`:
+- no `pod_logs.agent.path` -> `None`; unreadable path -> `None`; else `MARKER in text`.
+- Caller voids **only** on `is False`, setting `void=True`,
+  `outcome="harness error: agent_not_ready"`, `cause="harness_error"`, and a
+  `harness_error` sentence naming the marker.
+- Placed in `finally` after log capture and before the report save, so the verdict on
+  disk is the corrected one. A raise inside sets `void_check_error` and never loses the report.
+
+## The marker is real and correctly spelled
+
+`ORDER_RECEIVED_MARKER = "[Evaluator/orders]"`. The emitter is `agent/agent.py:5982`
+`print(f"[{bot}/orders] {oid}: {text[:80]}")`, and `run_round_trip.py:269` defaults
+`--bot` to `Evaluator`, so the prefix really is `[Evaluator/orders]` by default.
+
+Grep of the five real logs (`/tmp/eval-trial-logs/5x-p{1..5}-return_to_cleared/agent.log`):
+
+| pass | `[Evaluator/orders]` hits | distinct order prefixes |
+|---|---|---|
+| p1 | 1 | `[Evaluator/orders]` |
+| p2 | 0 | none |
+| p3 | 0 | none |
+| p4 | 1 | `[Evaluator/orders]` |
+| p5 | 1 | `[Evaluator/orders]` |
+
+So the marker string is right and bites, and there is exactly one emitter form.
+
+**One fragility, not a blocker:** the marker hard-codes the default bot name. An invocation
+that passes `--bot <other>` disables the gate silently — it will return `False` only if that
+other bot's own prefix is absent, which is the intended behaviour, but the constant and the
+`--bot` default are coupled by string and nothing asserts they agree. If `--bot` is ever
+overridden in a smoke driver, this gate quietly becomes a no-op for correct reasons it cannot
+distinguish. Recommend deriving the marker from the configured bot name rather than pinning
+`Evaluator`.
+
+## Where the builder's facts are wrong (drive, don't trust)
+
+The docstring states the ONLY `received=False` trials are **p3- and p4-return_to_cleared**.
+Driving the real reports says otherwise:
+
+| pass | `received` | real on-disk outcome |
+|---|---|---|
+| p1 | True | `observed but NOT passed: world_check: bot at (1.3, 114.4, 0.0) is not back ...` |
+| p2 | **False** | `harness refusal: bot could not be placed outside the return box ...` |
+| p3 | False | same displacement refusal |
+| p4 | **True** | `observed but NOT passed: world_check: bot at (1.3, 114.4, 0.0) is not back ...` |
+| p5 | True | same world_check |
+
+**p2 and p3 are `received=False`; p4 receives its order.** The builder has p2 and p4
+swapped. The correction they advertise ("my first draft cited p2; p2 DID receive its order")
+is therefore also wrong — p2 is precisely a trial that did NOT receive its order. Their
+original instinct was right about p2 and they talked themselves out of it on a bad ground
+(they said p2's log "ends at the schema push" was a truncated tail; the real p2 log genuinely
+ends at `[schemas] pushed 33 directive kinds`, after `[agent] Mod API not ready` retries —
+it never got an order).
+
+None of this breaks the gate: the gate keys on the file, not the docstring, so it would
+correctly void p2 and p3 and leave p1/p4/p5. But the docstring now hard-codes a false
+claim and a false correction into the source, which is worse than no docstring.
+
+**Also:** the gate only rewrites the *outcome text*. Both p2 and p3 already carry
+`cause="harness_error"`, so the void adds precision (`agent_not_ready`) to trials already
+classified as harness errors — it does not reclassify a bot failure as a harness error in
+this data. That is worth saying plainly rather than implying the gate rescued a
+misgraded trial; on this 5x it did not.
+
+## Tests and mutants
+
+- `testing.test_round_trip`: **77 Ran, OK** at the tip; **72 Ran, OK** at the parent (+5).
+- Mutant M1 (typo marker to `[Evaluator/ORDERS]`): **FAILED (failures=3)** —
+  `test_clarify_is_not_a_miss`, `test_marks_a_trial_that_ran_void`,
+  `test_marker_matches_the_real_orchestrator_line`.
+- Mutant M2 (`if not _agent_received_order(report)` — None treated as a miss):
+  **FAILED (failures=3)** — two `test_a_failed_trial_reports_its_cause`, and
+  `test_a_raising_teardown_still_saves_the_graded_verdict`.
+  Both match the builder's stated counts exactly.
+
+## Regression
+
+Broad discover, clean archives, `python3 -m unittest discover -s . -t .` from `agent/`:
+
+| rev | Ran | red |
+|---|---|---|
+| parent `53d31da^` (`f102298`) | 1167 | 32 failures + 1 error, 1 skipped |
+| tip `53d31da` | 1172 | 32 failures + 1 error, 1 skipped |
+
+- new-at-tip: none. gone-at-tip: none. Red-name sets are both 33 and diff empty.
+- The +5 is exactly the five added gate tests; no lost collection.
+- The one ERROR is again the pre-existing `dashboard` uvicorn node; the one skip is the same
+  engine-runner absence.
+
+## The two deliberate non-actions
+
+1. **Does not re-grade the already-running 5x.** Agreed. Rewriting on-disk verdicts of a run
+   produced by different code would destroy the provenance that makes the run citable. Pass 5
+   grading the old way is the honest cost.
+2. **Voids but does not fix the cause.** Agreed, and correctly scoped: p2/p3 refuse at
+   displacement. `707aa28` makes that legible; nothing here gets the bot out of the box.
+   The real fix is the displacement failure itself, which is a separate row.
+
+## Required changes before this can be called done
+
+1. Fix the docstring: the `received=False` trials are **p2 and p3**, not p3 and p4. Delete the
+   "correction" paragraph, which corrects a claim only the draft made — p2 really did not
+   receive an order.
+2. State that the gate only refines the *outcome text* over trials already `harness_error`,
+   rather than implying it caught a misgraded bot verdict.
+3. Either derive `ORDER_RECEIVED_MARKER` from the configured bot name, or add a test asserting
+   the constant matches `--bot`'s default so the coupling can't rot silently.
+
+None of the three changes the gate's behaviour on the current data; (1) and (2) are truth
+corrections in the source, (3) removes a silent-disable path.
+
+## What this does not do
+
+Out of scope and untouched: p3's live cause, the displacement failure, and the design question
+about p3's chest all remain open. This review does not speak to any of them.
