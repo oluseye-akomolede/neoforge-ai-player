@@ -299,10 +299,13 @@ def parse_chest_items(rcon_output: str) -> int | None:
         # replies `2, 119, 0 has the following block data: []`, and the SAME
         # cell filled with 16 cobblestone replies `...block data: [{count: 16,
         # ...}]`. So the bare `[]` IS the empty list -> ZERO, not UNREAD.
-        # Anchored to end-of-line so a reply that merely STARTS with `[]`
-        # (never seen, but possible) does not match; only the whole empty list.
-        or re.search(r"block data:\s*\[\s*\]\s*$", rcon_output,
-                     re.IGNORECASE | re.MULTILINE)
+        # Anchored to the END OF THE WHOLE REPLY with \Z, not `$`: with
+        # re.MULTILINE, `$` matches before EVERY newline, so a two-line reply
+        # like "...block data: []\n[and the chest was destroyed]" would wrongly
+        # read 0 (reviewer, 12-03). \Z matches only at the very end, and the
+        # live single-line shape ends in "\n" which '\s*' consumes, so it still
+        # matches. A reply that carries further text after the `[]` is not 0.
+        or re.search(r"block data:\s*\[\s*\]\s*\Z", rcon_output, re.IGNORECASE)
     ):
         return 0
     # Content-shaped output with no count we can read: UNREAD, not zero.

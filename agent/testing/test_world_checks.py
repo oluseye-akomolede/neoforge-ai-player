@@ -298,6 +298,17 @@ class TestParsers(unittest.TestCase):
             W.parse_chest_items(
                 "x has the following block data: [] and then more text"))
 
+    def test_chest_bare_empty_then_newline_text_is_not_zero(self):
+        # The end anchor must be the END OF THE WHOLE REPLY, not end-of-line.
+        # With re.MULTILINE, `[]\n<more>` wrongly matched (reviewer, 12-03);
+        # `\Z` rejects it: the chest was destroyed / the command failed midway,
+        # so the read is UNREAD (None), not an empty chest (0).
+        for tail in ("[and the chest was destroyed]", "command failed midway"):
+            self.assertIsNone(
+                W.parse_chest_items(
+                    "1, 118, 0 has the following block data: []\n" + tail),
+                f"two-line reply ending {tail!r} must not read as 0")
+
     def test_chest_counts_win_over_empty_words(self):
         # A reply that somehow carries BOTH an empty-detection word and real
         # counts must total the counts: a filled chest can never be read as 0.

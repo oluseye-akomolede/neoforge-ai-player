@@ -235,9 +235,9 @@ A world-state success check MUST be shown to FAIL the untouched start state befo
 - WHEN the store_in_chest reader parses that reply
 - THEN it reads zero in every case, so an empty chest is a bot FAILURE ("no
   chest holds >= 1 item(s)"), not a whole-scan harness error
-- AND the bare `[]` shape is only matched when it is the entire block-data value
-  (a reply that merely contains `block data: []` followed by further text is
-  not read as zero)
+- AND the bare `[]` shape is only matched when it ends the whole reply (only
+  whitespace may follow): a reply that carries further text after `block
+  data: []` — on the same line OR on a later line — is not read as zero
 - AND a chest whose contents truly cannot be read still reads as UNREAD and is
   booked a harness fault, as before — the third empty shape does not widen
   "unreadable" into "empty"
