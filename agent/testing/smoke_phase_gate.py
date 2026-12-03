@@ -26,7 +26,13 @@ first draft of this script did exactly that and reported 308 EXEC calls for a
 Usage:
     smoke_phase_gate.py <report-dir> <digest> [--log-root DIR]
 
-Exit 0 = PASS (exec>=1, replan>=1, crashes==0), 1 = FAIL, 2 = cannot measure.
+Exit 0 = PASS (exec>=1, replan>=1, crashes==0, every trial measured),
+1 = FAIL, 2 = cannot measure (no logs at all, or any trial unmeasurable).
+
+The verdict is deliberately EXEC/REPLAN-specific: PLAN needs no minimum here
+because the live failure was that PLAN worked while EXEC and REPLAN did not,
+and a PLAN minimum is already covered by any trial that reaches an exec. PLAN
+usage is still printed for the record.
 """
 import argparse
 import os
@@ -44,10 +50,18 @@ def _trials(report_dir):
 
 
 def _logs(report_dir, log_root):
+    """(found, missing). A log is only *found* if it has bytes: a zero-byte
+    agent.log is a pod that came up and never wrote anything, which measures
+    exactly as little as a log that is absent entirely (reviewer
+    2026-12-03 11:15Z, must-fix 2)."""
     found, missing = [], []
     for t in _trials(report_dir):
         p = os.path.join(log_root, t, "agent.log")
-        (found if os.path.isfile(p) else missing).append(p if os.path.isfile(p) else t)
+        try:
+            ok = os.path.getsize(p) > 0
+        except OSError:
+            ok = False
+        (found if ok else missing).append(p if ok else t)
     return found, missing
 
 
@@ -78,7 +92,18 @@ def main(argv=None):
 
     trials = _trials(a.report_dir)
     print(f"=== trials in scope: {len(trials)} | agent logs found: "
-          f"{len(logs)} | no log: {len(missing)} ===")
+          f"{len(logs)} | not measured: {len(missing)} ===")
+
+    # A trial we could not measure is NOT a trial that passed. A missing or
+    # zero-byte log is the signature of a pod that died before writing - the
+    # very case this gate exists to catch - so it must stop the verdict rather
+    # than shrink the denominator (reviewer 2026-12-03 11:15Z, must-fix 1).
+    if missing:
+        for m in missing:
+            print(f"  not measured (no/empty agent.log): {m}")
+        print(f"PARTIAL: measured {len(logs)} of {len(trials)} trials; "
+              f"{len(missing)} unmeasurable. Refusing to grade a partial run.")
+        return 2
 
     counts = {}
     for phase in ("PLAN", "EXEC", "REPLAN"):
@@ -94,7 +119,8 @@ def main(argv=None):
     ru = counts["REPLAN"][1]
     print("=== VERDICT ===")
     if eu >= 1 and ru >= 1 and crashes == 0:
-        print(f"PASS: exec_usage={eu}>=1, replan_usage={ru}>=1, crashes=0")
+        print(f"PASS: {len(logs)} of {len(trials)} trials measured; "
+              f"exec_usage={eu}>=1, replan_usage={ru}>=1, crashes=0")
         return 0
     print(f"FAIL: exec_usage={eu}, replan_usage={ru}, crashes={crashes} "
           f"(need exec>=1, replan>=1, crashes=0)")
