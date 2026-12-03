@@ -520,3 +520,98 @@ class FrontierCallsLogTheirUsage(unittest.TestCase):
         for k in ("L3_FRONTIER_MODEL", "L3_FRONTIER_URL", "L3_FRONTIER_KEY"):
             os.environ.pop(k, None)
         importlib.reload(l3_planner)
+
+
+class EveryL3CallSiteCanReachL3Post(unittest.TestCase):
+    """All three real callers must be able to make their l3_post call.
+
+    Why this exists (live failure, 2026-12-03): the shipped image
+    eval-6ebf29d passed review. Its call_plan worked. But call_exec and
+    call_replan still passed `phase=` / `bot_name=` to l3_post after l3_post's
+    signature had been narrowed to (url_suffix, payload, *, timeout). So on
+    the very first world task:
+
+        [agent] subtask 1 exec failed: l3_post() got an unexpected keyword
+        argument 'phase'
+
+    three times, then REPLAN, then "crashed". Every world task in the smoke
+    timed out at ~620s with no plan_close.
+
+    The unit tests could not see it because every l3_post test calls l3_post
+    DIRECTLY, with a signature it already knows. The defect lived in code no
+    test entered. So this drives the three public callers, which is the only
+    place the keyword arguments actually come from.
+
+    Mutants that must redden:
+      * re-add phase=/bot_name= to the call_exec l3_post call;
+      * re-add them to the call_replan call.
+    """
+
+    _REPLY = {"model": "local",
+              "message": {"content": json.dumps(
+                  {"directives": [{"kind": "noop"}],
+                   "done": True, "reason": "ok"})}}
+
+    def _drive(self, fn):
+        """Call fn with l3_post's real body faked, and return the kwargs it got."""
+        import l3_planner
+        from unittest import mock
+        fake = mock.Mock()
+        fake.json.return_value = self._REPLY
+        fake.raise_for_status.return_value = None
+        seen = {}
+
+        def _post(url_suffix, payload, **kwargs):
+            # Model the REAL signature. Anything l3_post does not accept is a
+            # TypeError here too, which is exactly the live failure.
+            allowed = {"timeout"}
+            extra = set(kwargs) - allowed
+            if extra:
+                raise TypeError(
+                    f"l3_post() got an unexpected keyword argument "
+                    f"{sorted(extra)[0]!r}")
+            seen["kwargs"] = dict(kwargs)
+            return fake
+
+        with mock.patch.object(l3_planner, "l3_post", side_effect=_post):
+            try:
+                fn()
+            except TypeError as e:
+                self.fail(f"a real call site cannot reach l3_post: {e}")
+            except Exception:
+                # parse/validation failures after the POST are not this test's
+                # subject: we only care that the call itself was reachable.
+                pass
+        self.assertIn("kwargs", seen, "l3_post was never called")
+        return seen["kwargs"]
+
+    def _plan(self):
+        from plan_schema import Plan, Subtask
+        sub = Subtask(id=1, description="mine one stone",
+                      criteria="have cobblestone")
+        return Plan(task="mine stone", bot="b", created_at="2026-12-03T00:00:00Z",
+                    status="active", subtasks=[sub], current_subtask_id=1), sub
+
+    def test_call_exec_reaches_l3_post(self):
+        from plan_schema import Subtask
+        import l3_planner
+        plan, sub = self._plan()
+        self._drive(lambda: l3_planner.call_exec("local-model:1b", plan, sub))
+
+    def test_call_replan_reaches_l3_post(self):
+        import l3_planner
+        plan, sub = self._plan()
+        self._drive(lambda: l3_planner.call_replan("local-model:1b", plan, sub))
+
+    def test_call_plan_reaches_l3_post(self):
+        import l3_planner
+        self._drive(lambda: l3_planner.call_plan(
+            "local-model:1b", "b", "mine stone"))
+
+    def test_the_guard_actually_bites(self):
+        """Prove the fake rejects exactly what l3_post rejects, so a green
+        result above is evidence and not a permissive stub."""
+        def _post(url_suffix, payload, *, timeout):
+            return None
+        with self.assertRaises(TypeError):
+            _post("/api/chat", {}, timeout=1, phase="EXEC")

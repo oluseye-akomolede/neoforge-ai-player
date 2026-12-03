@@ -1428,8 +1428,7 @@ def call_exec(model: str, plan: Plan, subtask: Subtask,
                 "stream": False,
                 "format": "json",
                 "options": {"temperature": 0.2, "num_predict": _EXEC_NUM_PREDICT},
-        }, timeout=_OLLAMA_TIMEOUT,
-                    phase="EXEC", bot_name=plan.bot)
+        }, timeout=_OLLAMA_TIMEOUT)
     resp.raise_for_status()
     _body = resp.json()
     log_usage("EXEC", plan.bot, model, _body)
@@ -1524,8 +1523,7 @@ def call_replan(model: str, plan: Plan, failed_subtask: Subtask) -> Subtask:
                 "stream": False,
                 "format": "json",
                 "options": {"temperature": 0.3, "num_predict": 384},
-        }, timeout=_OLLAMA_TIMEOUT,
-                    phase="REPLAN", bot_name=plan.bot)
+        }, timeout=_OLLAMA_TIMEOUT)
     resp.raise_for_status()
     _body = resp.json()
     log_usage("REPLAN", plan.bot, model, _body)
