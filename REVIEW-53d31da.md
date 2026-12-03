@@ -51,27 +51,43 @@ distinguish. Recommend deriving the marker from the configured bot name rather t
 ## Where the builder's facts are wrong (drive, don't trust)
 
 The docstring states the ONLY `received=False` trials are **p3- and p4-return_to_cleared**.
-Driving the real reports says otherwise:
+Driving the real reports says otherwise.
 
-| pass | `received` | real on-disk outcome |
+**Read the path out of the report, not off the task name — there are two runs on this box.**
+`/tmp/eval-trial-logs/` holds two directory sets per pass, and both are named plausibly:
+
+| set | mtime | reports referencing it |
 |---|---|---|
-| p1 | True | `observed but NOT passed: world_check: bot at (1.3, 114.4, 0.0) is not back ...` |
-| p2 | **False** | `harness refusal: bot could not be placed outside the return box ...` |
-| p3 | False | same displacement refusal |
-| p4 | **True** | `observed but NOT passed: world_check: bot at (1.3, 114.4, 0.0) is not back ...` |
-| p5 | True | same world_check |
+| `5x-pN-return_to_cleared/` | 2026-12-02 | the five `/tmp/smoke-5x/N/*.json` reports under review |
+| `pN-return_to_cleared/` | 2026-12-03 (p1 14:34Z .. p4 19:15Z, no p5) | none of them -- a separate, later run |
 
-**p2 and p3 are `received=False`; p4 receives its order.** The builder has p2 and p4
-swapped. The correction they advertise ("my first draft cited p2; p2 DID receive its order")
-is therefore also wrong — p2 is precisely a trial that did NOT receive its order. Their
-original instinct was right about p2 and they talked themselves out of it on a bad ground
-(they said p2's log "ends at the schema push" was a truncated tail; the real p2 log genuinely
-ends at `[schemas] pushed 33 directive kinds`, after `[agent] Mod API not ready` retries —
-it never got an order).
+The builder's p2 row (`86 lines`, marker at `:58`, ends `plan finalized: complete`) is the
+**2026-12-03** file. The 12-02 5x p2 report records `pod_logs.agent.path` =
+`/tmp/eval-trial-logs/5x-p2-return_to_cleared/agent.log`, which is **58 lines, no marker**, and
+ends at `[schemas] pushed 33 directive kinds`. `grep -r "eval-trial-logs/p[0-9]-return"` over
+`/tmp/smoke-5x/` returns nothing: no 5x report references the bare form. So the builder's table
+is not a misreading — it is a faithful derivation **over the 12-03 run**, while the reports
+under review are the 12-02 five.
 
-None of this breaks the gate: the gate keys on the file, not the docstring, so it would
-correctly void p2 and p3 and leave p1/p4/p5. But the docstring now hard-codes a false
-claim and a false correction into the source, which is worse than no docstring.
+Read from each report's own `pod_logs["agent"]["path"]` (the key `_agent_received_order` uses):
+
+| pass | 5x log lines | marker | `received` | real on-disk outcome |
+|---|---|---|---|---|
+| p1 | 88 | 1 | True | `observed but NOT passed: world_check: bot at (1.3, 114.4, 0.0) is not back ...` |
+| p2 | 58 | 0 | **False** | `harness refusal: bot could not be placed outside the return box ...` |
+| p3 | 59 | 0 | False | same displacement refusal |
+| p4 | 88 | 1 | **True** | `observed but NOT passed: world_check: bot at (1.3, 114.4, 0.0) is not back ...` |
+| p5 | 88 | 1 | True | same world_check |
+
+**On the 12-02 5x that `53d31da`'s commit message cites (`Measured on the 5x (240efca1)`),
+p2 and p3 are `received=False`; p4 receives its order.** The docstring's claim and the
+"correction" paragraph in it are both wrong for that run. The same inversion repeats on p4 in
+the other run (`p4-return_to_cleared/` is 58 lines, no marker), which is what makes the swap
+so easy to make and why the path must be printed, not globbed.
+
+This does not break the gate: it keys on the file the report names, so on the 12-02 data it
+correctly voids p2 and p3 and leaves p1/p4/p5. But the docstring hard-codes a false claim about
+that data into the source.
 
 **Also:** the gate only rewrites the *outcome text*. Both p2 and p3 already carry
 `cause="harness_error"`, so the void adds precision (`agent_not_ready`) to trials already
@@ -115,13 +131,17 @@ Broad discover, clean archives, `python3 -m unittest discover -s . -t .` from `a
 
 ## Required changes before this can be called done
 
-1. Fix the docstring: the `received=False` trials are **p2 and p3**, not p3 and p4. Delete the
-   "correction" paragraph, which corrects a claim only the draft made — p2 really did not
-   receive an order.
+1. Fix the docstring: on the 12-02 5x the commit cites, the `received=False` trials are **p2 and
+   p3**, not p3 and p4. Delete the "correction" paragraph, which corrects a claim only the draft
+   made. (See the run-directory note above: the builder's opposite table is a correct reading of
+   the *other* run on this box, so this is a path-discipline error, not a careless one.)
 2. State that the gate only refines the *outcome text* over trials already `harness_error`,
    rather than implying it caught a misgraded bot verdict.
 3. Either derive `ORDER_RECEIVED_MARKER` from the configured bot name, or add a test asserting
    the constant matches `--bot`'s default so the coupling can't rot silently.
+4. Whichever run it is decided on, re-derivations must read `pod_logs.agent.path` out of the
+   report rather than glob `/tmp/eval-trial-logs/` by task name. Two sets exist under the same
+   task name a day apart, and that is how both seats arrived at opposite tables.
 
 None of the three changes the gate's behaviour on the current data; (1) and (2) are truth
 corrections in the source, (3) removes a silent-disable path.
