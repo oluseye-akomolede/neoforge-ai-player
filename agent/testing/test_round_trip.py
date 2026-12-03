@@ -1427,6 +1427,69 @@ class DeclineInReportTest(unittest.TestCase):
         self.assertTrue(report["outcome"].startswith("incomplete"), report["outcome"])
 
 
+class ReturnBoxKeepsItsSurfaceAnchor(unittest.TestCase):
+    """F-1 (12-03): the check must receive the ANCHORED box on the live path.
+
+    `run_round_trip` builds the return box with `surface_y` -- the spawn feet
+    position -- so `in_box_ok` can anchor its y band on the terrain the bot
+    started on. `_gather_world_readings` then handed the check a DIFFERENT box,
+    rebuilt from `world_placeholders`, which has no `surface_y`; the check fell
+    back to `box_y0 - 1` and graded the bot against a band that did not contain
+    its own start surface. Pass 1 of the 5x run did exactly this: a bot back at
+    (1.3, 114.4, 0.0), dead centre, was booked "not back in the cleared box".
+
+    This drives `_gather_world_readings` -- the function the runner actually
+    calls -- so the seam itself is under test, not a copy of its arithmetic.
+
+    Mutants that must redden:
+      * rebuild the box from world_placeholders again (the live bug) ->
+        `test_readings_carry_the_surface_anchor`;
+      * drop `surface_y` from the caller's box -> the same test.
+    """
+
+    def _readings(self, caller_box):
+        import types
+        import eval_world as EW
+        import run_round_trip as R
+        import task_suite as TS
+        from unittest import mock
+
+        world = types.SimpleNamespace(bot_name="Evaluator", pod_name="p",
+                                      namespace="ns")
+        task = next(t for t in TS.TASKS if t.name == "return_to_cleared")
+        # world_placeholders is the ONLY other source of a box here; give it a
+        # spawn that would anchor somewhere else, so a rebuilt box is visibly
+        # different from the caller's.
+        with mock.patch.object(R.RT, "world_placeholders",
+                               return_value={"spawn": {"x": 0, "y": 64,
+                                                       "z": 0}}), \
+             mock.patch.object(EW, "read_bot_position",
+                               return_value={"x": 1.3, "y": 114.4, "z": 0.0}):
+            return R._gather_world_readings(world, task, {}, None,
+                                            box=caller_box)
+
+    def test_readings_carry_the_surface_anchor(self):
+        caller_box = {"box_x0": -2, "box_y0": 116, "box_z0": -2,
+                      "box_x1": 2, "box_y1": 120, "box_z1": 2,
+                      "surface_y": 114.0}
+        readings = self._readings(caller_box)
+        self.assertEqual(readings["box"].get("surface_y"), 114.0,
+                         "the check received a box without the spawn anchor: "
+                         "it will grade against box_y0-1")
+
+    def test_the_graded_verdict_is_a_pass_for_a_bot_back_on_its_own_surface(self):
+        # The end-to-end consequence, through the real predicate: with the
+        # anchored box the bot at its start surface passes; without it fails.
+        import world_checks as W
+        caller_box = {"box_x0": -2, "box_y0": 116, "box_z0": -2,
+                      "box_x1": 2, "box_y1": 120, "box_z1": 2,
+                      "surface_y": 114.0}
+        readings = self._readings(caller_box)
+        ok, why = W.in_box_ok(readings["bot_pos"], readings["box"],
+                              surface_y=readings["box"].get("surface_y"))
+        self.assertTrue(ok, why)
+
+
 class EndStateIsKeptForRegrading(unittest.TestCase):
     _BOX = {"box_x0": -2, "box_y0": 116, "box_z0": -2,
             "box_x1": 2, "box_y1": 120, "box_z1": 2, "surface_y": 114}

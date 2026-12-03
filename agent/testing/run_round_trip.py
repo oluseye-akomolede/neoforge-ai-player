@@ -341,7 +341,17 @@ def _gather_world_readings(world, task, anchor, night_start, box=None,
     if task.world_check == "return_to_box":
         if not box:
             raise OP.HarnessError("return_to_box: no clear box was captured")
-        return {"bot_pos": EW.read_bot_position(world, world.bot_name), "box": box}
+        # CARRY THE CALLER'S BOX, not a fresh one. The box built above carries
+        # `surface_y` (the spawn feet position) so the y band is anchored on
+        # the terrain the bot started on. Rebuilding it here from
+        # world_placeholders produced a box WITHOUT that key, so
+        # `in_box_ok` fell back to `box_y0 - 1` and graded every bot against a
+        # band that did not contain its own start surface -- pass 1 of the 5x
+        # run booked a bot standing dead-centre at (1.3,114.4,0.0) as "not back
+        # in the box" (lead ruling, 12-03). The anchored box is the only one
+        # that describes the order the bot was given.
+        return {"bot_pos": EW.read_bot_position(world, world.bot_name),
+                "box": dict(box)}
     if task.world_check == "mined":
         if inventory_start is None:
             raise OP.HarnessError(
