@@ -1364,7 +1364,12 @@ def read_surface_y(world: EvalWorld, bot_name: str, x: int, y: int, z: int,
     So walk DOWN from the reported y to the first non-air cell and return the
     cell above it: the feet position the world supports. Air is "minecraft:air",
     "minecraft:cave_air" or "minecraft:void_air"; anything else -- water, lava,
-    a slab -- is solid enough to stand on, which is what the check needs.
+    a slab -- counts as the surface, and that is deliberate (reviewer 04:19Z):
+    the check's band is [surface_y - 1, box_y1], so one block of sink is
+    tolerated, and a floor-only rule would sink the anchor BELOW a bot standing
+    on a slab or water and reject a legitimate return. The stricter rule is the
+    riskier error. A column with no non-air cell within reach raises instead of
+    guessing a floor.
 
     Raises rather than guessing when no floor is found within `max_drop`: a
     fabricated surface would silently mis-place the box, which is the bug this
