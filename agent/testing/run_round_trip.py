@@ -165,6 +165,51 @@ def _arm_from_call_records(log_text: str) -> tuple[bool | None, dict]:
     return (ev["frontier"] > 0), ev
 
 
+# The agent logs this the moment an order reaches the orchestrator, BEFORE any
+# planning. It is the readiness marker the void check keys on (lead ruling
+# 12-03, 19:36Z): "starting plan" is the wrong marker because a vague order
+# answered with a clarify request can legitimately never log a plan, so that
+# marker would call a real clarifying trial void.
+ORDER_RECEIVED_MARKER = "[Evaluator/orders]"
+
+
+def _agent_received_order(report: dict) -> bool | None:
+    """Did the agent ever receive the order? None when the log cannot be read.
+
+    A trial whose agent never reached this line was never asked to do anything:
+    the order was never sent because an earlier phase refused (e.g. the
+    displacement/teleport refusal), or the agent hung before subscribing.
+    Grading such a trial produces a BOT verdict ("the bot did not come back")
+    for work the bot was never given.
+
+    Measured on the 5x (240efca1): the ONLY trials with received=False are
+    p3- and p4-return_to_cleared, both of which the runner already records as
+    `harness refusal: bot could not be placed outside the return box`. They
+    carry no bot verdict once this check runs, which is correct.
+
+    NOT a motivating case (checked, and my first draft was wrong): earlier
+    drafts of this docstring cited p2-return_to_cleared. It DOES receive the
+    order (received=True, `world_check: bot at ...`); the "agent log ends at
+    the schema push" I first took as evidence was only the truncated tail of
+    a log that had already scrolled past the marker.
+
+    None (not False) when the log is missing or unreadable: an absent log is not
+    evidence that the order went unread, and silently voiding every trial whose
+    log capture failed would hide real failures. The caller only voids on an
+    explicit False.
+    """
+    logs = report.get("pod_logs") or {}
+    info = logs.get("agent") if isinstance(logs, dict) else None
+    path = info.get("path") if isinstance(info, dict) else None
+    if not path:
+        return None
+    try:
+        text = pathlib.Path(path).read_text(errors="replace")
+    except OSError:
+        return None
+    return ORDER_RECEIVED_MARKER in text
+
+
 def _label_arm_from_calls(report: dict) -> None:
     """Fold the served arm into `report["arm_model"]` from the pod's own log.
 
@@ -335,6 +380,26 @@ def main(argv=None) -> int:
             report["arm_model"] = {"tag": (report.get("arm_model") or {}).get("tag"),
                                    "frontier": None,
                                    "arm_error": f"{type(exc).__name__}: {exc}"}
+        # VOID, NOT FAILED, when the order never reached the agent. Placed here
+        # -- after the log is captured, before the report is saved -- so the
+        # verdict on disk is the corrected one. A trial the bot was never given
+        # must never carry a bot verdict; it carries agent_not_ready instead and
+        # leaves the graded denominator. On the 5x the only such trials are
+        # p3/p4-return_to_cleared, which refuse at displacement before an order
+        # is ever sent (see _agent_received_order for the corrected history).
+        # Only an explicit False voids; an unreadable log (None) leaves the
+        # original verdict alone, because a missing log is not proof of a miss.
+        try:
+            if _agent_received_order(report) is False:
+                report["harness_error"] = (
+                    "agent_not_ready: the agent never logged "
+                    f"'{ORDER_RECEIVED_MARKER}' -- it did not receive the order "
+                    "before the trial ended")
+                report["outcome"] = "harness error: agent_not_ready"
+                report["cause"] = "harness_error"
+                report["void"] = True
+        except Exception as exc:  # a void check must never lose the report
+            report["void_check_error"] = f"{type(exc).__name__}: {exc}"
         # THE VERDICT IS SAVED BEFORE TEARDOWN. Before this, the report lived
         # only in memory and was printed to stdout after the finally -- so a
         # teardown that raised (clear_area smoke5: `kubectl delete pod` timed out

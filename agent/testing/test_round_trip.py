@@ -1996,3 +1996,69 @@ class TheSpendCapIsEnforcedAtTheTrialBoundary(unittest.TestCase):
         halted by this gate -- the reason it is safe to land mid-run."""
         import l3_planner as L3
         self.assertEqual(L3.spend_snapshot()["usd"], 0.0)
+
+
+def _RECV():
+    """Resolve the gate from the ENTRY-POINT module (run_round_trip), not the
+    round_trip library: main() and the void check live there."""
+    import run_round_trip as R
+    return R._agent_received_order
+
+
+class OrderReadinessGateTest(unittest.TestCase):
+    """A trial the bot was never given must not carry a BOT verdict.
+
+    Measured on the 5x (240efca1): p3- and p4-return_to_cleared never received
+    an order -- the runner refused at displacement first -- yet a naive grader
+    calls them "the bot did not come back". The marker is the order line the
+    orchestrator logs on receipt, NOT "starting plan": a vague order answered
+    with a clarify request legitimately never logs a plan.
+
+    KILLS:
+      * voiding when the marker is present -> test_marks_a_trial_that_ran_void
+      * voiding on an UNREADABLE log (None mistaken for False)
+        -> test_unreadable_log_is_not_a_miss
+      * never voiding -> test_marks_a_trial_that_never_ran
+    """
+
+    def _report(self, log_text, tmpdir):
+        p = pathlib.Path(tmpdir) / "agent.log"
+        p.write_text(log_text)
+        return {"pod_logs": {"agent": {"path": str(p)}}, "outcome": "observed but NOT passed"}
+
+    def test_marks_a_trial_that_never_ran(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            rep = self._report("[test-world] schema pushed\n[end]\n", d)
+            self.assertIs(_RECV()(rep), False)
+
+    def test_marks_a_trial_that_ran_void(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            rep = self._report("[Evaluator/orders] got it\nstarting plan\n", d)
+            self.assertIs(_RECV()(rep), True)
+
+    def test_unreadable_log_is_not_a_miss(self):
+        # A missing log is NOT evidence the order went unread: voiding on it
+        # would hide every real failure whose capture happened to fail.
+        self.assertIsNone(_RECV()({"pod_logs": {}}))
+        self.assertIsNone(_RECV()(
+            {"pod_logs": {"agent": {"path": "/nonexistent/x.log"}}}))
+        self.assertIsNone(_RECV()({}))
+
+    def test_clarify_is_not_a_miss(self):
+        # A clarify reply never logs "starting plan" -- which is exactly why the
+        # marker is the order line. This proves the order line is enough.
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            rep = self._report(
+                "[Evaluator/orders] too vague\nasked_to_clarify\n", d)
+            self.assertIs(_RECV()(rep), True)
+
+
+class OrderReadinessMarkerBitesTest(unittest.TestCase):
+    """The marker string itself is load-bearing: mutate it and the gate breaks."""
+
+    def test_marker_matches_the_real_orchestrator_line(self):
+        import run_round_trip as R
+        self.assertEqual(R.ORDER_RECEIVED_MARKER, "[Evaluator/orders]")
