@@ -201,17 +201,26 @@ class TestDisplaceForReturn(unittest.TestCase):
     def _run(self, readback):
         import testing.eval_world as E
         sent = {}
-        orig_api, orig_pos = E._api_json, E.read_bot_position
+        orig_api, orig_pos, orig_sleep, orig_time = (
+            E._api_json, E.read_bot_position, E.time.sleep, E.time.time)
+        # The readback never matches the target for the refuse cases, so the
+        # real wait_for_bot_position would spin the full 30s real deadline.
+        # Advance a fake clock per read so the poll expires in one loop, and
+        # stub sleep so the poll never waits for real.
+        clock = {"t": 0.0}
 
         def fake_api(world, path, body=None, method="POST"):
             sent["path"] = path
             sent["body"] = body
             return {}
 
-        def fake_pos(world, bot, timeout_s=0, poll_s=0):
+        def fake_pos(world, bot, *a, **k):
+            clock["t"] += 1.0
             return readback
 
         E._api_json, E.read_bot_position = fake_api, fake_pos
+        E.time.sleep = lambda *_: None
+        E.time.time = lambda: clock["t"]
         try:
             # x,y,z = spawn (0,64,0); box +-2 => displaced to +15 must be OUT.
             rep = E.displace_for_return(
@@ -219,6 +228,7 @@ class TestDisplaceForReturn(unittest.TestCase):
                 x=0, y=64, z=0, box=self.BOX)
         finally:
             E._api_json, E.read_bot_position = orig_api, orig_pos
+            E.time.sleep, E.time.time = orig_sleep, orig_time
         return rep, sent
 
     def test_outside_pass(self):
@@ -238,29 +248,82 @@ class TestDisplaceForReturn(unittest.TestCase):
         self.assertFalse(rep["ok"], "unreadable read-back must refuse")
         self.assertIsNone(rep["inside_after"])
 
-    def test_a_refused_teleport_reports_the_post_outcome(self):
-        """_api_json never raises: it returns {"_rc", "_err"} on failure. When
-        the teleport POST is refused the failure text MUST carry that, or an
-        unmoved bot is indistinguishable from a rejected order. Live case
-        2026-12-03: sent (15,118,0), read back the untouched spawn."""
+    def test_displace_polls_through_a_stale_read_to_the_target(self):
+        """The real live failure (12-03): the teleport applies on the next
+        server tick, so an immediate read returns the PRE-move position. A
+        reader that answers the spawn N times then the target MUST still
+        displace -- this drives the actual displace_for_return path through a
+        stale-then-move sequence, so a single-read regression reddens it.
+
+        Patches only read_bot_position; the real wait_for_bot_position loop
+        runs. sleep is stubbed so the poll does not actually wait.
+        """
         import testing.eval_world as E
-        orig_api, orig_pos = E._api_json, E.read_bot_position
-        sent = {}
+        orig_api, orig_pos, orig_sleep = (
+            E._api_json, E.read_bot_position, E.time.sleep)
+        orig_wait = E.wait_for_bot_position
+        pre, target = {"x": 0.0, "y": 64.0, "z": 0.0}, {"x": 15.0, "y": 64.0, "z": 0.0}
+        reads = {"n": 0, "bot_position": None}
 
-        def refusing_api(world, path, body=None, method="POST"):
-            sent["body"] = body
-            return {"_rc": 1, "_err": "bot not ready (still spawning)"}
+        def fake_api(world, path, body=None, method="POST"):
+            return {"_rc": 0}
 
-        def unchanged_pos(world, bot, timeout_s=0, poll_s=0):
-            return {"x": 0.0, "y": 64.0, "z": 0.0}
+        def stale_then_move(world, bot, *a, **k):
+            reads["n"] += 1
+            # First 3 reads are the untouched spawn; the 4th lands.
+            return pre if reads["n"] <= 3 else target
 
-        E._api_json, E.read_bot_position = refusing_api, unchanged_pos
+        def capture_wait(*a, **k):
+            pos = orig_wait(*a, **k)
+            reads["bot_position"] = pos
+            return pos
+
+        E._api_json, E.read_bot_position = fake_api, stale_then_move
+        E.wait_for_bot_position = capture_wait
+        E.time.sleep = lambda *_: None
         try:
             rep = E.displace_for_return(
                 type("W", (), {"bot_name": "Evaluator"})(),
                 x=0, y=64, z=0, box=self.BOX)
         finally:
             E._api_json, E.read_bot_position = orig_api, orig_pos
+            E.wait_for_bot_position, E.time.sleep = orig_wait, orig_sleep
+        self.assertGreaterEqual(reads["n"], 4,
+                                "the poll must read past the stale answers")
+        # The position the helper settled on is the target, not the stale spawn.
+        self.assertEqual(reads["bot_position"], target)
+        self.assertTrue(rep["ok"], rep["failures"])
+        self.assertIs(rep["inside_after"], False)
+
+    def test_a_refused_teleport_reports_the_post_outcome(self):
+        """_api_json never raises: it returns {"_rc", "_err"} on failure. When
+        the teleport POST is refused the failure text MUST carry that, or an
+        unmoved bot is indistinguishable from a rejected order. Live case
+        2026-12-03: sent (15,118,0), read back the untouched spawn."""
+        import testing.eval_world as E
+        orig_api, orig_pos, orig_sleep, orig_time = (
+            E._api_json, E.read_bot_position, E.time.sleep, E.time.time)
+        sent = {}
+        clock = {"t": 0.0}
+
+        def refusing_api(world, path, body=None, method="POST"):
+            sent["body"] = body
+            return {"_rc": 1, "_err": "bot not ready (still spawning)"}
+
+        def unchanged_pos(world, bot, *a, **k):
+            clock["t"] += 1.0
+            return {"x": 0.0, "y": 64.0, "z": 0.0}
+
+        E._api_json, E.read_bot_position = refusing_api, unchanged_pos
+        E.time.sleep = lambda *_: None
+        E.time.time = lambda: clock["t"]
+        try:
+            rep = E.displace_for_return(
+                type("W", (), {"bot_name": "Evaluator"})(),
+                x=0, y=64, z=0, box=self.BOX)
+        finally:
+            E._api_json, E.read_bot_position = orig_api, orig_pos
+            E.time.sleep, E.time.time = orig_sleep, orig_time
         self.assertFalse(rep["ok"], "a refused teleport must refuse")
         text = " ".join(rep["failures"])
         self.assertIn("teleport POST failed", text)
