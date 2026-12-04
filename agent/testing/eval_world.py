@@ -1126,7 +1126,13 @@ def displace_for_return(world: EvalWorld, *, x: float, y: float, z: float,
     teleport_resp = _api_json(world, f"/bot/{world.bot_name}/teleport",
                               {"x": tx, "y": ty, "z": tz}, "POST")
     try:
-        pos = read_bot_position(world, world.bot_name, timeout_s=30, poll_s=1)
+        # Poll until it MATCHES the target: the teleport applies on the next
+        # server tick, and a single immediate read races that tick and can
+        # return the pre-teleport position (12-03 return_to_cleared read back
+        # (0,118,0) after asking for (15,118,0) though the POST said
+        # "teleported"). Same readback tolerance read_bot_position callers use.
+        pos = wait_for_bot_position(world, world.bot_name, tx, ty, tz,
+                                    timeout_s=30, poll_s=0.5)
         bx, by, bz = float(pos["x"]), float(pos["y"]), float(pos["z"])
     except (WorldReadingError, KeyError, TypeError, ValueError):
         bx = by = bz = None
@@ -1333,6 +1339,54 @@ def read_bot_position(world: EvalWorld, bot_name: str,
         f"bot {bot_name!r} never reported a position within {timeout_s}s; a "
         f"criterion naming a coordinate could not be built. Last output: "
         f"{last[-200:]!r}")
+
+
+def wait_for_bot_position(world: EvalWorld, bot_name: str,
+                          x: float, y: float, z: float, *,
+                          timeout_s: float = 30, poll_s: float = 0.5,
+                          tolerance_horizontal: float | None = None,
+                          tolerance_vertical: float | None = None) -> dict:
+    """Poll the bot's live position until it MATCHES (x,y,z), or time out.
+
+    Why this exists: `read_bot_position` returns the FIRST non-null position it
+    sees, which is right for "where is the bot now" but wrong right after a
+    teleport. The teleport POST is fire-and-forget on the server thread
+    (HttpApiServer schedules `bot.teleport` and replies 200 at once), so the move
+    applies on the NEXT server tick. A caller that reads once, immediately,
+    races that tick and can return the PRE-teleport position — the 12-03
+    return_to_cleared displacement read back the untouched spawn (0,118,0) after
+    asking for (15,118,0), a fresh bot teleported the same way moved in <0.5s.
+    Poll until the position lands, not until any position is reported.
+
+    Returns the last {"x","y","z","dimension"} seen (caller still checks it is
+    within tolerance). Never raises for a position that never arrives — the
+    caller decides, exactly as it did with a single read_bot_position call.
+    """
+    th = (ResetReport.TOLERANCE_HORIZONTAL
+          if tolerance_horizontal is None else tolerance_horizontal)
+    tv = (ResetReport.TOLERANCE_VERTICAL
+          if tolerance_vertical is None else tolerance_vertical)
+    deadline = time.time() + timeout_s
+    last = None
+    while True:
+        try:
+            pos = read_bot_position(world, bot_name,
+                                    timeout_s=max(1, int(timeout_s)),
+                                    poll_s=1)
+        except WorldReadingError:
+            if time.time() >= deadline:
+                if last is None:
+                    raise
+                return last
+            time.sleep(poll_s)
+            continue
+        last = pos
+        if (abs(pos["x"] - x) < th and abs(pos["y"] - y) < tv
+                and abs(pos["z"] - z) < th):
+            return pos
+        if time.time() >= deadline:
+            return pos
+        time.sleep(poll_s)
 
 
 def read_block_at(world: EvalWorld, bot_name: str, x: int, y: int, z: int) -> str:

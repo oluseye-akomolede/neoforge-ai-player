@@ -816,6 +816,52 @@ class ResetArenaTest(unittest.TestCase):
         self.assertFalse(rep.checks["bot_position"])
 
 
+class WaitForBotPositionTest(unittest.TestCase):
+    """After a teleport, poll until the position LANDS, not until the first
+    read returns (which races the server tick and returns the old position)."""
+
+    def test_stale_reads_before_the_move_are_not_returned_as_final(self):
+        # First reads return the untouched spawn; a later read returns the
+        # target. The wait must return the TARGET, not the first non-null read.
+        seq = [{"x": 0.0, "y": 118.0, "z": 0.0},
+               {"x": 0.0, "y": 118.0, "z": 0.0},
+               {"x": 15.0, "y": 118.0, "z": 0.0}]
+        calls = {"n": 0}
+
+        def staged(*a, **k):
+            i = min(calls["n"], len(seq) - 1)
+            calls["n"] += 1
+            return seq[i]
+
+        saved_pos, saved_sleep = EW.read_bot_position, EW.time.sleep
+        EW.read_bot_position = staged
+        EW.time.sleep = lambda *a: None
+        try:
+            got = EW.wait_for_bot_position(
+                mock.MagicMock(), "Evaluator", 15.0, 118.0, 0.0,
+                timeout_s=5, poll_s=0)
+        finally:
+            EW.read_bot_position, EW.time.sleep = saved_pos, saved_sleep
+        self.assertEqual((got["x"], got["y"], got["z"]), (15.0, 118.0, 0.0),
+                         "the wait returned a stale pre-move position")
+        self.assertGreaterEqual(calls["n"], 3, "did not re-poll past stale reads")
+
+    def test_a_bot_that_never_moves_returns_its_real_position_at_timeout(self):
+        # If it truly never moves, the wait returns the last read (the spawn) so
+        # the caller books the honest "wanted vs got" — it does not hang or lie.
+        stalled = {"x": 0.0, "y": 118.0, "z": 0.0}
+        saved_pos, saved_sleep = EW.read_bot_position, EW.time.sleep
+        EW.read_bot_position = lambda *a, **k: dict(stalled)
+        EW.time.sleep = lambda *a: None
+        try:
+            got = EW.wait_for_bot_position(
+                mock.MagicMock(), "Evaluator", 15.0, 118.0, 0.0,
+                timeout_s=0.01, poll_s=0)
+        finally:
+            EW.read_bot_position, EW.time.sleep = saved_pos, saved_sleep
+        self.assertEqual((got["x"], got["y"], got["z"]), (0.0, 118.0, 0.0))
+
+
 class RconCommandsTest(unittest.TestCase):
     """rcon_commands must EMBED the client, not import it in-pod.
 
