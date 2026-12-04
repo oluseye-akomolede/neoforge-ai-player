@@ -57,7 +57,13 @@ should stay.** My minor was wrong; the builder's correction is verified.
   (`"chop down all the trees around here"` / `"guard the farm until morning"`),
   and no eval order text remains in any `_PROMPT` constant.
 - The guard test `test_no_prompt_quotes_a_task_suite_order_or_its_output` is at
-  `test_l3_script_path.py:323`, passes at `e9b2ae8`.
+  `test_l3_script_path.py:323` (`TestThePlanPromptStatesWhenToScript`), passes at
+  `e9b2ae8`. I reproduced both polarities in clean copies: de-leaked prompt + guard
+  -> OK; `dc6e37a`'s prompt + guard -> FAILED with exactly the builder's 5 leaks
+  (`survive_night` once, `o1` across four 6-word runs). Their correction is
+  right, including their two misroutes: the guard is in `test_l3_script_path.py`,
+  not `tests/test_planner_prompts.py`, and `assertEqual([], leaks)` abbreviates
+  the list so the diff reads as one item.
 - Spec: both `planner-prompt-declines` and `gather-not-channel` validate
   `--strict` rc=0 at `e9b2ae8`; the spec's GIVEN clauses no longer quote suite
   orders; the "equivalent reword" concern is folded in as prose.
