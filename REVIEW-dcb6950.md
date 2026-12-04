@@ -75,6 +75,8 @@ fixed value, and matches or not on the first inner read — so both the old sing
 and the new polling code take the identical path. The test cannot distinguish them by
 construction.
 
+## RESOLVED in 3748401 — see the follow-up section at the end
+
 ## Required change
 
 Add a test that drives **`displace_for_return`** with a reader that returns the pre-move
@@ -111,3 +113,77 @@ Affected suites at `dcb6950`, clean archive:
 Full `discover -s . -t .` was attempted and hung >60s on the temp-DB setup (a second
 concurrent discover on the shared test DB); stopped per the repo's "don't run full suites
 repeatedly" rule. The three suites above are the ones that touch this change and all pass.
+
+---
+
+# Follow-up review: 3748401 (fixes the finding above)
+
+Rev `3748401`, parent `dcb6950`, branch `minecraft-wt-deepseek`. Clean
+`git archive 3748401` under `/tmp/rv-3748/clean`; `eval_world.py` is byte-identical to
+`dcb6950` (the commit touches only the test file — 67 insertions, 4 deletions). Suites run
+from `agent/` at `nice -n 19`.
+
+## Verdict: finding CLOSED — iteration is now pinned. One residual gap, noted, not blocking.
+
+### The claim, verified independently
+
+Builder: "reverting `displace_for_return` to a single `read_bot_position` reddens exactly
+this test ('1 not greater than or equal to 4'), nothing else.'
+
+Reproduced by me, not taken on trust:
+
+- **Clean tree**: `test_probe_perfect_build` Ran 31, OK, 0.015s. `test_eval_world` Ran 68 OK,
+  `test_round_trip` Ran 76 OK — 31+68+76 = 175, the builder's tally.
+- **Mutant 1 (call site → single read)**: reddens **exactly one** test,
+  `test_displace_polls_through_a_stale_read_to_the_target`, message
+  `1 not greater than or equal to 4 : the poll must read past the stale answers`.
+  `test_eval_world` 68 OK and `test_round_trip` 76 OK under the same mutant — nothing else reddens.
+- **Mutant 3 (helper returns the first read, call site intact)**: also reddens that one test.
+  So the test pins *iteration*, not merely "some function is called".
+
+Both claimed numbers verified. The false claim from `dcb6950` is now backed by real coverage,
+and the builder corrected the commit message rather than amending a pushed rev — the right call.
+
+### The test drives the real path
+
+It patches `read_bot_position` (3 stale reads then the target) and wraps — does not replace —
+`wait_for_bot_position`, so the real poll loop runs. `sleep` is stubbed. Confirmed by reading
+the diff and by the mutant behaviour: a wrapped-no-op would not redden on mutant 3.
+
+### Residual gap (narrow; worth a follow-up, not a blocker)
+
+**The test does not detect a dead match predicate.** Mutant 4 — isolated this time — kills
+only the tolerance comparison (`... and abs(pos["z"]-z) < th and False`), leaving the call
+site intact:
+
+- `test_probe_perfect_build`: **Ran 31, OK** (30s — it burns the real deadline).
+- Direct probe: the poll reads 61 times and *settles on the target anyway* — because when the
+  match never fires, the `if time.time() >= deadline: return pos` branch returns the **last**
+  read, and the 4th read already was the target. So `reads["bot_position"] == target` is
+  satisfied by the timeout path rather than the match path.
+
+This is the same shape as the original finding, one level down: the assertion accepts a value
+that a *different* code path also produces. It is real but low-stakes — the predicate is a
+tolerance compare, and both the spawn/target gap (15) and the verdict tolerance (6.0) dwarf the
+1.5/2.0 used here, so a dead predicate would make the poll slower, not wrong. Worth a test that
+returns a *near-miss* position (e.g. off by 1.0, inside tolerance) after the stale reads and
+asserts `n` is small — that would pin the predicate. Not required to land this.
+
+**Correction to my own work, recorded:** my first "M4 reddens it" run was contaminated — it ran
+in `/tmp/rv-3748/m1`, which still had mutant 1 applied, so the red belonged to M1, not the dead
+predicate. Redone from a fresh `clean` copy. Same class of error as the f102298 parent/tip swap:
+re-check which tree a result came from before reporting it.
+
+### Speed-up claim
+
+Clean tree is genuinely fast (0.015s, 31 OK). The builder's "175 tests in 4.2s" is consistent
+with what I measured suite-by-suite. Note the new test patches `sleep` but **not** `time.time`,
+so under a broken predicate (or a bot that never moves) it takes the full 30s — acceptable, and
+it is why my M2/M4 isolation runs were slow.
+
+### Not weakened
+
+Zero assertions removed from the existing tests (`git show ... | grep -c '^-.*assert'` = 0);
+the only deleted line is `fake_pos`'s signature change to `*a, **k`. The four existing
+displacement tests keep their assertions and gain a fake clock so the deadline expires in one
+loop.
