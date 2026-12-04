@@ -2139,7 +2139,9 @@ class TheRunLedgerCarriesSpendAcrossTrials(unittest.TestCase):
 
     Mutants that must redden:
       * drop `prior_usd` from the gate -> test_a_ledger_over_the_stop_mark_refuses
-      * treat an unreadable/empty COST log as $0 -> the two fail-closed tests
+      * replace instead of sum local+ledger -> test_the_gate_sums_local_and_ledger_spend_together
+      * count a frontier trial whose log has no COST line as $0 instead of
+        raising -> test_a_frontier_trial_with_no_cost_line_stops_the_run
     """
 
     def setUp(self):
@@ -2195,3 +2197,59 @@ class TheRunLedgerCarriesSpendAcrossTrials(unittest.TestCase):
         import l3_planner as L3
         with mock.patch.object(L3, "FRONTIER_STOP_USD", 4.0):
             L3.assert_can_start_trial()  # no raise: in-process spend is 0
+
+    def test_the_gate_sums_local_and_ledger_spend_together(self):
+        """Reviewer (12-04): M2 -- a gate that REPLACES local spend with the
+        ledger instead of summing stays green on every earlier test, because
+        those all zero _SPEND. With both addends non-zero and neither alone
+        over the stop mark, only a sum refuses.
+
+        Mutant that must redden: `spent = prior_usd` instead of
+        `spent += prior_usd` in assert_can_start_trial.
+        """
+        import l3_planner as L3
+        local, prior = 0.003, 0.004          # each alone < 0.006 stop mark
+        self.assertLess(local, 0.006)
+        self.assertLess(prior, 0.006)
+        with mock.patch.dict(L3._SPEND, {"usd": local}, clear=True), \
+             mock.patch.object(L3, "FRONTIER_STOP_USD", 0.006):
+            with self.assertRaises(L3.SpendCapReached):
+                L3.assert_can_start_trial(prior_usd=prior)
+
+    def test_a_frontier_trial_with_no_cost_line_stops_the_run(self):
+        """Reviewer (12-04): M1 -- replacing the fail-closed raise with a $0
+        default must redden THIS test.
+
+        The gate-level helper test asserts _metered_usd_from_log returns None;
+        it does not drive the runner's append block. This one drives main()'s
+        real ledger append with a frontier trial whose captured agent log has
+        no COST line, so the branch that decides $0-vs-refuse is exercised.
+        """
+        import tempfile, os
+        tmp = tempfile.mkdtemp()
+        agent_log = os.path.join(tmp, "agent.log")
+        # NO cost line: a frontier trial whose spend cannot be established.
+        with open(agent_log, "w") as f:
+            f.write("2026-12-04 INFO started\n")
+        ledger = os.path.join(tmp, "ledger.jsonl")
+
+        import run_round_trip as R
+        import eval_world as EW
+        import l3_planner as L3
+        import order_path as OP
+        world = mock.MagicMock()
+        argv = ["run_round_trip.py", "--task", "goto_coords", "--trial", "fx-m1",
+                "--frontier", "--ledger", ledger]
+        with mock.patch.object(EW, "create_eval_world", return_value=world), \
+             mock.patch.object(R, "_run_against_world", return_value=0), \
+             mock.patch.object(EW, "capture_pod_logs",
+                               return_value={"agent": {"path": agent_log}}), \
+             mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(L3, "frontier_enabled", return_value=True):
+            with self.assertRaises(OP.HarnessError) as cm:
+                R.main()
+        self.assertIn("spend unknown, refusing to continue", str(cm.exception))
+        # and it must NOT have written a $0 row that would let the run continue
+        self.assertFalse(os.path.exists(ledger) and
+                         open(ledger).read().strip(),
+                         "an unmeasured frontier trial must not append a row")
