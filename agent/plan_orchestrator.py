@@ -1084,6 +1084,11 @@ def _drop_for_block(block: str) -> str:
     for family, drop in _JAVA_CONTAINS_DROPS:
         if family in bare:
             return drop
+    # Java's log rule sits here in the cascade (after ancient_debris, before
+    # cobblestone) and derives its drop from the input. `_JAVA_CONTAINS_DROPS`
+    # holds constant-drop rules only, so this one is stated separately.
+    if _LOG_FAMILY in bare:
+        return bare
     return _JAVA_EXACT_DROPS.get(bare, bare)
 
 
@@ -1106,7 +1111,8 @@ def _bare_id(item: str) -> str:
 _JAVA_CONTAINS_DROPS = (
     # (substring Java tests with t.contains, the drop) — ORDER MATTERS: these
     # run before the exact-name checks, exactly as in Java. `iron_ore` catches
-    # deepslate_iron_ore; `quartz_ore` catches nether_quartz_ore.
+    # deepslate_iron_ore; `quartz_ore` catches nether_quartz_ore (verified: the
+    # substring is present, so Java's rule does match it).
     ("iron_ore", "raw_iron"),
     ("gold_ore", "raw_gold"),
     ("copper_ore", "raw_copper"),
@@ -1120,6 +1126,17 @@ _JAVA_CONTAINS_DROPS = (
     ("cobblestone", "cobblestone"),
     ("obsidian", "obsidian"),
 )
+
+# Java's log rule is the one `contains` rule whose drop is DERIVED from the
+# input rather than constant:
+#     if (t.contains("log")) return "minecraft:" + (namespace-stripped id)
+# MineBehavior.java:583. It sits between ancient_debris and cobblestone, so it
+# must be tested at that point in the order, not appended to the tuple above.
+# Today the fallback would agree for every log (a log's id is its own drop),
+# which is precisely why leaving the rule unmirrored went unnoticed: the two
+# implementations agree BY COINCIDENCE on this input class. Stating the rule
+# means a future fallback change cannot silently diverge from Java.
+_LOG_FAMILY = "log"
 
 # Exact-name drops, checked only after every `contains` rule has missed.
 _JAVA_EXACT_DROPS = {

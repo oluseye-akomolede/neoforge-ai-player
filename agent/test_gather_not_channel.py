@@ -194,14 +194,59 @@ class ParityTest(unittest.TestCase):
         return rules
 
     def _java_resolve(self, block):
-        """Apply the parsed Java rules to `block` in source order."""
+        """Apply resolveDrop's rules to `block` in source order.
+
+        The log rule is MODELLED here rather than parsed, deliberately. Its
+        return is a concatenation (`"minecraft:" + ...`), which the parser
+        does not match, so a parsed-rules-only model skips it on BOTH sides and
+        cannot tell the rule from the fallback (REVIEW-ab5ac69 item 1). Writing
+        the expected value out independently is what makes removing the rule
+        from the predicate actually redden this test.
+        """
         t = block.lower()
         stripped = t.split(":", 1)[1] if ":" in t else t
         for kind, name, item in self._java_drop_rules():
             if (kind == "contains" and name in t) or \
                (kind == "exact" and stripped == name):
                 return item
+            # Java: `if (t.contains("log")) return "minecraft:" + stripped`
+            # sits between ancient_debris and cobblestone in the cascade.
+            if kind == "contains" and name == "ancient_debris" \
+                    and "log" in t:
+                return stripped
         return stripped
+
+    def test_the_log_concat_rule_is_modelled_independently_of_the_parser(self):
+        """KILLS: the mutant REVIEW-ab5ac69 named — the predicate loses ONLY
+        the log rule, keeps everything else, and the whole suite stays green.
+
+        That mutant survived because both the parser and the predicate skipped
+        the log return, so they agreed on skipping it. This asserts the rule in
+        both directions: the parser does NOT see it (so it cannot be the thing
+        supplying the expectation), and the predicate DOES reproduce it."""
+        parsed = self._java_drop_rules()
+        self.assertNotIn("log", [name for _, name, _ in parsed],
+                         "the parser now matches the log-concatenation return; "
+                         "this model and the parser must not both cover it, or "
+                         "the independence this test relies on is gone")
+
+        # Prefixes Java's `contains("log")` must catch. A pure round-trip
+        # cannot distinguish rule from fallback -- the expected value is
+        # written out here, from Java's expression, not read from the code
+        # under test.
+        for block in ("oak_log", "spruce_log", "birch_log",
+                      "stripped_oak_log", "stripped_dark_oak_log",
+                      "minecraft:jungle_log", "acacia_log"):
+            # Java: `t.contains(":") ? t.split(":")[1] : t` — a bare id stays.
+            expected = block.split(":", 1)[1].lower() if ":" in block \
+                else block.lower()
+            self.assertEqual(
+                expected, plan_orchestrator._drop_for_block(block),
+                f"{block}: Java's log rule yields {expected!r}, the Python "
+                f"predicate yields "
+                f"{plan_orchestrator._drop_for_block(block)!r}")
+            # And the independence check above must hold for it too.
+            self.assertEqual(expected, self._java_resolve(block))
 
     def test_stone_maps_to_cobblestone_on_both_sides(self):
         # The one mapping the live defect turned on, pinned by name on both
