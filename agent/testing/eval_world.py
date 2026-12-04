@@ -231,6 +231,11 @@ class EvalWorld:
     agent_digest: str = ""
     l3_mechanism: str = ""
     bot_name: str = ""
+    # The frontier planner arm, OFF unless a trial opts in (see patch_pod).
+    # Both must be set to switch it on; neither is a secret (the key reaches
+    # the pod by valueFrom, never through here).
+    frontier_model: str = ""
+    frontier_url: str = ""
 
     def __post_init__(self):
         # Same RFC 1123 rule as world.TestWorld (which fixes TestWorld's own
@@ -337,6 +342,12 @@ def patch_pod(pod: dict, world: EvalWorld) -> dict:
     Raises rather than warns when a setting that decides what is measured
     cannot be applied: a silently unset SCRIPT_BOTS or an unrepointed bucket
     produces a run that measures nothing, and that failure belongs here.
+
+    The frontier arm is OFF unless `world.frontier_model`/`world.frontier_url`
+    are both set (the template ships them empty, and `frontier_enabled()` is
+    False while either is empty). That default is what keeps an ordinary eval
+    byte-for-byte identical to the local arm, so it is applied here as an
+    explicit opt-in rather than by editing the template.
     """
     meta = pod["metadata"]
     meta["name"] = world.pod_name
@@ -403,6 +414,20 @@ def patch_pod(pod: dict, world: EvalWorld) -> dict:
         "AIBOT_TRAJECTORY_DIR": TRAJECTORY_DIR,
         "L4_ENABLED": "false",
     }, append=True)
+
+    # 1.2 — the frontier arm, ONLY when this trial explicitly asked for it.
+    # Both vars must be non-empty or `frontier_enabled()` stays False; setting
+    # one alone would leave the pod silently on the local arm while the report
+    # said otherwise, so an incomplete request is refused rather than half-applied.
+    fm, fu = world.frontier_model, world.frontier_url
+    if fm or fu:
+        if not (fm and fu):
+            raise RuntimeError(
+                "frontier arm requested with only one of model/url "
+                f"(model={fm!r}, url={fu!r}); both are needed or the pod runs "
+                "the local arm while the trial claims frontier. Refusing.")
+        _set_env(agent, {"L3_FRONTIER_MODEL": fm, "L3_FRONTIER_URL": fu},
+                 append=False)
 
     # 1.2 — agent pinned by digest when given. `latest` + Always is what the
     # template ships, and it is exactly how an eval drifts off the image whose
@@ -508,7 +533,9 @@ def _psql_scalar(sql: str) -> dict:
 
 def create_eval_world(name: str, bot_name: str, seed: int = 20261130,
                       agent_digest: str = "", ttl: int = DEFAULT_RUN_TTL,
-                      task_timeout_s: int = 1800) -> EvalWorld:
+                      task_timeout_s: int = 1800,
+                      frontier_model: str = "",
+                      frontier_url: str = "") -> EvalWorld:
     """Create the run's single pod. Does NOT wait for it to boot.
 
     The per-run database is created with the SAME helper `world.py` uses, so
@@ -518,7 +545,8 @@ def create_eval_world(name: str, bot_name: str, seed: int = 20261130,
 
     w = EvalWorld(name=name, bot_name=bot_name, seed=seed,
                   agent_digest=agent_digest, ttl=ttl,
-                  task_timeout_s=task_timeout_s)
+                  task_timeout_s=task_timeout_s,
+                  frontier_model=frontier_model, frontier_url=frontier_url)
     pod = patch_pod(_load_template(), w)
 
     # One TestWorld, built from the bare run name, is the single source of the

@@ -180,6 +180,51 @@ class CredentialFreeTest(unittest.TestCase):
                 EW.patch_pod(pod, w)
 
 
+class FrontierArmPodTest(unittest.TestCase):
+    """The frontier arm is an explicit per-trial opt-in, never a template edit.
+
+    The property that matters most is the DEFAULT: an ordinary eval pod must
+    keep the template's empty L3_FRONTIER_* values, so it behaves byte-for-byte
+    as the local arm. A change that switched the arm on by default would spend
+    the owner's money on every trial, and would do it silently.
+    """
+
+    def _agent_env(self, pod):
+        return {e["name"]: e.get("value")
+                for e in EW._find_container(pod, "agent").get("env", [])}
+
+    def test_default_pod_leaves_the_frontier_arm_off(self):
+        w = EW.EvalWorld(name="o2-frontier-default", bot_name="EvalBot")
+        pod = EW.patch_pod(EW._load_template(), w)
+        env = self._agent_env(pod)
+        # Empty is what the template ships and what frontier_enabled() reads as
+        # False. Asserting the KEY, not just falsiness: a pod that omitted the
+        # var entirely would also be "off", but only by omission.
+        self.assertEqual(env.get("L3_FRONTIER_MODEL"), "")
+        self.assertEqual(env.get("L3_FRONTIER_URL"), "")
+
+    def test_opting_in_sets_both_vars(self):
+        w = EW.EvalWorld(name="o2-frontier-on", bot_name="EvalBot",
+                         frontier_model="deepseek-flash",
+                         frontier_url="https://api.deepseek.com/v1")
+        pod = EW.patch_pod(EW._load_template(), w)
+        env = self._agent_env(pod)
+        self.assertEqual(env.get("L3_FRONTIER_MODEL"), "deepseek-flash")
+        self.assertEqual(env.get("L3_FRONTIER_URL"), "https://api.deepseek.com/v1")
+
+    def test_a_half_requested_arm_is_refused_not_half_applied(self):
+        """frontier_enabled() needs BOTH vars. Setting one would leave the pod
+        on the local arm while the trial's report claimed frontier — the exact
+        mislabelling the arm verdict exists to prevent. Refuse instead.
+        """
+        for model, url in (("deepseek-flash", ""), ("", "https://x/v1")):
+            w = EW.EvalWorld(name="o2-frontier-half", bot_name="EvalBot",
+                             frontier_model=model, frontier_url=url)
+            with self.assertRaises(Exception,
+                                   msg=f"half arm not refused ({model!r},{url!r})"):
+                EW.patch_pod(EW._load_template(), w)
+
+
 class MeasureBootMemoryTest(unittest.TestCase):
     """measure_boot must report anon next to peak, or say why it could not.
 

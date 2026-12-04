@@ -227,6 +227,17 @@ def main(argv=None) -> int:
     ap.add_argument("--plan-timeout", type=int, default=900)
     ap.add_argument("--close-timeout", type=int, default=900)
     ap.add_argument("--json", action="store_true")
+    # The frontier arm is OFF by default and costs real money, so it is an
+    # explicit opt-in with the model and URL NAMED on the command line rather
+    # than baked into the template. Neither is a secret: the API key reaches
+    # the pod by valueFrom (codesystem-deepseek:api-key) and never passes
+    # through this process. Both must be given, or the arm is not enabled.
+    ap.add_argument("--frontier", action="store_true",
+                    help="serve L3 calls from the paid frontier arm")
+    ap.add_argument("--frontier-model", default="deepseek-flash",
+                    help="the frontier model tag (default: deepseek-flash)")
+    ap.add_argument("--frontier-url", default="https://api.deepseek.com/v1",
+                    help="the frontier chat-completions base URL")
     args = ap.parse_args(argv)
 
     task = next((t for t in TS.TASKS if t.name == args.task), None)
@@ -296,7 +307,9 @@ def main(argv=None) -> int:
 
     world = EW.create_eval_world(
         name, args.bot, seed=args.seed,
-        task_timeout_s=max(args.plan_timeout, args.close_timeout))
+        task_timeout_s=max(args.plan_timeout, args.close_timeout),
+        frontier_model=(args.frontier_model if args.frontier else ""),
+        frontier_url=(args.frontier_url if args.frontier else ""))
     report["pod"] = world.pod_name
     report["pod_deadline_s"] = world.pod_deadline_s
     report["db"] = world.test_db
@@ -533,7 +546,9 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # L3_FRONTIER_* from os.getenv here would describe the HOST running this
     # harness, not the pod, so a local harness driving a frontier pod (or the
     # reverse) would be labelled with the wrong arm.
-    report["arm_model"] = {"tag": mr.get("model"), "frontier": _ARM_PENDING}
+    report["arm_model"] = {"tag": mr.get("model"), "frontier": _ARM_PENDING,
+                           "frontier_requested": bool(
+                               getattr(args, "frontier", False))}
 
     # 1.2: the eval bot must reach L3 the way prod's bots do. The agent prints
     # one "planning path:" line per bot from planner.l3_path_enabled, so this
