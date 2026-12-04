@@ -1064,14 +1064,27 @@ def _gather_targets(directives: list[dict]) -> set[str]:
             continue
         # Guard BOTH ids: the target as written, and the item it actually
         # yields. mine_stone's criterion counts cobblestone (stone's drop),
-        # so guarding only "stone" would leave the channel in place. The list
-        # is deliberately block->drop only for the cases where the name
-        # differs; anything else drops under its own id.
-        for candidate in (target, _BLOCK_TO_DROP.get(_bare_id(target), target)):
+        # so guarding only "stone" would leave the channel in place.
+        for candidate in (target, _drop_for_block(target)):
             if ":" not in candidate:
                 candidate = "minecraft:" + candidate
             out.add(candidate)
     return out
+
+
+def _drop_for_block(block: str) -> str:
+    """Bare block id -> bare item id it drops, mirroring MineBehavior.resolveDrop.
+
+    Java's ordering is reproduced exactly: `t.contains(family)` rules first,
+    then exact-name equality, then a fallback to the block's own id. A block
+    Java resolves through that fallback drops under its own name, which is why
+    the default is the block itself and not None.
+    """
+    bare = _bare_id(block).lower()
+    for family, drop in _JAVA_CONTAINS_DROPS:
+        if family in bare:
+            return drop
+    return _JAVA_EXACT_DROPS.get(bare, bare)
 
 
 def _bare_id(item: str) -> str:
@@ -1079,34 +1092,43 @@ def _bare_id(item: str) -> str:
     return item.split(":", 1)[1] if ":" in item else item
 
 
-# Block -> the item it drops, only where the two differ. Must stay in step with
+# Block -> the item it drops, only where the two differ. Mirrors
 # MineBehavior.resolveDrop (MineBehavior.java:570-598), which is the authority
-# for what a MINE of a block actually yields. Covered here: every entry that
-# table names explicitly. Blocks it resolves through the generic
-# "minecraft:<target>" fallback drop under their own id, so they need no entry.
+# for what a MINE of a block actually yields.
 #
-# Drift risk: if resolveDrop gains a mapping and this table does not, a gather
-# of that block is no longer protected from pre-provisioning. The parity test
-# (test_gather_not_channel.ParityTest) pins the entries that overlap.
-_BLOCK_TO_DROP = {
+# This is a PREDICATE, not a dict, because Java's resolveDrop is one: it matches
+# families with `t.contains(...)` BEFORE the exact-name equality checks. An
+# exact-key table cannot reproduce that, and an earlier version of this code
+# shipped with exactly that bug — `deepslate_iron_ore` matched none of its keys,
+# so a MINE of it pre-provisioned raw_iron, the very item its criterion counts.
+# Enumerating every name a `contains` rule covers is not possible in general, so
+# the rule itself is mirrored instead.
+_JAVA_CONTAINS_DROPS = (
+    # (substring Java tests with t.contains, the drop) — ORDER MATTERS: these
+    # run before the exact-name checks, exactly as in Java. `iron_ore` catches
+    # deepslate_iron_ore; `quartz_ore` catches nether_quartz_ore.
+    ("iron_ore", "raw_iron"),
+    ("gold_ore", "raw_gold"),
+    ("copper_ore", "raw_copper"),
+    ("coal_ore", "coal"),
+    ("diamond_ore", "diamond"),
+    ("emerald_ore", "emerald"),
+    ("lapis_ore", "lapis_lazuli"),
+    ("redstone_ore", "redstone"),
+    ("quartz_ore", "quartz"),
+    ("ancient_debris", "ancient_debris"),
+    ("cobblestone", "cobblestone"),
+    ("obsidian", "obsidian"),
+)
+
+# Exact-name drops, checked only after every `contains` rule has missed.
+_JAVA_EXACT_DROPS = {
     "stone": "cobblestone",
-    "cobblestone": "cobblestone",
-    "iron_ore": "raw_iron",
-    "gold_ore": "raw_gold",
-    "copper_ore": "raw_copper",
-    "coal_ore": "coal",
-    "diamond_ore": "diamond",
-    "emerald_ore": "emerald",
-    "lapis_ore": "lapis_lazuli",
-    "redstone_ore": "redstone",
-    "quartz_ore": "quartz",
-    "ancient_debris": "ancient_debris",
     "sand": "sand",
     "red_sand": "sand",
     "gravel": "gravel",
     "dirt": "dirt",
     "clay": "clay_ball",
-    "obsidian": "obsidian",
 }
 
 

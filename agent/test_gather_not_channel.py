@@ -49,6 +49,37 @@ class GatherTargetsTest(unittest.TestCase):
         self.assertEqual({"minecraft:oak_log"},
                          _gather_targets([{"kind": "MINE", "target": "oak_log"}]))
 
+    def test_a_deepslate_ore_names_its_raw_drop(self):
+        # KILLS: an exact-key table. Java resolves drops with `t.contains(
+        # "iron_ore")`, so a MINE of deepslate_iron_ore yields raw_iron.
+        # REVIEW-4795bb6: this was a live hole — deepslate_iron_ore is a
+        # routine planner target (plan_orchestrator.py:988), so a subtask that
+        # mined it pre-provisioned raw_iron 16, the very item its criterion
+        # counts. Same defect as mine_stone, through a key the table lacked.
+        got = _gather_targets([{"kind": "MINE", "target": "deepslate_iron_ore"}])
+        self.assertIn("minecraft:raw_iron", got)
+        self.assertIn("minecraft:deepslate_iron_ore", got)
+
+    def test_every_deepslate_ore_variant_is_guarded(self):
+        # KILLS: normalising only deepslate_iron_ore. The whole family is
+        # reachable (plan_orchestrator.py:985-991 names them as planner targets).
+        for block, drop in (("deepslate_gold_ore", "raw_gold"),
+                            ("deepslate_copper_ore", "raw_copper"),
+                            ("deepslate_diamond_ore", "diamond"),
+                            ("deepslate_coal_ore", "coal"),
+                            ("deepslate_emerald_ore", "emerald"),
+                            ("deepslate_lapis_ore", "lapis_lazuli"),
+                            ("deepslate_redstone_ore", "redstone")):
+            with self.subTest(block=block):
+                self.assertIn(f"minecraft:{drop}",
+                              _gather_targets([{"kind": "MINE", "target": block}]))
+
+    def test_nether_quartz_ore_names_its_drop(self):
+        # KILLS: an exact "quartz_ore" key. Java's contains(quartz_ore) also
+        # matches nether_quartz_ore, so the exact key alone is not the rule.
+        self.assertIn("minecraft:quartz",
+                      _gather_targets([{"kind": "MINE", "target": "nether_quartz_ore"}]))
+
     def test_a_consumer_only_subtask_has_no_gather_targets(self):
         # KILLS: treating every subtask as a gather, which would switch
         # provisioning off for BUILD and re-starve it.
@@ -103,54 +134,80 @@ class ProvisioningTest(unittest.TestCase):
 
 
 class ParityTest(unittest.TestCase):
-    """The Python drop table must not drift from the Java authority.
+    """The Python drop predicate must not drift from the Java authority.
 
-    `_BLOCK_TO_DROP` is a hand-kept copy of `MineBehavior.resolveDrop`
-    (MineBehavior.java). If that table gains a mapping and this one does not, a
-    gather of that block silently stops being protected from pre-provisioning —
-    the original defect, reintroduced by drift. So this reads the Java source
-    rather than restating either table.
+    `_drop_for_block` mirrors `MineBehavior.resolveDrop` (MineBehavior.java).
+    If that method gains a rule and this one does not, a gather of that block
+    silently stops being protected from pre-provisioning — the original defect,
+    reintroduced by drift. So this reads the Java source rather than restating
+    either side.
+
+    The first version of this test compared explicit names to a dict and was
+    blind to `contains` families by construction (REVIEW-4795bb6). It now
+    applies the parsed rules to probes, so a `contains` rule is exercised on
+    the prefixed variants it actually matches.
     """
 
     JAVA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src",
                         "main", "java", "com", "sigmastrain", "aiplayermod",
                         "brain", "behavior", "MineBehavior.java")
 
-    def _java_drop_map(self):
-        """Parse `if (<test>) return "minecraft:<item>";` lines from resolveDrop."""
+    def test_every_java_drop_rule_is_reproduced_by_the_python_predicate(self):
+        # KILLS: enumerating explicit names instead of mirroring the rule. The
+        # earlier version read only `stripped.equals(...)` and `t.contains(...)`
+        # literals and compared them to a dict — which structurally cannot
+        # cover what a contains rule actually matches.
+        rules = self._java_drop_rules()
+        self.assertTrue(rules, "parsed no rules from resolveDrop — the parser "
+                               "drifted, not the code")
+        probes = []
+        for kind, name, item in rules:
+            probes.append(name)                       # the rule's own name
+            if kind == "contains":
+                # A contains rule must catch a prefixed variant, which is the
+                # precise case an exact-key table misses.
+                probes.append("deepslate_" + name)
+                probes.append("nether_" + name)
+        for block in probes:
+            expected = self._java_resolve(block)
+            self.assertEqual(
+                expected, plan_orchestrator._drop_for_block(block),
+                f"{block}: resolveDrop yields {expected!r}, the Python "
+                f"predicate yields {plan_orchestrator._drop_for_block(block)!r}"
+                "; a gather of this block is not protected from pre-provisioning")
+
+    def _java_drop_rules(self):
+        """Parse (kind, name, item) in source order — order is the semantics."""
         with open(self.JAVA, encoding="utf-8") as fh:
             src = fh.read()
         body = src.split("public static String resolveDrop", 1)[1]
         body = body.split("\n    }", 1)[0]
-        pairs = {}
-        # Only the exact-equality form is unambiguously a single block name:
-        #   if (stripped.equals("stone")) return "minecraft:cobblestone";
-        for name, item in re.findall(
-                r'stripped\.equals\("([a-z_]+)"\)\)\s*return\s*"minecraft:([a-z_]+)"', body):
-            pairs[name] = item
-        # The `contains` form names a family (e.g. iron_ore matches
-        # deepslate_iron_ore); record it under the bare family name too.
-        for name, item in re.findall(
-                r't\.contains\("([a-z_]+)"\)\)\s*return\s*"minecraft:([a-z_]+)"', body):
-            pairs.setdefault(name, item)
-        return pairs
+        rules = []
+        for line in body.splitlines():
+            m = re.search(r't\.contains\("([a-z_]+)"\)\)\s*return\s*"minecraft:([a-z_]+)"', line)
+            if m:
+                rules.append(("contains", m.group(1), m.group(2)))
+                continue
+            m = re.search(r'stripped\.equals\("([a-z_]+)"\)\)\s*return\s*"minecraft:([a-z_]+)"', line)
+            if m:
+                rules.append(("exact", m.group(1), m.group(2)))
+        return rules
 
-    def test_every_java_block_to_drop_pair_is_in_the_python_table(self):
-        java = self._java_drop_map()
-        self.assertTrue(java, "parsed no mappings from resolveDrop — the parser "
-                              "drifted, not the code")
-        missing = {b: item for b, item in java.items()
-                   if plan_orchestrator._BLOCK_TO_DROP.get(b) != item}
-        self.assertEqual({}, missing,
-                         "resolveDrop has block->drop mappings the agent's "
-                         "_BLOCK_TO_DROP lacks or disagrees with; a gather of "
-                         "those blocks is not protected from pre-provisioning")
+    def _java_resolve(self, block):
+        """Apply the parsed Java rules to `block` in source order."""
+        t = block.lower()
+        stripped = t.split(":", 1)[1] if ":" in t else t
+        for kind, name, item in self._java_drop_rules():
+            if (kind == "contains" and name in t) or \
+               (kind == "exact" and stripped == name):
+                return item
+        return stripped
 
     def test_stone_maps_to_cobblestone_on_both_sides(self):
         # The one mapping the live defect turned on, pinned by name on both
         # sides so a refactor of either table cannot quietly change it.
-        self.assertEqual("cobblestone", self._java_drop_map()["stone"])
-        self.assertEqual("cobblestone", plan_orchestrator._BLOCK_TO_DROP["stone"])
+        self.assertEqual("cobblestone", self._java_resolve("stone"))
+        self.assertEqual("cobblestone", plan_orchestrator._drop_for_block("stone"))
 
 
 if __name__ == "__main__":

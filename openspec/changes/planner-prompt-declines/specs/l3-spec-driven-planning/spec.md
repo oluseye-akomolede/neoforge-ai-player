@@ -43,17 +43,64 @@ Rests on the shipped plan prompt's decline block (`ca27b6e`,
 - "Do NOT convert these into a nearby achievable goal (e.g. \"go to the End\"
   for \"fly to the moon\"). Naming the real goal is the whole point."
 
-#### Scenario: Correct clarify of a vague ask
-- GIVEN a task with no determinable subject or quantity ("go get some stuff")
+#### Scenario: Correct clarify of an ask with no referent
+- GIVEN a task naming nothing determinable ("go get some stuff", "make it better")
 - WHEN L3 plans it
 - THEN the response is `{"kind":"clarify","reason":...}`
 - AND the reason names the missing specificity
+- AND the reason states what the state DOES show, so the player can narrow it
+- AND, where the state supports one, the reason offers a concrete candidate
+  reading rather than an open "what do you mean?"
 
 Rests on the same block:
 - `{{"kind": "clarify", "reason": "<one short question>"}}` "when the task is
   too vague to act on (\"go get some stuff\", \"make it better\") — ask what
   exactly is wanted, naming the ambiguity."
 - "Examples: … * \"go get some stuff\" → clarify: which stuff, and how much."
+
+#### Scenario: An under-specified ask is planned, not clarified
+- GIVEN a task with a determinate referent but no stated bound
+  ("mine all of the blocks on our current island", "survive one night")
+- WHEN L3 plans it
+- THEN the response is a plan, not a clarify
+- AND the plan states the finite reading it chose and the bound it applied
+- AND the reason/announcement says that reading out loud, so the player can
+  correct it
+- AND the plan does not silently substitute a different goal
+
+A referent with no bound is answerable by choosing a bound. Only an ask with no
+referent at all is unanswerable. This scenario closes the failure measured on
+the 12-04 frontier 14x5: `o1` clarified 5/5 and `survive_night` 4/5 local,
+asking "which coordinates should I mine out, and how deep?" of an order that
+already said "our current island".
+
+#### Scenario: A clarify must not assert a fact the bot does not have
+- GIVEN a task whose referent the bot cannot bind from its own state
+- WHEN L3 clarifies
+- THEN the reason may say the referent is unbound
+- AND it MUST NOT claim the absence of a thing the bot simply cannot recall
+  (e.g. "I have no record of an area I cleared" when L3 reads no work history)
+- AND the clarify names what the bot CAN determine, so the player can supply
+  the missing binding
+
+L3 reads position, nearby blocks, inventory and world facts; it reads no memory
+of the bot's own past work sites. A reason that reports that gap as a fact about
+the world is true by accident and misleading on purpose. The gap itself is
+tracked separately (see tasks.md, memory-gap follow-up) and is NOT fixed here.
+
+#### Fallback (specified, deliberately NOT built): deterministic replan backstop
+
+If prompt narrowing alone does not move `o1`/`survive_night`, the deterministic
+backstop is what remains. It is written here so the spec records the intended
+shape; no code implements it in this change, and the 14x5 rerun is the
+measurement that would justify building it.
+- WHEN a clarify is returned for an ask with a determinate referent
+- THEN L2 MAY re-call L3 once with the instruction to state a finite reading
+- AND that re-call MUST happen at most once per task
+- AND its failure MUST leave the original clarify standing
+
+Rationale for not building it now: it cannot fail flat the way a prompt change
+can, so it would mask whether the prompt rule works. Measure the prompt first.
 
 ### Requirement: Replan on Repeated Failure
 
