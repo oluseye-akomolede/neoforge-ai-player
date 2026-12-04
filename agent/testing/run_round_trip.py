@@ -650,8 +650,24 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         # moves down to min - 1 (in_box_ok computes that from `surface_y`).
         print(f"  surface_source: anchor column read {cy}; measuring footprint "
               f"radius {r} for the lowest surface")
-        footprint_min = EW.read_footprint_min_surface_y(
-            world, world.bot_name, cx, cy, cz, r)
+        try:
+            footprint_min = EW.read_footprint_min_surface_y(
+                world, world.bot_name, cx, cy, cz, r)
+        except EW.WorldReadingError as exc:
+            # read_surface_y raises when a footprint column has no readable
+            # floor. Before this read the anchoring touched ONE column; the
+            # footprint read touches all (2r+1)^2, so an edge column can raise
+            # where it never was read before. Left unhandled the exception
+            # escapes this function (only `main`'s `except OP.HarnessError`
+            # catches harness faults, and a WorldReadingError is not one) and
+            # the trial lands with no outcome and no harness_error. Book it a
+            # harness ERROR here, exactly as the sibling world-check read does,
+            # so a report still lands and the smoke classifier books ERROR.
+            # The helper's raise is correct (a fabricated surface is worse);
+            # only the caller handles it.
+            report["harness_error"] = f"return_to_box: footprint: {exc}"
+            report["outcome"] = "harness error: " + report["harness_error"]
+            return 1
         # `surface_y` is the feet position the check anchors its y band on:
         # band [surface_y - 1, box_y1]. Use the footprint minimum so every
         # returned position on the box's own terrain is accepted.

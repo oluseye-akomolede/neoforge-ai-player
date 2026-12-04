@@ -1675,6 +1675,77 @@ class TheBoxAnchorsOnTheLowestFootprintSurface(unittest.TestCase):
             with self.assertRaises(EW.WorldReadingError):
                 EW.read_footprint_min_surface_y(world, "Evaluator", 0, 118, 0, 2)
 
+    def test_an_unreadable_footprint_column_books_a_harness_error(self):
+        # The footprint read touches all (2r+1)^2 columns; an EDGE column with
+        # no readable floor raises WorldReadingError where the old single-column
+        # anchor never read. It must be booked a harness ERROR in the report,
+        # not escape unhandled (which left no outcome and no harness_error) and
+        # not be swallowed as a bot FAIL. Drives `_run_against_world`, the seam.
+        import types as _t
+        from unittest import mock
+        import run_round_trip as R
+        import eval_world as EW
+        import order_path as OP
+        import round_trip as RT
+        import task_suite as TS
+
+        args = _t.SimpleNamespace(trial="t1", plan_timeout=1,
+                                  close_timeout=1, model=None)
+        task = next(t for t in TS.TASKS if t.name == "return_to_cleared")
+        report = {"steps": [], "model_resolved": {"model": "m"}}
+
+        def step(label, value=None):
+            d = {"step": label}
+            report["steps"].append(d)
+            return d
+
+        world = _t.SimpleNamespace(bot_name="Evaluator", pod_name="p",
+                                   namespace="ns")
+
+        def holey(_world, _bot, _cx, _cy, _cz, _r, max_drop=16):
+            raise EW.WorldReadingError(
+                "no surface within 16 blocks below (2,115,-2); the bot's "
+                "anti-fall position is not a readable floor")
+
+        with mock.patch.object(EW, "measure_boot",
+                               return_value={"memory_peak_bytes": 1}), \
+             mock.patch.object(OP, "assert_no_oom_kill",
+                               return_value={"memory.max": "1"}), \
+             mock.patch.object(EW, "mod_set_identity", return_value={}), \
+             mock.patch.object(EW, "assert_db_reachable", return_value={}), \
+             mock.patch.object(EW, "assert_scoring_flags", return_value={}), \
+             mock.patch.object(R, "_set_bot_model", return_value={"model": "m"}), \
+             mock.patch.object(EW, "agent_startup_evidence",
+                               return_value={"found": True}), \
+             mock.patch.object(EW, "reset_plan_memory",
+                               return_value={"clean": True}), \
+             mock.patch.object(EW, "reset_arena",
+                               return_value=_t.SimpleNamespace(
+                                   ok=True, failures=[],
+                                   __dict__={"ok": True, "failures": []})), \
+             mock.patch.object(RT, "world_placeholders",
+                               return_value={"spawn": {"x": 0, "y": 118,
+                                                       "z": 0},
+                                             "box_x0": -2, "box_y0": 116,
+                                             "box_z0": -2, "box_x1": 2,
+                                             "box_y1": 120, "box_z1": 2}), \
+             mock.patch.object(EW, "read_surface_y", return_value=118.0), \
+             mock.patch.object(EW, "read_footprint_min_surface_y",
+                               side_effect=holey):
+            rc = R._run_against_world(world, task, args, report, step, "x")
+
+        self.assertEqual(rc, 1, "an unreadable footprint is not a pass")
+        self.assertIn("footprint", report.get("harness_error", ""),
+                      f"harness_error must name the footprint read: "
+                      f"{report.get('harness_error')!r}")
+        self.assertTrue(str(report.get("outcome", "")).startswith(
+            "harness error:"),
+            f"the trial must book a harness ERROR, not land with no outcome: "
+            f"{report.get('outcome')!r}")
+        import run_smoke_table as ST
+        self.assertTrue(ST._is_harness_outcome(report["outcome"]),
+                        "the smoke classifier must agree it is a harness error")
+
 
 class EndStateIsKeptForRegrading(unittest.TestCase):
     _BOX = {"box_x0": -2, "box_y0": 116, "box_z0": -2,
