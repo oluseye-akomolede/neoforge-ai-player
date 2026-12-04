@@ -106,3 +106,56 @@
       reading of which figure is exec is the builder's; the figures are the lead's.
 - [x] 4.5 No image build until the lead asks.
       No image was built by the builder.
+
+## 5. Referent-but-unbounded asks (lead ruling 12-04 18:27Z)
+
+Driven by the 12-04 frontier 14x5: `o1` clarified 5/5 frontier and 5/5 local,
+`survive_night` 4/5 local. Orders: "mine all of the blocks on our current
+island", "survive one night". Each has a determinate referent and no stated
+bound; the prompt's clarify clause only described asks with NO referent
+("go get some stuff"), so the model over-applied it.
+
+- [x] 5.1 Narrow the clarify clause in `_PLAN_SYSTEM_PROMPT`: a clarify is for
+      an ask with no determinable referent; an ask with a referent but no bound
+      gets a plan stating the finite reading it chose. Done: clause now says
+      ONLY when the task names nothing determinate, names o1/survive_night as
+      the plan case, and forbids asserting a fact outside the given state.
+- [x] 5.2 Test: prompt text carries the narrowing AND the unbounded case is not
+      described as clarify-able, AND the no-referent case still clarifies.
+      3 tests added to test_l3_script_path.TestThePlanPromptStatesWhenToScript.
+      Mutant proved: restoring the old over-broad clause reddens all 3.
+      A real find while writing them — the source line-wrapped "survive one
+      night" across a newline, so the phrase a model must match was not
+      contiguous. Fixed the prompt, not the test.
+- [x] 5.3 Spec delta written (l3-spec-driven-planning): "An under-specified ask
+      is planned, not clarified", "Correct clarify of an ask with no referent",
+      "A clarify must not assert a fact the bot does not have", plus the
+      fallback below. `openspec validate` passes.
+      Note `openspec validate` was run BEFORE 5.1/5.2 existed; it re-runs at
+      commit.
+
+### Fallback: deterministic replan backstop — SPEC'D, NOT BUILT
+
+Lead ruling 12-04 18:27Z: write it into the spec as the fallback, do not build
+it. The 14x5 rerun is the measurement and a flat result is an answer.
+
+- [x] 5.4 Spec'd in the delta as "Fallback (specified, deliberately NOT built)".
+- [x] 5.5 NOT BUILT, by ruling. No code implements it in this change.
+
+### o3: no fake arrival (lead ruling 12-04 18:27Z)
+
+The lead rejected the "act on the ground under me" reading: a plan that mines
+where the bot already stands does nothing and reports arrival. o3's real cause
+is missing memory — L3 reads no record of the bot's own work sites — which is a
+separate, larger change and OUT OF SCOPE for this row.
+
+- [x] 5.6 Spec'd only that a clarify must not assert a fact the bot cannot know
+      (the "no record of an area I cleared" reason is true by accident).
+- [x] 5.7 Follow-up row to the lead for the memory gap, no code. EXPECTED:
+      o3 stays 0/5 in the rerun; the lead tells the owner why.
+
+### Measurement (lead ruling 12-04 18:27Z)
+
+- [ ] 5.8 One rerun covers both changes: the table is per task. MINE fix moves
+      mine_stone; clarify fix moves o1 and survive_night. `o1` also mines, so
+      any `o1` gain is credited to BOTH changes, not one.

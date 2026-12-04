@@ -283,6 +283,50 @@ class TestThePlanPromptStatesWhenToScript(unittest.TestCase):
         self.assertIn("go to", prompt)
         self.assertIn("craft", prompt)
 
+    def test_the_prompt_plans_an_unbounded_ask_instead_of_clarifying(self):
+        """KILLS: the old clause, which said clarify 'when the task is too
+        vague to act on' and gave only no-referent examples. Measured on the
+        12-04 frontier 14x5: o1 clarified 5/5 asking 'which coordinates should
+        I mine out' of an order that already said 'our current island'."""
+        import l3_planner
+        prompt = l3_planner._PLAN_SYSTEM_PROMPT.lower()
+        self.assertIn("determinate referent", prompt,
+                      "the prompt does not draw the referent/no-referent line "
+                      "that decides plan-vs-clarify")
+        self.assertIn("mine all of the blocks on our current island", prompt,
+                      "the prompt does not name the bounded-by-reading case")
+        self.assertIn("survive one night", prompt)
+        self.assertIn("plan it", prompt)
+        self.assertIn("finite", prompt)
+
+    def test_the_prompt_keeps_the_no_referent_ask_a_clarify(self):
+        """KILLS: over-tightening. 'go get some stuff' MUT still clarify --
+        the narrowing must not turn a genuinely unanswerable ask into a
+        fabricated plan."""
+        import l3_planner
+        prompt = l3_planner._PLAN_SYSTEM_PROMPT.lower()
+        self.assertIn("go get some stuff", prompt)
+        self.assertIn("only when the task", prompt,
+                      "the clarify clause is no longer restricted; an "
+                      "unrestricted reading re-opens the o1 over-application")
+        # The old over-broad phrase must be gone, or the model reads the
+        # narrower rule as a restatement of it. Normalise whitespace: the
+        # clause is line-wrapped in source, so a raw substring test would pass
+        # on the mutant by accident.
+        self.assertNotIn("when the task is too vague to act on",
+                         " ".join(prompt.split()))
+
+    def test_the_prompt_forbids_asserting_a_fact_outside_the_state(self):
+        """KILLS: o3's clarify reason. L3 reads no work history, so
+        'I have no record of an area I cleared' (measured 5/5) is a fact about
+        the world drawn from a gap in the bot's own memory."""
+        import l3_planner
+        prompt = l3_planner._PLAN_SYSTEM_PROMPT.lower()
+        self.assertIn("never claim a fact you were not given", prompt)
+        self.assertIn("no record of an", prompt,
+                      "the prompt does not name the exact false-absence shape "
+                      "o3 produced")
+
     def test_the_prompt_formats_without_a_missing_key(self):
         """KILLS: adding prose with a bare {brace} to a .format() template,
         which raises KeyError on every planner call."""
