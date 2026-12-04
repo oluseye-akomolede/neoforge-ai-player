@@ -289,7 +289,7 @@ def assert_can_start_trial(prior_usd: float | None = None) -> None:
     if spent >= FRONTIER_STOP_USD:
         raise SpendCapReached(
             f"frontier spend ${spent:.4f} has reached the stop mark "
-            f"${FRONTIER_STOP_USD:.2f} (owner cap ${FRONTIER_CAP_USD:.2f}); "
+            f"${FRONTIER_STOP_USD:.4f} (owner cap ${FRONTIER_CAP_USD:.2f}); "
             f"refusing to start another trial without a fresh OK")
 
 

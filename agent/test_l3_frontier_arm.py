@@ -368,6 +368,23 @@ class TestDeepSeekThinkingAndSpendCap(unittest.TestCase):
         breach the cap it was supposed to protect."""
         self.assertLess(l3_planner.FRONTIER_STOP_USD, l3_planner.FRONTIER_CAP_USD)
 
+    def test_a_sub_cent_stop_mark_is_not_printed_as_zero(self):
+        """KILLS formatting the stop mark at 2dp: the live negative proof
+        (L3_FRONTIER_STOP_USD=0.001) raised "stop mark $0.00 ... owner cap
+        $5.00", which reads as 'no stop configured' at the exact moment the
+        stop fires. The message must show the stop mark at full precision."""
+        prior = 0.0018
+        with mock.patch.object(l3_planner, "_SPEND",
+                               {"usd": 0.0, "calls": 0, "prompt_tokens": 0,
+                                "completion_tokens": 0, "reasoning_tokens": 0}), \
+             mock.patch.object(l3_planner, "FRONTIER_STOP_USD", 0.001):
+            with self.assertRaises(l3_planner.SpendCapReached) as ctx:
+                l3_planner.assert_can_start_trial(prior_usd=prior)
+        msg = str(ctx.exception)
+        self.assertIn("stop mark $0.0010", msg)
+        self.assertNotIn("stop mark $0.00 ", msg)
+
+
 
 class TheTemplateKeyAuthenticates(unittest.TestCase):
     """Reviewer F-2 (12-03): the pod template sets DEEPSEEK_API_KEY, but
