@@ -58,20 +58,27 @@ and both are taken from the local arm.
 that is weak, but it is evidence *against* the direction the caveat worries about. Neither
 confirms nor refutes at n=2; it does not inflate the projection.
 
-**The 52 is a per-RUN median** (their reading is the only coherent one: 52/16 ≈ 3.2 calls/task,
-and `goto_coords` used 2 as the easy 7th task). The alternative reading (~$80) is absurd, so
-per-run is right.
+**The 52 is a per-RUN median** (their reading is the only coherent one: 52/14 ≈ 3.7 calls/task
+over the measured tasks, and `goto_coords` used 2 as the easy 7th task). The alternative reading
+(~$80) is absurd, so per-run is right. **Correction (12-04 05:00Z):** an earlier draft of this
+review used 52/16 ≈ 3.2 here and in the floor table, giving $6.41. That divisor was wrong — it
+assumed the 52 already spread across the two unmeasured tasks — and the builder caught it. The
+correct rate is 52/14 and the corrected floor is $6.51. The conclusion (over the cap, crossing at
+45.7 calls/run) is unchanged.
 
 ### Where the projection is too WEAK to quote as a point estimate
 
 The 52 is a median over the **14 tasks that have data**. A full run is **16** tasks. The two
 without data (`talk_and_report`, `come_to_me` — both UNMEASURED, correctly flagged, not zeroed)
-add calls the 52 does not include. At the average 3.2 calls/task:
+add calls the 52 does not include. The per-task rate **within the measured 14** is 52/14 = 3.71
+(not 52/16 = 3.25 — that would implicitly assume the 52 already spread across the two unmeasured
+tasks, which is the very assumption that makes it a floor; 14 × 3.25 = 45.5 contradicts the
+stated run total of 52):
 
 | basis | calls/run | 80-trial cost |
 |---|---|---|
 | median over 14 measured | 52.0 | $5.70 |
-| + 2 unmeasured tasks at avg | 58.5 | **$6.41** |
+| + 2 unmeasured tasks at 3.71/task | 59.4 | **$6.51** |
 
 So **$5.70 is a floor**. The full-run cost is plausibly $5.7–6.4, and could exceed that if
 frontier plans in more steps than local (the count is the dominant driver). The cap crossing is
