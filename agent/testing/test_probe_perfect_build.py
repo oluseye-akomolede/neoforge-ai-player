@@ -295,6 +295,44 @@ class TestDisplaceForReturn(unittest.TestCase):
         self.assertTrue(rep["ok"], rep["failures"])
         self.assertIs(rep["inside_after"], False)
 
+    def test_the_poll_stops_on_the_tolerance_match_not_the_timeout(self):
+        """The test above settles on the target even when the tolerance compare
+        is dead, because its last stale-then-move read is already the target
+        and the timeout branch returns the LAST read too. So it pins the loop,
+        not the match predicate (reviewer, 12-04 04:20Z).
+
+        Here every read is a NEAR-MISS: off by 1.0 on x, inside
+        TOLERANCE_HORIZONTAL (1.5) but not equal to the asked-for x. Only the
+        match branch can accept it -- a dead predicate keeps polling until the
+        deadline and settles on the very same dict, so the read COUNT is what
+        separates the two paths. That is the assertion this test exists for.
+        """
+        import testing.eval_world as E
+        orig_pos, orig_sleep = E.read_bot_position, E.time.sleep
+        reads = {"n": 0}
+        # Within tolerance (1.0 < 1.5), deliberately not the requested x.
+        near_miss = {"x": 14.0, "y": 64.0, "z": 0.0}
+
+        def always_near_miss(world, bot, *a, **k):
+            reads["n"] += 1
+            return dict(near_miss)
+
+        E.read_bot_position = always_near_miss
+        E.time.sleep = lambda *_: None
+        try:
+            got = E.wait_for_bot_position(
+                type("W", (), {"bot_name": "Evaluator"})(), "Evaluator",
+                x=15.0, y=64.0, z=0.0, timeout_s=30, poll_s=0.5)
+        finally:
+            E.read_bot_position, E.time.sleep = orig_pos, orig_sleep
+        self.assertEqual(got, near_miss)
+        # Match path: ONE read. Timeout path: the clock really elapses (the
+        # live timeout_s is 30 with poll_s 0.5, i.e. ~60 reads).
+        self.assertEqual(
+            reads["n"], 1,
+            "the tolerance match must accept the near-miss on the first read; "
+            f"{reads['n']} reads means the poll fell through to the deadline")
+
     def test_a_refused_teleport_reports_the_post_outcome(self):
         """_api_json never raises: it returns {"_rc", "_err"} on failure. When
         the teleport POST is refused the failure text MUST carry that, or an
