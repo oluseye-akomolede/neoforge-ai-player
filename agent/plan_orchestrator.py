@@ -1043,6 +1043,73 @@ def _blueprint_block_count(target: str, extra: dict) -> int:
     return 0  # clear and unknowns consume nothing
 
 
+def _gather_targets(directives: list[dict]) -> set[str]:
+    """Item ids this subtask is itself meant to PRODUCE by gathering.
+
+    These must never be pre-provisioned: channelling a gather's own output
+    makes the subtask's inventory criterion pass on conjured stock instead of
+    on work. Returns fully-qualified ids ("minecraft:stone").
+
+    The MINE/FARM target is a *block* name, so it is mapped to the item it
+    drops: a MINE of `stone` produces `cobblestone`. The mapping is a hand-kept
+    copy of MineBehavior.resolveDrop, pinned by ParityTest.
+    """
+    out: set[str] = set()
+    for d in directives:
+        kind = str(d.get("kind", "")).upper()
+        if kind not in ("MINE", "FARM"):
+            continue
+        target = str(d.get("target", "")).strip()
+        if not target:
+            continue
+        # Guard BOTH ids: the target as written, and the item it actually
+        # yields. mine_stone's criterion counts cobblestone (stone's drop),
+        # so guarding only "stone" would leave the channel in place. The list
+        # is deliberately block->drop only for the cases where the name
+        # differs; anything else drops under its own id.
+        for candidate in (target, _BLOCK_TO_DROP.get(_bare_id(target), target)):
+            if ":" not in candidate:
+                candidate = "minecraft:" + candidate
+            out.add(candidate)
+    return out
+
+
+def _bare_id(item: str) -> str:
+    """`minecraft:stone` -> `stone`; a bare id is returned unchanged."""
+    return item.split(":", 1)[1] if ":" in item else item
+
+
+# Block -> the item it drops, only where the two differ. Must stay in step with
+# MineBehavior.resolveDrop (MineBehavior.java:570-598), which is the authority
+# for what a MINE of a block actually yields. Covered here: every entry that
+# table names explicitly. Blocks it resolves through the generic
+# "minecraft:<target>" fallback drop under their own id, so they need no entry.
+#
+# Drift risk: if resolveDrop gains a mapping and this table does not, a gather
+# of that block is no longer protected from pre-provisioning. The parity test
+# (test_gather_not_channel.ParityTest) pins the entries that overlap.
+_BLOCK_TO_DROP = {
+    "stone": "cobblestone",
+    "cobblestone": "cobblestone",
+    "iron_ore": "raw_iron",
+    "gold_ore": "raw_gold",
+    "copper_ore": "raw_copper",
+    "coal_ore": "coal",
+    "diamond_ore": "diamond",
+    "emerald_ore": "emerald",
+    "lapis_ore": "lapis_lazuli",
+    "redstone_ore": "redstone",
+    "quartz_ore": "quartz",
+    "ancient_debris": "ancient_debris",
+    "sand": "sand",
+    "red_sand": "sand",
+    "gravel": "gravel",
+    "dirt": "dirt",
+    "clay": "clay_ball",
+    "obsidian": "obsidian",
+}
+
+
 def _provision_materials(bot_name: str, directives: list[dict],
                          criteria: str = "") -> list[dict]:
     """Deterministic dependency resolution (round-5 finding: L3 issues quartz
@@ -1056,6 +1123,14 @@ def _provision_materials(bot_name: str, directives: list[dict],
     # produced itself — skip it.
     if any(str(d.get("kind", "")).upper() == "SKILL" for d in directives):
         return directives
+    # Provisioning gives a CONSUMER material it cannot make. It must never
+    # pre-fill a PRODUCER: if any directive in this subtask is itself a gather
+    # (MINE/FARM), channelling that gather's own target hands the subtask its
+    # answer and the gather criterion then passes on conjured stock. Live case
+    # (mine_stone, 14x5 smoke): "MINE stone 16" was preceded by
+    # "CHANNEL stone 16", the bot held 16 stone it never mined, and the MINE
+    # then broke its own stone_bricks wall for zero drops.
+    gathered = _gather_targets(directives)
     needs: dict[str, int] = {}
     for d in directives:
         if str(d.get("kind", "")).upper() != "BUILD":
@@ -1098,6 +1173,12 @@ def _provision_materials(bot_name: str, directives: list[dict],
         return directives  # can't check — don't guess
     prepend = []
     for material, needed in needs.items():
+        if material in gathered:
+            # This subtask gathers it. Channelling here would satisfy the
+            # gather criterion with stock the bot never collected.
+            log.info("[%s] material pre-provision: skipping %s — this subtask "
+                     "gathers it", bot_name, material)
+            continue
         short = needed - owned.get(material, 0)
         if short > 0:
             log.info("[%s] material pre-provision: %d more %s needed — channeling in chunks",

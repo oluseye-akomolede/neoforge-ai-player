@@ -60,6 +60,12 @@ public class MineBehavior implements Behavior {
     // Pre-check
     private boolean preCheckPassed;
 
+    // A block that breaks but yields nothing (no tool that can harvest it) is
+    // not progress. Give up after this many consecutive empty breaks so a bot
+    // without a pickaxe fails with a reason instead of "succeeding" at 0 items.
+    private static final int EMPTY_BREAKS_BEFORE_FAIL = 3;
+    private int emptyBreaks;
+
 
     private static final double MINE_REACH = 4.5;
     private static final int BLOCKS_PER_TICK = 3;
@@ -93,6 +99,7 @@ public class MineBehavior implements Behavior {
         this.totalMined = 0;
         this.radiusIndex = 0;
         this.useColumnScan = false;
+        this.emptyBreaks = 0;
         progress.reset();
 
         // NOTE: no "already have enough" early-exit. L3 computes incremental
@@ -219,7 +226,7 @@ public class MineBehavior implements Behavior {
                         BlockState state = level.getBlockState(pos);
                         if (state.isAir()) continue;
                         String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
-                        if (matchesBlock(id, search, searchBase, oreBase)) {
+                        if (matchesBlock(id, searchBase, oreBase)) {
                             double dist = center.distSqr(pos);
                             if (dist < nearestDist) {
                                 nearestDist = dist;
@@ -253,7 +260,7 @@ public class MineBehavior implements Behavior {
                     BlockState state = level.getBlockState(pos);
                     if (state.isAir()) continue;
                     String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
-                    if (matchesBlock(id, search, searchBase, oreBase)) {
+                    if (matchesBlock(id, searchBase, oreBase)) {
                         double dist = center.distSqr(pos);
                         if (dist < nearestDist) {
                             nearestDist = dist;
@@ -278,12 +285,53 @@ public class MineBehavior implements Behavior {
         return results;
     }
 
-    private static boolean matchesBlock(String blockId, String search, String searchBase, String oreBase) {
-        if (blockId.contains(search)) return true;
-        if (blockId.contains(searchBase)) return true;
-        // For ore variants: "iron_ore" matches "deepslate_iron_ore", "allthemodium_ore" matches "allthemodium_slate_ore"
-        if (oreBase != null && blockId.contains(oreBase) && blockId.contains("ore")) return true;
+    /**
+     * Does {@code blockId} satisfy a search for {@code searchBase}?
+     *
+     * <p>Identity, not substring. The previous rule was
+     * {@code blockId.contains(search)}, which made a search for {@code stone}
+     * select {@code stone_bricks}: the bot mined its own wall, broke 16 blocks
+     * that yield nothing to a hand, and reported {@code blocks_mined:16
+     * items_collected:0} as SUCCESS (14x5 smoke, mine_stone).
+     *
+     * <p>Three rules, in order:
+     * <ol>
+     *   <li>Exact id — {@code stone} matches {@code stone} and nothing else.</li>
+     *   <li>Ore variants — {@code iron_ore} matches {@code deepslate_iron_ore}
+     *       and other slate prefixes. Deliberate, see "Ore Variant Matching".</li>
+     *   <li>Log family — {@code log} matches {@code oak_log} and every other
+     *       species, but NOT {@code log_...} names that are another block.</li>
+     * </ol>
+     * Anything else must match exactly, so {@code cobblestone} no longer
+     * satisfies a search for {@code stone}.
+     */
+    static boolean matchesBlock(String blockId, String searchBase, String oreBase) {
+        String id = bareId(blockId);
+        String want = bareId(searchBase);
+
+        if (id.equals(want)) return true;
+
+        // Ore variants: "<variant>_<ore>" where <ore> is the searched base ore.
+        // "iron_ore" -> "deepslate_iron_ore". Guarded to ore searches so a
+        // short base like "stone" can never sweep in unrelated blocks.
+        if (oreBase != null && id.endsWith(want) && !id.equals(want)) {
+            String variantPrefix = id.substring(0, id.length() - want.length());
+            if (variantPrefix.endsWith("_")) return true;
+        }
+
+        // Log family: "log" matches "<species>_log", and only that.
+        if (want.equals("log") || want.equals("logs")) {
+            return id.endsWith("_log") || id.equals("log");
+        }
+
         return false;
+    }
+
+    /** Strip the namespace so {@code minecraft:stone} and {@code stone} compare equal. */
+    private static String bareId(String id) {
+        if (id == null || id.isEmpty()) return "";
+        int colon = id.indexOf(':');
+        return colon >= 0 ? id.substring(colon + 1) : id;
     }
 
     private BehaviorResult startChanneling(BotPlayer bot) {
@@ -446,20 +494,38 @@ public class MineBehavior implements Behavior {
                 return BehaviorResult.RUNNING;
             }
 
-            // Instant break: compute drops, add to inventory, destroy block
+            // Instant break: compute drops, deliver them, destroy block.
+            // items_collected counts what was DELIVERED, not what was computed:
+            // a break whose drops never reach the bot (no pickaxe on stone,
+            // full inventory and no vault) must not read as a collected item.
             net.minecraft.world.level.block.entity.BlockEntity be =
                     state.hasBlockEntity() ? level.getBlockEntity(targetPos) : null;
             List<ItemStack> drops = Block.getDrops(state, level, targetPos, be, player, player.getMainHandItem());
+            int gained = 0;
             for (ItemStack drop : drops) {
-                BotPlayer.deliverTo(player, drop);
-                if (false) {
-                    player.drop(drop, false);
-                }
-                progress.increment("items_collected", drop.getCount());
+                int delivered = BotPlayer.deliverTo(player, drop);
+                if (delivered <= 0) continue;
+                progress.increment("items_collected", delivered);
+                gained += delivered;
             }
             level.destroyBlock(targetPos, false, player);
             totalMined++;
             progress.increment("blocks_mined");
+
+            if (gained == 0) {
+                // Broke a block and got nothing from it. Keep mining other
+                // candidates, but never let this read as progress toward the
+                // requested count — otherwise the directive "succeeds" having
+                // collected zero and the gather criterion is met by nothing.
+                emptyBreaks++;
+                if (emptyBreaks >= EMPTY_BREAKS_BEFORE_FAIL) {
+                    progress.setFailureReason("Mined " + emptyBreaks + "x " + targetBlock
+                            + " but gained no items: the bot lacks a tool that can harvest it");
+                    return BehaviorResult.FAILED;
+                }
+            } else {
+                emptyBreaks = 0;
+            }
 
             if (totalMined >= targetCount) {
                 progress.logEvent("Target count reached: " + totalMined);

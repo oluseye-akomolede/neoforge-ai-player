@@ -41,17 +41,21 @@ already in inventory the bot never needs to walk to natural stone, so the only
 
 - **Provisioning skips gather targets.** A shortfall for a material that some
   directive in the same subtask is itself meant to acquire (MINE/FARM target,
-  or a harvest criterion) is not channelled. Provisioning exists to give a
-  *consumer* (BUILD, CRAFT) material it cannot make; it must never pre-fill a
-  *producer*'s output.
-- **Block matching is type-exact.** `matchesBlock` will no longer accept a
-  different block type whose id merely contains the search text. Family
-  matching that is intended (ore variants: `iron_ore` matching
-  `deepslate_iron_ore`) stays, because it is matched deliberately rather than
-  falling out of a substring test.
-- **`items_collected` reports gathered drops only**, and MINE does not count a
-  block as mined unless its drop was actually received. A break whose drops go
-  nowhere is not a gathered item.
+  and the item that target *drops*) is not channelled. Provisioning exists to
+  give a *consumer* (BUILD, CRAFT) material it cannot make; it must never
+  pre-fill a *producer*'s output. `stone` is guarded both as `stone` and as
+  `cobblestone`, because the eval criterion counts the drop.
+- **Block matching is type-exact.** `matchesBlock` accepts a block only when it
+  is the searched block, an ore variant of it (`iron_ore` →
+  `deepslate_iron_ore`), or a member of a deliberately-matched family (`log` →
+  `oak_log`). A search for `stone` no longer selects `stone_bricks` or
+  `cobblestone`.
+- **`items_collected` reports delivered drops only.** `tickMining` counts what
+  `deliverTo` actually delivered, not what `Block.getDrops` returned.
+- **Incomplete gathering is not SUCCESS.** A break that yields nothing is not
+  progress; after a short run of empty breaks the behaviour fails with a reason
+  naming the cause (no tool that can harvest the block) rather than completing
+  at zero items.
 
 ## Impact
 
@@ -64,3 +68,20 @@ already in inventory the bot never needs to walk to natural stone, so the only
 - No grading or world-check predicates change. No task-name-specific code.
 - The MINE channel-fallback (search exhausted → channel) is a separate,
   existing documented behaviour and is not changed by this proposal.
+
+## Known limit, stated rather than hidden
+
+`mine_stone`'s setup gives the bot **no pickaxe**
+(`agent/testing/task_suite.py`, the task's `EvalTask`), and vanilla stone —
+like stone_bricks — drops nothing to a bare hand. So this change alone does
+**not** make `mine_stone` pass: with the fixes it will honestly fail ("gained
+no items: the bot lacks a tool that can harvest it") instead of reporting
+success at zero. That is the intended outcome of "never report success with 0
+items". Making the task *pass* needs a separate decision about whether a bot
+should craft a pickaxe first; it is not smuggled in here, and the eval setup is
+deliberately left unchanged.
+
+Vanilla drop-without-tool semantics could not be confirmed at source on this VM
+(the NeoForge sources jar ships only `net/neoforged`, no vanilla
+`net/minecraft`, and the test harness has no bootstrapped registry), so the
+tests pin our own delivered-vs-computed path rather than vanilla's rules.
