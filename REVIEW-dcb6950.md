@@ -187,3 +187,42 @@ Zero assertions removed from the existing tests (`git show ... | grep -c '^-.*as
 the only deleted line is `fake_pos`'s signature change to `*a, **k`. The four existing
 displacement tests keep their assertions and gain a fake clock so the deadline expires in one
 loop.
+
+---
+
+# Follow-up review: 1eae1e9 (closes the residual gap)
+
+Rev `1eae1e9`, parent `3748401`. Clean `git archive` under `/tmp/rv-1eae/clean`;
+`eval_world.py` byte-identical to `dcb6950` (test-only, +38 lines, one test).
+Each mutant run from its own fresh copy — the provenance slip from the previous round.
+
+## Verdict: residual gap CLOSED. No surviving mutant found.
+
+### The new test is correctly designed
+
+`test_the_poll_stops_on_the_tolerance_match_not_the_timeout` feeds a NEAR-MISS on every read
+(`x=14.0` for asked `15.0` — off by 1.0, inside `TOLERANCE_HORIZONTAL=1.5`) and asserts the
+poll settles after ONE read. This is exactly the right construction: only the match branch can
+accept a near-miss before the deadline, so the read count separates match from timeout. The
+`got == near_miss` half also pins *what* the match returns, not just that it stops — confirmed
+by a mutant that returns garbage from the match branch, which reddens the new test (and two
+others). So the assertion pair is load-bearing, not redundant.
+
+### Mutants reproduced, each from a clean copy
+
+- **Dead predicate** (call site intact, compare `AND False`): reddens **only** the new test —
+  `29496779 != 1 : the tolerance match must accept the near-miss on the first read`. Suite
+  takes **60s** (vs 0.015s clean): the dead predicate burns the real 30s deadline. The exact
+  read count is machine-dependent (mine 29,496,779 vs their 29,047,238) — it is a spin count
+  at the real clock, not a value to reproduce; the *form* `N != 1` is what matters and matches.
+  `test_eval_world` 68 OK, `test_round_trip` 76 OK under the same mutant.
+- **Helper returns its first read**: reddens **only** the stale-read test,
+  `1 not greater than or equal to 4` — reproduces my `3748401` check exactly.
+
+### Tally
+
+Clean archive: `test_probe_perfect_build` 32 (+1), `test_eval_world` 68, `test_round_trip` 76
+= **176**, all green. Builder's "176 in 4.2s" reconciles.
+
+The residual gap I raised on `3748401` is now covered by a test that fails exactly when the
+predicate dies and nothing else. Closed.
