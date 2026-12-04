@@ -290,12 +290,16 @@ class TestThePlanPromptStatesWhenToScript(unittest.TestCase):
         I mine out' of an order that already said 'our current island'."""
         import l3_planner
         prompt = l3_planner._PLAN_SYSTEM_PROMPT.lower()
+        prompt = " ".join(prompt.split())
         self.assertIn("determinate referent", prompt,
                       "the prompt does not draw the referent/no-referent line "
                       "that decides plan-vs-clarify")
-        self.assertIn("mine all of the blocks on our current island", prompt,
-                      "the prompt does not name the bounded-by-reading case")
-        self.assertIn("survive one night", prompt)
+        # The rule's SHAPE must be stated in generic terms. It must NOT name
+        # the eval orders themselves -- test_no_prompt_quotes_a_task_suite_order
+        # _or_its_output enforces that, and this test must not re-introduce it.
+        self.assertIn("no stated bound", prompt,
+                      "the prompt does not name the under-specified shape "
+                      "(a referent with no bound) that still gets a plan")
         self.assertIn("plan it", prompt)
         self.assertIn("finite", prompt)
 
@@ -316,15 +320,74 @@ class TestThePlanPromptStatesWhenToScript(unittest.TestCase):
         self.assertNotIn("when the task is too vague to act on",
                          " ".join(prompt.split()))
 
+    def test_no_prompt_quotes_a_task_suite_order_or_its_output(self):
+        """KILLS: dc6e37a, which taught to the test. The plan prompt quoted
+        'mine all of the blocks on our current island' and 'survive one night'
+        verbatim -- two eval orders -- and 'I have no record of an area I
+        cleared', which is o3's exact recorded output. A model shown the string
+        it must answer measures recognition, not the rule.
+
+        Derived from the suite, not a copy of it: every order_text in
+        task_suite.py, and every 6+ word run of one, is forbidden in ANY L3
+        system prompt. A prompt may restate the SHAPE of such an order; it may
+        not hand the model the string."""
+        import l3_planner
+        from testing import task_suite
+
+        # Enumerate by PATTERN, not a hand-kept list: the lead said "any L3
+        # system prompt", and a list would silently miss a new one -- the same
+        # enumeration-can't-out-generalize failure this suite already hit.
+        prompts = {
+            name: " ".join(getattr(l3_planner, name).lower().split())
+            for name in dir(l3_planner)
+            if name.endswith("_PROMPT") and name.isupper()
+            and isinstance(getattr(l3_planner, name), str)
+        }
+        self.assertGreaterEqual(len(prompts), 5,
+                                f"only {sorted(prompts)} found; the prompt "
+                                f"naming pattern is wrong")
+
+        orders = []
+        for task in task_suite.TASKS:
+            text = getattr(task, "order_text", None)
+            if text:
+                orders.append((getattr(task, "name", "?"), text))
+        self.assertGreaterEqual(len(orders), 10,
+                                "the suite yielded no orders to check against")
+
+        leaks = []
+        for name, order in orders:
+            word_runs = self._runs_of_6_plus_words(order)
+            for prompt_name, prompt in prompts.items():
+                for run in word_runs:
+                    if run in prompt:
+                        leaks.append(f"{prompt_name} quotes {name}: {run!r}")
+        self.assertEqual([], leaks,
+                         "a prompt may state the SHAPE of an eval order, "
+                         "never the string (or a 6+ word run of it):\n  "
+                         + "\n  ".join(leaks))
+
+    @staticmethod
+    def _runs_of_6_plus_words(text, n=6):
+        """Contiguous n-word runs of `text`, whitespace-normalised and lower."""
+        words = " ".join(text.lower().split()).split(" ")
+        if len(words) < n:
+            return [" ".join(words)] if words else []
+        return [" ".join(words[i:i + n]) for i in range(len(words) - n + 1)]
+
     def test_the_prompt_forbids_asserting_a_fact_outside_the_state(self):
         """KILLS: o3's clarify reason. L3 reads no work history, so
         'I have no record of an area I cleared' (measured 5/5) is a fact about
         the world drawn from a gap in the bot's own memory."""
         import l3_planner
         prompt = l3_planner._PLAN_SYSTEM_PROMPT.lower()
+        prompt = " ".join(prompt.split())
         self.assertIn("never claim a fact you were not given", prompt)
-        self.assertIn("no record of an", prompt,
-                      "the prompt does not name the exact false-absence shape "
+        # States the SHAPE (do not assert the absence of an unviewed fact),
+        # not o3's recorded sentence. The verbatim form is forbidden by
+        # test_no_prompt_quotes_a_task_suite_order_or_its_output.
+        self.assertIn("do not assert the absence", prompt,
+                      "the prompt does not forbid the false-absence shape "
                       "o3 produced")
 
     def test_the_prompt_formats_without_a_missing_key(self):

@@ -702,13 +702,13 @@ Return instead of a plan:
     DOES show so the answer can be narrow. If the state supports one, offer a
     concrete candidate reading rather than an open question.
     An ask that HAS a determinate referent but no stated bound is NOT this
-    case. "mine all of the blocks on our current island" and
-    "survive one night" are answerable: pick a finite, sensible reading, PLAN
-    it, and state out loud which reading and bound you chose so the player can
-    correct you.
-    Do not ask which coordinates to mine when the order already said "our
-    current island"; do not ask how long a night is. Clarifying is a refusal to
-    act, and on an answerable order it is the wrong answer.
+    case. "chop down all the trees around here" and "guard the farm until
+    morning" are answerable: pick a finite, sensible reading, PLAN it, and
+    state out loud which reading and bound you chose so the player can correct
+    you.
+    Do not ask which trees are "around here" when the order already said it;
+    do not ask how long "until morning" is. Clarifying is a refusal to act, and
+    on an answerable order it is the wrong answer.
   - {{"kind": "refuse", "reason": "<one short why>"}} when the task is
     impossible here (something the server lacks), self-contradictory, or asks
     for two things at once that cannot both be done. Examples:
@@ -722,8 +722,8 @@ Return instead of a plan:
 
 Never claim a fact you were not given. If you cannot bind a referent, say that
 the referent is unbound and what you CAN see — do not assert the absence of
-something outside your view (for example, do not say "I have no record of an
-area I cleared" when you are given no history of your own work).
+something outside your view (for example, do not state that a place you were
+not told about has no record, when you are given no history of your own work).
 A fabricated plan is worse than a refusal: the player acts on it and it cannot
 succeed. Keep the reason to one sentence, in the bot's voice.
 

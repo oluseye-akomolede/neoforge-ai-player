@@ -60,7 +60,7 @@ Rests on the same block:
 
 #### Scenario: An under-specified ask is planned, not clarified
 - GIVEN a task with a determinate referent but no stated bound
-  ("mine all of the blocks on our current island", "survive one night")
+  (e.g. "chop down all the trees around here", "guard the farm until morning")
 - WHEN L3 plans it
 - THEN the response is a plan, not a clarify
 - AND the plan states the finite reading it chose and the bound it applied
@@ -72,14 +72,20 @@ A referent with no bound is answerable by choosing a bound. Only an ask with no
 referent at all is unanswerable. This scenario closes the failure measured on
 the 12-04 frontier 14x5: `o1` clarified 5/5 and `survive_night` 4/5 local,
 asking "which coordinates should I mine out, and how deep?" of an order that
-already said "our current island".
+already stated the island.
+
+The examples above are deliberately NOT the eval suite's own order texts. A
+prompt or spec that quotes an order verbatim measures the model recognising a
+string it was shown, not the rule; `test_no_prompt_quotes_a_task_suite_order_or
+_its_output` enforces this on the prompts.
 
 #### Scenario: A clarify must not assert a fact the bot does not have
 - GIVEN a task whose referent the bot cannot bind from its own state
 - WHEN L3 clarifies
 - THEN the reason may say the referent is unbound
 - AND it MUST NOT claim the absence of a thing the bot simply cannot recall
-  (e.g. "I have no record of an area I cleared" when L3 reads no work history)
+  (for example, reporting that a place has no record when L3 reads no history
+  of its own work)
 - AND the clarify names what the bot CAN determine, so the player can supply
   the missing binding
 
