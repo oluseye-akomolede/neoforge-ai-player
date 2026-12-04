@@ -41,7 +41,7 @@ backed by an executed test.
 - `test_l3_frontier_arm`: Ran 29, OK
 - The change is test-only: `git show --name-only` lists only `agent/testing/test_round_trip.py`.
 
-## The 32-vs-33 count — resolved, and the builder is right
+## The 32-vs-33 count — 32 is right, my 33 was wrong
 
 I reported "33 red (30 + 2 + 1)". The builder reads 29 + 2 + 1 = 32. We were counting two
 different axes, and I can now name the cause:
@@ -54,11 +54,32 @@ different axes, and I can now name the cause:
 - `test_l3_script_path` adds 2 lines / 2 names.
 - Totals: **32 lines, 29 distinct names.**
 
-So the builder's 29 is the distinct-name count of `test_scout_script` failures; my 30 is the
-line count. Neither number is wrong. My "33" conflated failures with the separate `dashboard`
-`ModuleNotFoundError: No module named 'uvicorn'` **error** (a clean-archive artifact), which the
-builder counts separately as "+1". The substance is unchanged: all pre-existing, identical names
-at parent `0ca9518`, none from this change.
+**Correction (re-derived 18:2xZ at `3f7bed1`, clean archive, `__pycache__` cleared).** My first
+pass at this section mis-stated the split. The verified figures, re-counted by script over the
+runner's own `FAIL:`/`ERROR:` lines:
+
+- `test_scout_script`: **30 lines, 27 distinct names** (28 at ×1 + `test_every_terminal_status_opens_the_gate` at ×4).
+- `test_l3_script_path`: **2 lines, 2 names** (`test_a_refused_handover_still_executes_the_steps`,
+  `test_a_script_free_reply_still_executes_its_steps`).
+- Two-module total: **32 lines, 29 distinct names**, runner tally `FAILED (failures=32)`.
+
+So **32 is right and my 33 was wrong.** But the builder's *decomposition* ("29 scout + 2
+l3_script_path + 1 dashboard") does not hold either: `test_scout_script` has **27** distinct names,
+not 29, and the `dashboard` `ModuleNotFoundError: No module named 'uvicorn'` error is not in this
+two-module run at all — it only appears under a full `discover`. Their total lands on 32 by a
+different split than the one stated. My earlier 30 for scout was the line count, not names.
+
+The substance is unchanged either way: all pre-existing, identical name set at parent `0ca9518`,
+none introduced by this change.
+
+## M1 confirmed on a live accident, not just the mutant
+
+The builder reports that during the 14×5 frontier run the fail-closed guard fired **for real**:
+a pod was deleted mid-trial, the trial ended with no agent log, and the runner raised instead of
+writing a $0 ledger row — the trial recorded ERROR with no row. That is the M1 path executing on a
+genuine event. I take this as the builder's report of their own run (no packet supplied to me), but
+it is consistent with the code path I drove and is the strongest form of evidence for a guard:
+it fired unplanned.
 
 ## Not claimed
 
