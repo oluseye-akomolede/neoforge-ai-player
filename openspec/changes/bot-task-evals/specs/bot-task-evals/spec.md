@@ -145,6 +145,14 @@ A frontier arm MUST NOT run until the owner has been sent a dollar estimate and 
 - THEN no further frontier trials start
 - AND the report marks the arm incomplete with the trials that ran
 
+#### Scenario: The measured spend survives the trial that incurred it
+- GIVEN a frontier trial that has finished and been torn down
+- WHEN the next trial asks whether it may start
+- THEN the spend the gate compares is the sum of every finished trial's metered dollars, recorded outside the trial process
+- AND that record is a run ledger file whose path is passed per run, appended once per completed trial from that trial's own pod ledger or usage lines
+- AND a ledger that cannot be read, or a frontier trial that finished with no metered figure, refuses to start the next trial rather than counting it as zero
+- AND a local trial appends an explicit zero, so one row exists per trial and the sum can be audited against the run
+
 ### Requirement: Trial Metrics and Failure Reasons
 Each trial MUST record pass/fail, time to pass, model call count, tokens in and out, gateway queue wait and inference time, and for a failure exactly one reason from: `misread_order`, `asked_to_clarify`, `bad_plan`, `action_failed`, `stuck`, `timeout`, `harness_error`. A `harness_error` trial MUST be excluded from success rates and counted separately.
 

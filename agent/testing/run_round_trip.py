@@ -165,6 +165,62 @@ def _arm_from_call_records(log_text: str) -> tuple[bool | None, dict]:
     return (ev["frontier"] > 0), ev
 
 
+def _metered_usd_from_log(text: str) -> float | None:
+    """Sum the pod's own `COST $x (call)` ledger lines in its agent log.
+
+    Returns None when the log holds no COST line at all: a trial that made no
+    frontier call (or whose log was truncated) has no evidence of spend, and
+    that must be visible as "unknown", never silently read as $0 -- an
+    undercount that never surfaces is exactly how a cap gets blown.
+    """
+    total = 0.0
+    seen = False
+    for line in text.splitlines():
+        # e.g. "L3 PLAN COST $0.001019 (call) cumulative=$0.0010 of cap $5.00"
+        m = re.search(r"\bCOST\s+\$([0-9]+(?:\.[0-9]+)?)\s+\(call\)", line)
+        if m:
+            total += float(m.group(1))
+            seen = True
+    return total if seen else None
+
+
+def _append_ledger(ledger_path, row: dict) -> None:
+    """Append one completed trial's spend to the run ledger, fsync'd.
+
+    The ledger is the ONLY cross-trial spend record that survives a trial:
+    each trial runs in a fresh pod whose in-process meter dies with it, so the
+    host-side sum has to be rebuilt from a file after every trial.
+    """
+    p = pathlib.Path(ledger_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a") as fh:
+        fh.write(json.dumps(row, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _ledger_total_usd(ledger_path) -> float:
+    """Sum every completed trial's metered dollars. Fail closed on a bad file.
+
+    A ledger that exists but cannot be parsed is NOT treated as empty: that
+    would reset the running total to zero and let a spent run keep going.
+    """
+    p = pathlib.Path(ledger_path)
+    if not p.exists():
+        return 0.0
+    total = 0.0
+    for lineno, line in enumerate(p.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            total += float(row["usd"])
+        except (ValueError, TypeError, KeyError) as exc:
+            raise OP.HarnessError(
+                f"spend ledger {p} unreadable at line {lineno}: {exc}") from exc
+    return total
+
+
 def _label_arm_from_calls(report: dict) -> None:
     """Fold the served arm into `report["arm_model"]` from the pod's own log.
 
@@ -238,6 +294,11 @@ def main(argv=None) -> int:
                     help="the frontier model tag (default: deepseek-flash)")
     ap.add_argument("--frontier-url", default="https://api.deepseek.com/v1",
                     help="the frontier chat-completions base URL")
+    # Cross-trial spend record. Each trial runs in its own pod, so the
+    # in-process meter cannot see earlier trials; the gate reads THIS file.
+    # One path per run, shared by every trial in it (see run_smoke_table.py).
+    ap.add_argument("--ledger", default="",
+                    help="run ledger file of metered $ per completed trial")
     args = ap.parse_args(argv)
 
     task = next((t for t in TS.TASKS if t.name == args.task), None)
@@ -300,10 +361,14 @@ def main(argv=None) -> int:
     # databases before stopping. "Don't start the next trial" means before the
     # world exists. Raised here it still runs after the sweep, so a refusal
     # leaves the cluster cleaner than it found it.
-    _L3.assert_can_start_trial()
+    _L3.assert_can_start_trial(
+        prior_usd=(_ledger_total_usd(args.ledger) if args.ledger else None))
     s = step("frontier spend gate")
     s["ok"] = True
     s["detail"] = _L3.spend_snapshot()
+    if args.ledger:
+        s["ledger"] = {"path": args.ledger,
+                       "prior_usd": _ledger_total_usd(args.ledger)}
 
     world = EW.create_eval_world(
         name, args.bot, seed=args.seed,
@@ -348,6 +413,43 @@ def main(argv=None) -> int:
             report["arm_model"] = {"tag": (report.get("arm_model") or {}).get("tag"),
                                    "frontier": None,
                                    "arm_error": f"{type(exc).__name__}: {exc}"}
+        # SPEND FOR THE NEXT GATE, recorded while the pod log still exists.
+        # Only frontier trials spend money, so only they need a ledger row;
+        # a local trial appends an explicit 0 so the ledger stays one row per
+        # trial and the sum can be audited against the run.
+        if args.ledger:
+            try:
+                agent_path = None
+                logs = report.get("pod_logs") or {}
+                info = logs.get("agent") if isinstance(logs, dict) else None
+                if isinstance(info, dict):
+                    agent_path = info.get("path")
+                if args.frontier:
+                    if not agent_path:
+                        raise OP.HarnessError(
+                            "frontier trial has no captured agent log; spend "
+                            "unknown, refusing to continue the run")
+                    usd = _metered_usd_from_log(
+                        pathlib.Path(agent_path).read_text(errors="replace"))
+                    if usd is None:
+                        # Fail closed: a frontier trial with no COST line is
+                        # unmeasured, and an unmeasured trial must stop the run
+                        # rather than be assumed free.
+                        raise OP.HarnessError(
+                            "frontier trial ended with no COST line in its "
+                            "agent log; spend unknown, refusing to continue "
+                            "the run")
+                else:
+                    usd = 0.0
+                _append_ledger(args.ledger, {"trial": args.trial, "task": task.name,
+                                             "usd": usd})
+                report["ledger_usd"] = usd
+            except OP.HarnessError:
+                raise
+            except Exception as exc:
+                raise OP.HarnessError(
+                    f"could not record spend for {task.name}: "
+                    f"{type(exc).__name__}: {exc}") from exc
         # THE VERDICT IS SAVED BEFORE TEARDOWN. Before this, the report lived
         # only in memory and was printed to stdout after the finally -- so a
         # teardown that raised (clear_area smoke5: `kubectl delete pod` timed out

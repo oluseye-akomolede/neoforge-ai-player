@@ -2125,3 +2125,73 @@ class TheSpendCapIsEnforcedAtTheTrialBoundary(unittest.TestCase):
         halted by this gate -- the reason it is safe to land mid-run."""
         import l3_planner as L3
         self.assertEqual(L3.spend_snapshot()["usd"], 0.0)
+
+
+class TheRunLedgerCarriesSpendAcrossTrials(unittest.TestCase):
+    """Lead blocker (12-04): the $4 stop cannot fire.
+
+    Every trial runs in a FRESH pod, so `charge_call` increments `_SPEND` in
+    that pod's process and the figure dies with it. The runner's own `_SPEND`
+    stays 0.0 forever, so `assert_can_start_trial` -- which read it -- could
+    never refuse. The fix is a run ledger: each finished trial's metered
+    dollars are appended to a file (path passed per run), and the gate sums
+    that file before every trial.
+
+    Mutants that must redden:
+      * drop `prior_usd` from the gate -> test_a_ledger_over_the_stop_mark_refuses
+      * treat an unreadable/empty COST log as $0 -> the two fail-closed tests
+    """
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="ledger-test-")
+        self.ledger = os.path.join(self.tmp, "run.ledger")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_metered_usd_sums_every_cost_line(self):
+        import run_round_trip as R
+        text = (
+            "[aibot.l3-planner] [E] L3 PLAN COST $0.001019 (call) cumulative=$0.0010 of cap $5.00\n"
+            "[aibot.l3-planner] [E] L3 EXEC COST $0.001598 (call) cumulative=$0.0026 of cap $5.00\n")
+        self.assertAlmostEqual(R._metered_usd_from_log(text), 0.002617, places=9)
+
+    def test_a_log_with_no_cost_line_is_none_not_zero(self):
+        """A missing COST line is 'unknown', never $0: reading it as free is
+        the undercount that lets a cap be blown."""
+        import run_round_trip as R
+        self.assertIsNone(R._metered_usd_from_log("no cost here\n"))
+
+    def test_append_then_total_round_trips(self):
+        import run_round_trip as R
+        R._append_ledger(self.ledger, {"trial": "t1", "task": "a", "usd": 0.0026})
+        R._append_ledger(self.ledger, {"trial": "t2", "task": "b", "usd": 0.0030})
+        self.assertAlmostEqual(R._ledger_total_usd(self.ledger), 0.0056, places=9)
+
+    def test_a_missing_ledger_totals_zero(self):
+        import run_round_trip as R
+        self.assertEqual(R._ledger_total_usd(os.path.join(self.tmp, "nope")), 0.0)
+
+    def test_a_corrupt_ledger_fails_closed(self):
+        """An unparseable ledger must NOT read as empty: that resets the
+        running total to zero and lets a spent run continue."""
+        import run_round_trip as R
+        pathlib.Path(self.ledger).write_text('{"trial": "t1", "usd": 0.0026}\nnot json\n')
+        with self.assertRaises(R.OP.HarnessError):
+            R._ledger_total_usd(self.ledger)
+
+    def test_a_ledger_over_the_stop_mark_refuses_the_next_trial(self):
+        """The blocker itself: with the ledger over the stop mark, the gate
+        raises. Without prior_usd threaded through, it would not."""
+        import l3_planner as L3
+        with mock.patch.object(L3, "FRONTIER_STOP_USD", 0.004):
+            with self.assertRaises(L3.SpendCapReached):
+                L3.assert_can_start_trial(prior_usd=0.005)
+
+    def test_prior_usd_is_absent_by_default(self):
+        """A caller that passes nothing keeps the in-process behaviour."""
+        import l3_planner as L3
+        with mock.patch.object(L3, "FRONTIER_STOP_USD", 4.0):
+            L3.assert_can_start_trial()  # no raise: in-process spend is 0

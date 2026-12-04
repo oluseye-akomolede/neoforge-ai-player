@@ -74,13 +74,18 @@ def _sweep() -> dict:
 
 
 def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
-             report_dir: pathlib.Path) -> dict:
+             report_dir: pathlib.Path, ledger: str = "",
+             frontier: bool = False) -> dict:
     """Run one task to completion; return its row (never raises on task failure)."""
     tag = f"{trial}-{task}"
     cmd = [sys.executable, str(HERE / "run_round_trip.py"),
            "--task", task, "--trial", tag, "--name", tag, "--json",
            "--plan-timeout", str(plan_timeout),
            "--close-timeout", str(close_timeout)]
+    if ledger:
+        cmd += ["--ledger", ledger]
+    if frontier:
+        cmd += ["--frontier"]
     t0 = time.time()
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=plan_timeout + close_timeout + 900)
     wall = round(time.time() - t0, 1)
@@ -339,6 +344,13 @@ def main(argv=None) -> int:
                     help="emit a 'not measured' row for TASK with REASON, "
                          "without running it (e.g. come_to_me:'no player "
                          "stand-in possible'). Repeatable.")
+    ap.add_argument("--ledger", default="",
+                    help="run ledger file of metered $ per completed trial; the "
+                         "spend gate reads its sum before every trial. Each "
+                         "trial is a fresh pod, so this file is the only "
+                         "cross-trial spend record.")
+    ap.add_argument("--frontier", action="store_true",
+                    help="run trials on the paid frontier arm")
     args = ap.parse_args(argv)
 
     order = [t.strip() for t in args.tasks.split(",") if t.strip()] or list(DEFAULT_TASK_ORDER)
@@ -393,7 +405,8 @@ def main(argv=None) -> int:
         print(f"[{task}] running ...", file=sys.stderr, flush=True)
         try:
             row = _run_one(task, args.trial, args.plan_timeout,
-                           args.close_timeout, report_dir)
+                           args.close_timeout, report_dir,
+                           ledger=args.ledger, frontier=args.frontier)
         except subprocess.TimeoutExpired:
             row = {"task": task, "trial": f"{args.trial}-{task}",
                    "verdict": "ERROR", "cause": "runner wall-clock timeout",

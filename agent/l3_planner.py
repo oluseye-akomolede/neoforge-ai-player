@@ -267,15 +267,25 @@ class SpendCapReached(RuntimeError):
     """Refusal to start a trial that would risk breaching the owner's cap."""
 
 
-def assert_can_start_trial() -> None:
+def assert_can_start_trial(prior_usd: float | None = None) -> None:
     """Pre-trial gate: refuse to start once spend reaches the stop mark.
 
     Deliberately a PRE-trial check, not a mid-trial abort. Killing a trial
     part-way wastes the tokens already spent and leaves a half-graded result;
     refusing to start the next one stops cleanly at a trial boundary.
+
+    `prior_usd` is the spend ALREADY METERED BY FINISHED TRIALS in this run,
+    which must come from the run ledger: each trial runs in its own pod, so
+    this process's `_SPEND` only ever counts calls made in-process (never, for
+    the eval harness). Passing the ledger sum makes the gate see real spend;
+    leaving it None keeps the old in-process behaviour for a single-process
+    caller. The two are summed, not compared, so a caller that both spent
+    locally and carries a ledger cannot undercount either.
     """
     with _spend_lock:
         spent = _SPEND["usd"]
+    if prior_usd is not None:
+        spent += prior_usd
     if spent >= FRONTIER_STOP_USD:
         raise SpendCapReached(
             f"frontier spend ${spent:.4f} has reached the stop mark "
