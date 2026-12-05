@@ -33,10 +33,9 @@ public class ContainerPlaceBehavior implements Behavior {
         ticks = 0;
         placePos = null;
 
-        String wanted = directive == null ? null : directive.getTarget();
-        if (wanted != null && !wanted.isBlank() && !isChestId(wanted)) {
-            progress.setFailureReason("CONTAINER_PLACE only places a chest; use BUILD to place "
-                    + wanted);
+        String rejected = rejection(directive == null ? null : directive.getTarget());
+        if (rejected != null) {
+            progress.setFailureReason(rejected);
             progress.setPhase("failed");
             return;
         }
@@ -99,6 +98,16 @@ public class ContainerPlaceBehavior implements Behavior {
 
     @Override
     public ProgressReport getProgress() { return progress; }
+
+    /**
+     * Why CONTAINER_PLACE must refuse this directive target, or null if it may proceed.
+     * A chest (or no target) is allowed; anything else names BUILD in the reason.
+     * Extracted so start()'s gating can be driven without a live BotPlayer.
+     */
+    static String rejection(String target) {
+        if (target == null || target.isBlank() || isChestId(target)) return null;
+        return "CONTAINER_PLACE only places a chest; use BUILD to place " + target;
+    }
 
     /**
      * True when the directive target names a chest. Accepts the bare and
