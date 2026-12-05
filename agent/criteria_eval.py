@@ -222,15 +222,25 @@ def _eval_clause(bot_name: str, clause: str) -> tuple[bool, str] | None:
             # correctly did the work and paged the results away.
             data = api.effective_inventory(bot_name)
             carried = vaulted = 0
+            seen = set()
             for row in data.get("inventory", []):
                 if row.get("item") in wanted:
+                    n = int(row.get("carried", 0)) + int(row.get("vault", 0))
                     carried += int(row.get("carried", 0))
                     vaulted += int(row.get("vault", 0))
+                    if n:
+                        seen.add(row.get("item"))
             count = carried + vaulted
             ok = count >= need
             where = f"{carried} carried" + (f" + {vaulted} vault" if vaulted else "")
-            if drop_id != item_id:
+            # Name the ids that actually contributed. Appending the drop label
+            # whenever drop_id != item_id told a bot holding literal stone that
+            # it counted cobblestone -- a diagnostic line that lied about the
+            # thing a human debugs from.
+            if drop_id != item_id and drop_id in seen:
                 where += f", via drop {drop_id}"
+            elif drop_id != item_id and item_id in seen:
+                where += ", as the named item"
             return ok, f"holdings {count}/{need} of {item_id} ({where})"
         except Exception as e:
             log.debug("effective inventory query failed: %s", e)

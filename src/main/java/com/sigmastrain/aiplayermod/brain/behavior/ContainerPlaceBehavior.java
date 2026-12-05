@@ -31,6 +31,15 @@ public class ContainerPlaceBehavior implements Behavior {
     public void start(BotPlayer bot, Directive directive) {
         progress.reset();
         ticks = 0;
+        placePos = null;
+
+        String wanted = directive == null ? null : directive.getTarget();
+        if (wanted != null && !wanted.isBlank() && !isChestId(wanted)) {
+            progress.setFailureReason("CONTAINER_PLACE only places a chest; use BUILD to place "
+                    + wanted);
+            progress.setPhase("failed");
+            return;
+        }
 
         ServerPlayer player = bot.getPlayer();
         placePos = player.blockPosition().relative(Direction.fromYRot(player.getYRot()), 1);
@@ -90,6 +99,17 @@ public class ContainerPlaceBehavior implements Behavior {
 
     @Override
     public ProgressReport getProgress() { return progress; }
+
+    /**
+     * True when the directive target names a chest. Accepts the bare and
+     * namespaced forms. A null/blank target means "no target" and is handled
+     * by the caller as the unchanged chest-placement path.
+     */
+    static boolean isChestId(String id) {
+        if (id == null) return false;
+        String s = id.trim();
+        return s.equals("chest") || s.equals("minecraft:chest");
+    }
 
     @Override
     public void stop() {}

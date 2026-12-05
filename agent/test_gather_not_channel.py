@@ -329,6 +329,25 @@ class GatherCriterionAcceptsTheDropTest(unittest.TestCase):
                                 {"minecraft:cobblestone": 2})
         self.assertFalse(ok, f"2 of 3 must not pass by also counting stone: {reason}")
 
+    def test_the_reason_names_the_id_actually_counted(self):
+        # Kills: appending "via drop" whenever drop_id != item_id, regardless of
+        # which id was counted. That line told a bot holding literal stone it
+        # had counted cobblestone -- the diagnostic a human debugs from, lying.
+        ok, reason = self._eval("inventory contains 3 minecraft:stone",
+                                {"minecraft:stone": 3})
+        self.assertTrue(ok, reason)
+        self.assertNotIn("via drop", reason,
+                         f"literal stone must not be reported as a drop: {reason}")
+        self.assertIn("as the named item", reason, reason)
+
+    def test_the_reason_still_names_the_drop_when_the_drop_was_counted(self):
+        # Kills: removing the drop label entirely to satisfy the test above.
+        ok, reason = self._eval("inventory contains 3 minecraft:stone",
+                                {"minecraft:cobblestone": 3})
+        self.assertTrue(ok, reason)
+        self.assertIn("via drop minecraft:cobblestone", reason,
+                      f"cobblestone holdings must say so: {reason}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

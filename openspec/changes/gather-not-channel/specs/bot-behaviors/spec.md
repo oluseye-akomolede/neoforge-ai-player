@@ -86,8 +86,11 @@ here: a gather directive exists to test that the bot gathers.
 ### Requirement: A Gather Criterion Counts The Block's Drop
 
 A gather subtask whose world-state criterion names a *block* MUST be satisfied
-by holdings of the item that block actually drops. Mining `stone` yields
-`cobblestone`; a criterion for 3 `stone` is met by 3 `cobblestone`.
+by holdings of the item that block actually drops, OR by the named item itself.
+Mining `stone` yields `cobblestone`; a criterion for 3 `stone` is met by 3
+`cobblestone`, by 3 `stone`, or by any combination of the two summing to 3.
+The two ids are distinct and their counts are SUMMED: a bot carrying 2 `stone`
+and 1 `cobblestone` meets a criterion for 3 `stone`.
 
 This is the same block-to-drop mapping the pre-provision guard uses
 (`_drop_for_block`, mirroring `MineBehavior.resolveDrop`). The two MUST NOT
@@ -106,13 +109,54 @@ regression introduced by the removal, not a symptom of it.
 - THEN the criterion MUST be satisfied
 - AND the report MUST NOT keep reading "0/3 of minecraft:stone"
 
+#### Scenario: Both the block's drop and the named item are counted
+- GIVEN a criterion naming `minecraft:stone`
+- WHEN the bot holds 2 `minecraft:stone` and 1 `minecraft:cobblestone`
+- THEN the criterion MUST be satisfied, having counted 3 in total
+- AND a bot holding only `minecraft:cobblestone` MUST satisfy a criterion for
+  `minecraft:stone` (mining stone yields cobblestone)
+
 #### Scenario: The drop mapping is the one the guard uses
 - GIVEN a block whose drop differs from its own id (`stone` -> `cobblestone`,
   `deepslate_iron_ore` -> `raw_iron`)
 - WHEN the criterion for that block is evaluated
-- THEN the counted item MUST be the drop that `_drop_for_block` returns
+- THEN the counted item MUST include the drop that `_drop_for_block` returns
 - AND a test with that mapping removed MUST fail
 
 #### Scenario: A non-block criterion is unaffected
 - GIVEN a criterion naming an item that is not a block (`minecraft:stick`)
 - THEN its count MUST NOT be altered by the block-to-drop mapping
+
+### Requirement: CONTAINER_PLACE Places Only A Chest
+
+`CONTAINER_PLACE` conjures a chest beside the bot. It MUST NOT attempt to
+place any other block. A directive naming a target that is set and is not a
+chest id MUST fail with a reason that names `BUILD` as the directive that can
+place that block, and MUST fail before any XP is spent.
+
+A chest target, or an absent target, is unchanged: a chest is placed as today.
+
+`BUILD` already places arbitrary blocks and satisfies a `placed_block`
+criterion; a generic placement primitive is deliberately not added (the owner
+has not asked for one).
+
+**Known, not fixed:** `CONTAINER_PLACE` ignores the directive's `x`/`y`/`z` and
+places adjacent to the bot. That is out of scope for this change and is called
+out here so the behaviour is recorded rather than assumed.
+
+#### Scenario: A non-chest target fails with a reason naming BUILD
+- GIVEN a `CONTAINER_PLACE` directive with target `minecraft:crafting_table`
+- WHEN the behavior starts
+- THEN it MUST fail without placing a block
+- AND it MUST NOT spend XP
+- AND the failure reason MUST name `BUILD` as the directive to use instead
+
+#### Scenario: A chest target still places a chest
+- GIVEN a `CONTAINER_PLACE` directive with target `minecraft:chest` or no target
+- WHEN the behavior runs
+- THEN it MUST place a chest and report `containers_placed`
+
+#### Scenario: The planner states CONTAINER_PLACE is chest-only
+- GIVEN the planner vocabulary description for `CONTAINER_PLACE`
+- THEN it MUST state that the directive places only a chest
+- AND no eval task order text MUST appear in any planner prompt

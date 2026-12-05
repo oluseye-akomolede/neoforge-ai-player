@@ -1099,6 +1099,9 @@ RAW DIRECTIVE REFERENCE (fallback — use ONLY when NO skill above covers the su
   CONTAINER_STORE  — {{ "kind":"CONTAINER_STORE", "target":"minecraft:iron_ingot", "count":64 }}
   CONTAINER_WITHDRAW — {{ "kind":"CONTAINER_WITHDRAW", "target":"minecraft:iron_ingot", "count":64 }}
   CONTAINER_PLACE  — {{ "kind":"CONTAINER_PLACE", "target":"minecraft:chest", "x":<int>, "y":<int>, "z":<int> }}
+                     Places a CHEST beside the bot for storage. It places ONLY a
+                     chest; a non-chest target fails. To place any other block
+                     (crafting_table, furnace, ...) use BUILD, not CONTAINER_PLACE.
   CONTAINER_SEARCH — {{ "kind":"CONTAINER_SEARCH", "target":"minecraft:diamond", "count":5 }}
   LOCATE           — {{ "kind":"LOCATE", "target":"end_city", "extra":{{"travel":"true"}} }}
                      Finds the nearest STRUCTURE (end city, fortress, village,
