@@ -88,6 +88,71 @@ ITEM_SYNONYMS = {
     "minecraft:blackstone_block": "minecraft:blackstone",
 }
 
+# Block -> the item it drops, only where the two differ. This is the ONE
+# authority for that mapping: plan_orchestrator imports it as _drop_for_block
+# (the pre-provision guard) and _eval_clause uses it so a gather criterion for
+# a block is satisfied by holdings of that block's drop. Keeping a second copy
+# was how the pre-provision guard shipped with 11 of 17 entries.
+#
+# This MIRRORS MineBehavior.resolveDrop (MineBehavior.java:570-598), which is
+# the authority for what a MINE of a block actually yields. It is a PREDICATE,
+# not a dict, because Java's resolveDrop is one: it matches families with
+# `t.contains(...)` BEFORE the exact-name equality checks.
+_CONTAINS_DROPS = (
+    # (substring Java tests, the drop) — ORDER MATTERS: these run before the
+    # exact-name checks, exactly as in Java. `iron_ore` catches
+    # deepslate_iron_ore; `quartz_ore` catches nether_quartz_ore.
+    ("iron_ore", "raw_iron"),
+    ("gold_ore", "raw_gold"),
+    ("copper_ore", "raw_copper"),
+    ("coal_ore", "coal"),
+    ("diamond_ore", "diamond"),
+    ("emerald_ore", "emerald"),
+    ("lapis_ore", "lapis_lazuli"),
+    ("redstone_ore", "redstone"),
+    ("quartz_ore", "quartz"),
+    ("ancient_debris", "ancient_debris"),
+    ("cobblestone", "cobblestone"),
+    ("obsidian", "obsidian"),
+)
+
+# Java's log rule is the one `contains` rule whose drop is DERIVED from the
+# input: `if (t.contains("log")) return "minecraft:" + bare;`. It sits between
+# ancient_debris and cobblestone, so it must be tested at that point.
+_LOG_FAMILY = "log"
+
+# Exact-name drops, checked only after every `contains` rule has missed.
+_EXACT_DROPS = {
+    "stone": "cobblestone",
+    "sand": "sand",
+    "red_sand": "sand",
+    "gravel": "gravel",
+    "dirt": "dirt",
+    "clay": "clay_ball",
+}
+
+
+def _bare_id(item: str) -> str:
+    """`minecraft:stone` -> `stone`; a bare id is returned unchanged."""
+    return item.split(":", 1)[1] if ":" in item else item
+
+
+def _drop_for_block(block: str) -> str:
+    """Bare block id -> bare item id it drops, mirroring MineBehavior.resolveDrop.
+
+    Java's ordering is reproduced exactly: `t.contains(family)` rules first,
+    then exact-name equality, then a fallback to the block's own id. A block
+    Java resolves through that fallback drops under its own name, which is why
+    the default is the block itself and not None.
+    """
+    bare = _bare_id(block).lower()
+    for family, drop in _CONTAINS_DROPS:
+        if family in bare:
+            return drop
+    if _LOG_FAMILY in bare:
+        return bare
+    return _EXACT_DROPS.get(bare, bare)
+
 
 def _strategy_world_state(bot_name: str, subtask: Subtask) -> tuple[bool, str] | None:
     """Evaluate EVERY checkable clause of the criterion against the mod API
@@ -143,6 +208,14 @@ def _eval_clause(bot_name: str, clause: str) -> tuple[bool, str] | None:
         if ":" not in item_id:
             item_id = f"minecraft:{item_id}"
         item_id = ITEM_SYNONYMS.get(item_id, item_id)
+        bare = _bare_id(item_id).lower()
+        # A criterion naming a BLOCK is satisfied by that block's drop too:
+        # mining stone yields cobblestone, so "holdings 3/3 of minecraft:stone"
+        # must accept 3 cobblestone. Without this, removing pre-provisioning
+        # makes every stone gather unsatisfiable — the bot mines stone,
+        # receives cobblestone, and the count reads zero forever.
+        drop_id = f"minecraft:{_drop_for_block(bare)}"
+        wanted = {item_id, drop_id}
         try:
             # Effective holdings = carried + vault. The vault is the bot's real
             # storage; checking only the 36 carried slots would fail bots that
@@ -150,12 +223,14 @@ def _eval_clause(bot_name: str, clause: str) -> tuple[bool, str] | None:
             data = api.effective_inventory(bot_name)
             carried = vaulted = 0
             for row in data.get("inventory", []):
-                if row.get("item") == item_id:
+                if row.get("item") in wanted:
                     carried += int(row.get("carried", 0))
                     vaulted += int(row.get("vault", 0))
             count = carried + vaulted
             ok = count >= need
             where = f"{carried} carried" + (f" + {vaulted} vault" if vaulted else "")
+            if drop_id != item_id:
+                where += f", via drop {drop_id}"
             return ok, f"holdings {count}/{need} of {item_id} ({where})"
         except Exception as e:
             log.debug("effective inventory query failed: %s", e)

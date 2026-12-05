@@ -33,6 +33,9 @@ import telemetry
 import trajectory_log
 from action_binding import BINDABLE_KINDS
 from criteria_eval import evaluate as evaluate_criteria
+# ONE copy of the block->drop mapping, shared with the criterion check so the
+# pre-provision guard and a gather criterion can never disagree.
+from criteria_eval import _drop_for_block, _bare_id
 from plan_schema import Plan, PlanValidationError, Subtask
 
 # Optional L2 translation layer (spec: l2-mcp-translation-layer). When set,
@@ -1070,83 +1073,6 @@ def _gather_targets(directives: list[dict]) -> set[str]:
                 candidate = "minecraft:" + candidate
             out.add(candidate)
     return out
-
-
-def _drop_for_block(block: str) -> str:
-    """Bare block id -> bare item id it drops, mirroring MineBehavior.resolveDrop.
-
-    Java's ordering is reproduced exactly: `t.contains(family)` rules first,
-    then exact-name equality, then a fallback to the block's own id. A block
-    Java resolves through that fallback drops under its own name, which is why
-    the default is the block itself and not None.
-    """
-    bare = _bare_id(block).lower()
-    for family, drop in _JAVA_CONTAINS_DROPS:
-        if family in bare:
-            return drop
-    # Java's log rule sits here in the cascade (after ancient_debris, before
-    # cobblestone) and derives its drop from the input. `_JAVA_CONTAINS_DROPS`
-    # holds constant-drop rules only, so this one is stated separately.
-    if _LOG_FAMILY in bare:
-        return bare
-    return _JAVA_EXACT_DROPS.get(bare, bare)
-
-
-def _bare_id(item: str) -> str:
-    """`minecraft:stone` -> `stone`; a bare id is returned unchanged."""
-    return item.split(":", 1)[1] if ":" in item else item
-
-
-# Block -> the item it drops, only where the two differ. Mirrors
-# MineBehavior.resolveDrop (MineBehavior.java:570-598), which is the authority
-# for what a MINE of a block actually yields.
-#
-# This is a PREDICATE, not a dict, because Java's resolveDrop is one: it matches
-# families with `t.contains(...)` BEFORE the exact-name equality checks. An
-# exact-key table cannot reproduce that, and an earlier version of this code
-# shipped with exactly that bug — `deepslate_iron_ore` matched none of its keys,
-# so a MINE of it pre-provisioned raw_iron, the very item its criterion counts.
-# Enumerating every name a `contains` rule covers is not possible in general, so
-# the rule itself is mirrored instead.
-_JAVA_CONTAINS_DROPS = (
-    # (substring Java tests with t.contains, the drop) — ORDER MATTERS: these
-    # run before the exact-name checks, exactly as in Java. `iron_ore` catches
-    # deepslate_iron_ore; `quartz_ore` catches nether_quartz_ore (verified: the
-    # substring is present, so Java's rule does match it).
-    ("iron_ore", "raw_iron"),
-    ("gold_ore", "raw_gold"),
-    ("copper_ore", "raw_copper"),
-    ("coal_ore", "coal"),
-    ("diamond_ore", "diamond"),
-    ("emerald_ore", "emerald"),
-    ("lapis_ore", "lapis_lazuli"),
-    ("redstone_ore", "redstone"),
-    ("quartz_ore", "quartz"),
-    ("ancient_debris", "ancient_debris"),
-    ("cobblestone", "cobblestone"),
-    ("obsidian", "obsidian"),
-)
-
-# Java's log rule is the one `contains` rule whose drop is DERIVED from the
-# input rather than constant:
-#     if (t.contains("log")) return "minecraft:" + (namespace-stripped id)
-# MineBehavior.java:583. It sits between ancient_debris and cobblestone, so it
-# must be tested at that point in the order, not appended to the tuple above.
-# Today the fallback would agree for every log (a log's id is its own drop),
-# which is precisely why leaving the rule unmirrored went unnoticed: the two
-# implementations agree BY COINCIDENCE on this input class. Stating the rule
-# means a future fallback change cannot silently diverge from Java.
-_LOG_FAMILY = "log"
-
-# Exact-name drops, checked only after every `contains` rule has missed.
-_JAVA_EXACT_DROPS = {
-    "stone": "cobblestone",
-    "sand": "sand",
-    "red_sand": "sand",
-    "gravel": "gravel",
-    "dirt": "dirt",
-    "clay": "clay_ball",
-}
 
 
 def _provision_materials(bot_name: str, directives: list[dict],

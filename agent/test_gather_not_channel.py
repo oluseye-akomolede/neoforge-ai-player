@@ -22,6 +22,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import plan_orchestrator
+import criteria_eval
 from plan_orchestrator import _gather_targets, _provision_materials
 
 
@@ -253,6 +254,80 @@ class ParityTest(unittest.TestCase):
         # sides so a refactor of either table cannot quietly change it.
         self.assertEqual("cobblestone", self._java_resolve("stone"))
         self.assertEqual("cobblestone", plan_orchestrator._drop_for_block("stone"))
+
+
+class GatherCriterionAcceptsTheDropTest(unittest.TestCase):
+    """A gather criterion for a block is met by holdings of that block's drop.
+
+    Live regression (rerun-c631df8, craft_pickaxe q1:113-169): with
+    pre-provisioning removed, the bot mined stone and received cobblestone,
+    while the criterion read "holdings 0/3 of minecraft:stone" nine times
+    running. The item it was counting could never appear.
+
+    Each test names the mutation it kills.
+    """
+
+    def _holdings(self, items):
+        """A fake effective_inventory holding {item_id: count}."""
+        return {"inventory": [{"item": i, "carried": n, "vault": 0}
+                              for i, n in items.items()]}
+
+    def _eval(self, criterion, holdings):
+        from criteria_eval import _eval_clause
+        sub = {"bot": "Tester", "criteria": criterion}
+        with mock.patch.object(criteria_eval.api, "effective_inventory",
+                               return_value=self._holdings(holdings)):
+            return _eval_clause("Tester", criterion)
+
+    def test_cobblestone_satisfies_a_stone_criterion(self):
+        # Kills: dropping the drop-id from `wanted` (the live regression).
+        ok, reason = self._eval("inventory contains 3 minecraft:stone",
+                                {"minecraft:cobblestone": 3})
+        self.assertTrue(ok, f"3 cobblestone must satisfy a stone criterion: {reason}")
+
+    def test_the_mapping_is_the_one_the_guard_uses(self):
+        # Kills: a second, divergent block->drop table in criteria_eval.
+        for block, expected in [("stone", "cobblestone"),
+                                ("deepslate_iron_ore", "raw_iron"),
+                                ("iron_ore", "raw_iron"),
+                                ("nether_quartz_ore", "quartz")]:
+            with self.subTest(block=block):
+                self.assertEqual(
+                    plan_orchestrator._drop_for_block(block),
+                    criteria_eval._drop_for_block(block),
+                    f"{block}: the guard and the criterion must use one mapping")
+
+    def test_a_real_item_with_no_drop_still_counts(self):
+        # Kills: replacing item_id with its drop instead of accepting both.
+        # A bot holding literal `stone` items must still satisfy the criterion.
+        ok, reason = self._eval("inventory contains 3 minecraft:stone",
+                                {"minecraft:stone": 3})
+        self.assertTrue(ok, f"3 actual stone must satisfy a stone criterion: {reason}")
+
+    def test_a_non_block_item_is_unaffected(self):
+        # Kills: applying the mapping to items that are not blocks.
+        ok, _ = self._eval("inventory contains 4 minecraft:stick",
+                           {"minecraft:stick": 4})
+        self.assertTrue(ok)
+        ok, reason = self._eval("inventory contains 4 minecraft:stick",
+                                {"minecraft:cobblestone": 99})
+        self.assertFalse(ok, f"cobblestone must not satisfy a stick criterion: {reason}")
+
+    def test_a_shortfall_stays_short(self):
+        # Kills: counting the union as satisfied on any nonzero holdings.
+        ok, reason = self._eval("inventory contains 3 minecraft:stone",
+                                {"minecraft:cobblestone": 2})
+        self.assertFalse(ok, f"2 cobblestone is not 3: {reason}")
+
+    def test_the_two_ids_do_not_double_count_one_stack(self):
+        # Kills: summing item_id and drop_id from the same inventory row twice.
+        ok, reason = self._eval("inventory contains 3 minecraft:stone",
+                                {"minecraft:stone": 1,
+                                 "minecraft:cobblestone": 2})
+        self.assertTrue(ok, reason)
+        ok, reason = self._eval("inventory contains 3 minecraft:stone",
+                                {"minecraft:cobblestone": 2})
+        self.assertFalse(ok, f"2 of 3 must not pass by also counting stone: {reason}")
 
 
 if __name__ == "__main__":

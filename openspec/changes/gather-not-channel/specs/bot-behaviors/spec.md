@@ -82,3 +82,37 @@ here: a gather directive exists to test that the bot gathers.
 - WHEN MineBehavior gains 4 items and can gain no more
 - THEN it MUST NOT report the directive as complete
 - AND the reported reason MUST distinguish "gained 4" from "gained 16"
+
+### Requirement: A Gather Criterion Counts The Block's Drop
+
+A gather subtask whose world-state criterion names a *block* MUST be satisfied
+by holdings of the item that block actually drops. Mining `stone` yields
+`cobblestone`; a criterion for 3 `stone` is met by 3 `cobblestone`.
+
+This is the same block-to-drop mapping the pre-provision guard uses
+(`_drop_for_block`, mirroring `MineBehavior.resolveDrop`). The two MUST NOT
+diverge: a block whose drop the guard declines to pre-provision is the same
+block whose drop the criterion must accept.
+
+Without this, removing pre-provisioning (see "Pre-provisioning must not supply
+the gather target") makes every stone-gathering subtask unsatisfiable by
+construction: the bot mines stone, correctly receives cobblestone, and the
+criterion keeps reading zero of an item that can never appear. That is a
+regression introduced by the removal, not a symptom of it.
+
+#### Scenario: Mining stone satisfies a stone criterion
+- GIVEN a gather subtask whose criterion is "holdings 3/3 of minecraft:stone"
+- WHEN the bot mines 3 stone and holds 3 cobblestone
+- THEN the criterion MUST be satisfied
+- AND the report MUST NOT keep reading "0/3 of minecraft:stone"
+
+#### Scenario: The drop mapping is the one the guard uses
+- GIVEN a block whose drop differs from its own id (`stone` -> `cobblestone`,
+  `deepslate_iron_ore` -> `raw_iron`)
+- WHEN the criterion for that block is evaluated
+- THEN the counted item MUST be the drop that `_drop_for_block` returns
+- AND a test with that mapping removed MUST fail
+
+#### Scenario: A non-block criterion is unaffected
+- GIVEN a criterion naming an item that is not a block (`minecraft:stick`)
+- THEN its count MUST NOT be altered by the block-to-drop mapping
