@@ -204,6 +204,21 @@ class HarnessOutcomeIsNotAFailTest(unittest.TestCase):
         row = _run_with(json.dumps(rep))
         self.assertEqual(row["verdict"], "ERROR", row)
 
+    def test_setup_clear_failed_is_error_with_its_own_cause(self):
+        # A two-order trial whose SETUP order did not complete (lead 21:14Z):
+        # it must read ERROR -- no grade of the order under test exists -- and
+        # the cause column must name the setup fault, not an o3 behaviour
+        # failure. KILLS: dropping "setup_clear_failed" from
+        # _is_harness_outcome (row becomes "fail") or letting the cause fall
+        # back to the outcome string (cause becomes the long message).
+        rep = {"task": "o3",
+               "outcome": "setup_clear_failed: prerequisite order did not "
+                          "complete (close_status='failed')",
+               "cause": "setup_clear_failed", "elapsed_s": 412.0}
+        row = _run_with(json.dumps(rep))
+        self.assertEqual(row["verdict"], "ERROR", row)
+        self.assertEqual(row["cause"], "setup_clear_failed", row)
+
     def test_harness_error_recovered_from_disk_is_error_not_fail(self):
         # A teardown error (no stdout JSON) whose disk report carries a
         # harness-error outcome must still be ERROR, not a recovered "fail".

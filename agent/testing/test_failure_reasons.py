@@ -130,7 +130,22 @@ class TestWhy(unittest.TestCase):
 
     def test_every_reason_is_reachable(self):
         # If a reason has no test above, this fails the day it is added.
-        self.assertEqual(len(REASONS), 7)
+        self.assertEqual(len(REASONS), 8)
+
+    def test_setup_clear_failed_is_its_own_cause_and_not_measured(self):
+        # A two-order trial whose SETUP order did not complete gets its own
+        # cause, never `harness_error`, and is excluded from the denominator
+        # because the order under test was never sent (spec: A Two-Order Trial
+        # Reports Its Setup Phase).
+        w = Why("setup_clear_failed", "clear_area did not complete")
+        self.assertIn("setup_clear_failed", REASONS)
+        self.assertFalse(w.measured,
+                         "a trial whose setup never completed measured nothing "
+                         "about the bot, so it must not sit in the denominator")
+        s = summarise([w, classify([call(parsed={"task": "x"}),
+                                    close(status="failed")])])
+        self.assertEqual(s["reasons"]["setup_clear_failed"], 1)
+        self.assertEqual(s["measured_total"], 1)
 
 
 class TestSummarise(unittest.TestCase):

@@ -845,11 +845,15 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         report["prereq"] = {"order": pre_text, "round_trip": pre.as_dict()}
         if pre.close_status != "complete":
             report["outcome"] = (
-                "harness error: prerequisite order did not complete "
+                f"setup_clear_failed: prerequisite order did not complete "
                 f"(close_status={pre.close_status!r}); the order under test was "
                 "not sent, so its result would measure a precondition the bot "
                 "never had")
-            report["cause"] = "harness_error"
+            # Its OWN cause, not `harness_error` (lead 21:14Z): the harness
+            # worked, but the precondition the order under test presupposes was
+            # never established. Booked separately so the table shows a setup
+            # fault rather than an o3 behaviour failure.
+            report["cause"] = "setup_clear_failed"
             print(f"    [prereq] FAILED: close_status={pre.close_status!r}")
             return 1
         print(f"    [prereq] complete; order under test follows")

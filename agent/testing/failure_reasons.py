@@ -50,12 +50,18 @@ REASONS = (
     "stuck",
     "timeout",
     "harness_error",
+    # A two-order trial (o3) whose SETUP order did not complete. Its own cause,
+    # not `harness_error`: the harness worked, but the precondition the order
+    # under test presupposes was never established, so grading that order would
+    # measure the bot on something it was never given. Kept distinct so the
+    # table shows a setup fault rather than an o3 behaviour failure.
+    "setup_clear_failed",
 )
 
 # Reasons that mean the trial measured nothing about the bot. The spec requires
 # these be excluded from success rates and counted separately; the flag lives
 # next to the reason so a caller cannot forget which ones those are.
-_NOT_MEASURED = frozenset({"harness_error"})
+_NOT_MEASURED = frozenset({"harness_error", "setup_clear_failed"})
 
 
 @dataclass(frozen=True)

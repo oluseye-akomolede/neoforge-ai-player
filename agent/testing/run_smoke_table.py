@@ -255,13 +255,16 @@ def _is_harness_outcome(outcome) -> bool:
     Producer strings (see run_round_trip.py): "harness error: <msg>" when the
     harness broke (no grade exists); "harness refusal: <msg>" for the
     displacement safety refusal; "boot failed" when the pod never came up
-    (infrastructure). None of these is a bot outcome, so none may count as a
-    task failure in the arm comparison (F-1, reviewer 12-01 18:25Z).
+    (infrastructure); "setup_clear_failed: <msg>" when a two-order trial's
+    SETUP order did not complete, so the order under test was never sent and
+    no grade of it exists. None of these is a bot outcome, so none may count as
+    a task failure in the arm comparison (F-1, reviewer 12-01 18:25Z).
     """
     if not isinstance(outcome, str):
         return outcome is None
     return (outcome.startswith("harness error")
             or outcome.startswith("harness refusal")
+            or outcome.startswith("setup_clear_failed")
             or outcome == "boot failed")
 
 
