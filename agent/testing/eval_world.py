@@ -884,6 +884,76 @@ def wait_booted(world: EvalWorld, timeout_s: int = 1200, poll_s: int = 10) -> bo
 # ── 1.3 — boot time and memory peak, MEASURED ───────────────────────────────
 
 
+def _init_container_terminations(world: EvalWorld) -> list:
+    """Why the pod's init containers stopped, in the order they are declared.
+
+    Each entry: {"name", "state", "reason", "exit_code", "oom_killed",
+    "message", "limit_memory", "last_log"} where `state` names which
+    termination the values came from — `terminated` (current) or
+    `lastState.terminated` (a restart, which is what an OOMKilled init
+    container leaves behind before the kubelet gives up).
+
+    NOTHING HERE RAISES. This runs on the boot-failure path, where the pod may
+    be half-created or already gone; a probe that raised would replace the
+    "boot failed" verdict with a harness error and lose the very evidence it
+    was fetched to add. Every unreadable field records why instead.
+    """
+    try:
+        data = _kubectl_json("get", "pod", world.pod_name, "-n", world.namespace)
+    except Exception as exc:  # noqa: BLE001 — evidence must never break the verdict
+        return [{"name": "*", "state": "unreadable",
+                 "reason": f"pod read failed: {type(exc).__name__}: {exc}"}]
+
+    spec = data.get("spec", {}) or {}
+    status = data.get("status", {}) or {}
+    limits = {}
+    for c in (spec.get("initContainers") or []):
+        lim = ((c.get("resources") or {}).get("limits") or {}).get("memory")
+        if lim:
+            limits[c.get("name")] = lim
+    statuses = {}
+    for cs in (status.get("initContainerStatuses") or []):
+        statuses[cs.get("name")] = cs
+
+    if not limits and not statuses:
+        return [{"name": "*", "state": "unreadable",
+                 "reason": "pod carried neither initContainers nor "
+                           "initContainerStatuses (already deleted?)"}]
+
+    out = []
+    for name in limits or statuses:
+        cs = statuses.get(name)
+        if not cs:
+            out.append({"name": name, "state": "no status",
+                        "limit_memory": limits.get(name)})
+            continue
+        entry = {"name": name, "limit_memory": limits.get(name)}
+        for state_name in ("lastState", "state"):
+            term = (cs.get(state_name) or {}).get("terminated")
+            if not term:
+                continue
+            entry.update({
+                "state": f"{state_name}.terminated",
+                "reason": term.get("reason"),
+                "exit_code": term.get("exitCode"),
+                "oom_killed": term.get("oomKilled") or term.get("reason") == "OOMKilled",
+                "message": (term.get("message") or "")[:400] or None,
+            })
+            # Only the PREVIOUS attempt's log is still retrievable once a
+            # container has restarted; the current attempt's log is what the
+            # pod shows normally and is not needed for a post-mortem reason.
+            if state_name == "lastState":
+                try:
+                    logs = _kubectl("logs", "-n", world.namespace, world.pod_name,
+                                    "-c", name, "--previous", "--tail=5", timeout=20)
+                    entry["last_log"] = (logs.stdout or "").strip()[-400:] or None
+                except Exception as exc:  # noqa: BLE001
+                    entry["last_log"] = f"unreadable: {type(exc).__name__}"
+            break
+        out.append(entry)
+    return out
+
+
 def measure_boot(world: EvalWorld, timeout_s: int = 1200) -> dict:
     """Measure boot time and the mc-server memory peak of the live eval pod.
 
@@ -900,6 +970,12 @@ def measure_boot(world: EvalWorld, timeout_s: int = 1200) -> dict:
               "memory_inactive_file_bytes": None}
     if not wait_booted(world, timeout_s):
         result["boot_source"] = f"pod did not reach all-containers-ready within {timeout_s}s"
+        # A boot failure's CAUSE belongs in the trial record, not only in a
+        # kubectl session somebody ran afterwards. The rerun-2 cause was
+        # `mod-sync` OOMKilled (exit 137) against a 128Mi limit, and finding
+        # that took hand forensics on one trial; every other failed trial in
+        # that run still says only "boot failed". Read the reason here.
+        result["init_containers"] = _init_container_terminations(world)
         return result
 
     data = _kubectl_json("get", "pod", world.pod_name, "-n", world.namespace)

@@ -46,7 +46,15 @@
 - [ ] 5.3 A clear phase that does not COMPLETE books `cause=setup_clear_failed`,
       shown as its own cause in the table
 - [ ] 5.4 State the new frozen rev the next measurement runs on
+- [x] 5.5 A failed boot records its cause in the trial JSON: each init
+      container's `lastState.terminated` reason/exitCode, OOMKilled flag, the
+      limit it was killed against and its previous-attempt log, never raising
+      on the failure path
+- [x] 5.6 Mutants for 5.5: drop the read -> the cause test reddens; read
+      `state` before `lastState` -> the preference test reddens (both states
+      populated, the only fixture that distinguishes the orders); let the probe
+      raise -> the unreadable-pod test reddens
 
 ## 6. Hand-off
 - [ ] 6.1 Reviewer pass against the scenarios above
-- [ ] 6.2 Report rev + `test/current` size to the lead
+- [ ] 6.2 Report rev to the lead (`test/current` size dropped by the lead, 22:28Z: 512Mi already approved)

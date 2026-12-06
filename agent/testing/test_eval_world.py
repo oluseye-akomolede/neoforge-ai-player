@@ -1425,3 +1425,129 @@ class ScopedChestReadTest(unittest.TestCase):
             out = EW.read_chests_scoped(self._world(), 0, 118, 0)
         self.assertEqual(out["unparsed"], {})
         self.assertEqual(out["items_per_chest"], {(3, 118, 0): 16})
+
+
+class BootFailureCauseTest(unittest.TestCase):
+    """A failed boot must carry its CAUSE into the trial record.
+
+    KILLS (each named test reddens on these mutants):
+      * dropping the `result["init_containers"] = ...` line from the
+        not-booted branch -> test_boot_failure_records_the_init_container_cause
+        (the whole point: "boot failed" alone cost a hand-forensics session to
+        explain 19 rerun-2 trials, one of which was mod-sync OOMKilled at
+        exit 137 against a 128Mi limit);
+      * letting the probe raise -> test_an_unreadable_pod_never_raises. This
+        runs on the failure path, where replacing "boot failed" with a harness
+        error loses the very evidence being fetched;
+      * reading `state` before `lastState` -> test_last_state_is_preferred:
+        an OOMKilled init container that the kubelet is still retrying has its
+        real termination under lastState, while `state` may be empty.
+    """
+
+    def _run(self, pod, logs="Error from server (BadRequest): previous terminated "
+                             "container \"mod-sync\" not found\n", raise_json=False):
+        world = types.SimpleNamespace(namespace="ns", pod_name="eval-t")
+        calls = []
+        orig_wait, orig_json, orig_k = EW.wait_booted, EW._kubectl_json, EW._kubectl
+
+        EW.wait_booted = lambda w, t: False
+
+        def fake_json(*a, **k):
+            calls.append(a)
+            if raise_json:
+                raise RuntimeError("kubectl get pod: connection refused")
+            return pod
+
+        def fake_kubectl(*a, **k):
+            calls.append(a)
+            return types.SimpleNamespace(stdout=logs, returncode=0, stderr="")
+
+        EW._kubectl_json, EW._kubectl = fake_json, fake_kubectl
+        try:
+            return EW.measure_boot(world), calls
+        finally:
+            EW.wait_booted, EW._kubectl_json, EW._kubectl = orig_wait, orig_json, orig_k
+
+    POD_OOM = {
+        "spec": {"initContainers": [{"name": "mod-sync",
+                                     "resources": {"limits": {"memory": "128Mi"}}}]},
+        "status": {"phase": "Pending", "initContainerStatuses": [{
+            "name": "mod-sync",
+            "state": {"running": {"startedAt": "2026-12-06T21:00:00Z"}},
+            "lastState": {"terminated": {"reason": "OOMKilled", "exitCode": 137}},
+        }]},
+    }
+
+    def test_boot_failure_records_the_init_container_cause(self):
+        res, _ = self._run(self.POD_OOM, logs="Syncing mods...\nKilled\n")
+        self.assertNotIn("memory_peak_bytes", [k for k, v in res.items() if v])
+        self.assertIsNone(res["memory_peak_bytes"])
+        # measure_boot still reports no memory, so the caller books "boot failed"
+        self.assertIn("did not reach all-containers-ready", res["boot_source"])
+        causes = res["init_containers"]
+        self.assertEqual(len(causes), 1)
+        c = causes[0]
+        self.assertEqual(c["name"], "mod-sync")
+        self.assertEqual(c["reason"], "OOMKilled")
+        self.assertEqual(c["exit_code"], 137)
+        self.assertTrue(c["oom_killed"])
+        # The limit the container was killed against is what makes 137 actionable
+        self.assertEqual(c["limit_memory"], "128Mi")
+        self.assertEqual(c["state"], "lastState.terminated")
+        self.assertIn("Killed", c["last_log"])
+
+    def test_last_state_is_preferred_when_both_carry_a_termination(self):
+        # BOTH states carry a terminated block, and they differ. An init
+        # container the kubelet is still retrying shows a fresh attempt under
+        # `state` while the OOM that triggered the retry sits under
+        # `lastState`. Reading `state` first would report the retry (exited 1,
+        # no OOM) and lose the actual cause. A fixture with only ONE populated
+        # state cannot tell the two orders apart - the ordering mutant
+        # survived against exactly that, which is why this fixture has both.
+        pod = json.loads(json.dumps(self.POD_OOM))
+        pod["status"]["initContainerStatuses"][0]["state"] = {
+            "terminated": {"reason": "Error", "exitCode": 1}}
+        res, _ = self._run(pod)
+        c = res["init_containers"][0]
+        self.assertEqual(c["state"], "lastState.terminated")
+        self.assertEqual(c["reason"], "OOMKilled")
+        self.assertEqual(c["exit_code"], 137)
+        self.assertTrue(c["oom_killed"])
+
+    def test_an_empty_current_state_still_finds_last_state(self):
+        # `state` carries no terminated block at all; a reader that only
+        # looked at `state` would report no reason for a real OOM.
+        res, _ = self._run(self.POD_OOM)
+        self.assertEqual(res["init_containers"][0]["state"], "lastState.terminated")
+        self.assertEqual(res["init_containers"][0]["reason"], "OOMKilled")
+
+    def test_an_unreadable_pod_never_raises(self):
+        res, _ = self._run(None, raise_json=True)
+        self.assertIsNone(res["memory_peak_bytes"])
+        self.assertEqual(res["init_containers"][0]["state"], "unreadable")
+        self.assertIn("connection refused", res["init_containers"][0]["reason"])
+
+    def test_a_deleted_pod_says_unreadable_not_empty(self):
+        res, _ = self._run({"spec": {}, "status": {}})
+        self.assertEqual(res["init_containers"][0]["state"], "unreadable")
+        self.assertIn("already deleted", res["init_containers"][0]["reason"])
+
+    def test_a_successful_boot_does_not_run_the_probe(self):
+        # The forensics are for failures only; a healthy trial should not pay
+        # an extra pod read or a --previous log call.
+        world = types.SimpleNamespace(namespace="ns", pod_name="eval-ok")
+        calls = []
+        orig_wait, orig_json, orig_k = EW.wait_booted, EW._kubectl_json, EW._kubectl
+        EW.wait_booted = lambda w, t: True
+        EW._kubectl_json = lambda *a, **k: {
+            "metadata": {"creationTimestamp": "2026-12-06T20:00:00Z"},
+            "status": {"conditions": [{"type": "Ready", "status": "True",
+                                       "lastTransitionTime": "2026-12-06T20:10:00Z"}]}}
+        EW._kubectl = lambda *a, **k: (calls.append(a) or
+                                       types.SimpleNamespace(stdout="1000\n",
+                                                             returncode=0, stderr=""))
+        try:
+            res = EW.measure_boot(world)
+        finally:
+            EW.wait_booted, EW._kubectl_json, EW._kubectl = orig_wait, orig_json, orig_k
+        self.assertNotIn("init_containers", res)
