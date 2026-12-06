@@ -128,6 +128,58 @@ class RecordWorkedAreaTest(unittest.TestCase):
         self.assertEqual(e["source"], "bot_pos")
         self.assertEqual(e["dimension"], "minecraft:overworld")
 
+    # A BUILD target is the volume's MIN CORNER (BuildBehavior.buildClearVolume
+    # emits offsets from 0), so the recorded point must be the centre of the
+    # volume the mod clears, not the corner it was handed.
+
+    def test_a_build_records_the_centre_of_the_volume_not_the_corner(self):
+        # size 5 height 5 from corner (0,118,0) -> centre (2,120,2). The mod
+        # clears (0,0,0)-(4,4,4) offset from the corner, so the corner itself
+        # is the edge of the hole and a GOTO to it stops at the wall.
+        self.r._record_worked_area("BUILD", {"x": 0, "y": 118, "z": 0,
+                                             "extra": {"size": "5", "height": "5"}})
+        e = self.r._worked_areas[0]
+        self.assertEqual((e["x"], e["y"], e["z"]), (2, 120, 2))
+        self.assertEqual(e["source"], "directive_volume_centre(5x5)")
+
+    def test_a_build_centre_uses_the_mods_own_defaults(self):
+        # No size/height in the extras. BuildBehavior.clamp falls back to 23
+        # and 12, so the centre is corner + (22//2, 11//2) = corner + (11, 5).
+        # A default of "1" here would put the marker on the corner again.
+        self.r._record_worked_area("BUILD", {"x": 10, "y": 70, "z": 10, "extra": {}})
+        e = self.r._worked_areas[0]
+        self.assertEqual((e["x"], e["y"], e["z"]), (21, 75, 21))
+        self.assertEqual(e["source"], "directive_volume_centre(23x12)")
+
+    def test_a_build_centre_is_clamped_like_the_mod(self):
+        # size 64 is over the mod's max of 32; a centre computed from the raw
+        # number would sit 16 blocks past where the mod stops clearing.
+        self.r._record_worked_area("BUILD", {"x": 0, "y": 64, "z": 0,
+                                             "extra": {"size": "64", "height": "99"}})
+        e = self.r._worked_areas[0]
+        self.assertEqual((e["x"], e["y"], e["z"]), (15, 75, 15))
+        self.assertEqual(e["source"], "directive_volume_centre(32x24)")
+
+    def test_a_mine_target_is_recorded_as_itself(self):
+        # MINE carries no volume, so its target IS the work site. Centring it
+        # would move a working location for no reason.
+        self.r._record_worked_area("MINE", {"x": 10, "y": 70, "z": 10,
+                                            "extra": {"size": "5"}})
+        e = self.r._worked_areas[0]
+        self.assertEqual((e["x"], e["y"], e["z"]), (10, 70, 10))
+        self.assertEqual(e["source"], "directive")
+
+    def test_a_build_with_unparseable_extent_does_not_invent_a_centre(self):
+        # The mod would fall back on a RangeException; we do not reproduce
+        # that fallback, because a centre computed from a guessed extent is
+        # indistinguishable from a measured one. The corner is recorded and
+        # the source says so.
+        self.r._record_worked_area("BUILD", {"x": 0, "y": 118, "z": 0,
+                                             "extra": {"size": "big", "height": "5"}})
+        e = self.r._worked_areas[0]
+        self.assertEqual((e["x"], e["y"], e["z"]), (0, 118, 0))
+        self.assertIn("unparsed", e["source"])
+
     def test_a_non_work_directive_records_nothing(self):
         for dtype in ("GOTO", "LOCATE", "CHAT", "CONTAINER_PLACE", ""):
             self.r._record_worked_area(dtype, {"x": 1, "y": 2, "z": 3})
@@ -263,3 +315,146 @@ class CompletedBranchWiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BuildVolumeNormalisationTest(unittest.TestCase):
+    """A volume named as two corners must reach the mod as corner + extent.
+
+    The mod's BUILD/clear contract is `x/y/z` = MIN CORNER plus
+    extra.size/height extents (BuildBehavior.java:102, :168, :354). L3 names a
+    volume by its two opposite corners. Nothing converted between them, so the
+    mod cleared a box offset FROM corner (x0,y0,z0): on 12-06 the order named
+    (-2,116,-2)..(2,120,2) and the bot cleared (0,118,0)..(4,122,4), 5/5 trials.
+
+    KILLS (named test reddens on each):
+      * leave the params un-normalised -> test_two_corners_become_the_min_
+        corner_and_extent (the 12-06 defect itself);
+      * use the corners as given instead of their min -> test_corners_named_in_
+        reverse_order_still_start_at_the_low_corner;
+      * compute size/height exclusive (drop the +1) -> the same extent test,
+        because an inclusive 5-wide box has size 5, not 4.
+    """
+
+    def setUp(self):
+        self.r, self.mod = _runner()
+
+    def _corners(self, x0, y0, z0, x1, y1, z1):
+        return {"type": "BUILD", "target": "clear", "extra": {
+            "box_x0": str(x0), "box_y0": str(y0), "box_z0": str(z0),
+            "box_x1": str(x1), "box_y1": str(y1), "box_z1": str(z1)}}
+
+    def test_two_corners_become_the_min_corner_and_extent(self):
+        p = self.mod.BotRunner._normalise_build_volume(
+            self._corners(-2, 116, -2, 2, 120, 2))
+        # The box the order named, expressed the way the mod reads it.
+        self.assertEqual((p["x"], p["y"], p["z"]), (-2, 116, -2))
+        self.assertEqual(p["extra"]["size"], 5)
+        self.assertEqual(p["extra"]["height"], 5)
+        # The corner keys must be gone: left behind they would arrive as
+        # unknown kwargs at api.set_directive.
+        for k in ("box_x0", "box_y0", "box_z0", "box_x1", "box_y1", "box_z1"):
+            self.assertNotIn(k, p["extra"])
+        self.assertEqual(p["target"], "clear")
+
+    def test_the_normalised_extent_clears_exactly_the_named_box(self):
+        # Rebuild the volume the way BuildBehavior.start does and compare it to
+        # the box the order named. This is the property, not the arithmetic.
+        p = self.mod.BotRunner._normalise_build_volume(
+            self._corners(-2, 116, -2, 2, 120, 2))
+        o = (p["x"], p["y"], p["z"])
+        cleared = {(o[0] + dx, o[1] + dy, o[2] + dz)
+                   for dx in range(p["extra"]["size"])
+                   for dy in range(p["extra"]["height"])
+                   for dz in range(p["extra"]["size"])}
+        named = {(x, y, z) for x in range(-2, 3) for y in range(116, 121)
+                 for z in range(-2, 3)}
+        self.assertEqual(cleared, named)
+
+    def test_corners_named_in_reverse_order_still_start_at_the_low_corner(self):
+        p = self.mod.BotRunner._normalise_build_volume(
+            self._corners(2, 120, 2, -2, 116, -2))
+        self.assertEqual((p["x"], p["y"], p["z"]), (-2, 116, -2))
+        self.assertEqual((p["extra"]["size"], p["extra"]["height"]), (5, 5))
+
+    def test_alternate_corner_key_spellings_are_accepted(self):
+        p = self.mod.BotRunner._normalise_build_volume(
+            {"type": "BUILD", "target": "clear",
+             "extra": {"x0": "-2", "y0": "116", "z0": "-2",
+                       "x1": "2", "y1": "120", "z1": "2"}})
+        self.assertEqual((p["x"], p["y"], p["z"]), (-2, 116, -2))
+        self.assertEqual((p["extra"]["size"], p["extra"]["height"]), (5, 5))
+
+    def test_a_target_plus_size_is_left_alone(self):
+        # Already the mod's own contract: converting what is not a corner pair
+        # would move a volume that was correct.
+        p = {"type": "BUILD", "target": "wall", "x": 0, "y": 64, "z": 0,
+             "extra": {"size": "21", "height": "8"}}
+        self.assertIs(self.mod.BotRunner._normalise_build_volume(p), p)
+
+    def test_an_incomplete_corner_pair_is_left_alone(self):
+        p = {"type": "BUILD", "target": "clear",
+             "extra": {"box_x0": "-2", "box_y0": "116"}}
+        self.assertIs(self.mod.BotRunner._normalise_build_volume(p), p)
+
+    def test_an_unreadable_corner_is_left_alone_not_half_converted(self):
+        p = {"type": "BUILD", "target": "clear", "x": 7, "y": 8, "z": 9, "extra": {
+            "box_x0": "two", "box_y0": "116", "box_z0": "-2",
+            "box_x1": "2", "box_y1": "120", "box_z1": "2"}}
+        self.assertIs(self.mod.BotRunner._normalise_build_volume(p), p)
+
+    def test_the_callers_params_are_not_mutated(self):
+        p = self._corners(-2, 116, -2, 2, 120, 2)
+        before = repr(p)
+        self.mod.BotRunner._normalise_build_volume(p)
+        # The retry loop re-copies these params; a mutation here would make a
+        # second attempt start from an already-converted volume.
+        self.assertEqual(repr(p), before)
+
+
+class NormalisationReachesDispatchTest(unittest.TestCase):
+    """The normaliser must sit on the path L3 actually takes.
+
+    `_l3_orchestrator_dispatch` does NOT call set_directive itself: it filters
+    the params and hands them to `_run_directive`, which sends at agent.py:3157.
+    So the only place a corner pair can be converted before it leaves the bot is
+    `_l3_orchestrator_dispatch`.
+
+    KILLS: removing the `_normalise_build_volume` call from that function ->
+    test_the_l3_dispatch_hands_a_normalised_volume_downstream. (A test driving
+    `_run_directive` directly cannot kill it: normalisation is not in there.)
+    """
+
+    def setUp(self):
+        self.r, self.mod = _runner()
+
+    def test_the_l3_dispatch_hands_a_normalised_volume_downstream(self):
+        handed = []
+
+        def fake_run_directive(params):
+            handed.append(params)
+            return {"success": True, "progress": {}}
+
+        self.r._task_sender = ""
+        with mock.patch.object(self.r, "_run_directive", fake_run_directive):
+            self.r._l3_orchestrator_dispatch({
+                "kind": "BUILD", "target": "clear",
+                "extra": {"box_x0": "-2", "box_y0": "116", "box_z0": "-2",
+                          "box_x1": "2", "box_y1": "120", "box_z1": "2"}})
+        self.assertTrue(handed, "the directive never reached _run_directive")
+        params = handed[0]
+        self.assertEqual(params["type"], "BUILD")
+        self.assertEqual((params["x"], params["y"], params["z"]), (-2, 116, -2))
+        self.assertEqual(params["extra"]["size"], 5)
+        self.assertEqual(params["extra"]["height"], 5)
+        self.assertNotIn("box_x0", params["extra"])
+
+    def test_a_target_plus_size_reaches_the_sender_untouched(self):
+        handed = []
+        self.r._task_sender = ""
+        with mock.patch.object(self.r, "_run_directive",
+                               lambda p: (handed.append(p), {"success": True, "progress": {}})[1]):
+            self.r._l3_orchestrator_dispatch({
+                "kind": "BUILD", "target": "wall", "x": 0, "y": 64, "z": 0,
+                "extra": {"size": "21", "height": "8"}})
+        self.assertEqual((handed[0]["x"], handed[0]["y"], handed[0]["z"]), (0, 64, 0))
+        self.assertEqual(handed[0]["extra"], {"size": "21", "height": "8"})

@@ -78,3 +78,43 @@ unknown for the rest.
 - WHEN the harness records the boot failure
 - THEN the trial's outcome remains `boot failed`
 - AND the cause is recorded as unreadable, with the reason it could not be read
+
+### Requirement: A Volume Named by Two Corners Reaches the Mod as a Corner and an Extent
+
+A `BUILD` directive whose `extra` carries a pair of opposite corners (`box_x0..box_z1`,
+or `x0..z1`) MUST be converted, before dispatch, into the mod's own contract: `x/y/z`
+carrying the MINIMUM corner and `extra.size`/`height` carrying the extents. The
+conversion MUST take the minimum of the two corners on each axis, so a planner that
+names its corners in either order still starts at the low corner the mod requires,
+and MUST compute the extents inclusively (an `N`-wide box from `x0..x1` has
+`size = x1 - x0 + 1`).
+
+A `BUILD` directive that already carries `x/y/z` with `extra.size`/`height` MUST be
+passed through unchanged, and a directive whose corner pair is incomplete or contains
+an unreadable value MUST be passed through rather than half-converted. The conversion
+MUST NOT mutate the caller's parameters, because the retry path re-copies them and a
+mutation would make a second attempt start from an already-converted volume.
+
+The mod reads `x/y/z` as the minimum corner and applies offsets `0..size-1` /
+`0..height-1` (`BuildBehavior.java:102, :168, :354`); it does not accept two corners.
+L3 plans a volume by naming its two corners. Without this conversion the bot clears a
+box of the right shape that is offset from the box the order named: on 2026-12-06 the
+order named `(-2,116,-2)..(2,120,2)` and the bot cleared `(0,118,0)..(4,122,4)`, in
+five of five trials, after clarifying with the user five times.
+
+#### Scenario: Two corners become the low corner plus an inclusive extent
+- GIVEN a `BUILD` directive whose `extra` names `(-2,116,-2)` and `(2,120,2)`
+- WHEN it is dispatched
+- THEN the mod receives `x,y,z = -2,116,-2` with `size = 5` and `height = 5`
+- AND the corner keys are absent from the extras that reach the mod
+- AND the set of blocks cleared equals exactly the box the order named
+
+#### Scenario: Corners given high-first still start at the low corner
+- GIVEN the same volume with its corners named in the reverse order
+- WHEN it is dispatched
+- THEN the mod still receives the minimum corner and a positive extent
+
+#### Scenario: A target plus a size is not moved
+- GIVEN a `BUILD` directive carrying `x/y/z` and `extra.size`/`height`
+- WHEN it is dispatched
+- THEN its coordinates and extras reach the mod unchanged

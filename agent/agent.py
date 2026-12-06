@@ -1607,6 +1607,10 @@ class BotRunner:
                 return f"FAILED DROP {e}"
         params = dict(directive)
         params["type"] = params.pop("kind")
+        if params["type"] == "BUILD":
+            # Before the signature filter below, so any corner keys this
+            # removed do not read as "unknown keys the planner meant to send".
+            params = self._normalise_build_volume(params)
         # Only keys api.set_directive actually accepts may reach it: the call
         # below splats this dict, so any extra L3 key is a TypeError that kills
         # the directive before dispatch (run 1, 2026-11-12: L3 emitted
@@ -1807,14 +1811,156 @@ class BotRunner:
     WORKED_AREA_DEDUP_BLOCKS = 16
     _WORKED_AREA_TYPES = ("MINE", "BUILD")
 
+    # A BUILD directive's target is the MIN CORNER of the volume it works, not
+    # its centre: BuildBehavior.buildClearVolume emits offsets x,z in
+    # [0,size-1] and y in [0,height-1] and applies them as origin.offset(...)
+    # (BuildBehavior.java:354, :168). Recording the raw target would put the
+    # planner's "go back to where you cleared" marker on a corner of the hole.
+    # The centre is target + (extent-1)/2 per axis.
+    #
+    # `_normalise_build_volume` below guarantees the target handed to the mod
+    # IS that min corner, whatever corners L3 named.
+    #
+    # These mirror the mod's OWN interpretation of the extras, defaults
+    # included: size = clamp(extra.size, 3, 32, 23), height =
+    # clamp(extra.height, 3, 24, 12) (BuildBehavior.java:90, :275). A different
+    # default here would place the centre somewhere the mod never worked,
+    # silently.
+    _BUILD_DEFAULT_SIZE = 23
+    _BUILD_DEFAULT_HEIGHT = 12
+    _BUILD_MIN_SIZE, _BUILD_MAX_SIZE = 3, 32
+    _BUILD_MIN_HEIGHT, _BUILD_MAX_HEIGHT = 3, 24
+
+    # L3 asks for a volume by naming its two opposite CORNERS ("from (x0,y0,z0)
+    # to (x1,y1,z1)"). The mod's BUILD/clear contract is different: `x/y/z` is
+    # the MIN CORNER and `extra.size`/`extra.height` are extents. Nothing on the
+    # path converted between the two, so a corner-to-corner order reached the
+    # mod as a target plus a size, and the mod cleared a box offset from corner
+    # (x0,y0,z0) instead of the box the order named. Measured on the 12-06
+    # rerun: the order named (-2,116,-2)..(2,120,2) and the bot cleared
+    # (0,118,0)..(4,122,4) - five of five trials.
+    #
+    # The conversion belongs HERE, not in the prompt: prompt wording would make
+    # it a thing the model has to remember, while this is arithmetic that can
+    # be checked. L3 may name the volume either way:
+    #   * corners in `extra` (box_x0..box_z1, or x0..z1 / from/to pairs), or
+    #   * a bare x/y/z target plus a size/height, which is already the mod's
+    #     own contract and is passed through untouched.
+    # The minimum of the two corners is taken, so a planner that names its
+    # corners in either order still gets a volume starting at the low corner the
+    # mod requires. Returns the params unchanged when no corners are named.
+    _VOLUME_CORNER_KEYS = (
+        ("box_x0", "x0", "from_x"), ("box_y0", "y0", "from_y"), ("box_z0", "z0", "from_z"),
+        ("box_x1", "x1", "to_x"), ("box_y1", "y1", "to_y"), ("box_z1", "z1", "to_z"),
+    )
+
+    @classmethod
+    def _normalise_build_volume(cls, params):
+        """Turn a two-corner BUILD/clear volume into the mod's corner+extent.
+
+        Returns a NEW dict; the caller's params are not mutated. If the extras
+        do not carry a complete pair of corners the params come back unchanged,
+        so a directive that already speaks the mod's language (target + size)
+        keeps doing so.
+        """
+        extra = params.get("extra")
+        if not isinstance(extra, dict):
+            return params
+
+        def corner(i, high=False):
+            # Axis i of the low corner is keys[i]; the high corner's axis i is
+            # keys[i + 3]. Passing the axis alone would read the low corner
+            # twice and collapse every box to 1x1.
+            for key in cls._VOLUME_CORNER_KEYS[i + (3 if high else 0)]:
+                v = extra.get(key)
+                if v is None:
+                    continue
+                try:
+                    return int(str(v).strip())
+                except (TypeError, ValueError):
+                    # A corner we cannot read is not a corner: leave the
+                    # directive alone rather than half-converting it.
+                    return None
+            return None
+
+        lows = [corner(i) for i in range(3)]
+        highs = [corner(i, high=True) for i in range(3)]
+        if any(v is None for v in lows) or any(v is None for v in highs):
+            return params
+
+        out = dict(params)
+        out_extra = dict(extra)
+        lo = [min(a, b) for a, b in zip(lows, highs)]
+        hi = [max(a, b) for a, b in zip(lows, highs)]
+        out["x"], out["y"], out["z"] = lo
+        # Inclusive corners, so an N-wide box from x0..x1 is size = x1-x0+1.
+        # The mod clamps to [3,32] / [3,24] on its own; writing the true extent
+        # lets it, instead of us pre-clamping into a shape nobody asked for.
+        out_extra["size"] = max(hi[0] - lo[0], hi[2] - lo[2]) + 1
+        out_extra["height"] = hi[1] - lo[1] + 1
+        for keys in cls._VOLUME_CORNER_KEYS:
+            for k in keys:
+                out_extra.pop(k, None)
+        out["extra"] = out_extra
+        return out
+
+    @staticmethod
+    def _build_extent(info):
+        """The (size, height) the mod will use for this BUILD directive.
+
+        Read from `extra` exactly as BuildBehavior.start does, INCLUDING its
+        defaults and clamps, so a directive carrying no size still gets the
+        same volume the mod will clear. Returns None if the extras name
+        something that is not an integer -- the mod would fall back there, but
+        silently guessing the same fallback is how a centre lands off the
+        work, so the caller skips the centre instead.
+        """
+        extra = (info.get("extra") or {}) if isinstance(info, dict) else {}
+
+        def parse(*keys):
+            for k in keys:
+                v = extra.get(k)
+                if v is None:
+                    continue
+                try:
+                    return int(str(v).strip())
+                except (TypeError, ValueError):
+                    return None
+            return 0
+
+        size = parse("size", "length", "width")
+        height = parse("height")
+        if size is None or height is None:
+            return None
+
+        def clamp(v, lo, hi, fallback):
+            # BuildBehavior.clamp: v <= 0 means "not given", so the fallback
+            # wins; anything else is bounded.
+            return fallback if v <= 0 else max(lo, min(hi, v))
+
+        return (clamp(size, BotRunner._BUILD_MIN_SIZE, BotRunner._BUILD_MAX_SIZE,
+                      BotRunner._BUILD_DEFAULT_SIZE),
+                clamp(height, BotRunner._BUILD_MIN_HEIGHT, BotRunner._BUILD_MAX_HEIGHT,
+                      BotRunner._BUILD_DEFAULT_HEIGHT))
+
     def _record_worked_area(self, dtype, info):
         """Remember where this bot worked, so a later order can go back to it.
 
-        Called only from the COMPLETED branch of _poll_directive. The
-        coordinates are the centre of the work: the directive's own target when
-        it carries one (`Directive.toMap()` emits x/y/z when hasLocation), and
-        the bot's position only when it does not. `source` records which was
-        used so the choice is visible rather than implied.
+        Called only from the COMPLETED branch of _poll_directive. The recorded
+        point is the CENTRE OF THE WORK, never a point that happens to be in
+        the directive:
+
+          * BUILD carries a target that is the volume's MIN CORNER, so the
+            centre is target + (extent-1)/2 on each axis, with the extent read
+            from extra.size/height the way the mod reads it (`_build_extent`).
+            `source` = "directive_volume_centre(<size>x<height>)".
+          * Any other directive type has no volume to centre, so its own
+            target is used as given: `source` = "directive".
+          * With no usable target at all, the bot's measured position is used
+            and `source` = "bot_pos".
+
+        `source` records which was used so the choice is visible rather than
+        implied, and so a reader can tell a real centre from a fallback.
 
         No-op for a type that is not a work site, and for a result with no
         usable coordinates at all -- a worked area with null x/z would let a
@@ -1825,7 +1971,22 @@ class BotRunner:
         info = info if isinstance(info, dict) else {}
         source = "directive"
         x, y, z = info.get("x"), info.get("y"), info.get("z")
-        dimension = info.get("dimension") or info.get("extra", {}).get("dimension", "")
+        dimension = info.get("dimension") or (info.get("extra") or {}).get("dimension", "")
+        if dtype == "BUILD" and x is not None and z is not None:
+            # The BUILD target is a corner; record the centre of the volume the
+            # mod will actually work (see _build_extent's note). If the extent
+            # cannot be read the target stays a corner, so say so rather than
+            # silently recording a centre we did not compute.
+            extent = self._build_extent(info)
+            if extent is None:
+                source = "directive_corner_unparsed_extent"
+            else:
+                size, height = extent
+                x = x + (size - 1) // 2
+                z = z + (size - 1) // 2
+                if y is not None:
+                    y = y + (height - 1) // 2
+                source = f"directive_volume_centre({size}x{height})"
         if x is None or z is None:
             pos = self._bot_position()
             if not pos:
@@ -2971,6 +3132,11 @@ class BotRunner:
         """L2 layer: send directive to L1 brain, poll, retry with adjustments on failure."""
         original_params = dict(directive_params)
         retries = 0
+
+        # Every caller lands here, so the volume is normalised once, before the
+        # first attempt, and every retry carries the same corrected target.
+        if directive_params.get("type", directive_params.get("directive_type")) == "BUILD":
+            directive_params = self._normalise_build_volume(directive_params)
 
         while retries <= self.L2_MAX_RETRIES and not self._stop_event.is_set():
             params = dict(directive_params)
