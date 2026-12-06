@@ -28,9 +28,12 @@ channel and its entries MUST be unchanged.
 
 #### Scenario: The directive's target is preferred over the bot's position
 - GIVEN a `BUILD` directive carrying a target of (0, 118, 0) and a 5x5 footprint
+- AND that target is the volume's MIN CORNER, as the mod reads it
 - AND the bot is standing at (2, 118, 2) when it completes
 - WHEN the worked area is recorded
-- THEN the recorded coordinates are (0, 118, 0), the centre of the work
+- THEN the recorded coordinates are (2, 120, 2), the centre of the work
+- AND not (0, 118, 0): the target is a corner, so recording it as the centre
+  would put the marker on the corner of the hole
 - AND the bot's own position is not used, because the directive carried a
   location
 

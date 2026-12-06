@@ -202,12 +202,20 @@ class RecordWorkedAreaTest(unittest.TestCase):
         self.r._record_worked_area("BUILD", {"x": 10, "y": 70, "z": 10})
         self.assertEqual(len(self.r._worked_areas), 2)
 
-    def test_worked_areas_have_their_own_cap_and_never_evict_findings(self):
-        # The two caps must be DIFFERENT VALUES, or this test cannot tell a
-        # separate cap from a shared one -- a mutant reusing MAX_FINDINGS here
-        # would truncate to the same number and survive. Asserted explicitly.
-        self.assertNotEqual(self.r.MAX_WORKED_AREAS, self.r.MAX_FINDINGS,
-                            "the caps must differ for the mutant to be visible")
+    def test_worked_areas_are_not_evicted_by_a_full_findings_channel(self):
+        # The property that matters is CHANNEL SEPARATION, not two constants
+        # having different values. An earlier version of this test asserted
+        # MAX_WORKED_AREAS != MAX_FINDINGS, which forced the shipped cap to 6
+        # purely to make that assertion meaningful -- a product constant tuned
+        # to a test (reviewer, dd99015; lead ruling 2026-12-06). The cap is now
+        # the spec's 8, equal to MAX_FINDINGS, so the discrimination has to come
+        # from behaviour: fill BOTH channels to their cap and check that the
+        # findings are still exactly what they were.
+        #
+        # KILLS: making _record_worked_area write into MAX_FINDINGS' list, or
+        # truncating findings to make room -> the findings comparison below.
+        self.assertEqual(self.r.MAX_WORKED_AREAS, 8,
+                         "the cap must be the value the spec states (8)")
 
         self.r._findings = []
         for i in range(self.r.MAX_FINDINGS):
@@ -217,17 +225,33 @@ class RecordWorkedAreaTest(unittest.TestCase):
         findings_before = list(self.r._findings)
         self.assertEqual(len(findings_before), self.r.MAX_FINDINGS)
 
-        # Record MORE than either cap, so both caps are saturating.
-        n = self.r.MAX_FINDINGS + 4
-        self.assertGreater(n, self.r.MAX_WORKED_AREAS)
-        for i in range(n):
+        # Both channels now at their cap at once -- the case where a shared
+        # list or a shared cap would show up.
+        for i in range(self.r.MAX_WORKED_AREAS):
             self.r._record_worked_area("MINE", {"x": 1000 + i * 50, "y": 70, "z": 0})
+        self.assertEqual(len(self.r._worked_areas), self.r.MAX_WORKED_AREAS)
 
         self.assertEqual(self.r._findings, findings_before,
-                         "recording a worked area must not touch findings")
+                         "recording worked areas must not evict or reorder "
+                         "found locations, even with both channels full")
+        # And they are genuinely two objects, not one list under two names.
+        self.assertIsNot(self.r._findings, self.r._worked_areas)
+
+    def test_worked_areas_do_not_displace_findings_when_either_is_full(self):
+        # The other half of separation: a full worked-area channel must not stop
+        # a new finding being recorded, and vice versa.
+        self.r._findings = []
+        self.r._worked_areas = []
+        for i in range(self.r.MAX_WORKED_AREAS):
+            self.r._record_worked_area("MINE", {"x": 1000 + i * 50, "y": 70, "z": 0})
+        self.assertEqual(len(self.r._worked_areas), self.r.MAX_WORKED_AREAS)
+        self.r._record_finding({"found": True, "structure": "end_city",
+                                "x": 5, "y": 64, "z": 5,
+                                "dimension": "minecraft:overworld"})
+        self.assertEqual(len(self.r._findings), 1,
+                         "a full worked-area channel must not block a finding")
         self.assertEqual(len(self.r._worked_areas), self.r.MAX_WORKED_AREAS,
-                         "worked areas must keep MAX_WORKED_AREAS entries, "
-                         "not MAX_FINDINGS")
+                         "recording a finding must not evict worked areas")
 
     def test_the_render_labels_a_worked_area_distinctly_from_a_finding(self):
         self.r._record_worked_area("MINE", {"x": 10, "y": 70, "z": 10})

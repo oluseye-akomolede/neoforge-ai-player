@@ -1804,10 +1804,17 @@ class BotRunner:
 
     # Worked areas have their OWN set and cap (lead ruling, Row A). Sharing
     # MAX_FINDINGS' list would let a long mining run evict the places this bot
-    # found. The cap is deliberately 6, not MAX_FINDINGS' 8: if the two were
-    # equal a test could not tell a separate cap from a shared one, and a
-    # mutant reusing MAX_FINDINGS here would survive.
-    MAX_WORKED_AREAS = 6
+    # found.
+    #
+    # This is a product constant, so it is set to what the spec says it should
+    # be (8), not to a value chosen to make a mutant die. An earlier version
+    # shipped 6 for exactly that reason, and the reviewer was right to reject
+    # it: tuning shipped behaviour to a test is backwards, and it left the code
+    # contradicting a spec that states 8. The discrimination now lives in the
+    # test (see test_worked_areas_are_not_evicted_by_a_full_findings_channel,
+    # which fills BOTH channels to their cap and asserts the finding survives),
+    # so this constant can track the spec without weakening coverage.
+    MAX_WORKED_AREAS = MAX_FINDINGS
     WORKED_AREA_DEDUP_BLOCKS = 16
     _WORKED_AREA_TYPES = ("MINE", "BUILD")
 

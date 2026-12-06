@@ -8,42 +8,42 @@
       dedup-by-refresh, own cap, negative scenario, non-durability, eval delta)
 
 ## 2. Record
-- [ ] 2.1 `_record_worked_area(dtype, info)` in `agent.py`, beside `_record_finding`
-- [ ] 2.2 Call it from the `status == "COMPLETED"` branch of `_poll_directive`
+- [x] 2.1 `_record_worked_area(dtype, info)` in `agent.py`, beside `_record_finding`
+- [x] 2.2 Call it from the `status == "COMPLETED"` branch of `_poll_directive`
       for `MINE` and `BUILD` only
-- [ ] 2.3 Coordinates from the directive's `x`/`y`/`z` when present; bot position
+- [x] 2.3 Coordinates from the directive's `x`/`y`/`z` when present; bot position
       only when the directive carries no location
-- [ ] 2.4 Entry carries `kind="worked_area"`, `what=<dtype>`, x/y/z, dimension
-- [ ] 2.5 Dedup: same type within 16 blocks REFRESHES the entry (newest coords,
+- [x] 2.4 Entry carries `kind="worked_area"`, `what=<dtype>`, x/y/z, dimension
+- [x] 2.5 Dedup: same type within 16 blocks REFRESHES the entry (newest coords,
       moves to front); the stale entry is not kept
-- [ ] 2.6 Own cap `MAX_WORKED_AREAS = 8`, separate from `MAX_FINDINGS`
+- [x] 2.6 Own cap `MAX_WORKED_AREAS = 8`, separate from `MAX_FINDINGS`
 
 ## 3. Surface
-- [ ] 3.1 `_recent_locations()` renders worked areas labelled distinctly from
+- [x] 3.1 `_recent_locations()` renders worked areas labelled distinctly from
       found locations, and leaves `_recent_findings()` output byte-identical
-- [ ] 3.2 Channel injection at `agent.py:1721` uses the joined form
+- [x] 3.2 Channel injection at `agent.py:1721` uses the joined form
 
 ## 4. Tests (unittest, from `agent/`)
-- [ ] 4.1 A completed MINE with a target records an entry at the target coords
-- [ ] 4.2 A completed MINE with no location falls back to the bot position
-- [ ] 4.3 A completed GOTO records nothing
-- [ ] 4.4 A second MINE within 16 blocks refreshes: one entry, newest coords,
+- [x] 4.1 A completed MINE with a target records an entry at the target coords
+- [x] 4.2 A completed MINE with no location falls back to the bot position
+- [x] 4.3 A completed GOTO records nothing
+- [x] 4.4 A second MINE within 16 blocks refreshes: one entry, newest coords,
       first in the set
-- [ ] 4.5 The rendered channel labels a worked area distinctly from a found one
-- [ ] 4.6 `_recent_findings()` output is unchanged by the addition
-- [ ] 4.7 Cap: fill findings to `MAX_FINDINGS`, record a worked area, findings
+- [x] 4.5 The rendered channel labels a worked area distinctly from a found one
+- [x] 4.6 `_recent_findings()` output is unchanged by the addition
+- [x] 4.7 Cap: fill findings to `MAX_FINDINGS`, record a worked area, findings
       are unchanged
-- [ ] 4.8 Mutant: drop the `_record_worked_area` call -> 4.1 reddens
-- [ ] 4.9 Mutant: record for all types -> 4.3 reddens
-- [ ] 4.10 Mutant: append without dedup -> 4.4 reddens
-- [ ] 4.11 Mutant: share one cap with findings -> 4.7 reddens
-- [ ] 4.12 Prompt de-leak guard stays green
+- [x] 4.8 Mutant: drop the `_record_worked_area` call -> 4.1 reddens
+- [x] 4.9 Mutant: record for all types -> 4.3 reddens
+- [x] 4.10 Mutant: append without dedup -> 4.4 reddens
+- [x] 4.11 Mutant: share one cap with findings -> 4.7 reddens
+- [x] 4.12 Prompt de-leak guard stays green
 
 ## 5. Eval harness (separate delta)
-- [ ] 5.1 `o3` becomes a two-order trial in one pod/one process: clear_area
+- [x] 5.1 `o3` becomes a two-order trial in one pod/one process: clear_area
       first, wait for close, displace, then the o3 order
-- [ ] 5.2 Trial JSON reports the clear phase's outcome
-- [ ] 5.3 A clear phase that does not COMPLETE books `cause=setup_clear_failed`,
+- [x] 5.2 Trial JSON reports the clear phase's outcome
+- [x] 5.3 A clear phase that does not COMPLETE books `cause=setup_clear_failed`,
       shown as its own cause in the table
 - [ ] 5.4 State the new frozen rev the next measurement runs on
 - [x] 5.5 A failed boot records its cause in the trial JSON: each init
