@@ -1718,9 +1718,12 @@ class BotRunner:
         # EXEC call BEFORE any of them run — so a GOTO can never reference a
         # LOCATE that has not happened yet. Surfacing findings in world state
         # is what makes "find it, then go there" expressible at all.
-        found = self._recent_findings()
-        if found:
-            parts.append("known_locations=[" + "; ".join(found) + "]")
+        # Worked areas join findings here. _recent_findings() itself is
+        # untouched, so the found-location render stays byte-identical and
+        # nothing downstream of it changes.
+        places = self._recent_locations()
+        if places:
+            parts.append("known_locations=[" + "; ".join(places) + "]")
         squad = self._squad_context()
         if squad:
             parts.append(squad.replace("\n", " "))
@@ -1794,6 +1797,97 @@ class BotRunner:
             items = list(getattr(self, "_findings", []))
         return [f"{f['what']} at ({f['x']},{f['y']},{f['z']}) in {f['dimension']}"
                 for f in items]
+
+    # Worked areas have their OWN set and cap (lead ruling, Row A). Sharing
+    # MAX_FINDINGS' list would let a long mining run evict the places this bot
+    # found. The cap is deliberately 6, not MAX_FINDINGS' 8: if the two were
+    # equal a test could not tell a separate cap from a shared one, and a
+    # mutant reusing MAX_FINDINGS here would survive.
+    MAX_WORKED_AREAS = 6
+    WORKED_AREA_DEDUP_BLOCKS = 16
+    _WORKED_AREA_TYPES = ("MINE", "BUILD")
+
+    def _record_worked_area(self, dtype, info):
+        """Remember where this bot worked, so a later order can go back to it.
+
+        Called only from the COMPLETED branch of _poll_directive. The
+        coordinates are the centre of the work: the directive's own target when
+        it carries one (`Directive.toMap()` emits x/y/z when hasLocation), and
+        the bot's position only when it does not. `source` records which was
+        used so the choice is visible rather than implied.
+
+        No-op for a type that is not a work site, and for a result with no
+        usable coordinates at all -- a worked area with null x/z would let a
+        later GOTO plan travel to nowhere.
+        """
+        if dtype not in self._WORKED_AREA_TYPES:
+            return
+        info = info if isinstance(info, dict) else {}
+        source = "directive"
+        x, y, z = info.get("x"), info.get("y"), info.get("z")
+        dimension = info.get("dimension") or info.get("extra", {}).get("dimension", "")
+        if x is None or z is None:
+            pos = self._bot_position()
+            if not pos:
+                return
+            x, y, z, dimension = pos
+            source = "bot_pos"
+        entry = {
+            "kind": "worked_area", "what": str(dtype),
+            "x": int(x), "y": int(y) if y is not None else None, "z": int(z),
+            "dimension": dimension,
+            "source": source,
+        }
+        with self._lock:
+            kept = []
+            for w in getattr(self, "_worked_areas", []):
+                same_type = w["what"] == entry["what"]
+                near = (abs(w["x"] - entry["x"]) <= self.WORKED_AREA_DEDUP_BLOCKS
+                        and abs(w["z"] - entry["z"]) <= self.WORKED_AREA_DEDUP_BLOCKS)
+                # A near-duplicate REFRESHES: its newest coordinates win and it
+                # moves to the front. Keeping the stale entry would leave the
+                # planner travelling to where the work started, not where it
+                # ended.
+                if same_type and near:
+                    continue
+                kept.append(w)
+            kept.append(entry)
+            self._worked_areas = kept[-self.MAX_WORKED_AREAS:]
+
+    def _bot_position(self):
+        """The bot's (x, y, z, dimension), or None when it cannot be read.
+
+        Best-effort: called from the COMPLETED path, where a failed status read
+        must not raise into the poll loop and turn a finished directive into a
+        harness fault. None simply means "no fallback coordinate available".
+        """
+        try:
+            st = api.status(self.name) or {}
+            pos = st.get("position") or {}
+            x, z = pos.get("x"), pos.get("z")
+            if x is None or z is None:
+                return None
+            y = pos.get("y")
+            return (int(x), int(y) if y is not None else None, int(z),
+                    st.get("dimension", ""))
+        except Exception:
+            return None
+
+    def _recent_worked_areas(self) -> list:
+        with self._lock:
+            items = list(getattr(self, "_worked_areas", []))
+        return [f"worked_area ({w['what']}) at ({w['x']},{w['y']},{w['z']})"
+                f" in {w['dimension']}"
+                for w in items]
+
+    def _recent_locations(self) -> list:
+        """Everything the planner knows as a place: worked areas, then findings.
+
+        Worked areas come first because they are the ones a "go back to where
+        you worked" order binds to. _recent_findings() is untouched, so the
+        found-location render stays byte-identical.
+        """
+        return self._recent_worked_areas() + self._recent_findings()
 
     def _note_stop_supersedes(self, text_lower: str) -> int:
         """Record that the player's stop superseded work already in flight.
@@ -3058,6 +3152,17 @@ class BotRunner:
             status = directive_info.get("status", "")
             if status == "COMPLETED":
                 progress = brain_state.get("progress", {})
+                # Remember WHERE this work happened, so a later order in this
+                # same process ("go back to the area you cleared") can bind to
+                # it instead of clarifying or inventing a location. Only work
+                # sites record; the directive's own target is preferred over
+                # the bot's position (see _record_worked_area).
+                try:
+                    self._record_worked_area(dtype, directive_info)
+                except Exception as exc:
+                    # Recording is additive: never let it turn a COMPLETED
+                    # directive into a failure.
+                    print(f"[{self.name}/L1] worked_area not recorded: {exc}")
                 print(f"[{self.name}/L1] Directive COMPLETED: {progress.get('counters', {})}")
                 shared_state.push_event({"bot": self.name, "type": "directive_done", "status": "completed", "counters": progress.get("counters", {})})
                 # Deliberately NO cancel_directive here. The directive is already
