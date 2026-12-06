@@ -4,13 +4,19 @@
 - [x] 1.1 Proposal with why, scope, explicit non-durability, entry cap
 - [x] 1.2 Spec delta: record on completion, reach-not-clarify, honest-absence
 - [x] 1.3 `openspec validate worked-area-memory --strict` passes
+- [x] 1.4 Lead review of the design note; changes folded in (target preference,
+      dedup-by-refresh, own cap, negative scenario, non-durability, eval delta)
 
 ## 2. Record
-- [ ] 2.1 `_record_worked_area(dtype)` in `agent.py`, beside `_record_finding`
+- [ ] 2.1 `_record_worked_area(dtype, info)` in `agent.py`, beside `_record_finding`
 - [ ] 2.2 Call it from the `status == "COMPLETED"` branch of `_poll_directive`
       for `MINE` and `BUILD` only
-- [ ] 2.3 Entry carries `kind="worked_area"`, `what=<dtype>`, x/y/z, dimension
-- [ ] 2.4 Dedup by type within 16 blocks; cap at `MAX_WORKED_AREAS = 8`
+- [ ] 2.3 Coordinates from the directive's `x`/`y`/`z` when present; bot position
+      only when the directive carries no location
+- [ ] 2.4 Entry carries `kind="worked_area"`, `what=<dtype>`, x/y/z, dimension
+- [ ] 2.5 Dedup: same type within 16 blocks REFRESHES the entry (newest coords,
+      moves to front); the stale entry is not kept
+- [ ] 2.6 Own cap `MAX_WORKED_AREAS = 8`, separate from `MAX_FINDINGS`
 
 ## 3. Surface
 - [ ] 3.1 `_recent_locations()` renders worked areas labelled distinctly from
@@ -18,13 +24,29 @@
 - [ ] 3.2 Channel injection at `agent.py:1721` uses the joined form
 
 ## 4. Tests (unittest, from `agent/`)
-- [ ] 4.1 A completed MINE at a position records an entry with those coords
-- [ ] 4.2 A completed GOTO records nothing
-- [ ] 4.3 The rendered channel labels a worked area distinctly from a found one
-- [ ] 4.4 `_recent_findings()` output is unchanged by the addition
-- [ ] 4.5 Mutant: drop the `_record_worked_area` call -> 4.1 reddens
-- [ ] 4.6 Mutant: record for all types -> 4.2 reddens
-- [ ] 4.7 Prompt de-leak guard stays green
+- [ ] 4.1 A completed MINE with a target records an entry at the target coords
+- [ ] 4.2 A completed MINE with no location falls back to the bot position
+- [ ] 4.3 A completed GOTO records nothing
+- [ ] 4.4 A second MINE within 16 blocks refreshes: one entry, newest coords,
+      first in the set
+- [ ] 4.5 The rendered channel labels a worked area distinctly from a found one
+- [ ] 4.6 `_recent_findings()` output is unchanged by the addition
+- [ ] 4.7 Cap: fill findings to `MAX_FINDINGS`, record a worked area, findings
+      are unchanged
+- [ ] 4.8 Mutant: drop the `_record_worked_area` call -> 4.1 reddens
+- [ ] 4.9 Mutant: record for all types -> 4.3 reddens
+- [ ] 4.10 Mutant: append without dedup -> 4.4 reddens
+- [ ] 4.11 Mutant: share one cap with findings -> 4.7 reddens
+- [ ] 4.12 Prompt de-leak guard stays green
 
-## 5. Hand-off
-- [ ] 5.1 Reviewer pass against the scenarios above
+## 5. Eval harness (separate delta)
+- [ ] 5.1 `o3` becomes a two-order trial in one pod/one process: clear_area
+      first, wait for close, displace, then the o3 order
+- [ ] 5.2 Trial JSON reports the clear phase's outcome
+- [ ] 5.3 A clear phase that does not COMPLETE books `cause=setup_clear_failed`,
+      shown as its own cause in the table
+- [ ] 5.4 State the new frozen rev the next measurement runs on
+
+## 6. Hand-off
+- [ ] 6.1 Reviewer pass against the scenarios above
+- [ ] 6.2 Report rev + `test/current` size to the lead
