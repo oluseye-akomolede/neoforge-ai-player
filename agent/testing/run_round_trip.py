@@ -129,7 +129,12 @@ class _PrereqTask:
         self.criteria = task.criteria
         self.expects_strategy = task.expects_strategy
         self.decidable = task.decidable
-        self.world_check = task.world_check
+        # The prerequisite is graded only on whether the bot completed the
+        # order (close_status); the task's own world check (e.g. return_to_box)
+        # describes the order *under test* and would be meaningless here. A
+        # world check that ran against the prerequisite would put a bogus
+        # result in `report["prereq"]` that reads like evidence about the bot.
+        self.world_check = ""
         self.setup_inventory = task.setup_inventory
         self.prereq_order = ""      # never recursive
 

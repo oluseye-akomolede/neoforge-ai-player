@@ -252,6 +252,19 @@ class TestVagueOrders(unittest.TestCase):
         for v in box.values():
             self.assertIn(str(v), rendered)
 
+    def test_the_prerequisite_does_not_inherit_the_graded_world_check(self):
+        # The prerequisite is graded only on close_status. If it inherited o3's
+        # return_to_box check, report["prereq"] would carry a world-check result
+        # about a box the prerequisite was never asked to return to, which reads
+        # like evidence about the bot but is not.
+        import run_round_trip
+        t = self._t("o3")
+        pre = run_round_trip._PrereqTask(t, "dig out every block in the area")
+        self.assertEqual(pre.world_check, "",
+                         "the prerequisite must not inherit the graded check")
+        self.assertEqual(t.world_check, "return_to_box",
+                         "the task under test keeps its own check")
+
     def test_only_o3_declares_a_prerequisite(self):
         with_pre = [t.name for t in TASKS if t.prereq_order]
         self.assertEqual(with_pre, ["o3"],
