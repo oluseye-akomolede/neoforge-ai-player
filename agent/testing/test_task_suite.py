@@ -225,6 +225,40 @@ class TestVagueOrders(unittest.TestCase):
         self.assertEqual(self._t("o3").order_text,
                          "go to the area that you cleared")
 
+    def test_o3_clears_first_so_the_area_it_names_exists(self):
+        # "the area that you cleared" can only mean something the bot actually
+        # cleared and recorded. Without a prerequisite the trial displaces the
+        # bot from a harness-computed box and sends the order against work the
+        # bot never did, so a pass would prove recall of nothing.
+        pre = self._t("o3").prereq_order
+        self.assertTrue(pre, "o3 must run the clear first (lead 12-06, Row A)")
+        self.assertIn("dig out every block", pre,
+                      "the prerequisite must be the real clear_area order, not "
+                      "a paraphrase that the planner may not recognise")
+        for ph in ("{box_x0}", "{box_y0}", "{box_z0}",
+                   "{box_x1}", "{box_y1}", "{box_z1}"):
+            self.assertIn(ph, pre,
+                          f"the clear must name the same box the check grades; "
+                          f"{ph} missing")
+
+    def test_the_clear_uses_the_box_the_check_grades(self):
+        # The prereq and the grading box must be ONE box, or the bot clears one
+        # place and is graded at another.
+        t = self._t("o3")
+        sp = {"x": 0, "y": 118, "z": 0}
+        box = {"box_x0": sp["x"] - 2, "box_y0": sp["y"] - 2, "box_z0": sp["z"] - 2,
+               "box_x1": sp["x"] + 2, "box_y1": sp["y"] + 2, "box_z1": sp["z"] + 2}
+        rendered = t.prereq_order.format(**box)
+        for v in box.values():
+            self.assertIn(str(v), rendered)
+
+    def test_only_o3_declares_a_prerequisite(self):
+        with_pre = [t.name for t in TASKS if t.prereq_order]
+        self.assertEqual(with_pre, ["o3"],
+                         "a prerequisite order changes what a trial measures; "
+                         "only o3 needs one")
+
+
     def test_o1_order_matches_the_playtest_wording(self):
         self.assertEqual(self._t("o1").order_text,
                          "mine all of the blocks on our current island")

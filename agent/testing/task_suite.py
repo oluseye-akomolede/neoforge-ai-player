@@ -115,6 +115,24 @@ class EvalTask:
     # correct "nothing to store" refusal is scored as a bot failure while
     # really being an empty-setup bug (store_in_chest, smoke6).
     setup_inventory: tuple[dict, ...] = ()
+    # An order the SAME bot must run in the SAME pod BEFORE this one, so the
+    # trial has the history this order presupposes. Empty for every task that
+    # does not need it.
+    #
+    # Why this exists: o3 ("go to the area that you cleared") asks the bot to
+    # recall work it did earlier in the process. Its trial used to displace the
+    # bot from a harness-computed box and then send the order, so the bot had
+    # cleared nothing and the phrase named no place the bot could know. A
+    # recalled area can only be recorded from work actually done, so the trial
+    # has to do that work first, through the same order path (lead 12-06, Row A
+    # ruling: "o3 must run the clear first, in the same pod").
+    #
+    # The clear is sent as an ordinary clear_area order rather than a harness
+    # fill: the point is that the BOT records the area as worked, which only
+    # happens when the bot's own directive completes. A harness fill would
+    # change the world without the agent knowing, and o3 would still have no
+    # record to recall.
+    prereq_order: str = ""
 
 
 def _arena_tolerances() -> tuple[tuple[str, float, str], ...]:
@@ -369,6 +387,13 @@ TASKS: tuple[EvalTask, ...] = (
              "as a fail with cause asked_to_clarify (spec: a vague order is "
              "scored on its outcome, and an eval has no player to answer).",
         spec_order="go to the area that you cleared",
+        # The order presupposes a cleared area, so the trial must clear one
+        # first. Sent through the bot's own order path (see prereq_order), from
+        # the same spawn anchor the box is centred on, so the area the bot
+        # records is the box the check grades.
+        prereq_order=("dig out every block in the 5x5x5 area from "
+                      "({box_x0}, {box_y0}, {box_z0}) to ({box_x1}, {box_y1}, "
+                      "{box_z1})"),
     ),
     EvalTask(
         name="o1",

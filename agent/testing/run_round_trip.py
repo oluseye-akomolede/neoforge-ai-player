@@ -110,6 +110,35 @@ def _set_bot_model(world, model: str) -> dict:
     return got
 
 
+class _PrereqTask:
+    """A task's grading fields wearing a different order text.
+
+    `run_one` keys everything it submits on `task.order_text`, so running a
+    prerequisite through it needs an EvalTask-like object whose order is the
+    prerequisite. Everything else -- criteria, world_check, expectations --
+    stays the task under test's, so the settlement this prerequisite records
+    is read the same way a normal trial's is. Only the order text differs,
+    which is the point: the bot must be made to do the work, not be told the
+    result.
+    """
+
+    def __init__(self, task, order_text):
+        self._task = task
+        self.name = task.name
+        self.order_text = order_text
+        self.criteria = task.criteria
+        self.expects_strategy = task.expects_strategy
+        self.decidable = task.decidable
+        self.world_check = task.world_check
+        self.setup_inventory = task.setup_inventory
+        self.prereq_order = ""      # never recursive
+
+    def __getattr__(self, item):
+        # world_placeholders() and friends read fields off the task; anything
+        # not overridden above comes from the task under test.
+        return getattr(self._task, item)
+
+
 def _json_safe(obj):
     """Return `obj` with every dict key a str and every container JSON-safe.
 
@@ -794,6 +823,36 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         report["surface_source"] = {"reported_y": sp.get("y"), "read_y": cy,
                                     "footprint_min_y": footprint_min}
         report["box"] = box
+
+    # The prerequisite order, when the task declares one (o3). It is sent to the
+    # SAME bot in this SAME pod, before anything else touches the world or the
+    # bot's position, and it goes through the ordinary order path so the bot's
+    # own agent does the work and records it. Only then does the order under
+    # test have the history it presupposes -- "the area that you cleared" names
+    # something the bot itself cleared and remembers.
+    #
+    # A failure here is a harness fault, not a result about the bot: the trial
+    # was supposed to be set up and was not, so grading the order afterwards
+    # would measure the bot on a precondition it was never given.
+    if task.prereq_order:
+        pre_text = task.prereq_order.format(**(box or {}))
+        print(f"    [prereq] sending first: {pre_text[:80]}")
+        pre = RT.run_one(world, _PrereqTask(task, pre_text), trial=args.trial,
+                         plan_timeout_s=args.plan_timeout,
+                         close_timeout_s=args.close_timeout,
+                         model=(report.get("model_resolved") or {}).get("model"),
+                         player="eval-harness")
+        report["prereq"] = {"order": pre_text, "round_trip": pre.as_dict()}
+        if pre.close_status != "complete":
+            report["outcome"] = (
+                "harness error: prerequisite order did not complete "
+                f"(close_status={pre.close_status!r}); the order under test was "
+                "not sent, so its result would measure a precondition the bot "
+                "never had")
+            report["cause"] = "harness_error"
+            print(f"    [prereq] FAILED: close_status={pre.close_status!r}")
+            return 1
+        print(f"    [prereq] complete; order under test follows")
 
     # 4.6: return_to_box is trivially passable if the bot starts INSIDE the box
     # (do nothing -> in_box_ok True). So displace the bot clearly outside BEFORE
