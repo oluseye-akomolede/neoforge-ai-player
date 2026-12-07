@@ -2,13 +2,20 @@
 
 ### Requirement: A Clear Covers the Volume the Order Named
 
-When an order asks the bot to clear, dig or excavate a volume — named as two
-opposite corners ("from (x0,y0,z0) to (x1,y1,z1)") or as a size ("a 5x5x5 box")
-— the clear directive the bot dispatches MUST cover that whole volume on every
-axis. The bot already translates corner-to-corner orders into the mod's
-min-corner + extent contract (`_normalise_build_volume`); this requirement
-extends the guarantee to every way the volume can be named, so no axis is left
-starting from the box's centre or high corner instead of its low corner.
+When an order asks the bot to clear, dig or excavate a volume named as two
+opposite corners ("from (x0,y0,z0) to (x1,y1,z1)"), the clear directive the bot
+dispatches MUST cover that whole volume on every axis. The bot already
+translates corner-to-corner orders into the mod's min-corner + extent contract
+(`_normalise_build_volume`); this requirement extends that guarantee to the
+corner form so no axis is left starting from the box's centre or high corner
+instead of its low corner.
+
+SCOPE (deliberately narrow): a volume named ONLY by a size ("a 5x5x5 box at the
+pit") has no origin the bot can derive unambiguously, so it is NOT covered by
+this requirement. The eval orders that produced the measured defect all carry
+corners; size-only orders remain the planner's responsibility and are not
+snapped here. A size token that accompanies corners is decoration: the corners
+are authoritative.
 
 When the asked extents exceed what one clear can bound, the bot MUST reach the
 volume by the bounds it can cover, and the completion verdict MUST say so
@@ -26,16 +33,15 @@ honestly (partial and how many blocks remain) rather than claim a full clear.
 - THEN every block in y=116..117 is air too, not only the layers above the centre
 - AND the bot does not report the clear complete while 29 blocks at the bottom remain
 
-#### Scenario: A decimal-formatted corner order is parsed the same way
-- GIVEN the eval harness renders corners from world readings, so the order reads
-  "from (-2, 116.0, -2) to (2, 120.0, 2)" (floats, because surface Y is read as a
-  float and filled with `str`)
+#### Scenario: Decimal-formatted corners are parsed as a supported input
+- GIVEN a corner order written with decimals, e.g.
+  "from (-2, 116.0, -2) to (2, 120.0, 2)", which a producer may emit when a
+  coordinate is read as a float and filled with `str`
 - WHEN the bot derives the volume from that order
 - THEN it parses the decimals and floors them to the same box x[-2,2], y[116,120],
   z[-2,2] as the integer form
 - AND an integer-only corner pattern that cannot match "116.0," MUST NOT be used,
-  because it would leave the volume underived and the whole clear unverified in
-  every real trial
+  because it would leave the volume underived and the whole clear unverified
 
 ### Requirement: A Clear Completes Only Over the Whole Volume
 

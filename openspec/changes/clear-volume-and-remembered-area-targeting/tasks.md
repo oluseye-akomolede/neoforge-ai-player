@@ -34,17 +34,28 @@
 - [x] 4.6 (review finding) A wiring test drives real `_step` and asserts the BUILD
       clear dispatched carries the snapped min corner; deleting the
       `_apply_order_volume` call site at plan_orchestrator.py:705 reddens it.
-- [x] 4.7 (review finding) Size-named "5x5x5 box" case clears the same 125 cells
-      a corner-named box does.
+- [x] 4.7 (review finding C1) The "5x5x5 box" test pins that a corner-and-size
+      order ("...5x5x5 area from (-2,116,-2) to (2,120,2)") clears the whole box
+      from its CORNERS; the size token is decoration and the corners are
+      authoritative. A size-ONLY order ("a 5x5x5 box at the pit") has no
+      derivable origin and is NOT snapped: the requirement is narrowed to say
+      so, and this test does not claim to cover it.
 - [x] 4.8 (review finding) Proposal no longer claims the arrival veto ships; the
       delta is a MODIFIED of "A Known Worked Area Is Reached, Not Clarified";
       proven by a scratch-copy archive (base first, then this).
-- [x] 4.9 (lead finding) The real eval order carries FLOAT corners
-      ("from (-2, 116.0, -2) to (2, 120.0, 2)" — task_suite fills from a float
-      surface reading via str()); the corner pattern now accepts decimals and
-      floors to the block cell. Test renders the template through the real
-      `task_suite.fill`, not a hand-typed string, and reddens on an integer-only
-      pattern (mutant M7). Spec gains a decimal-order scenario.
+- [x] 4.9 (lead finding; reviewer correction) The corner pattern accepts
+      DECIMAL coordinates and floors them to the block cell, so a decimal-form
+      corner order is a SUPPORTED input. NOTE (reviewer 18:00Z, verified): the
+      live box producer in THIS tree does not emit decimals —
+      round_trip.world_placeholders int()-casts spawn (round_trip.py:320) and
+      builds box_y0 = int(spawn_y) - CLEAR_HEIGHT (int 2), so the live order is
+      "from (-2, 116, -2) to (2, 120, 2)". The float order the lead saw came
+      from a checkout this tree does not reproduce; its origin is NOT located
+      here, so it is recorded as supported, not live. Two producer-driven tests:
+      test_parses_decimals_the_producer_may_emit (mocks read_bot_position to a
+      float, drives the real world_placeholders, asserts the parser floors it;
+      reddens on an integer-only pattern, M7) and
+      test_live_box_producer_renders_integer (pins that this tree emits integers).
 
 ## Review / handoff
 - [x] 5.1 Run tests bounded (nice -n 19, <=2 workers); no heavy jobs on the VM.

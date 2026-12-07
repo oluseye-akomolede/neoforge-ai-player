@@ -1192,6 +1192,12 @@ def _order_volume_from_text(task: str) -> dict[str, int] | None:
     """Min corner + extent named by an order like 'from (x0,y0,z0) to (x1,y1,z1)'.
 
     Coordinates may be decimals ('116.0'); they floor to the block cell.
+
+    Flooring a genuinely fractional corner (e.g. -2.5 -> -3) widens the box by
+    up to one cell per axis. That is correct only while the order's corners are
+    whole block cells written with a '.0', which is how the eval producer stamps
+    them (int anchor +/- int radius, rendered via str). A truly fractional corner
+    would need rounding, not flooring; no producer emits one today.
     """
     m = _ORDER_CORNERS_RE.search(task or "")
     if not m:

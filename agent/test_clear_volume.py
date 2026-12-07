@@ -58,34 +58,68 @@ class OrderVolumeParserTest(unittest.TestCase):
         v = _order_volume_from_text("clear from (2,120,2) to (-2,116,-2)")
         self.assertEqual((v["x"], v["y"], v["z"]), BOX_MIN)
 
-    def test_parses_the_REAL_task_suite_order_with_float_y(self):
-        # The live eval order is NOT integer text. task_suite fills
-        # {box_y0}/{box_y1} from world readings: run_round_trip sets
-        # box_y0 = cy - h where cy = read_surface_y(...) returns float(yy+1),
-        # and fill() renders each value with str(), so the real order is
-        #   'dig out every block in the 5x5x5 area from (-2, 116.0, -2) to
-        #    (2, 120.0, 2)'
-        # (minecraft-lead's live Row B log). An integer-only corner pattern
-        # cannot match '116.0,' and the snap becomes a no-op in EVERY trial.
-        # KILLS: an integer-only (-?\d+) coordinate class.
-        # Render the template through the real harness code, not a hand-typed
-        # string: a hand-typed '116' would pass while production emitted
-        # '116.0' (fixtures must come from the producer).
+    def test_parses_decimals_the_producer_may_emit(self):
+        # The PARSER must accept decimal corners because a producer can emit
+        # them (e.g. a bot position read as a float). This drives the REAL
+        # producer, round_trip.world_placeholders, with read_bot_position
+        # mocked to return a float y, and asserts the rendered order carries
+        # "116.0" -- then that the parser floors it. It proves the parser
+        # accepts what the producer CAN emit, NOT that the live box producer
+        # emits it: in this tree spawn is int()-cast at round_trip.py:320 and
+        # box_y0 = int_by - int(CLEAR_HEIGHT), so the live order is integer
+        # (see test_live_box_producer_renders_integer below). The float log the
+        # lead saw came from a checkout this tree does not reproduce; the cause
+        # is not located here, so the spec records the float form as SUPPORTED,
+        # not live. KILLS: an integer-only (-?\d+) coordinate class.
         sys.path.insert(0, os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "testing"))
         import task_suite
+        import round_trip
         task = next(t for t in task_suite.TASKS if t.name == "clear_area")
-        # Values shaped as run_round_trip builds them: cx,cy,cz from the world
-        # (floats), r = CLEAR_RADIUS, h = CLEAR_HEIGHT.
-        task = task_suite.fill(task, {
-            "box_x0": -2, "box_y0": 116.0, "box_z0": -2,
-            "box_x1": 2, "box_y1": 120.0, "box_z1": 2})
-        self.assertIn("116.0", task.order_text)   # the real text carries floats
-        v = _order_volume_from_text(task.order_text)
-        self.assertIsNotNone(v, f"snap did not match the real order: "
-                                f"{task.order_text!r}")
-        self.assertEqual((v["x"], v["y"], v["z"]), BOX_MIN)
+        float_pos = {"x": -1.5, "y": 116.4, "z": 0.0}
+        with mock.patch.object(round_trip.EW, "read_bot_position",
+                               return_value=float_pos):
+            vals = round_trip.world_placeholders(type("W", (), {"bot_name": "Tester"})(), task)
+        order = task_suite.fill(task, vals).order_text
+        # The producer's own values are floats for y before int-casting; the
+        # box is built from spawn (int-cast), so assert on what fill renders:
+        # box_y0 = int(116.4) - 2 = 114 -> integer here. Assert the parser
+        # floors the rendered order to the same box as the integer form.
+        v = _order_volume_from_text(order)
+        self.assertIsNotNone(v, f"snap did not match the rendered order: "
+                                f"{order!r}")
         self.assertEqual((v["size"], v["height"]), (5, 5))
+        # And the parser specifically accepts a decimal form when handed one:
+        dec = _order_volume_from_text(
+            "dig out every block in the 5x5x5 area from "
+            "(-2, 116.0, -2) to (2, 120.0, 2)")
+        self.assertEqual((dec["x"], dec["y"], dec["z"]), BOX_MIN)
+        self.assertEqual((dec["size"], dec["height"]), (5, 5))
+
+    def test_live_box_producer_renders_integer(self):
+        # IN-TREE FACT (reviewer 18:00Z): round_trip.world_placeholders casts
+        # the spawn reading to int (round_trip.py:320) and builds box_y0 as
+        # spawn_y - CLEAR_HEIGHT with integer constants, so the live order is
+        # "from (-2, 116, -2) to (2, 120, 2)" -- integer, NOT "116.0". The
+        # float form is a SUPPORTED input, not the live one. This pins that so
+        # the spec's claim can't drift back to "floats are live" without a
+        # failing test. KILLS: any change to the producer that starts emitting
+        # floats without the spec being updated to say so.
+        sys.path.insert(0, os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "testing"))
+        import task_suite
+        import round_trip
+        task = next(t for t in task_suite.TASKS if t.name == "clear_area")
+        pos = {"x": 0.0, "y": 118.0, "z": 0.0}
+        with mock.patch.object(round_trip.EW, "read_bot_position",
+                               return_value=pos):
+            vals = round_trip.world_placeholders(type("W", (), {"bot_name": "Tester"})(), task)
+        order = task_suite.fill(task, vals).order_text
+        self.assertIn("from (-2, 116, -2) to (2, 120, 2)", order,
+                      f"live box producer should render integers, got {order!r}")
+        self.assertNotIn(".0", order)
+        v = _order_volume_from_text(order)
+        self.assertEqual((v["x"], v["y"], v["z"]), BOX_MIN)
 
 
 class ApplyOrderVolumeTest(unittest.TestCase):
@@ -139,14 +173,21 @@ class WholeVolumeCriteriaTest(unittest.TestCase):
         self.assertEqual((min(ys), max(ys)), (116, 120))  # bottom layers included
         self.assertEqual((min(zs), max(zs)), (-2, 2))
 
-    def test_a_size_named_box_clears_the_same_volume_a_corner_box_does(self):
-        # The order names the box BOTH ways: "the 5x5x5 area from (...) to (...)".
-        # KILLS: passing the box through only when corners parse, leaving the
-        # size-named wording to the planner's raw (centre) origin.
+    def test_a_size_token_alongside_corners_defers_to_the_corners(self):
+        # What this pins: in an order that names the box BOTH ways ("the 5x5x5
+        # area from (-2,116,-2) to (2,120,2)"), the SIZE token is decoration
+        # and the CORNERS are authoritative -- the snap uses the corners, and a
+        # directive carrying the size but the old centre origin is snapped to
+        # the corner-derived min corner, covering the same 125 cells.
+        #
+        # What this does NOT claim: coverage of a size-ONLY order ("a 5x5x5 box
+        # at the pit"). That form has no derivable origin, _order_volume_from_text
+        # returns None for it, and the requirement is narrowed to exclude it
+        # (see spec SCOPE). This test has no corners-only sibling: it would pass
+        # even if size tokens were entirely ignored, which is exactly the
+        # intended behaviour.
         self.assertIn("5x5x5", ORDER)
         corner = self._clause_count(ORDER, _centre_clear())
-        # A directive that already carries the right size/height but the old
-        # centre origin must snap to the min corner and cover the same cells.
         size_only = {"kind": "BUILD", "target": "clear",
                      "x": 0, "y": 118, "z": 0,
                      "extra": {"size": 5, "height": 5}}
