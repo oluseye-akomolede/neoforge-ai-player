@@ -238,6 +238,50 @@ class SemanticMemory:
         with self._lock:
             self._cache = [e for e in self._cache if e[0] != memory_id]
 
+    # ── Per-bot state (structured, no embedding) ──
+
+    WORKED_AREA_CATEGORY = "worked_area_state"
+
+    def save_worked_areas(self, areas):
+        """Persist this bot's worked-area list so it survives a restart.
+
+        Structured state, not a semantic memory: stored under a dedicated
+        category with embedding NULL, so recall() (which filters
+        `embedding IS NOT NULL`) can never return it. One row per bot: replaces
+        any existing worked-area row in the same transaction. Best-effort — the
+        caller wraps this, but a store error raises here so the caller can log.
+        """
+        payload = json.dumps(list(areas))
+        with self._conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM memories WHERE bot_name = %s AND category = %s",
+                (self.bot_name, self.WORKED_AREA_CATEGORY))
+            cur.execute(
+                "INSERT INTO memories (bot_name, category, content, embedding, metadata) "
+                "VALUES (%s, %s, %s, NULL, %s::jsonb)",
+                (self.bot_name, self.WORKED_AREA_CATEGORY, payload, json.dumps({})))
+
+    def load_worked_areas(self):
+        """Read this bot's persisted worked-area list, or [] when absent.
+
+        Raises on a store error (caller wraps); returns [] when there is no
+        row, so a fresh bot (or one whose store is empty) is an honest empty
+        list, not an error.
+        """
+        with self._conn.cursor() as cur:
+            cur.execute(
+                "SELECT content FROM memories WHERE bot_name = %s AND category = %s "
+                "ORDER BY id DESC LIMIT 1",
+                (self.bot_name, self.WORKED_AREA_CATEGORY))
+            row = cur.fetchone()
+        if not row or not row[0]:
+            return []
+        try:
+            data = json.loads(row[0])
+        except (ValueError, TypeError):
+            return []
+        return data if isinstance(data, list) else []
+
     # ── Shared memory (cross-bot) ──
 
     def store_shared(self, content, category="knowledge", metadata=None):

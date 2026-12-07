@@ -619,6 +619,8 @@ class BotRunner:
             print(f"[{self.name}] Semantic memory unavailable: {e}")
             self.semantic_mem = None
 
+        self._reload_worked_areas()
+
         self.system_prompt = prompts.build_system_prompt(self.profile, self.memory_entries)
         self._stop_event.clear()
         self._chat_event.clear()
@@ -2021,6 +2023,73 @@ class BotRunner:
                 kept.append(w)
             kept.append(entry)
             self._worked_areas = kept[-self.MAX_WORKED_AREAS:]
+            snapshot = list(self._worked_areas)
+        self._persist_worked_areas(snapshot)
+
+    def _reload_worked_areas(self):
+        """Load this bot's worked areas from the store on agent start.
+
+        Rebuilt entries are put through the SAME cap and dedup a live process
+        applies, so a store that somehow carries more than MAX_WORKED_AREAS or
+        near duplicates still yields the bounded, deduplicated list a live
+        process would hold. Best-effort: a store fault leaves the list empty
+        and logs once; it must never stop the agent.
+        """
+        self._worked_store_warned = False
+        if not getattr(self, "semantic_mem", None):
+            return
+        try:
+            entries = self.semantic_mem.load_worked_areas()
+        except Exception as e:
+            self._warn_worked_store_once(f"load failed: {e}")
+            return
+        # Re-apply the cap and the same-type 16-block dedup, oldest first so
+        # the newest surviving entry wins, exactly as recording refresh does.
+        kept = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                ex, ez = entry["x"], entry["z"]
+                if ex is None or ez is None:
+                    continue
+            except KeyError:
+                continue
+            kept2 = []
+            for w in kept:
+                dup = (w.get("what") == entry.get("what")
+                       and abs(w["x"] - ex) <= self.WORKED_AREA_DEDUP_BLOCKS
+                       and abs(w["z"] - ez) <= self.WORKED_AREA_DEDUP_BLOCKS)
+                if not dup:
+                    kept2.append(w)
+            kept2.append(entry)
+            kept = kept2[-self.MAX_WORKED_AREAS:]
+        with self._lock:
+            self._worked_areas = kept
+
+    def _persist_worked_areas(self, areas):
+        """Persist the current worked-area list for this bot. Best-effort.
+
+        Wrapped so no store error reaches the COMPLETED path and turns a
+        finished directive into a harness fault (same rule as _bot_position).
+        A store fault is logged once.
+        """
+        if not getattr(self, "semantic_mem", None):
+            return
+        try:
+            self.semantic_mem.save_worked_areas(areas)
+        except Exception as e:
+            self._warn_worked_store_once(f"save failed: {e}")
+
+    def _warn_worked_store_once(self, detail):
+        if getattr(self, "_worked_store_warned", False):
+            return
+        self._worked_store_warned = True
+        try:
+            print(f"[{self.name}] worked-area store unavailable ({detail}); "
+                  f"keeping worked areas in-process only")
+        except Exception:
+            pass
 
     def _bot_position(self):
         """The bot's (x, y, z, dimension), or None when it cannot be read.

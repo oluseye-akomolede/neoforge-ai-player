@@ -482,3 +482,104 @@ class NormalisationReachesDispatchTest(unittest.TestCase):
                 "extra": {"size": "21", "height": "8"}})
         self.assertEqual((handed[0]["x"], handed[0]["y"], handed[0]["z"]), (0, 64, 0))
         self.assertEqual(handed[0]["extra"], {"size": "21", "height": "8"})
+
+
+class WorkedAreaDurabilityTest(unittest.TestCase):
+    """Worked areas survive an agent restart (worked-area-memory-durable).
+
+    A fake semantic-memory store stands in for the Postgres `memories` table so
+    the reload/persist paths run for real without a DB. Reload goes through the
+    SAME cap and dedup a live process applies.
+    """
+
+    def _runner_with_store(self, name, store):
+        mod = importlib.import_module("agent")
+        r = mod.BotRunner.__new__(mod.BotRunner)
+        r.name = name
+        r._lock = threading.Lock()
+        r.semantic_mem = _FakeStore(store, name)
+        return r, mod
+
+    def test_a_recorded_area_survives_a_restart(self):
+        store = {}
+        r1, _ = self._runner_with_store("Scout", store)
+        r1._record_worked_area("MINE", {"x": 10, "y": 70, "z": 10})
+        self.assertEqual(len(r1._worked_areas), 1)
+        # A NEW process for the same bot reloads from the same store.
+        r2, _ = self._runner_with_store("Scout", store)
+        self.assertFalse(getattr(r2, "_worked_areas", []))
+        r2._reload_worked_areas()
+        areas = r2._worked_areas
+        self.assertEqual(len(areas), 1)
+        self.assertEqual((areas[0]["x"], areas[0]["y"], areas[0]["z"]), (10, 70, 10))
+        self.assertEqual(areas[0]["kind"], "worked_area")
+
+    def test_a_reload_re_applies_the_cap(self):
+        store = {"Scout": [
+            {"kind": "worked_area", "what": "MINE", "x": i * 100, "y": 70,
+             "z": i * 100, "dimension": "minecraft:overworld", "source": "directive"}
+            for i in range(11)]}
+        r, _ = self._runner_with_store("Scout", store)
+        r._reload_worked_areas()
+        self.assertEqual(len(r._worked_areas), r.MAX_WORKED_AREAS)
+
+    def test_a_reload_re_applies_dedup(self):
+        store = {"Scout": [
+            {"kind": "worked_area", "what": "MINE", "x": 10, "y": 70, "z": 10,
+             "dimension": "minecraft:overworld", "source": "directive"},
+            {"kind": "worked_area", "what": "MINE", "x": 12, "y": 70, "z": 11,
+             "dimension": "minecraft:overworld", "source": "directive"}]}
+        r, _ = self._runner_with_store("Scout", store)
+        r._reload_worked_areas()
+        self.assertEqual(len(r._worked_areas), 1)
+
+    def test_one_bots_areas_never_appear_for_another(self):
+        store = {}
+        a, _ = self._runner_with_store("Alpha", store)
+        a._record_worked_area("MINE", {"x": 10, "y": 70, "z": 10})
+        b, _ = self._runner_with_store("Beta", store)
+        b._reload_worked_areas()
+        self.assertEqual(getattr(b, "_worked_areas", []), [])
+        self.assertFalse(any(e["x"] == 10 and e["z"] == 10 for e in b._worked_areas))
+
+    def test_an_unreachable_store_does_not_crash_the_bot(self):
+        r, _ = self._runner_with_store("Scout", {})
+        r.semantic_mem = _BrokenStore()
+
+        # Load must not raise; list stays empty; warning logged once.
+        r._reload_worked_areas()
+        self.assertEqual(getattr(r, "_worked_areas", []), [])
+        self.assertTrue(r._worked_store_warned)
+        # A later completed directive still records in-process, still no crash.
+        r._record_worked_area("MINE", {"x": 5, "y": 64, "z": 5})
+        self.assertEqual(len(r._worked_areas), 1)
+        self.assertTrue(r._worked_store_warned)
+
+    def test_persistence_is_wired_into_record_and_reload_into_start(self):
+        # Static check: the real source calls _persist in the recorder and
+        # _reload at start, so removing either reddens this.
+        src = open(_agent_module_file(), encoding="utf-8").read()
+        self.assertIn("self._persist_worked_areas(", src)
+        self.assertIn("self._reload_worked_areas()", src)
+
+
+class _FakeStore:
+    """In-memory stand-in for SemanticMemory's worked-area API, per bot."""
+
+    def __init__(self, store, bot_name):
+        self._store = store
+        self._bot = bot_name
+
+    def save_worked_areas(self, areas):
+        self._store[self._bot] = [dict(a) for a in areas]
+
+    def load_worked_areas(self):
+        return [dict(a) for a in self._store.get(self._bot, [])]
+
+
+class _BrokenStore:
+    def save_worked_areas(self, areas):
+        raise RuntimeError("store unreachable")
+
+    def load_worked_areas(self):
+        raise RuntimeError("store unreachable")
