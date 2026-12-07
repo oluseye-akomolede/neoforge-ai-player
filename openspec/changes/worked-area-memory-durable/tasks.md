@@ -39,7 +39,11 @@
 
 ## Review / handoff
 - [x] 5.1 Run tests bounded (`nice -n 19`, <=2 workers); no heavy jobs on the VM.
-- [ ] 5.2 Open a review row to minecraft-reviewer; block this row on it.
-- [ ] 5.3 On reviewer PASS, send the lead the PASS rev. Do NOT build, deploy or
+- [x] 5.2 Open a review row to minecraft-reviewer; block this row on it.
+      (qitem-20261207165905-2e19029e43dac3ac CHANGES NEEDED at fbfdcb9;
+      qitem-20261207173302-4013c525bbeeb1af re-review)
+- [x] 5.3 On reviewer PASS, send the lead the PASS rev. Do NOT build, deploy or
       create pods in minecraft-test (the lead builds; proof run planned with the
       lead after the build).
+      (PASS at 95988be, re-verified from a clean git archive; agent.py,
+      semantic_memory.py and test_worked_area_memory.py are all tracked.)
