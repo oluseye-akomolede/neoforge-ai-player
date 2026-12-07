@@ -56,5 +56,10 @@
       raise -> the unreadable-pod test reddens
 
 ## 6. Hand-off
+- [x] 6.0 Non-durability superseded by `worked-area-memory-durable`: the
+      non-durability paragraph and the "A restart loses the record" scenario
+      were removed from this change's delta (see 1.2 there). Durability is now
+      specified by that follow-up; this change keeps only the
+      fresh-bot "honest decline" scenario. Archive order no longer matters.
 - [ ] 6.1 Reviewer pass against the scenarios above
 - [ ] 6.2 Report rev to the lead (`test/current` size dropped by the lead, 22:28Z: 512Mi already approved)

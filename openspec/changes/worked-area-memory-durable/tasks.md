@@ -2,6 +2,12 @@
 
 ## Spec
 - [x] 1.1 `openspec validate worked-area-memory-durable --strict` passes.
+- [x] 1.2 Supersede the base change's non-durability at the SPEC level, not
+      only in prose: the non-durability paragraph and the "A restart loses the
+      record" scenario are removed from `worked-area-memory`'s own delta, so
+      archiving either order cannot leave the live spec stating both. Recorded
+      here and in `worked-area-memory`'s tasks so the archive pipeline cannot
+      reintroduce the contradiction. (Reviewer B2.)
 
 ## Store choice (from source)
 - [x] 2.1 Confirm the store: reuse the existing Postgres `memories` table via

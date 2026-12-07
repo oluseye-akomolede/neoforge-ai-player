@@ -41,8 +41,8 @@ two kinds of thing and the planner can tell them apart.
 **The record is not durable across a restart.** `_findings` is an in-process
 list; a restart loses it, and after a restart an order referring to prior work
 gets the honest "no record of working there" answer, not a guess. Durability
-(out-of-process storage, reload on boot) is a separate change, deliberately not
-built here.
+(out-of-process storage, reload on boot) is built by the follow-up change
+`worked-area-memory-durable`, not here.
 
 The x/y/z of a recorded area are a point, not a bounding box. A worked area is a
 point with a label, not a region. Region tracking is out of scope.

@@ -337,10 +337,6 @@ class CompletedBranchWiringTest(unittest.TestCase):
                          "COMPLETED branch")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class BuildVolumeNormalisationTest(unittest.TestCase):
     """A volume named as two corners must reach the mod as corner + extent.
 
@@ -514,6 +510,27 @@ class WorkedAreaDurabilityTest(unittest.TestCase):
         self.assertEqual((areas[0]["x"], areas[0]["y"], areas[0]["z"]), (10, 70, 10))
         self.assertEqual(areas[0]["kind"], "worked_area")
 
+    def test_a_reloaded_area_is_offered_to_the_planner(self):
+        # The spec's flagship THEN: after a restart, an order "go back to the
+        # area you cleared" can bind a GOTO to the recorded coordinates. The
+        # planner sees places through _recent_locations(); a reloaded worked
+        # area must appear there so the "returns to worked area" bind works.
+        store = {}
+        r1, _ = self._runner_with_store("Scout", store)
+        r1._record_worked_area("MINE", {"x": 10, "y": 70, "z": 10})
+        # Restart: a new process reloads the same bot's store.
+        r2, _ = self._runner_with_store("Scout", store)
+        r2._reload_worked_areas()
+        locations = r2._recent_locations()
+        self.assertTrue(
+            any("worked_area" in loc and "(10,70,10)" in loc
+                for loc in locations),
+            f"a restarted bot must offer its worked area as a place the "
+            f"planner can bind a GOTO to; got {locations}")
+        # And the known_locations render the planner actually reads carries it.
+        joined = "; ".join(locations)
+        self.assertIn("(10,70,10)", joined)
+
     def test_a_reload_re_applies_the_cap(self):
         store = {"Scout": [
             {"kind": "worked_area", "what": "MINE", "x": i * 100, "y": 70,
@@ -560,7 +577,13 @@ class WorkedAreaDurabilityTest(unittest.TestCase):
         # _reload at start, so removing either reddens this.
         src = open(_agent_module_file(), encoding="utf-8").read()
         self.assertIn("self._persist_worked_areas(", src)
-        self.assertIn("self._reload_worked_areas()", src)
+        reload_call = src.index("self._reload_worked_areas()")
+        # The reload must run during start-up, before the observe/act poll
+        # loop takes over: removing the call, or moving it below the loop,
+        # would leave a restarted bot with no worked areas to bind a GOTO to.
+        poll_loop = src.index("while not self._stop_event.is_set()")
+        self.assertLess(reload_call, poll_loop,
+                        "reload must be wired into start-up before the poll loop")
 
 
 class _FakeStore:
@@ -583,3 +606,7 @@ class _BrokenStore:
 
     def load_worked_areas(self):
         raise RuntimeError("store unreachable")
+
+
+if __name__ == "__main__":
+    unittest.main()

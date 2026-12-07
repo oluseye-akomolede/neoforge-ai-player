@@ -87,17 +87,14 @@ recorded, the planning step MUST decline honestly ("I have no record of working
 there") rather than invent a location or plan travel to a coordinate it was not
 given.
 
-Worked areas are explicitly **not durable across a restart**. A restarted agent
-holds no worked area, and that is a known limitation of this change, not a
-defect: durability is a separate piece of work and is not built here.
+Durability across a restart is specified separately in
+`worked-area-memory-durable`, which extends this behaviour: a restarted bot
+reloads its recorded worked areas, so this requirement's honest decline applies
+only when no record exists (a fresh bot, or a bot whose stored record is
+genuinely absent), not merely because a process restarted.
 
 #### Scenario: No record yields an honest decline, not an invention
 - GIVEN a freshly started bot with no worked area recorded
 - WHEN the order "go back to the area you cleared" is planned
 - THEN the bot says it has no record of working there
 - AND no GOTO is planned to a location the player did not provide
-
-#### Scenario: A restart loses the record
-- GIVEN a bot that recorded a worked area and then restarted
-- WHEN the order "go back to the area you cleared" is planned
-- THEN the bot says it has no record of working there

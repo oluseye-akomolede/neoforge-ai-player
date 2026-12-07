@@ -5,8 +5,15 @@
 A worked area recorded by `worked-area-memory` MUST persist across an agent
 restart (pod delete or crash). After the process starts again, the bot MUST
 still list its recent worked-area entries, so an order referring to prior work
-still binds to them and plans travel to the recorded coordinates. This
-supersedes the non-durability stated in `worked-area-memory`.
+still binds to them and plans travel to the recorded coordinates.
+
+This change supersedes the "not durable across a restart" limitation that
+`worked-area-memory` described. That limitation is dropped from
+`worked-area-memory`'s delta in the same series (its non-durability paragraph
+and its "A restart loses the record" scenario are removed there), so the live
+spec states survival, not its negation. Sequencing matters: both changes are
+unarchived, and archiving them in either order must not leave the live spec
+carrying both a "survives a restart" and a "loses the record" scenario.
 
 When no worked area exists for the bot — neither in the current process nor in
 its persisted store — the bot MUST still decline honestly ("I have no record of
