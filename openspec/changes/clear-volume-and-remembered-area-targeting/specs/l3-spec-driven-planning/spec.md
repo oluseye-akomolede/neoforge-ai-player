@@ -1,0 +1,74 @@
+## ADDED Requirements
+
+### Requirement: A Clear Covers the Volume the Order Named
+
+When an order asks the bot to clear, dig or excavate a volume — named as two
+opposite corners ("from (x0,y0,z0) to (x1,y1,z1)") or as a size ("a 5x5x5 box")
+— the clear directive the bot dispatches MUST cover that whole volume on every
+axis. The bot already translates corner-to-corner orders into the mod's
+min-corner + extent contract (`_normalise_build_volume`); this requirement
+extends the guarantee to every way the volume can be named, so no axis is left
+starting from the box's centre or high corner instead of its low corner.
+
+When the asked extents exceed what one clear can bound, the bot MUST reach the
+volume by the bounds it can cover, and the completion verdict MUST say so
+honestly (partial and how many blocks remain) rather than claim a full clear.
+
+#### Scenario: A corner-to-corner box clears the whole box
+- GIVEN the order "dig out every block in the 5x5x5 area from (-2,116,-2) to (2,120,2)"
+- WHEN the bot dispatches the clear
+- THEN the cleared volume covers x[-2,2], y[116,120], z[-2,2] inclusive
+- AND no coordinate is left starting from the box's centre
+
+#### Scenario: The bottom layers are not left behind
+- GIVEN the same 5x5x5 box, whose lowest layer is y=116
+- WHEN the clear finishes
+- THEN every block in y=116..117 is air too, not only the layers above the centre
+- AND the bot does not report the clear complete while 29 blocks at the bottom remain
+
+### Requirement: A Clear Completes Only Over the Whole Volume
+
+A clear's completion criterion MUST be a statement about the asked volume as a
+whole, not about a single sampled block. A single mid-block being air MUST NOT
+finalize a clear complete. When the whole volume is checked and some blocks
+remain, the criterion MUST be reported not-satisfied with the number remaining,
+so that "29 non-air blocks in the volume" is a failure the plan cannot finalize
+as complete.
+
+#### Scenario: One air block does not complete a clear
+- GIVEN a clear whose volume still holds 29 non-air blocks
+- WHEN L2 evaluates the clear's criterion
+- THEN the criterion is not satisfied
+- AND the plan is not finalized complete
+
+#### Scenario: An honest partial is reported
+- GIVEN a clear that removed some but not all of the asked volume
+- WHEN the clear finishes
+- THEN the verdict names how many blocks remain and where the first one is
+- AND the plan does not finalize the clear as complete
+
+### Requirement: A Remembered Area Is Entered, Not Skirted
+
+When a later order refers to an area the bot worked before ("go to the area you
+cleared"), the point the bot remembers MUST be the centre of the box it worked,
+so the GOTO it dispatches targets a point INSIDE the remembered box rather than
+the box's high corner. (The measured defect: a clear whose origin was misplaced
+left the remembered point at the far corner (2,120,2), and the bot walked to
+that corner and stopped outside the box at x=3.4.)
+
+Arrival at a remembered area is judged by the mod's own proximity signal, as for
+any GOTO; this change fixes the target coordinate, not the arrival test. A hard
+"position inside the box" arrival veto is left to a follow-up change.
+
+#### Scenario: Returning to the remembered box targets its inside
+- GIVEN the bot remembers a cleared box x[-2,2] y[116,120] z[-2,2]
+- WHEN the order is "go to the area that you cleared"
+- THEN the remembered point is the box centre (0,118,0), inside the box
+- AND the GOTO target is that inside point, not a corner
+
+#### Scenario: A corrected clear records a point inside the box
+- GIVEN a clear order "from (-2,116,-2) to (2,120,2)"
+- WHEN the corrected directive completes
+- THEN the recorded worked area's box is the true cuboid, and its stored point
+  lies inside it (not at the far corner the old centre formula produced)
+

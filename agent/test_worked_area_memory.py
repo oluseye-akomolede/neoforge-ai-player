@@ -160,6 +160,24 @@ class RecordWorkedAreaTest(unittest.TestCase):
         self.assertEqual((e["x"], e["y"], e["z"]), (15, 75, 15))
         self.assertEqual(e["source"], "directive_volume_centre(32x24)")
 
+    def test_a_build_records_the_box_and_a_centre_inside_it(self):
+        # openspec clear-volume 3.3: record the whole box, not only the centre,
+        # so a later return can test "inside" rather than only "near centre".
+        # The order's true min corner is (-2,116,-2) with extent 5^3 (the clear
+        # origin fix feeds the corrected directive here). The stored point must
+        # lie INSIDE that box -- the rerun3 defect had it at the far corner.
+        self.r._record_worked_area("BUILD", {"x": -2, "y": 116, "z": -2,
+                                            "extra": {"size": "5", "height": "5"}})
+        e = self.r._worked_areas[0]
+        box = e["box"]
+        self.assertEqual((box["x0"], box["y0"], box["z0"]), (-2, 116, -2))
+        self.assertEqual((box["x1"], box["y1"], box["z1"]), (2, 120, 2))
+        self.assertTrue(box["x0"] <= e["x"] <= box["x1"])
+        self.assertTrue(box["y0"] <= e["y"] <= box["y1"])
+        self.assertTrue(box["z0"] <= e["z"] <= box["z1"])
+        # KILLS: the corner-point defect -- (2,120,2) is the far corner.
+        self.assertEqual((e["x"], e["y"], e["z"]), (0, 118, 0))
+
     def test_a_mine_target_is_recorded_as_itself(self):
         # MINE carries no volume, so its target IS the work site. Centring it
         # would move a working location for no reason.

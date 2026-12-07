@@ -2008,6 +2008,24 @@ class BotRunner:
             "dimension": dimension,
             "source": source,
         }
+        # Record the whole BOX, not only the centre point, so a later return can
+        # test "inside" rather than only "near the centre" (openspec
+        # clear-volume-and-remembered-area-targeting 3.3). The box is the volume
+        # the directive asked the mod to work, in world coordinates: min corner
+        # plus extent on each axis. Only BUILD directives carry an extent; other
+        # work-site types keep their point and omit the box.
+        if dtype == "BUILD" and info.get("x") is not None and info.get("z") is not None:
+            extent = self._build_extent(info)
+            if extent is not None:
+                size, height = extent
+                bx = int(info["x"])
+                bz = int(info["z"])
+                by = int(info["y"]) if info.get("y") is not None else None
+                entry["box"] = {
+                    "x0": bx, "z0": bz,
+                    "x1": bx + size - 1, "z1": bz + size - 1,
+                    "y0": by, "y1": (by + height - 1) if by is not None else None,
+                }
         with self._lock:
             kept = []
             for w in getattr(self, "_worked_areas", []):

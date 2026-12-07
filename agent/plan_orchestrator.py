@@ -699,6 +699,11 @@ def _step(plan: Plan, subtask: Subtask, model: str,
     # and inventory criteria alike).
     directives = _provision_materials(plan.bot, directives, subtask.criteria or "")
 
+    # Snap a clear/BUILD directive onto the box the order literally names, so the
+    # cleared volume AND its verification cover what was asked (12-07 near-miss:
+    # the model read the box centre as the min corner and missed the bottom layers).
+    directives = _apply_order_volume(directives, _order_volume_from_text(plan.task))
+
     # Ground block-at criteria in the actual BUILD orders (finding D1):
     # deterministic derivation, not an LLM rewrite, so the anti-laundering
     # guarantee is untouched.
@@ -1159,6 +1164,70 @@ def _provision_materials(bot_name: str, directives: list[dict],
     return prepend + directives
 
 
+# Order text names a box corner-to-corner: "from (-2,116,-2) to (2,120,2)".
+# The L3 planner summarises it into a BUILD directive whose x/y/z it may read
+# as the box CENTRE rather than the min corner (measured 12-07 rerun: clear_area
+# emitted x:0,y:118,z:0 size:5 height:5 for the box (-2,116,-2)-(2,120,2), so the
+# mod cleared y 118..122 and 29 of 125 blocks at the bottom two layers stood).
+# Re-derive the min corner + extent from the corners the order literally names,
+# deterministically, so the directive and its verification agree regardless of
+# what the model emitted.
+_ORDER_CORNERS_RE = re.compile(
+    r"from\s*\(?\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)?"
+    r"\s*to\s*\(?\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)?",
+    re.IGNORECASE)
+
+
+def _order_volume_from_text(task: str) -> dict[str, int] | None:
+    """Min corner + extent named by an order like 'from (x0,y0,z0) to (x1,y1,z1)'."""
+    m = _ORDER_CORNERS_RE.search(task or "")
+    if not m:
+        return None
+    ax, ay, az, bx, by, bz = (int(g) for g in m.groups())
+    x0, x1 = min(ax, bx), max(ax, bx)
+    y0, y1 = min(ay, by), max(ay, by)
+    z0, z1 = min(az, bz), max(az, bz)
+    return {"x": x0, "y": y0, "z": z0,
+            "size": x1 - x0 + 1, "height": y1 - y0 + 1, "depth": z1 - z0 + 1}
+
+
+def _apply_order_volume(directives: list[dict], order_volume: dict[str, int] | None) -> list[dict]:
+    """Snap a clear/BUILD directive's origin to the order's true min corner when
+    its extent matches the box the order named. The model reads 'from A to B' and
+    may emit either a min corner or a centre; with a matching extent the origin is
+    unambiguously the named min corner. A directive naming a different box is left
+    untouched so an unrelated build is never dragged onto this order's coords."""
+    if not order_volume:
+        return directives
+    out = []
+    for d in directives:
+        if not isinstance(d, dict):
+            out.append(d)
+            continue
+        kind = str(d.get("kind", "")).upper()
+        target = str(d.get("target", "")).lower()
+        extra = d.get("extra") if isinstance(d.get("extra"), dict) else {}
+        if kind == "BUILD" and target in ("clear", "excavate", "dig"):
+            try:
+                size = int(extra.get("size", d.get("size", 0)) or 0)
+                height = int(extra.get("height", d.get("height", size)) or size)
+            except (TypeError, ValueError):
+                size = height = 0
+            if size == order_volume["size"] and height == order_volume["height"]:
+                nd = dict(d)
+                nd["x"], nd["y"], nd["z"] = (order_volume["x"], order_volume["y"],
+                                             order_volume["z"])
+                ex = dict(extra)
+                ex["size"], ex["depth"], ex["height"] = (order_volume["size"],
+                                                         order_volume["depth"],
+                                                         order_volume["height"])
+                nd["extra"] = ex
+                out.append(nd)
+                continue
+        out.append(d)
+    return out
+
+
 def _derive_build_criteria(subtask: Subtask, directives: list[dict]) -> str | None:
     """Ground a block-at criterion in the ACTUAL build orders (finding D1):
     PLAN-time criteria imagine coordinates; the emitted BUILD directives are
@@ -1177,10 +1246,18 @@ def _derive_build_criteria(subtask: Subtask, directives: list[dict]) -> str | No
             continue  # build-at-bot: origin unknown at dispatch time
         extra = d.get("extra") if isinstance(d.get("extra"), dict) else {}
         if str(d.get("target", "")).lower() in ("clear", "excavate", "dig"):
-            # Excavation is verified by air at the pocket's center
+            # Excavation is verified over the WHOLE volume it asked to clear,
+            # not one block at the pocket's centre. A single air sample let a
+            # clear report complete while its bottom layers stood (measured on
+            # the 12-07 rerun: 29 blocks of 125 remained and the plan still
+            # finalized complete). Every cell of the box becomes an air clause;
+            # settlement fails on the first non-air cell and names it.
             size = int(extra.get("size", 23) or 23)
-            cx, cy, cz = x + size // 2, y + 1, z + size // 2
-            clauses[(cx, cy, cz)] = f"block at ({cx},{cy},{cz}) is minecraft:air"
+            height = int(extra.get("height", size) or size)
+            for bx in range(x, x + max(size, 0)):
+                for bz in range(z, z + max(size, 0)):
+                    for by in range(y, y + max(height, 0)):
+                        clauses[(bx, by, bz)] = f"block at ({bx},{by},{bz}) is minecraft:air"
             continue
         material = str(extra.get("material", "minecraft:cobblestone"))
         if ":" not in material:
