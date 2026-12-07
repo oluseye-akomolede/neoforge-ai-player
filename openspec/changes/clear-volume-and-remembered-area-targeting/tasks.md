@@ -65,7 +65,12 @@
 - [x] 5.2 Open a review row to minecraft-reviewer; block this row on it.
       Reviewer PASS on 1ce27b6 (no code blockers) with two spec fixes + a test
       gap; all addressed (proposal overclaim removed, delta made MODIFIED with a
-      scratch-copy archive proof, wiring + size-named tests added).
-- [ ] 5.3 On reviewer PASS, send the lead the PASS rev. No image builds, no
-      deploys, no pods in minecraft-test.
+      scratch-copy archive proof, wiring + size-named tests added). Then
+      CHANGES NEEDED on 0890c0e (decimal reason), narrowed on 3bc8575, and a
+      final PASS on de0ccf8 + 3b87131 (REVIEW-de0ccf8.md, a60f9ce), which
+      withdrew the reviewer's over-scoped "this tree emits integers" claim: the
+      o3 prereq is the live decimal producer, verified at both parties' revs.
+- [x] 5.3 On reviewer PASS, send the lead the PASS rev. No image builds, no
+      deploys, no pods in minecraft-test. Reviewer PASS at de0ccf8 + 3b87131
+      (review a60f9ce); lead sent the rev. Lead runs the pod proof.
 - [x] 5.4 Grep any prompt change against task_suite.py: no eval order text in prompts.
