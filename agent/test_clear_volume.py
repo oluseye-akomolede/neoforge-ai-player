@@ -58,6 +58,35 @@ class OrderVolumeParserTest(unittest.TestCase):
         v = _order_volume_from_text("clear from (2,120,2) to (-2,116,-2)")
         self.assertEqual((v["x"], v["y"], v["z"]), BOX_MIN)
 
+    def test_parses_the_REAL_task_suite_order_with_float_y(self):
+        # The live eval order is NOT integer text. task_suite fills
+        # {box_y0}/{box_y1} from world readings: run_round_trip sets
+        # box_y0 = cy - h where cy = read_surface_y(...) returns float(yy+1),
+        # and fill() renders each value with str(), so the real order is
+        #   'dig out every block in the 5x5x5 area from (-2, 116.0, -2) to
+        #    (2, 120.0, 2)'
+        # (minecraft-lead's live Row B log). An integer-only corner pattern
+        # cannot match '116.0,' and the snap becomes a no-op in EVERY trial.
+        # KILLS: an integer-only (-?\d+) coordinate class.
+        # Render the template through the real harness code, not a hand-typed
+        # string: a hand-typed '116' would pass while production emitted
+        # '116.0' (fixtures must come from the producer).
+        sys.path.insert(0, os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "testing"))
+        import task_suite
+        task = next(t for t in task_suite.TASKS if t.name == "clear_area")
+        # Values shaped as run_round_trip builds them: cx,cy,cz from the world
+        # (floats), r = CLEAR_RADIUS, h = CLEAR_HEIGHT.
+        task = task_suite.fill(task, {
+            "box_x0": -2, "box_y0": 116.0, "box_z0": -2,
+            "box_x1": 2, "box_y1": 120.0, "box_z1": 2})
+        self.assertIn("116.0", task.order_text)   # the real text carries floats
+        v = _order_volume_from_text(task.order_text)
+        self.assertIsNotNone(v, f"snap did not match the real order: "
+                                f"{task.order_text!r}")
+        self.assertEqual((v["x"], v["y"], v["z"]), BOX_MIN)
+        self.assertEqual((v["size"], v["height"]), (5, 5))
+
 
 class ApplyOrderVolumeTest(unittest.TestCase):
 

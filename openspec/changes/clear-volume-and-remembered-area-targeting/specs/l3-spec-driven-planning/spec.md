@@ -26,6 +26,17 @@ honestly (partial and how many blocks remain) rather than claim a full clear.
 - THEN every block in y=116..117 is air too, not only the layers above the centre
 - AND the bot does not report the clear complete while 29 blocks at the bottom remain
 
+#### Scenario: A decimal-formatted corner order is parsed the same way
+- GIVEN the eval harness renders corners from world readings, so the order reads
+  "from (-2, 116.0, -2) to (2, 120.0, 2)" (floats, because surface Y is read as a
+  float and filled with `str`)
+- WHEN the bot derives the volume from that order
+- THEN it parses the decimals and floors them to the same box x[-2,2], y[116,120],
+  z[-2,2] as the integer form
+- AND an integer-only corner pattern that cannot match "116.0," MUST NOT be used,
+  because it would leave the volume underived and the whole clear unverified in
+  every real trial
+
 ### Requirement: A Clear Completes Only Over the Whole Volume
 
 A clear's completion criterion MUST be a statement about the asked volume as a

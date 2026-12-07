@@ -39,6 +39,12 @@
 - [x] 4.8 (review finding) Proposal no longer claims the arrival veto ships; the
       delta is a MODIFIED of "A Known Worked Area Is Reached, Not Clarified";
       proven by a scratch-copy archive (base first, then this).
+- [x] 4.9 (lead finding) The real eval order carries FLOAT corners
+      ("from (-2, 116.0, -2) to (2, 120.0, 2)" — task_suite fills from a float
+      surface reading via str()); the corner pattern now accepts decimals and
+      floors to the block cell. Test renders the template through the real
+      `task_suite.fill`, not a hand-typed string, and reddens on an integer-only
+      pattern (mutant M7). Spec gains a decimal-order scenario.
 
 ## Review / handoff
 - [x] 5.1 Run tests bounded (nice -n 19, <=2 workers); no heavy jobs on the VM.

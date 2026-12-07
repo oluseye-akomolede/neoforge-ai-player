@@ -17,6 +17,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import math
 import re
 import os
 import time
@@ -1172,18 +1173,30 @@ def _provision_materials(bot_name: str, directives: list[dict],
 # Re-derive the min corner + extent from the corners the order literally names,
 # deterministically, so the directive and its verification agree regardless of
 # what the model emitted.
+#
+# Coordinates may be written as integers or decimals: the eval harness reads
+# the surface as a float (read_surface_y returns float(yy + 1)) and fills the
+# order via str(), so a live order is 'from (-2, 116.0, -2) to (2, 120.0, 2)'.
+# An integer-only pattern silently fails to match those, leaving the snap a
+# no-op in every real trial. Accept both, then floor to the block cell.
+_ORDER_NUM = r"-?\d+(?:\.\d+)?"
 _ORDER_CORNERS_RE = re.compile(
-    r"from\s*\(?\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)?"
-    r"\s*to\s*\(?\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)?",
+    r"from\s*\(?\s*(" + _ORDER_NUM + r")\s*,\s*(" + _ORDER_NUM + r")\s*,\s*("
+    + _ORDER_NUM + r")\s*\)?"
+    r"\s*to\s*\(?\s*(" + _ORDER_NUM + r")\s*,\s*(" + _ORDER_NUM + r")\s*,\s*("
+    + _ORDER_NUM + r")\s*\)?",
     re.IGNORECASE)
 
 
 def _order_volume_from_text(task: str) -> dict[str, int] | None:
-    """Min corner + extent named by an order like 'from (x0,y0,z0) to (x1,y1,z1)'."""
+    """Min corner + extent named by an order like 'from (x0,y0,z0) to (x1,y1,z1)'.
+
+    Coordinates may be decimals ('116.0'); they floor to the block cell.
+    """
     m = _ORDER_CORNERS_RE.search(task or "")
     if not m:
         return None
-    ax, ay, az, bx, by, bz = (int(g) for g in m.groups())
+    ax, ay, az, bx, by, bz = (math.floor(float(g)) for g in m.groups())
     x0, x1 = min(ax, bx), max(ax, bx)
     y0, y1 = min(ay, by), max(ay, by)
     z0, z1 = min(az, bz), max(az, bz)
