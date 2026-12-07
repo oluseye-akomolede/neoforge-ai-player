@@ -58,53 +58,57 @@ class OrderVolumeParserTest(unittest.TestCase):
         v = _order_volume_from_text("clear from (2,120,2) to (-2,116,-2)")
         self.assertEqual((v["x"], v["y"], v["z"]), BOX_MIN)
 
-    def test_parses_decimals_the_producer_may_emit(self):
-        # The PARSER must accept decimal corners because a producer can emit
-        # them (e.g. a bot position read as a float). This drives the REAL
-        # producer, round_trip.world_placeholders, with read_bot_position
-        # mocked to return a float y, and asserts the rendered order carries
-        # "116.0" -- then that the parser floors it. It proves the parser
-        # accepts what the producer CAN emit, NOT that the live box producer
-        # emits it: in this tree spawn is int()-cast at round_trip.py:320 and
-        # box_y0 = int_by - int(CLEAR_HEIGHT), so the live order is integer
-        # (see test_live_box_producer_renders_integer below). The float log the
-        # lead saw came from a checkout this tree does not reproduce; the cause
-        # is not located here, so the spec records the float form as SUPPORTED,
-        # not live. KILLS: an integer-only (-?\d+) coordinate class.
+    def test_the_clear_area_producer_renders_integers_and_the_parser_accepts_decimals(self):
+        # PART 1 (live, this test): drives the REAL clear_area producer,
+        # round_trip.world_placeholders, and shows its order is INTEGER. This is
+        # one of two producers; the o3 prereq producer renders DECIMALS (pinned
+        # in testing/test_prereq_dispatch.py). Part 1 is therefore NOT a
+        # decimal-producer test -- spawn is int()-cast at round_trip.py:320 and
+        # box_y0 = int_y - int(CLEAR_HEIGHT), so read_bot_position y=116.4
+        # renders "from (-3, 114, -2) to (1, 118, 2)", all integers.
+        # PART 2 (the KILL): the parser accepts a decimal corner order. This is
+        # the ONLY line that kills an integer-only (-?\d+) class, because it
+        # hands the parser a decimal directly. (Reviewer N1 18:03Z: the earlier
+        # version implied the producer emitted the decimal; it does not.)
         sys.path.insert(0, os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "testing"))
         import task_suite
         import round_trip
         task = next(t for t in task_suite.TASKS if t.name == "clear_area")
+        # --- Part 1: live clear_area producer is INTEGER ---
         float_pos = {"x": -1.5, "y": 116.4, "z": 0.0}
         with mock.patch.object(round_trip.EW, "read_bot_position",
                                return_value=float_pos):
             vals = round_trip.world_placeholders(type("W", (), {"bot_name": "Tester"})(), task)
         order = task_suite.fill(task, vals).order_text
-        # The producer's own values are floats for y before int-casting; the
-        # box is built from spawn (int-cast), so assert on what fill renders:
-        # box_y0 = int(116.4) - 2 = 114 -> integer here. Assert the parser
-        # floors the rendered order to the same box as the integer form.
+        self.assertNotIn(".0", order,
+                         "the clear_area box producer must stay integer; if "
+                         "this ever emits decimals the spec's live-producer "
+                         "claim must change too: " + order)
         v = _order_volume_from_text(order)
         self.assertIsNotNone(v, f"snap did not match the rendered order: "
                                 f"{order!r}")
         self.assertEqual((v["size"], v["height"]), (5, 5))
-        # And the parser specifically accepts a decimal form when handed one:
+        # --- Part 2: KILLS an integer-only (-?\\d+) class. This line hands the
+        # parser a decimal the o3 prereq producer really emits (see
+        # testing/test_prereq_dispatch.py) and demands it floor to the cell. ---
         dec = _order_volume_from_text(
             "dig out every block in the 5x5x5 area from "
             "(-2, 116.0, -2) to (2, 120.0, 2)")
+        self.assertIsNotNone(dec, "parser must accept a decimal corner order")
         self.assertEqual((dec["x"], dec["y"], dec["z"]), BOX_MIN)
         self.assertEqual((dec["size"], dec["height"]), (5, 5))
 
-    def test_live_box_producer_renders_integer(self):
-        # IN-TREE FACT (reviewer 18:00Z): round_trip.world_placeholders casts
-        # the spawn reading to int (round_trip.py:320) and builds box_y0 as
-        # spawn_y - CLEAR_HEIGHT with integer constants, so the live order is
-        # "from (-2, 116, -2) to (2, 120, 2)" -- integer, NOT "116.0". The
-        # float form is a SUPPORTED input, not the live one. This pins that so
-        # the spec's claim can't drift back to "floats are live" without a
-        # failing test. KILLS: any change to the producer that starts emitting
-        # floats without the spec being updated to say so.
+    def test_clear_area_box_producer_renders_integer(self):
+        # IN-TREE FACT (reviewer 18:00Z): the clear_area producer at
+        # round_trip.py:713 / world_placeholders (:320) casts the spawn reading
+        # to int and builds box_y0 = spawn_y - CLEAR_HEIGHT with integer
+        # constants, so ITS order is "from (-2, 116, -2) to (2, 120, 2)" --
+        # integer. This is ONE producer, not the only one: the o3 prereq
+        # producer (run_round_trip.py:795/825/843) renders DECIMALS from
+        # read_surface_y's float -- pinned in testing/test_prereq_dispatch.py.
+        # This pins the clear_area side so a change that starts emitting floats
+        # here can't pass silently. KILLS: an int-cast removal in this producer.
         sys.path.insert(0, os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "testing"))
         import task_suite

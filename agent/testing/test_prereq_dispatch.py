@@ -26,6 +26,7 @@ for _p in (AGENT_ROOT, HERE):
 import run_round_trip as R                      # noqa: E402
 import eval_world as EW                         # noqa: E402
 from testing.test_round_trip import _World      # noqa: E402  (the repo's world double)
+import plan_orchestrator as OP                  # noqa: E402  (the agent's order parser)
 
 INVENTORY_STUB = {"oak_log": 0}
 
@@ -46,8 +47,15 @@ class PrereqDispatchTest(unittest.TestCase):
     """run_one is called twice on the o3 path: prereq first, graded order second."""
 
     @staticmethod
-    def _install(st, calls):
-        """Enter every patch on `st`; run_one records into `calls`."""
+    def _install(st, calls, surface_y=118):
+        """Enter every patch on `st`; run_one records into `calls`.
+
+        surface_y is what EW.read_surface_y reports -- the value the o3 prereq
+        box is built from at run_round_trip.py:795/825. It is a float in
+        production (read_surface_y returns float(y+1)), so the prereq order
+        renders decimal corners and the agent's order parser must accept them.
+        Default 118 keeps the pre-existing integer case intact.
+        """
         world = _World()
         arena = types.SimpleNamespace(ok=True, failures=[],
                                       inventory_after={}, position_after={})
@@ -80,22 +88,22 @@ class PrereqDispatchTest(unittest.TestCase):
         p(EW, "reset_plan_memory", lambda w, t: {"clean": True})
         p(R.RT, "world_placeholders", lambda w, t: {"spawn": {"x": 0, "y": 118, "z": 0}})
         p(EW, "reset_arena", lambda w, x, y, z, **k: arena)
-        p(EW, "read_surface_y", lambda w, b, x, y, z: 118)
-        p(EW, "read_footprint_min_surface_y", lambda w, b, x, y, z, r: 118)
+        p(EW, "read_surface_y", lambda w, b, x, y, z: surface_y)
+        p(EW, "read_footprint_min_surface_y", lambda w, b, x, y, z, r: surface_y)
         p(EW, "displace_for_return", lambda w, **k: {"ok": True, "failures": []})
         p(R.RT, "read_trajectory", lambda w: [])
         p(EW, "read_bot_position", lambda w, b: {"x": 0, "y": 118, "z": 0})
         p(EW, "read_night_readings", lambda w, b, t: {})
         p(R.RT, "run_one", fake_run_one)
 
-    def _run(self, task_name):
+    def _run(self, task_name, surface_y=118):
         calls = []
         argv = ["--task", task_name, "--trial", "t1", "--json"]
         buf = io.StringIO()
         # ExitStack, not a `with a, b, c, ...` chain: ~20 patches in one chain
         # trips CPython's "too many statically nested blocks" at compile time.
         with contextlib.ExitStack() as st:
-            self._install(st, calls)
+            self._install(st, calls, surface_y=surface_y)
             with contextlib.redirect_stdout(buf):
                 R.main(argv)
         return calls, buf.getvalue()
@@ -125,6 +133,46 @@ class PrereqDispatchTest(unittest.TestCase):
         self.assertEqual(len(calls), 1,
                          "a task that declares no prereq must run run_one once; "
                          "%d calls means a stray prereq was dispatched" % len(calls))
+
+    def test_the_o3_prereq_renders_DECIMALS_from_the_float_surface_reading(self):
+        """The o3 prereq clear is the live DECIMAL producer (lead 18:02Z).
+
+        On the o3 path the prereq box is built at run_round_trip.py:795/825 from
+        cy = EW.read_surface_y(...), which returns a float in production
+        (eval_world: float(y+1)). box_y0 = cy - h stays float, and :843 does
+        `prereq_order.format(**box)`, so the order sent to the bot reads
+        "from (-2, 116.0, -2) to (2, 120.0, 2)" -- decimals, not integers. The
+        agent-side order parser must therefore accept decimals or the clear
+        origin never snaps on this path.
+
+        Driven through the real R.main with read_surface_y mocked to a float, so
+        this pin comes from the producer, not a hand-typed string. Mutant: an
+        integer-only regex in _ORDER_CORNERS_RE -> the snap below returns None
+        and this reddens (proven M7).
+        """
+        calls, _ = self._run("o3", surface_y=118.0)
+        self.assertGreaterEqual(len(calls), 2, "o3 must dispatch the prereq")
+        pre = calls[0].order_text
+        # The producer's own render, decimals intact.
+        self.assertIn("(-2, 116.0, -2)", pre,
+                      "the float surface reading must render decimal corners "
+                      "on the o3 path; got: " + pre)
+        self.assertIn("(2, 120.0, 2)", pre,
+                      "the high corner renders decimal too; got: " + pre)
+        self.assertNotIn("116,", pre,
+                         "a whole-numbered render here means the float was "
+                         "truncated before .format: " + pre)
+        # And the agent's parser actually snaps that decimal order to the true
+        # min corner -- the whole point of accepting decimals.
+        vol = OP._order_volume_from_text(pre)
+        self.assertIsNotNone(vol,
+                             "the agent parser must not return None on the real "
+                             "decimal o3 order: " + pre)
+        self.assertEqual((vol["x"], vol["y"], vol["z"]), (-2, 116, -2),
+                         f"decimal corners must floor to the block cell: {vol}")
+        self.assertEqual((vol["size"], vol["height"], vol["depth"]),
+                         (5, 5, 5), f"decimal extent must be intact: {vol}")
+
 
 
 if __name__ == "__main__":

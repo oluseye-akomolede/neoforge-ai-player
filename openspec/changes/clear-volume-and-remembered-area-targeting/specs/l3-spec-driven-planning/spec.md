@@ -33,15 +33,25 @@ honestly (partial and how many blocks remain) rather than claim a full clear.
 - THEN every block in y=116..117 is air too, not only the layers above the centre
 - AND the bot does not report the clear complete while 29 blocks at the bottom remain
 
-#### Scenario: Decimal-formatted corners are parsed as a supported input
-- GIVEN a corner order written with decimals, e.g.
-  "from (-2, 116.0, -2) to (2, 120.0, 2)", which a producer may emit when a
-  coordinate is read as a float and filled with `str`
+#### Scenario: Decimal-formatted corners are parsed, because the o3 prereq emits them
+- GIVEN the o3 (return_to_box) path sends a prerequisite clear before the graded
+  order, and that prereq box is built at `run_round_trip.py:825` from
+  `cy = EW.read_surface_y(...)` (which returns a float) and rendered at
+  `:843` by `prereq_order.format(**box)`, so the order reads e.g.
+  "from (-2, 116.0, -2) to (2, 120.0, 2)"
 - WHEN the bot derives the volume from that order
 - THEN it parses the decimals and floors them to the same box x[-2,2], y[116,120],
   z[-2,2] as the integer form
+- AND decimals are therefore a LIVE input on the o3 prereq path, not merely a
+  tolerated one; the clear_area order itself (`run_round_trip.py:713`) renders
+  integers, so both forms must be accepted
 - AND an integer-only corner pattern that cannot match "116.0," MUST NOT be used,
-  because it would leave the volume underived and the whole clear unverified
+  because it would leave the o3 prereq's volume underived and the clear
+  unverified
+- NOTE a genuinely fractional corner (not a whole-valued float) is floored,
+  which widens the box by up to one cell; the producers here anchor on an
+  integer spawn column plus an integer radius/height, so the float is always
+  whole-valued and the floor is exact
 
 ### Requirement: A Clear Completes Only Over the Whole Volume
 
