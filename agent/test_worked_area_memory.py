@@ -132,6 +132,27 @@ class RecordWorkedAreaTest(unittest.TestCase):
     # emits offsets from 0), so the recorded point must be the centre of the
     # volume the mod clears, not the corner it was handed.
 
+    def test_the_planner_centre_clear_records_the_box_centre_not_the_corner(self):
+        # End to end for the lead's note: the planner's raw clear carries the box
+        # CENTRE (0,118,0) as x/y/z; feeding that straight to the recorder would
+        # produce the far corner (2,120,2). The near-miss fix snaps the origin to
+        # the min corner first, so the recorded point is (0,118,0), inside the box.
+        import plan_orchestrator as po
+        raw = {"kind": "BUILD", "target": "clear",
+               "x": 0, "y": 118, "z": 0, "extra": {"size": 5, "height": 5}}
+        order = "dig out every block in the 5x5x5 area from (-2,116,-2) to (2,120,2)"
+        snapped = po._apply_order_volume([raw], po._order_volume_from_text(order))[0]
+        self.r._record_worked_area("BUILD", snapped)
+        e = self.r._worked_areas[0]
+        # KILLS: recording from the unsnapped raw directive -> (2,120,2) far corner.
+        self.assertEqual((e["x"], e["y"], e["z"]), (0, 118, 0))
+        box = e["box"]
+        self.assertEqual((box["x0"], box["y0"], box["z0"]), (-2, 116, -2))
+        self.assertEqual((box["x1"], box["y1"], box["z1"]), (2, 120, 2))
+        self.assertTrue(box["x0"] <= e["x"] <= box["x1"]
+                        and box["y0"] <= e["y"] <= box["y1"]
+                        and box["z0"] <= e["z"] <= box["z1"])
+
     def test_a_build_records_the_centre_of_the_volume_not_the_corner(self):
         # size 5 height 5 from corner (0,118,0) -> centre (2,120,2). The mod
         # clears (0,0,0)-(4,4,4) offset from the corner, so the corner itself
