@@ -43,19 +43,22 @@
 - [x] 4.8 (review finding) Proposal no longer claims the arrival veto ships; the
       delta is a MODIFIED of "A Known Worked Area Is Reached, Not Clarified";
       proven by a scratch-copy archive (base first, then this).
-- [x] 4.9 (lead finding; reviewer correction) The corner pattern accepts
-      DECIMAL coordinates and floors them to the block cell, so a decimal-form
-      corner order is a SUPPORTED input. NOTE (reviewer 18:00Z, verified): the
-      live box producer in THIS tree does not emit decimals —
-      round_trip.world_placeholders int()-casts spawn (round_trip.py:320) and
-      builds box_y0 = int(spawn_y) - CLEAR_HEIGHT (int 2), so the live order is
-      "from (-2, 116, -2) to (2, 120, 2)". The float order the lead saw came
-      from a checkout this tree does not reproduce; its origin is NOT located
-      here, so it is recorded as supported, not live. Two producer-driven tests:
-      test_parses_decimals_the_producer_may_emit (mocks read_bot_position to a
-      float, drives the real world_placeholders, asserts the parser floors it;
-      reddens on an integer-only pattern, M7) and
-      test_live_box_producer_renders_integer (pins that this tree emits integers).
+- [x] 4.9 (lead finding at 18:02Z; reviewer correction folded in) The corner
+      pattern accepts DECIMAL coordinates and floors them to the block cell.
+      VERIFIED: decimals are LIVE on the o3 (return_to_box) prereq path — the
+      prereq box is built at run_round_trip.py:825 from cy = EW.read_surface_y
+      (a float) and rendered at :843 via prereq_order.format(**box), so the
+      order reads "from (-2, 116.0, -2) to (2, 120.0, 2)" (the lead's log fits
+      this exactly). The clear_area order itself (run_round_trip.py:713 /
+      round_trip.world_placeholders int-casts spawn at :320) renders INTEGERS.
+      So both forms are accepted, decimals because a live producer emits them.
+      Producer-driven tests: test_the_o3_prereq_renders_DECIMALS_from_the_float_surface_reading
+      (drives R.main with read_surface_y mocked to a float, asserts the real
+      decimal render and that the parser floors it; kills an integer-only
+      pattern end-to-end, M7b) and test_clear_area_box_producer_renders_integer
+      (pins the :713 integer producer). N1 (reviewer 18:03Z): the old
+      "producer may emit decimals" test half was integer and mis-narrated; it is
+      renamed to what it does and the decimal KILL moved onto the literal.
 
 ## Review / handoff
 - [x] 5.1 Run tests bounded (nice -n 19, <=2 workers); no heavy jobs on the VM.
