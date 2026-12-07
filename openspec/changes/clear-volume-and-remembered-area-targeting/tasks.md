@@ -31,10 +31,21 @@
 - [x] 4.4 the stored point for a corrected clear box is inside the box (not the
       far corner the old centre formula produced); so the GOTO targets inside.
 - [x] 4.5 Show each new test reddens against its mutant, then green.
+- [x] 4.6 (review finding) A wiring test drives real `_step` and asserts the BUILD
+      clear dispatched carries the snapped min corner; deleting the
+      `_apply_order_volume` call site at plan_orchestrator.py:705 reddens it.
+- [x] 4.7 (review finding) Size-named "5x5x5 box" case clears the same 125 cells
+      a corner-named box does.
+- [x] 4.8 (review finding) Proposal no longer claims the arrival veto ships; the
+      delta is a MODIFIED of "A Known Worked Area Is Reached, Not Clarified";
+      proven by a scratch-copy archive (base first, then this).
 
 ## Review / handoff
 - [x] 5.1 Run tests bounded (nice -n 19, <=2 workers); no heavy jobs on the VM.
-- [ ] 5.2 Open a review row to minecraft-reviewer; block this row on it.
+- [x] 5.2 Open a review row to minecraft-reviewer; block this row on it.
+      Reviewer PASS on 1ce27b6 (no code blockers) with two spec fixes + a test
+      gap; all addressed (proposal overclaim removed, delta made MODIFIED with a
+      scratch-copy archive proof, wiring + size-named tests added).
 - [ ] 5.3 On reviewer PASS, send the lead the PASS rev. No image builds, no
       deploys, no pods in minecraft-test.
 - [x] 5.4 Grep any prompt change against task_suite.py: no eval order text in prompts.

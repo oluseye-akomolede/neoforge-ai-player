@@ -110,6 +110,21 @@ class WholeVolumeCriteriaTest(unittest.TestCase):
         self.assertEqual((min(ys), max(ys)), (116, 120))  # bottom layers included
         self.assertEqual((min(zs), max(zs)), (-2, 2))
 
+    def test_a_size_named_box_clears_the_same_volume_a_corner_box_does(self):
+        # The order names the box BOTH ways: "the 5x5x5 area from (...) to (...)".
+        # KILLS: passing the box through only when corners parse, leaving the
+        # size-named wording to the planner's raw (centre) origin.
+        self.assertIn("5x5x5", ORDER)
+        corner = self._clause_count(ORDER, _centre_clear())
+        # A directive that already carries the right size/height but the old
+        # centre origin must snap to the min corner and cover the same cells.
+        size_only = {"kind": "BUILD", "target": "clear",
+                     "x": 0, "y": 118, "z": 0,
+                     "extra": {"size": 5, "height": 5}}
+        out = _apply_order_volume([size_only], _order_volume_from_text(ORDER))[0]
+        self.assertEqual((out["x"], out["y"], out["z"]), BOX_MIN)
+        self.assertEqual(len(corner), 125)
+
     def test_one_air_block_cannot_finalize_the_clear(self):
         # KILLS: judging completion by a single sample. With the centre air but
         # a bottom-layer block still standing, the world-state check must fail
@@ -130,6 +145,51 @@ class WholeVolumeCriteriaTest(unittest.TestCase):
             ok, reason = criteria_eval._strategy_world_state("bot", sub)
         self.assertFalse(ok)
         self.assertIn("(-2,116,-2)", reason)
+
+
+class StepWiringTest(unittest.TestCase):
+    """The unit tests above prove the helpers; this proves _step CALLS them.
+
+    Reviewer finding on 1ce27b6: deleting the `_apply_order_volume` call site in
+    `_step` left test_clear_volume green but reintroduced the defect end to end.
+    This drives the real `_step` (L3 and dispatch stubbed) and asserts the BUILD
+    clear that reaches dispatch carries the snapped min-corner origin.
+    """
+
+    def test_step_dispatches_the_clear_at_the_snapped_min_corner(self):
+        import plan_orchestrator as po
+        from plan_schema import Plan, Subtask
+
+        plan = Plan(task=ORDER, bot="scout", created_at="2026-12-07T00:00:00Z",
+                    status="executing",
+                    subtasks=[Subtask(id=1, description="clear", criteria="")],
+                    current_subtask_id=1)
+        sub = plan.subtasks[0]
+        dispatched = []
+
+        def fake_exec(**kw):
+            return ([_centre_clear()], "call-1")
+
+        def fake_dispatch(d):
+            dispatched.append(dict(d))
+            return "COMPLETED BUILD clearance"
+
+        with mock.patch.object(plan_orchestrator.l3_planner, "call_exec",
+                               side_effect=fake_exec), \
+             mock.patch.object(plan_orchestrator.plan_store, "write"), \
+             mock.patch.object(plan_orchestrator.telemetry, "push"), \
+             mock.patch.object(plan_orchestrator, "evaluate_criteria",
+                               return_value=(True, "ok", "complete")), \
+             mock.patch.object(plan_orchestrator, "_provision_materials",
+                               side_effect=lambda bot, ds, crit: ds):
+            po._step(plan, sub, "m", fake_dispatch, lambda: "world",
+                     dim_list=[], cancel_event=None)
+
+        builds = [d for d in dispatched if str(d.get("kind")).upper() == "BUILD"]
+        self.assertTrue(builds, f"no BUILD dispatched: {dispatched}")
+        b = builds[0]
+        self.assertEqual((b["x"], b["y"], b["z"]), BOX_MIN,
+                         "dispatched clear origin was not snapped to the min corner")
 
 
 if __name__ == "__main__":

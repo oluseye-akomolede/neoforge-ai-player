@@ -47,24 +47,36 @@ as complete.
 - THEN the verdict names how many blocks remain and where the first one is
 - AND the plan does not finalize the clear as complete
 
-### Requirement: A Remembered Area Is Entered, Not Skirted
+## MODIFIED Requirements
 
-When a later order refers to an area the bot worked before ("go to the area you
-cleared"), the point the bot remembers MUST be the centre of the box it worked,
-so the GOTO it dispatches targets a point INSIDE the remembered box rather than
-the box's high corner. (The measured defect: a clear whose origin was misplaced
-left the remembered point at the far corner (2,120,2), and the bot walked to
-that corner and stopped outside the box at x=3.4.)
+### Requirement: A Known Worked Area Is Reached, Not Clarified
+
+When an order refers to prior work ("the area you cleared", "where you mined")
+and a matching worked area has been recorded in the current process, the
+planning step MUST be able to bind that order to the recorded coordinates and
+plan travel to them. It MUST NOT clarify for coordinates it has been given. The
+recorded coordinates MUST be the centre of the box that was worked (min corner
+plus extent), so the GOTO targets a point inside the box rather than its high
+corner. (The measured defect: a clear whose origin was misplaced left the
+remembered point at the far corner (2,120,2), and the bot walked to that corner
+and stopped outside the box at x=3.4.)
 
 Arrival at a remembered area is judged by the mod's own proximity signal, as for
 any GOTO; this change fixes the target coordinate, not the arrival test. A hard
 "position inside the box" arrival veto is left to a follow-up change.
+
+#### Scenario: A follow-up order after a clear plans a GOTO
+- GIVEN a clear completed at (10, 70, 10) earlier in the same process
+- WHEN the order "go back to the area you cleared" is planned
+- THEN the plan contains a GOTO to (10, 70, 10)
+- AND the bot does not ask the player for a location
 
 #### Scenario: Returning to the remembered box targets its inside
 - GIVEN the bot remembers a cleared box x[-2,2] y[116,120] z[-2,2]
 - WHEN the order is "go to the area that you cleared"
 - THEN the remembered point is the box centre (0,118,0), inside the box
 - AND the GOTO target is that inside point, not a corner
+
 
 #### Scenario: A corrected clear records a point inside the box
 - GIVEN a clear order "from (-2,116,-2) to (2,120,2)"

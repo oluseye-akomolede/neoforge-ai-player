@@ -48,8 +48,11 @@ placement of the work and the arrival test are off by the box's extent.
   MUST NOT finalize a clear complete.
 - **Going to a remembered area targets its inside.** When a later order
   references a worked area ("the area you cleared"), the GOTO target MUST be a
-  point INSIDE the remembered box (its centre at a standable height), and
-  arrival MUST mean the bot is inside the box — not "close to the corner".
+  point INSIDE the remembered box (its centre at a standable height), so the bot
+  no longer walks to the box's high corner. (The measured defect put the
+  remembered point at the far corner (2,120,2); correcting the recorded box and
+  its centre moves the target inside.) A hard "bot must be inside the box"
+  arrival veto is NOT part of this change; it is deferred to a follow-up.
 
 ## What does NOT change
 
