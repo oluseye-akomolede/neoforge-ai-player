@@ -32,14 +32,17 @@ Code: dea6bda.
 ## 3. Code (UNBLOCKED 2026-12-09 — rerun5 reported to the lead)
 
 - [x] 3.1 Planner prompt: general no-unrequested-travel rule. No task names, no
-      item names, no `task_suite` wording.
+      item names, no `task_suite` wording. Carried by e3532f6 (`l3_planner.py`);
+      it was written but NOT committed at dea6bda, which claimed it.
 - [x] 3.2 L2: drop/reject a cross-dimension TELEPORT on an order naming no
       dimension; replan rather than rewrite.
 - [x] 3.3 Record the grounding dimension on every coordinate-grounded step.
 - [x] 3.4 Dispatch/evaluate guard: refuse when current dimension ≠ grounding
       dimension; fail with a reason naming both.
 - [x] 3.5 Tests that redden on a mutant (the guard removed must fail; a
-      same-dimension step must stay unaffected).
+      same-dimension step must stay unaffected). Reviewer findings at dea6bda:
+      the guard was narrow-only after e3532f6 -- coordinate steps are grounded
+      and refused, non-coordinate steps are neither stamped nor checked.
 - [ ] 3.6 Reviewer PASS on the code.
 
 ## 4. After code lands
