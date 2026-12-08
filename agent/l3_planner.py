@@ -1551,7 +1551,7 @@ def call_replan(model: str, plan: Plan, failed_subtask: Subtask) -> Subtask:
                 ],
                 "stream": False,
                 "format": "json",
-                "options": {"temperature": 0.3, "num_predict": 384},
+                "options": {"temperature": 0.3, "num_predict": _REPLAN_NUM_PREDICT},
         }, timeout=_OLLAMA_TIMEOUT)
     resp.raise_for_status()
     _body = resp.json()
@@ -1792,7 +1792,23 @@ _PLAN_NUM_PREDICT = 4096
 _EXEC_NUM_PREDICT = 768
 
 
+# The REPLAN call's token budget. A replan reply is one Subtask object — the
+# same shape the EXEC call emits in 768 tokens and the PLAN call emits inside a
+# 4096 plan — yet it was sized at a literal 384, the smallest budget of any L3
+# call. On 2026-12-08 build_hut (r4q1) it hit exactly that cap: "L3 REPLAN usage
+# ... eval_count=384", then "call_replan hit the token limit before finishing
+# (done_reason=length, eval_count=384)", which the orchestrator reports as a
+# crash and the plan fails. As with the PLAN call, the budget is swallowed by a
+# thinking block the gateway does not strip, not by a long reply. Sized to the
+# EXEC call's measured 768, its nearest peer shape; kept below the PLAN call's
+# 4096 because a replan is a single subtask, not a plan of them.
+# This constant is the REPLAN call's only. Changing it MUST NOT change any
+# other call's num_predict.
+_REPLAN_NUM_PREDICT = 768
+
+
 def preview_reply(raw: str) -> str:
+
     """A bounded, newline-escaped preview of a model reply for the log.
 
     Model output only: never the prompt, never headers. This exists because a

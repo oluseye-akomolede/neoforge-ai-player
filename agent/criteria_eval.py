@@ -37,6 +37,36 @@ _BLOCK_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Blocks no bot can break in survival (hardness -1). A clear/excavate criterion
+# demands `air` at every cell in its box; where a cell ends up holding one of
+# these, no amount of digging can make it air, so the clause can never pass.
+# Requiring air there is a criteria bug, not a failed build (2026-12 build_hut:
+# the clear ran in the Nether and its top layer sat on the y=124 bedrock roof,
+# so "block at (0,124,0) is minecraft:bedrock (wanted minecraft:air)" looped
+# three times and killed the plan). Such a cell is treated as satisfied-by-
+# nature: the bot cannot change it, so the clear is judged on the cells it can.
+_UNBREAKABLE_BLOCKS = frozenset({
+    "minecraft:bedrock",
+    "minecraft:barrier",
+    "minecraft:command_block",
+    "minecraft:chain_command_block",
+    "minecraft:repeating_command_block",
+    "minecraft:structure_block",
+    "minecraft:structure_void",
+    "minecraft:end_portal_frame",
+    "minecraft:jigsaw",
+    "minecraft:light",
+})
+
+
+def is_unbreakable(block_id: str) -> bool:
+    """True if `block_id` cannot be broken in survival (so 'make it air' is
+    impossible). Namespaced or bare ids are both accepted."""
+    b = str(block_id or "").strip().lower()
+    if ":" not in b:
+        b = f"minecraft:{b}"
+    return b in _UNBREAKABLE_BLOCKS
+
 
 def evaluate(bot_name: str, subtask: Subtask,
              last_result_text: str = "",
@@ -195,6 +225,13 @@ def _eval_clause(bot_name: str, clause: str) -> tuple[bool, str] | None:
             want = f"minecraft:{want}"
         try:
             got = api.block_at(bot_name, bx, by, bz).get("block", "")
+            # A cell that can never be air is not a failed clear: the bot
+            # cannot break it, so requiring air there is a criteria bug. Treat
+            # it as satisfied-by-nature so the clear is judged on the cells it
+            # can actually change (2026-12 build_hut bedrock roof).
+            if want == "minecraft:air" and is_unbreakable(got):
+                return (True, f"block at ({bx},{by},{bz}) is {got} "
+                              f"(unbreakable; not required to be air)")
             return (got == want, f"block at ({bx},{by},{bz}) is {got} (wanted {want})")
         except Exception as e:
             log.debug("block query failed: %s", e)

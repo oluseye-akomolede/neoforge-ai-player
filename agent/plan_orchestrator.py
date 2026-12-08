@@ -649,6 +649,63 @@ def _say_if_announce(bot_name: str, subtask: Subtask) -> bool:
         return False
 
 
+def _earlier_subtasks_complete(plan: Plan, subtask: Subtask) -> bool:
+    """True when there IS earlier work and all of it has already evaluated True.
+
+    The trailing-step rule may only close a step that has nothing left to do
+    because the plan's real work is behind it. Two conditions, both required:
+
+      - there is at least one earlier subtask (a first step is not "trailing");
+      - every one of them is complete.
+
+    Without the first condition a one-step plan would vacuously satisfy "all
+    earlier subtasks complete", and an unknown-kind or never-started FIRST step
+    — which is the plan's actual work — would be closed instead of failing
+    honestly.
+    """
+    earlier = [s for s in plan.subtasks if s.id < subtask.id]
+    return bool(earlier) and all(s.status == "complete" for s in earlier)
+
+
+def _has_no_work_of_its_own(directives: list[dict[str, Any]]) -> bool:
+    """True when a subtask's directives contain no work of their own.
+
+    Two pre-dispatch shapes, both observed in the 2026-12 trials (spec:
+    "Subtask Lifecycle State Machine"):
+
+      - L3 returned no directives at all for the step (nothing to dispatch);
+      - its directives are all IDLE (IdleBehavior.tick always returns RUNNING,
+        so an IDLE directive is "stand by" and never finishes).
+
+    The third shape — a directive the dispatch layer refused or failed to
+    start — is only known after dispatch, so it is checked in `_step` with
+    `_dispatch_started` rather than here.
+    """
+    if not directives:
+        return True
+    kinds = [str(d.get("kind", "")).upper() for d in directives if isinstance(d, dict)]
+    return bool(kinds) and all(k == "IDLE" for k in kinds)
+
+
+def _close_trailing_step(plan: Plan, subtask: Subtask, why: str, *, write) -> bool:
+    """Close a step that has no work of its own; announce if the text asks.
+
+    Returns the `said` flag. Used by every pre- and post-dispatch shape of the
+    trailing-step rule so the close behaves identically: announce through the
+    existing chat path, mark complete, advance, persist.
+    """
+    said = _say_if_announce(plan.bot, subtask)
+    log.info("[%s] subtask %d has no work of its own (%s): completing at once%s",
+             plan.bot, subtask.id, why, " (announced)" if said else "")
+    telemetry.push(plan.bot, "trailing_step_complete",
+                   f"[{why}] subtask {subtask.id} closed without work")
+    subtask.status = "complete"
+    subtask.error = None
+    plan.advance()
+    write(plan)
+    return said
+
+
 def _step(plan: Plan, subtask: Subtask, model: str,
           dispatch_fn: DispatchFn, world_state_fn: WorldStateFn,
           dim_list: list[str] | None = None, cancel_event=None) -> bool:
@@ -762,6 +819,14 @@ def _step(plan: Plan, subtask: Subtask, model: str,
         plan_store.write(plan)
         return True
 
+    # A step with no directives to dispatch has no work of its own. When the
+    # plan's earlier work is already done, close it now rather than let the
+    # criteria fall through to a result-text verdict on an empty result and
+    # loop attempt -> replan until the trial deadline (2026-12 smelt_iron).
+    if (not directives and _earlier_subtasks_complete(plan, subtask)):
+        _close_trailing_step(plan, subtask, "no directives", write=plan_store.write)
+        return True
+
     # A kind outside the known vocabulary is not dispatched (spec: Directive
     # Normalization). The vocabulary is BINDABLE_KINDS — the single source of
     # truth, pinned against l3_planner._VALID_DIRECTIVE_KINDS by
@@ -789,6 +854,20 @@ def _step(plan: Plan, subtask: Subtask, model: str,
         bad = unknown[0]
         log.warning("[%s] subtask %d not dispatched, unknown kind %s (kinds=%r)",
                     plan.bot, subtask.id, bad, [d.get("kind") for d in directives])
+        # A trailing say-step the planner emitted as CHAT is in neither kind
+        # vocabulary, so it would be refused, retried and replanned until the
+        # trial deadline (2026-12 smelt_iron r4q2: "Tell the player the ingots
+        # are ready" as CHAT, x3). When NOTHING in the step is dispatchable and
+        # the plan's earlier work is done, the step has no work of its own:
+        # close it (and say what it asked) rather than loop. If the step also
+        # holds a dispatchable directive, it still has work — fall through to
+        # the honest failure below.
+        dispatchable = [d for d in directives if isinstance(d, dict)
+                        and str(d.get("kind", "")).upper() not in unknown]
+        if not dispatchable and _earlier_subtasks_complete(plan, subtask):
+            _close_trailing_step(plan, subtask, f"unknown_kind:{bad}",
+                                 write=plan_store.write)
+            return True
         telemetry.push(plan.bot, "dispatch_never_started",
                        f"[unknown_kind] {bad}")
         subtask.attempts += 1
@@ -848,6 +927,17 @@ def _step(plan: Plan, subtask: Subtask, model: str,
         reason = last_result if last_result else "dispatch did not start"
         log.warning("[%s] subtask %d: no directive started (%s)",
                     plan.bot, subtask.id, reason)
+        # Every directive in this step reached the dispatch layer but none
+        # started. When the plan's earlier work is done, the step has no work
+        # of its own: close it instead of retrying three times toward a
+        # replan (2026-12 smelt_iron r4q5/r3q3 — the dispatch returned a
+        # FAILED string, the result-text strategy read it as failure, x3).
+        # When earlier work is NOT done, this is a genuine failure and keeps
+        # its honest attempts/replan path.
+        if _earlier_subtasks_complete(plan, subtask):
+            _close_trailing_step(plan, subtask, f"dispatch_never_started:{reason[:60]}",
+                                 write=plan_store.write)
+            return True
         telemetry.push(plan.bot, "dispatch_never_started",
                        f"[criteria_skipped] {reason}")
         subtask.attempts += 1
@@ -961,6 +1051,7 @@ _DIM_ALIASES = {
 
 # Renamed/wrong mob ids the LLM emits from stale training data.
 from criteria_eval import _BLOCK_PATTERN, _CLAUSE_SPLIT, _INVENTORY_PATTERN  # shared criterion grammar
+from criteria_eval import is_unbreakable  # unbreakable-cell rule (R2)
 
 
 def _probe_block(bot_name: str, x: int, y: int, z: int) -> str | None:
@@ -1011,16 +1102,29 @@ def _current_dimension(bot_name: str) -> str:
 def _criterion_impossible(bot_name: str, criteria: str) -> str | None:
     """Reason string if a criterion is provably impossible, else None.
 
-    Two evidence classes: a block-at clause targeting a void position (outside
-    the generated world), or an inventory clause demanding an Overworld-only
-    item while the bot stands in the Nether/End (diamond-in-the-Nether loops).
+    Three evidence classes: a block-at clause targeting a void position
+    (outside the generated world), a block-at clause demanding `air` at a cell
+    that is unbreakable (nothing can make it air), or an inventory clause
+    demanding an Overworld-only item while the bot stands in the Nether/End
+    (diamond-in-the-Nether loops).
     """
     for clause in _CLAUSE_SPLIT.split(criteria or ""):
         m = _BLOCK_PATTERN.search(clause)
         if m:
             bx, by, bz = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            if _probe_block(bot_name, bx, by, bz) == "minecraft:void_air":
+            want = m.group(4).lower()
+            if ":" not in want:
+                want = f"minecraft:{want}"
+            got = _probe_block(bot_name, bx, by, bz)
+            if got == "minecraft:void_air":
                 return f"({bx},{by},{bz}) is outside the world"
+            # Air demanded at a cell no bot can break (2026-12 build_hut: a
+            # clear grounded in the Nether whose top layer met the y=124
+            # bedrock roof). This is in-world and unbreakable, which the
+            # void_air probe alone never caught, so the D2 gate could not fire
+            # and the plan retried to the deadline.
+            if want == "minecraft:air" and got and is_unbreakable(got):
+                return f"({bx},{by},{bz}) is {got} and cannot be made air"
         m = _INVENTORY_PATTERN.search(clause)
         if m:
             item_id = m.group(2)
@@ -1536,6 +1640,20 @@ def _replan(plan: Plan, failed_subtask: Subtask, model: str) -> bool:
         new_subtask = l3_planner.call_replan(model, plan, failed_subtask)
     except PlanValidationError as e:
         log.warning("[%s] replan refused: %s", plan.bot, e)
+        plan.status = "failed"
+        return False
+    except l3_planner.TruncatedAnswer as e:
+        # A replan reply cut off at the token cap is a failed CALL, not a
+        # reason to tear down the evaluator (2026-12 build_hut r4q1: "crashed:
+        # call_replan hit the token limit ... done_reason=length,
+        # eval_count=384"). Contain it here so the subtask spends a replan
+        # budget and the plan ends honestly and fast instead of stalling to
+        # the trial deadline. _REPLAN_NUM_PREDICT is raised so this is rare,
+        # not so it is impossible.
+        log.warning("[%s] replan truncated (done at the token cap): %s",
+                    plan.bot, e)
+        telemetry.push(plan.bot, "replan_truncated",
+                       f"subtask {failed_subtask.id}: {str(e)[:120]}")
         plan.status = "failed"
         return False
     new_subtask.replans = failed_subtask.replans + 1

@@ -509,6 +509,205 @@ def test_idle_only_non_announce_step_says_nothing():
     check("no IDLE dispatch", dispatched == [], f"dispatched={dispatched}")
 
 
+# ── 5. A trailing stand-by step closes once the plan's work is done ─────────
+# 2026-12 smelt_iron: subtask 1 held 3/3 ingots (True), then a trailing
+# subtask 2 looped to the trial deadline in two shapes — a CHAT say-step the
+# gate refused, and a dispatch that returned a FAILED string without starting.
+# The rule must close the trailing step, and must NOT close real work.
+
+def _run_trailing_step(trailing_directives, trailing_dispatch,
+                       earlier_status="complete", n=2):
+    """Drive one real _step for subtask 2 of a 2-subtask plan.
+
+    Subtask 1's status is `earlier_status` (the plan's real work). Returns
+    (cont, dispatched, sub, chat_calls, ev, earlier_status_after).
+    """
+    plan = Plan(
+        task="smelt 3 iron and tell me when it is ready", bot="scout",
+        created_at="2026-12-08T00:00:00", status="executing",
+        subtasks=[
+            Subtask(id=1, description="Smelt 3 iron ingots.", criteria="holdings 3/3",
+                    status=earlier_status),
+            Subtask(id=2, description="Tell the player the ingots are ready.",
+                    criteria="the player has been told"),
+        ][:n],
+        current_subtask_id=n,
+    )
+    dispatched = []
+    chat_calls = []
+
+    def fake_exec(**kw):
+        return ([dict(d) for d in trailing_directives], "call-2")
+
+    def fake_dispatch(d):
+        dispatched.append(str(d.get("kind", "")).upper())
+        return trailing_dispatch(d)
+
+    def fake_chat(bot, msg):
+        chat_calls.append((bot, msg))
+
+    sub = plan.subtasks[n - 1]
+    patches = [
+        mock.patch.object(l3_planner, "call_exec", side_effect=fake_exec),
+        mock.patch.object(plan_orchestrator.plan_store, "write"),
+        mock.patch.object(plan_orchestrator.telemetry, "push"),
+        mock.patch.object(plan_orchestrator, "evaluate_criteria",
+                         return_value=(False, "result_text",
+                                       "last directive result contained failure token")),
+        mock.patch.object(plan_orchestrator.api, "chat", side_effect=fake_chat),
+    ]
+    ev = None
+    for i, p in enumerate(patches):
+        m = p.start()
+        if i == 3:
+            ev = m
+    try:
+        cont = plan_orchestrator._step(
+            plan, sub, "m", fake_dispatch, lambda: "world", dim_list=[],
+            cancel_event=None)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    return cont, dispatched, sub, chat_calls, ev, plan.subtasks[0].status
+
+
+def test_trailing_unknown_kind_closes_when_work_is_done():
+    """A1: a CHAT say-step closes instead of looping to the deadline.
+
+    Fails on the OLD code (smelt_iron r4q2): CHAT is in neither kind
+    vocabulary, so the gate refused it, bumped attempts and replanned, x3.
+    Here subtask 2 must complete and the plan must continue.
+    """
+    print("5a. a trailing unknown-kind say-step closes when earlier work is done")
+    cont, dispatched, sub, chat, ev, earlier = _run_trailing_step(
+        [{"kind": "CHAT", "target": "the ingots are ready"}], lambda d: "COMPLETED")
+
+    check("no CHAT dispatched", dispatched == [], f"dispatched={dispatched}")
+    check("subtask 2 completed at once", sub.status == "complete",
+          f"status={sub.status}")
+    check("no failure recorded", not (sub.error or "").startswith("unknown_kind"),
+          f"error={sub.error!r}")
+    check("no attempt burned", sub.attempts == 0, f"attempts={sub.attempts}")
+    check("criteria were not consulted", ev.call_count == 0, f"calls={ev.call_count}")
+    check("the say-step was announced", len(chat) == 1, f"chat={chat}")
+    check("plan continues", cont is True, f"cont={cont}")
+
+
+def test_trailing_unknown_kind_does_not_close_unmet_work():
+    """The control: unknown kind on the WORK step still fails honestly.
+
+    With subtask 1 not complete, the trailing-step rule must not fire: the
+    unknown kind keeps its attempt-and-retry behaviour, so `attempts` climbs
+    and the step does not complete.
+    """
+    print("5b. an unknown kind on unmet work is NOT closed")
+    cont, dispatched, sub, chat, ev, earlier = _run_trailing_step(
+        [{"kind": "CHAT", "target": "x"}], lambda d: "COMPLETED",
+        earlier_status="pending")
+
+    check("no CHAT dispatched", dispatched == [], f"dispatched={dispatched}")
+    check("subtask did NOT complete", sub.status != "complete",
+          f"status={sub.status}")
+    check("an attempt was counted", sub.attempts == 1, f"attempts={sub.attempts}")
+    check("the failure is named honestly",
+          (sub.error or "").startswith("unknown_kind"), f"error={sub.error!r}")
+
+
+def test_trailing_dispatch_failure_closes_when_work_is_done():
+    """A2: a dispatch that never started closes the trailing step.
+
+    Fails on the OLD code (smelt_iron r4q5, r3q3): the dispatch returned a
+    'FAILED ...' string, no directive reached the mod, the criteria read it as
+    a failure token, and the step retried three times. With the plan's work
+    already done the step must close instead.
+    """
+    print("5c. a trailing never-started dispatch closes when earlier work is done")
+    cont, dispatched, sub, chat, ev, earlier = _run_trailing_step(
+        [{"kind": "SKILL", "target": "mine_and_smelt"}],
+        lambda d: "FAILED dispatch_error: mod not reachable")
+
+    check("the directive was attempted", dispatched == ["SKILL"],
+          f"dispatched={dispatched}")
+    check("subtask 2 completed at once", sub.status == "complete",
+          f"status={sub.status}")
+    check("no attempt burned", sub.attempts == 0, f"attempts={sub.attempts}")
+    check("criteria were not consulted", ev.call_count == 0, f"calls={ev.call_count}")
+    check("plan continues", cont is True, f"cont={cont}")
+
+
+def test_trailing_dispatch_failure_does_not_close_unmet_work():
+    """The control: a never-started dispatch on the WORK step still fails."""
+    print("5d. a never-started dispatch on unmet work is NOT closed")
+    cont, dispatched, sub, chat, ev, earlier = _run_trailing_step(
+        [{"kind": "SKILL", "target": "mine_and_smelt"}],
+        lambda d: "FAILED dispatch_error: mod not reachable",
+        earlier_status="pending")
+
+    check("subtask did NOT complete", sub.status != "complete",
+          f"status={sub.status}")
+    check("an attempt was counted", sub.attempts == 1, f"attempts={sub.attempts}")
+    check("the failure is named", "dispatch_error" in (sub.error or ""),
+          f"error={sub.error!r}")
+
+
+def test_no_directives_trailing_step_closes_when_work_is_done():
+    """A trailing step L3 returned nothing for closes when work is done."""
+    print("5e. a trailing step with no directives closes when earlier work is done")
+    cont, dispatched, sub, chat, ev, earlier = _run_trailing_step(
+        [], lambda d: "COMPLETED")
+
+    check("nothing dispatched", dispatched == [], f"dispatched={dispatched}")
+    check("subtask 2 completed", sub.status == "complete", f"status={sub.status}")
+    check("criteria not consulted", ev.call_count == 0, f"calls={ev.call_count}")
+
+
+def test_a_real_work_step_still_evaluates_after_a_closed_trailer():
+    """The close must not swallow a later real step: subtask 1 work still runs."""
+    print("5f. a real first step still dispatches and evaluates")
+    plan = Plan(
+        task="smelt 3 iron and tell me when it is ready", bot="scout",
+        created_at="2026-12-08T00:00:00", status="executing",
+        subtasks=[
+            Subtask(id=1, description="Smelt 3 iron ingots.", criteria="holdings 3/3"),
+            Subtask(id=2, description="Tell the player the ingots are ready.",
+                    criteria="told"),
+        ],
+        current_subtask_id=1,
+    )
+    dispatched = []
+
+    def fake_exec(**kw):
+        return ([{"kind": "SKILL", "target": "mine_and_smelt"}], "call-1")
+
+    def fake_dispatch(d):
+        dispatched.append(str(d.get("kind", "")).upper())
+        return "COMPLETED SKILL {}"
+
+    sub = plan.subtasks[0]
+    patches = [
+        mock.patch.object(l3_planner, "call_exec", side_effect=fake_exec),
+        mock.patch.object(plan_orchestrator.plan_store, "write"),
+        mock.patch.object(plan_orchestrator.telemetry, "push"),
+        mock.patch.object(plan_orchestrator, "evaluate_criteria",
+                         return_value=(True, "world_state", "holdings 3/3")),
+        mock.patch.object(plan_orchestrator.api, "chat"),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        cont = plan_orchestrator._step(
+            plan, sub, "m", fake_dispatch, lambda: "world", dim_list=[],
+            cancel_event=None)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+
+    check("the work dispatched", dispatched == ["SKILL"], f"dispatched={dispatched}")
+    check("subtask 1 completed on its criteria, not by closing",
+          sub.status == "complete", f"status={sub.status}")
+    check("plan continues", cont is True, f"cont={cont}")
+
+
 def main():
     for fn in (test_invented_kind_is_not_dispatched,
                test_skill_exemption_is_exact_equality_not_prefix,
@@ -525,7 +724,13 @@ def main():
                test_every_not_started_shape_is_refused,
                test_idle_only_step_completes_without_dispatch,
                test_idle_only_announce_step_says_it_in_chat,
-               test_idle_only_non_announce_step_says_nothing):
+               test_idle_only_non_announce_step_says_nothing,
+               test_trailing_unknown_kind_closes_when_work_is_done,
+               test_trailing_unknown_kind_does_not_close_unmet_work,
+               test_trailing_dispatch_failure_closes_when_work_is_done,
+               test_trailing_dispatch_failure_does_not_close_unmet_work,
+               test_no_directives_trailing_step_closes_when_work_is_done,
+               test_a_real_work_step_still_evaluates_after_a_closed_trailer):
         fn()
     print()
     if failures:

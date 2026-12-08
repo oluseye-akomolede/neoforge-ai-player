@@ -221,6 +221,64 @@ class WholeVolumeCriteriaTest(unittest.TestCase):
         self.assertIn("(-2,116,-2)", reason)
 
 
+    def test_unbreakable_cell_does_not_block_a_clear(self):
+        # 2026-12 build_hut: a clear grounded in the Nether had its top layer
+        # on the y=124 bedrock roof, so the whole plan looped on
+        # "block at (0,124,0) is minecraft:bedrock (wanted minecraft:air)".
+        # KILLS: demanding air at a cell nothing can break. The roof cell must
+        # not fail the clear; every breakable cell must still be air.
+        def fake_block_at(bot, x, y, z):
+            if (x, y, z) == (0, 124, 0):
+                return {"block": "minecraft:bedrock"}    # the roof: unbreakable
+            return {"block": "minecraft:air"}
+
+        crit = "block at (0,124,0) is minecraft:air, block at (0,123,0) is minecraft:air"
+        from types import SimpleNamespace
+        sub = SimpleNamespace(criteria=crit)
+        with mock.patch.object(criteria_eval.api, "block_at", side_effect=fake_block_at):
+            ok, reason = criteria_eval._strategy_world_state("bot", sub)
+        self.assertTrue(ok, reason)
+
+    def test_a_breakable_block_still_fails_a_clear(self):
+        # The unbreakable excuse must be NARROW: a breakable block left behind
+        # is still a failed clear (guards against excusing everything).
+        # KILLS: excusing any mismatched block, not just unbreakable ones.
+        def fake_block_at(bot, x, y, z):
+            return {"block": "minecraft:stone"}
+
+        from types import SimpleNamespace
+        sub = SimpleNamespace(criteria="block at (0,120,0) is minecraft:air")
+        with mock.patch.object(criteria_eval.api, "block_at", side_effect=fake_block_at):
+            ok, reason = criteria_eval._strategy_world_state("bot", sub)
+        self.assertFalse(ok)
+        self.assertIn("minecraft:stone", reason)
+
+    def test_unbreakable_is_not_excused_for_a_non_air_want(self):
+        # Wanted air is what an unbreakable cell excuses. A clause that wants
+        # something ELSE at that same unbreakable cell is a real mismatch.
+        # KILLS: keying the excuse on unbreakable-ness alone, ignoring the want.
+        def fake_block_at(bot, x, y, z):
+            return {"block": "minecraft:bedrock"}    # unbreakable, but wanted stone
+
+        from types import SimpleNamespace
+        sub = SimpleNamespace(criteria="block at (0,124,0) is minecraft:stone")
+        with mock.patch.object(criteria_eval.api, "block_at", side_effect=fake_block_at):
+            ok, reason = criteria_eval._strategy_world_state("bot", sub)
+        self.assertFalse(ok)
+
+
+class UnbreakableSetTest(unittest.TestCase):
+    def test_bedrock_and_barrier_are_unbreakable(self):
+        self.assertTrue(criteria_eval.is_unbreakable("minecraft:bedrock"))
+        self.assertTrue(criteria_eval.is_unbreakable("barrier"))
+        self.assertTrue(criteria_eval.is_unbreakable("minecraft:light"))
+
+    def test_ordinary_blocks_are_breakable(self):
+        for b in ("minecraft:stone", "stone", "minecraft:dirt",
+                  "minecraft:obsidian", "minecraft:air", ""):
+            self.assertFalse(criteria_eval.is_unbreakable(b), b)
+
+
 class StepWiringTest(unittest.TestCase):
     """The unit tests above prove the helpers; this proves _step CALLS them.
 
