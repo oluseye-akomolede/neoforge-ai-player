@@ -728,6 +728,193 @@ def test_a_real_work_step_still_evaluates_after_a_closed_trailer():
           sub.status == "complete", f"status={sub.status}")
     check("plan continues", cont is True, f"cont={cont}")
 
+# ── 8. Unrequested dimension travel (spec forbid-unrequested-dimension-travel)
+
+MAIN = "minecraft:overworld"
+NETHER = "minecraft:the_nether"
+
+
+def _run_step_in_dim(plan, directives, dispatch, dim, criteria=""):
+    """_run_step with the bot's dimension pinned, so the guard path is real.
+
+    evaluate_criteria is NOT mocked here: the criteria-side guard is part of
+    what is under test.
+    """
+    with mock.patch.object(plan_orchestrator, "_current_dimension",
+                           return_value=dim), \
+         mock.patch.object(l3_planner, "call_exec",
+                           side_effect=lambda **kw: ([dict(d) for d in directives], "c")), \
+         mock.patch.object(plan_orchestrator.plan_store, "write"), \
+         mock.patch.object(plan_orchestrator.telemetry, "push"), \
+         mock.patch.object(plan_orchestrator, "evaluate_criteria",
+                           return_value=(True, "mock", "would pass if allowed")):
+        dispatched = []
+        sub = plan.subtasks[0]
+        if criteria:
+            sub.criteria = criteria
+        cont = plan_orchestrator._step(
+            plan, sub, "m", lambda d: (dispatched.append(str(d.get("kind","")).upper())
+                                       or dispatch(d)),
+            lambda: "world", dim_list=[], cancel_event=None)
+    return cont, dispatched, sub
+
+
+def test_unrequested_nether_teleport_never_dispatches():
+    """2026-12 build_hut: a TELEPORT to the Nether on a hut order must not run.
+    KILLS: dispatching every TELEPORT before the fix.
+    """
+    print("\n8a. an unrequested cross-dimension TELEPORT is not dispatched")
+    plan = _plan(criteria="hut built", n=1)
+    tele = {"kind": "TELEPORT", "x": 0, "y": 70, "z": 0,
+            "extra": {"dimension": NETHER}}
+    mine = {"kind": "MINE", "target": "minecraft:quartz", "count": 10}
+    cont, dispatched, sub = _run_step_in_dim(
+        plan, [tele, mine], lambda d: f"FAILED {d.get('kind')}", MAIN)
+    check("no TELEPORT was dispatched", "TELEPORT" not in dispatched,
+          f"dispatched={dispatched}")
+    check("the rest of the step still dispatched", "MINE" in dispatched,
+          f"dispatched={dispatched}")
+    check("plan continues", cont is True, f"cont={cont}")
+
+
+def test_requested_nether_teleport_still_dispatches():
+    """The rule is unrequested travel, not travel. KILLS: dropping all TELEPORTs."""
+    print("\n8b. a TELEPORT the order asks for still dispatches")
+    plan = _plan(criteria="in the nether", n=1)
+    plan.task = "go to the nether and mine glowstone"
+    tele = {"kind": "TELEPORT", "x": 0, "y": 70, "z": 0,
+            "extra": {"dimension": NETHER}}
+    cont, dispatched, sub = _run_step_in_dim(plan, [tele],
+                                             lambda d: "COMPLETED TELEPORT", MAIN)
+    check("the TELEPORT was dispatched", "TELEPORT" in dispatched,
+          f"dispatched={dispatched}")
+
+
+def test_nether_grounded_step_is_not_dispatched_in_overworld():
+    """The pre-dispatch guard. KILLS: dispatching a foreign-grounded step
+    (the 618 s loop). evaluate_criteria is patched to raise, so a test that
+    let dispatch happen cannot pass by failing later on the criteria side.
+    """
+    print("\n8c. a Nether-grounded step is refused in the overworld")
+    plan = _plan(criteria="block at (0,124,0) is minecraft:air", n=1)
+    plan.task = "Build a 5x5 hut"
+    plan.dim = None
+    build = {"kind": "BUILD", "x": 0, "y": 118, "z": 0,
+             "extra": {"operation": "clear"},
+             plan_orchestrator._GROUNDED_DIM_KEY: NETHER}
+    dispatched = []
+    with mock.patch.object(plan_orchestrator, "_current_dimension",
+                           return_value=MAIN), \
+         mock.patch.object(l3_planner, "call_exec",
+                           side_effect=lambda **kw: ([dict(build)], "c")), \
+         mock.patch.object(plan_orchestrator.plan_store, "write"), \
+         mock.patch.object(plan_orchestrator.telemetry, "push"), \
+         mock.patch.object(plan_orchestrator, "evaluate_criteria",
+                           side_effect=AssertionError("criteria consulted")):
+        sub = plan.subtasks[0]
+        po = plan_orchestrator
+        orig = po._dimension_mismatch
+        cont = po._step(plan, sub, "m",
+                        lambda d: dispatched.append(d.get("kind")) or "COMPLETED",
+                        lambda: "world", dim_list=[], cancel_event=None)
+    check("no directive was dispatched", dispatched == [], f"dispatched={dispatched}")
+    check("the failure names both dimensions",
+          sub.error is not None and NETHER in sub.error and MAIN in sub.error,
+          f"error={sub.error}")
+    check("the attempt was recorded, not swallowed", sub.attempts == 1,
+          f"attempts={sub.attempts}")
+
+
+def test_grounding_is_recorded_and_never_rewritten():
+    """The record is what the guards compare against: it must be written on the
+    directive that is dispatched, and a later pass must not overwrite it.
+    KILLS: recording nothing (both guards then silently never fire).
+    """
+    print("\n8f. the grounded dimension is recorded on the dispatched directive")
+    seen = []
+    plan = _plan(criteria="block at (0,120,0) is minecraft:air", n=1)
+    build = {"kind": "BUILD", "x": 0, "y": 118, "z": 0}
+    with mock.patch.object(plan_orchestrator, "_current_dimension",
+                           return_value=MAIN), \
+         mock.patch.object(l3_planner, "call_exec",
+                           side_effect=lambda **kw: ([dict(build)], "c")), \
+         mock.patch.object(plan_orchestrator.plan_store, "write"), \
+         mock.patch.object(plan_orchestrator.telemetry, "push"), \
+         mock.patch.object(plan_orchestrator, "evaluate_criteria",
+                           return_value=(False, "m", "x")):
+        sub = plan.subtasks[0]
+        plan_orchestrator._step(
+            plan, sub, "m",
+            lambda d: (seen.append(dict(d)) or "COMPLETED BUILD"),
+            lambda: "world", dim_list=[], cancel_event=None)
+    check("one BUILD was dispatched", len(seen) == 1, f"seen={seen}")
+    check("its grounding record is the bot's dimension",
+          bool(seen) and seen[0].get(plan_orchestrator._GROUNDED_DIM_KEY) == MAIN,
+          f"seen={seen}")
+    # A second pass must not rewrite an existing record.
+    d = {plan_orchestrator._GROUNDED_DIM_KEY: NETHER}
+    plan_orchestrator._record_grounding([d], MAIN)
+    check("an existing record is not rewritten", d[plan_orchestrator._GROUNDED_DIM_KEY] == NETHER,
+          f"d={d}")
+
+
+def test_same_dimension_grounded_step_dispatches():
+    """KILLS: the guard firing on every grounded step."""
+    print("\n8d. a same-dimension grounded step dispatches as before")
+    plan = _plan(criteria="block at (0,120,0) is minecraft:air", n=1)
+    build = {"kind": "BUILD", "x": 0, "y": 118, "z": 0,
+             plan_orchestrator._GROUNDED_DIM_KEY: MAIN}
+    cont, dispatched, sub = _run_step_in_dim(
+        plan, [build], lambda d: "COMPLETED BUILD", MAIN)
+    check("the BUILD was dispatched", "BUILD" in dispatched,
+          f"dispatched={dispatched}")
+
+
+def test_criteria_not_evaluated_after_travel_out_of_dimension():
+    """The post-dispatch guard. Dispatch happens in the grounded dimension, then
+    the bot travels during the step; criteria must NOT be judged there.
+    The FIRST dimension read is pinned to overworld and the SECOND to the
+    Nether: that is the ordering the code has (grounding at :784, eval at :1036).
+    KILLS: evaluating criteria in a dimension the coordinates do not describe.
+    """
+    print("\n8e. criteria are not judged after the bot left the grounded dimension")
+    plan = _plan(criteria="block at (0,124,0) is minecraft:air", n=1)
+    plan.task = "Build a 5x5 hut"
+    build = {"kind": "BUILD", "x": 0, "y": 118, "z": 0,
+             plan_orchestrator._GROUNDED_DIM_KEY: MAIN}
+    reads = []
+    def dims(bot):
+        reads.append(dbot := bot)
+        return MAIN if len(reads) == 1 else NETHER
+    dispatched = []
+    with mock.patch.object(plan_orchestrator, "_current_dimension",
+                           side_effect=dims), \
+         mock.patch.object(l3_planner, "call_exec",
+                           side_effect=lambda **kw: ([dict(build)], "c")), \
+         mock.patch.object(plan_orchestrator.plan_store, "write"), \
+         mock.patch.object(plan_orchestrator.telemetry, "push"), \
+         mock.patch.object(plan_orchestrator, "evaluate_criteria",
+                           side_effect=AssertionError("criteria consulted")) as ev:
+        sub = plan.subtasks[0]
+        try:
+            cont = plan_orchestrator._step(
+                plan, sub, "m",
+                lambda d: dispatched.append(d.get("kind")) or "COMPLETED",
+                lambda: "world", dim_list=[], cancel_event=None)
+        except AssertionError as e:
+            check("criteria were not consulted after the bot travelled", False, str(e))
+            return
+    check("the step WAS dispatched in its own dimension", dispatched == ["BUILD"],
+          f"dispatched={dispatched} reads={len(reads)}")
+    check("the dimension was read twice (before dispatch, before eval)",
+          len(reads) == 2, f"reads={len(reads)}")
+    check("evaluate_criteria was not called", not ev.called,
+          f"called={ev.call_count}")
+    check("the step failed on the dimension",
+          sub.error is not None and "dimension_mismatch" in sub.error,
+          f"error={sub.error}")
+    check("plan continues", cont is True, f"cont={cont}")
+
 
 def main():
     for fn in (test_invented_kind_is_not_dispatched,
@@ -752,7 +939,13 @@ def main():
                test_trailing_work_that_never_started_closes_when_its_own_criteria_hold,
                test_trailing_dispatch_failure_does_not_close_unmet_work,
                test_no_directives_trailing_step_closes_when_work_is_done,
-               test_a_real_work_step_still_evaluates_after_a_closed_trailer):
+               test_a_real_work_step_still_evaluates_after_a_closed_trailer,
+               test_unrequested_nether_teleport_never_dispatches,
+               test_requested_nether_teleport_still_dispatches,
+               test_grounding_is_recorded_and_never_rewritten,
+               test_nether_grounded_step_is_not_dispatched_in_overworld,
+               test_same_dimension_grounded_step_dispatches,
+               test_criteria_not_evaluated_after_travel_out_of_dimension):
         fn()
     print()
     if failures:

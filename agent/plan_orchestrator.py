@@ -778,6 +778,29 @@ def _step(plan: Plan, subtask: Subtask, model: str,
     # the model read the box centre as the min corner and missed the bottom layers).
     directives = _apply_order_volume(directives, _order_volume_from_text(plan.task))
 
+    # Read the bot's own dimension once for this attempt (agent._bot_position
+    # reads it the same way; this is the L2-usable form). "" when unreadable —
+    # every guard below then stays out of the way rather than guessing.
+    current_dim = _current_dimension(plan.bot)
+
+    # Spec: Directive Normalization — a plan MUST NOT gain cross-dimension
+    # travel the order did not ask for (2026-12 build_hut r4q1/r4q5: an
+    # unrequested TELEPORT to the Nether for quartz, never returned from).
+    directives, dropped_travel = _drop_unrequested_travel(
+        directives, plan.task, current_dim)
+    if dropped_travel:
+        dests = sorted({str((d.get("extra") or {}).get("dimension"))
+                        for d in dropped_travel})
+        log.warning("[%s] subtask %d: dropped %d unrequested cross-dimension "
+                    "TELEPORT(s) to %s (order names no other dimension; bot is "
+                    "in %s)", plan.bot, subtask.id, len(dropped_travel),
+                    ",".join(dests), current_dim or "?")
+        telemetry.push(plan.bot, "unrequested_travel_dropped",
+                       f"[{','.join(dests)}] subtask {subtask.id}")
+
+    # Record the dimension coordinate-dependent directives were grounded in.
+    _record_grounding(directives, current_dim)
+
     # Ground block-at criteria in the actual BUILD orders (finding D1):
     # deterministic derivation, not an LLM rewrite, so the anti-laundering
     # guarantee is untouched.
@@ -895,6 +918,26 @@ def _step(plan: Plan, subtask: Subtask, model: str,
                 return False
         return True
 
+    # Spec: Location-Grounded Steps Stay in Their Dimension. A step whose
+    # coordinates were grounded in one dimension cannot be dispatched or judged
+    # in another: the same coordinates are different cells. This is a guard,
+    # not a heuristic — it holds even when the planner rule above failed,
+    # because that rule is prompt-level and the model can ignore it. Not
+    # dispatched, failed honestly with both dimensions named (no looping).
+    mismatch = _dimension_mismatch(directives, current_dim)
+    if mismatch:
+        log.warning("[%s] subtask %d not dispatched: %s",
+                    plan.bot, subtask.id, mismatch)
+        telemetry.push(plan.bot, "dimension_mismatch", f"[not dispatched] {mismatch}")
+        subtask.attempts += 1
+        subtask.error = mismatch
+        plan_store.write(plan)
+        if subtask.attempts >= MAX_ATTEMPTS:
+            if not _replan(plan, subtask, model):
+                plan.status = "failed"
+                return False
+        return True
+
     # Dispatch each directive via L1. A SKILL proposal carrying an inline spec
     # goes through the validate→refine loop so a mod-side validator rejection
     # is fed back to L3 and the spec is corrected in place before retrying.
@@ -985,14 +1028,24 @@ def _step(plan: Plan, subtask: Subtask, model: str,
                 return False
         return True
 
-    # Evaluate criteria
-    satisfied, strategy, reason = evaluate_criteria(
-        bot_name=plan.bot,
-        subtask=subtask,
-        last_result_text=last_result,
-        model=model,
-        plan=plan,
-    )
+    # Evaluate criteria. A coordinate-grounded step whose bot has left that
+    # dimension between dispatch and evaluation is not judged at all: the
+    # probe would read another dimension's cell (spec: Location-Grounded Steps
+    # Stay in Their Dimension). The dimension is re-read here because the bot
+    # can travel during the step.
+    after_dim = _current_dimension(plan.bot)
+    eval_dim = after_dim or current_dim
+    mismatch_after = _dimension_mismatch(directives, eval_dim)
+    if mismatch_after:
+        satisfied, strategy, reason = False, "dimension_mismatch", mismatch_after
+    else:
+        satisfied, strategy, reason = evaluate_criteria(
+            bot_name=plan.bot,
+            subtask=subtask,
+            last_result_text=last_result,
+            model=model,
+            plan=plan,
+        )
     log.info("[%s] subtask %d criteria: %s (%s) — %s",
              plan.bot, subtask.id, satisfied, strategy, reason)
     # The exact reason string the evaluator produced — the line that has
@@ -1133,6 +1186,105 @@ def _current_dimension(bot_name: str) -> str:
         return api.status(bot_name).get("dimension", "")
     except Exception:
         return ""
+
+
+# Kinds whose meaning depends on block coordinates. "Lava at (10,40,10)" is a
+# different cell in the overworld and the Nether, so a step of one of these
+# kinds grounded in one dimension cannot be judged in another (2026-12:
+# build_hut's clear at (0,118,0) was grounded in the Nether, where y=124 is the
+# roof, then evaluated in the overworld, and looped on "wanted air").
+_COORDINATE_KINDS = {"BUILD", "CLEAR", "DIG", "EXCAVATE", "MINE", "GOTO"}
+
+_GROUNDED_DIM_KEY = "_grounded_dim"
+
+
+def _has_coordinates(d: dict[str, Any]) -> bool:
+    return any(d.get(k) is not None for k in ("x", "y", "z")) or any(
+        d.get(k) is not None for k in ("x1", "y1", "z1"))
+
+
+def _is_coordinate_step(directives: list[dict[str, Any]]) -> bool:
+    """True when any directive's outcome depends on block coordinates.
+
+    BUILD/CLEAR/DIG/EXCAVATE always do. MINE and GOTO only when they were
+    issued at coordinates (a bare MINE searches locally and is fine anywhere).
+    """
+    for d in directives:
+        if not isinstance(d, dict):
+            continue
+        kind = str(d.get("kind", "")).upper()
+        if kind in ("BUILD", "CLEAR", "DIG", "EXCAVATE"):
+            return True
+        if kind in ("MINE", "GOTO") and _has_coordinates(d):
+            return True
+    return False
+
+
+def _record_grounding(directives: list[dict[str, Any]], dim: str) -> None:
+    """Stamp the bot's dimension on every coordinate-carrying directive.
+
+    Recorded at derivation time (first sight of the directives), never
+    rewritten: the point of the record is what dimension the model's
+    coordinates were grounded in. Persisted inside the directive so it
+    survives a restart with the plan.
+    """
+    if not dim:
+        return
+    for d in directives:
+        if isinstance(d, dict) and d.get(_GROUNDED_DIM_KEY) is None:
+            d[_GROUNDED_DIM_KEY] = dim
+
+
+def _dimension_mismatch(directives: list[dict[str, Any]], current: str) -> str | None:
+    """Return a reason when a grounded step is being run in another dimension."""
+    if not current:
+        return None
+    for d in directives:
+        if not isinstance(d, dict):
+            continue
+        grounded = d.get(_GROUNDED_DIM_KEY)
+        if grounded and grounded != current:
+            return (f"dimension_mismatch: step grounded in {grounded} but the bot "
+                    f"is in {current}")
+    return None
+
+
+def _drop_unrequested_travel(directives: list[dict[str, Any]], task: str,
+                             current: str) -> tuple[list[dict[str, Any]],
+                                                    list[dict[str, Any]]]:
+    """Drop TELEPORTs to a dimension the order never named (spec: Directive
+    Normalization, "A plan MUST NOT gain cross-dimension travel that the order
+    did not ask for").
+
+    Returns (kept, dropped). A TELEPORT asks for another dimension when its
+    extra.dimension differs from the bot's own; the order asked for that
+    dimension only if the order text names it. Rewriting the destination into a
+    same-dimension teleport is deliberately NOT done: that would look like
+    compliance while moving somewhere the model never asked for.
+    """
+    kept, dropped = [], []
+    task_text = (task or "").lower()
+    for d in directives:
+        if not isinstance(d, dict) or str(d.get("kind", "")).upper() != "TELEPORT":
+            kept.append(d)
+            continue
+        dest = str((d.get("extra") or {}).get("dimension") or "").strip()
+        if not dest or not current or dest == current:
+            kept.append(d)
+            continue
+        # "the nether", "nether", "end", "the end" all name the destination.
+        # Tokens of two letters or more, so ordinary words ("to", "in") cannot
+        # name a dimension by accident.
+        name = dest.split(":", 1)[-1].replace("_", " ")
+        tokens = [t for t in name.split() if len(t) >= 2
+                  and t not in ("the", "minecraft")]
+        named = dest.lower() in task_text or any(
+            re.search(rf"\b{re.escape(t)}\b", task_text) for t in tokens)
+        if named:
+            kept.append(d)
+        else:
+            dropped.append(d)
+    return kept, dropped
 
 
 def _criterion_impossible(bot_name: str, criteria: str) -> str | None:
