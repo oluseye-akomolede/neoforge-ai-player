@@ -54,6 +54,10 @@ _UNBREAKABLE_BLOCKS = frozenset({
     "minecraft:structure_block",
     "minecraft:structure_void",
     "minecraft:end_portal_frame",
+    "minecraft:end_portal",
+    "minecraft:nether_portal",
+    "minecraft:reinforced_deepslate",
+    "minecraft:spawner",
     "minecraft:jigsaw",
     "minecraft:light",
 })

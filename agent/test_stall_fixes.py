@@ -55,6 +55,26 @@ class ImpossibleCriterionGateTest(unittest.TestCase):
                                   "minecraft:bedrock")
         self.assertIsNone(reason)
 
+    def test_the_unbreakable_set_covers_the_genuinely_unbreakable_blocks(self):
+        """Every block a survival bot truly cannot break is in the set.
+
+        2026-12-08 review of 7ff54e2: the first cut omitted three that are
+        genuinely unbreakable, so a clear holding one still false-failed. The
+        trials only hit bedrock and barrier, so nothing caught it. KILLS:
+        narrowing the set back to bedrock-only.
+        """
+        from criteria_eval import is_unbreakable
+        for block in ("minecraft:bedrock", "minecraft:barrier",
+                      "minecraft:reinforced_deepslate", "minecraft:end_portal",
+                      "minecraft:spawner", "minecraft:command_block"):
+            with self.subTest(block=block):
+                self.assertTrue(is_unbreakable(block), block)
+        # And an ordinary block is still breakable: the set must not widen into
+        # nonsense that would excuse real work.
+        for block in ("minecraft:stone", "minecraft:dirt", "minecraft:oak_log"):
+            with self.subTest(block=block):
+                self.assertFalse(is_unbreakable(block), block)
+
     def test_void_position_is_still_impossible(self):
         # The pre-existing gate must not regress.
         reason = self._impossible("block at (0,-64,0) is minecraft:air",
@@ -80,6 +100,64 @@ class ReplanBudgetTest(unittest.TestCase):
         # call's 4096. KILLS: sharing the plan budget by convenience.
         self.assertLess(l3_planner._REPLAN_NUM_PREDICT,
                         l3_planner._PLAN_NUM_PREDICT)
+
+
+class ReplanPromptBoundTest(unittest.TestCase):
+    """R3: the failure text that rides into the replan prompt is bounded.
+
+    Measured 2026-12-08 over 105 replan calls: the healthy ones had a prompt of
+    ~520-760 tokens and a reply of 58-273; the two that died had a prompt of
+    ~6.1k (the whole per-cell build_hut error) and hit the cap. A bigger budget
+    alone would spend tokens on a prompt that cannot work, so the prompt is
+    bounded too and a replan fails fast.
+    """
+
+    def test_a_long_error_is_elided_but_keeps_both_ends(self):
+        head = "first cause: block at (0,124,0) is minecraft:bedrock"
+        tail = "FAILED after 343 cells"
+        err = head + "\n" + ("x" * 8000) + "\n" + tail
+        out = l3_planner._bound_error(err)
+        # KILLS: passing the error through unchanged (the 6.1k prompt), and
+        # truncating only the tail (which loses the verdict).
+        self.assertLessEqual(len(out), l3_planner._REPLAN_MAX_ERROR_CHARS + 80)
+        self.assertIn(head, out)
+        self.assertIn(tail, out)
+        self.assertIn("elided", out)
+
+    def test_a_short_error_is_returned_unchanged(self):
+        err = "holdings 2/3 of minecraft:iron_ingot"
+        self.assertEqual(l3_planner._bound_error(err), err)
+
+    def test_no_error_keeps_its_old_handling(self):
+        # call_replan maps falsy to "(unknown)"; None must stay falsy.
+        self.assertFalse(l3_planner._bound_error(None))
+
+    def test_the_prompt_actually_uses_the_bounded_error(self):
+        """The bound must be on the real path, not a helper nobody calls.
+
+        Renders the real system prompt with a 9k error and checks the rendered
+        text is bounded — a test of the call site, not a twin of it.
+        """
+        err = "E" * 9000
+        sub = plan_orchestrator.Subtask(id=2, description="d", criteria="x",
+                                        status="failed", attempts=3, error=err)
+        plan = plan_orchestrator.Plan(
+            task="t", bot="b", created_at="2026-12-08T00:00:00",
+            status="executing", subtasks=[sub], current_subtask_id=2)
+        captured = {}
+
+        def fake_post(path, body, timeout=None):
+            captured["sys"] = body["messages"][0]["content"]
+            raise RuntimeError("stop after capture")
+
+        with mock.patch.object(l3_planner, "l3_post", side_effect=fake_post):
+            try:
+                l3_planner.call_replan("m", plan, sub)
+            except Exception as e:  # noqa: BLE001 - the exchange is what matters
+                if "sys" not in captured:
+                    self.fail(f"never reached l3_post: {type(e).__name__}: {e}")
+        self.assertIn("elided", captured["sys"])
+        self.assertNotIn("E" * 2000, captured["sys"])
 
 
 class ReplanTruncationIsContainedTest(unittest.TestCase):

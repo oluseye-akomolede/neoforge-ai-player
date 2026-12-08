@@ -128,24 +128,37 @@ The evaluator returns, alongside the verdict, the name of the strategy that
 decided it. The strategy names are `world_state`, `kill_stat`, `result_text`,
 `l3_fallback`, and `inconclusive`.
 
-When L2 derives block-at criteria from a clear/BUILD order, it MUST ground them
-in a way that a correct build can satisfy:
+L2 derives block-at criteria for a clear/BUILD order as `air` at every cell of
+the named box, and it MUST judge them in a way that a correct build can satisfy:
 
-- It MUST NOT require `air` at a cell that is unbreakable in the box's
-  dimension (for example bedrock in the Nether roof or at the world floor). Such
-  a cell is excluded from the derived criterion, so the clear is judged on the
-  cells it can actually change.
-- It MUST verify the box in the dimension the box was grounded in. A box
-  grounded in the overworld is verified against overworld blocks; a box
-  grounded in the Nether is verified against Nether blocks. A hut built in the
-  wrong dimension MUST NOT pass by comparing to another dimension's blocks, and
-  a correct overworld hut MUST NOT be failed for bedrock that exists only in the
-  Nether.
+- It MUST NOT require `air` at a cell whose actual block is unbreakable (for
+  example bedrock in the Nether roof or at the world floor). This is settled at
+  EVALUATION, not at derivation: the derived criteria still name every cell,
+  and the clause evaluator treats "wanted `air`, found an unbreakable block" as
+  already satisfied, so the clear is judged on the cells it can actually
+  change. Derivation stays a pure function of the order text and cannot depend
+  on live world state; unbreakability is a property of the world.
 
-Open question, NOT decided by this requirement: whether a task that should build
-in the overworld must also return there after a Nether material trip. The
-planner emitted a one-way TELEPORT (r4q1 build_hut log:81) and no return; making
-it send one is planner work and is proposed separately, not implied here.
+  This reads the cell where the bot stands. It is therefore only sound while
+  the box and the bot are in the same dimension, which is the case the clear is
+  meant for.
+
+DEFERRED, and not a guarantee this change ships — a box verified in the
+dimension it was grounded in. Today the block-at evaluator reads the cell where
+the bot stands (`bot.blockAt` is level-scoped, with no dimension argument), so
+an overworld box is NOT verified against overworld blocks when the bot is in the
+Nether: it is read wherever the bot happens to be. Making it dimension-correct
+is a mod-side change (a dimension-scoped block read), not an agent one.
+
+The observed build_hut failures do not need it: there the bot went to the Nether
+for quartz and never returned, so the box was grounded and read in the same
+(Nether) dimension — self-consistent, and failed only on the Nether bedrock
+roof, which the unbreakable-cell rule above now handles. The missing return
+teleport is the underlying defect and is planner work, proposed separately.
+
+This deferral is deliberate. The requirement above MUST NOT be read as promising
+dimension-scoped verification, because it undermines the unbreakable excuse to
+assume it: that excuse reads the cell where the bot stands.
 
 #### Scenario: Inventory check (strategy 1)
 - GIVEN a subtask with criterion "inventory has 16 wheat"
@@ -190,20 +203,20 @@ it send one is planner work and is proposed separately, not implied here.
 - AND the deciding strategy is `l3_fallback`
 
 #### Scenario: A clear is not failed for an unbreakable cell (2026-12-08, build_hut r4q1, r4q5)
-- GIVEN a BUILD clear grounded over a 7x7x7 box whose top layer sits against
+- GIVEN a BUILD clear over a 7x7x7 box whose top layer sits against
   the Nether bedrock roof
-- WHEN L2 derives the block-at criteria for the clear
-- THEN the unbreakable bedrock cells are not required to be `air`
+- AND the derived criteria name every cell of that box, bedrock included
+- WHEN L2 evaluates the block-at criteria for the clear
+- THEN a cell that is `bedrock` but was wanted `air` does not fail the criterion
+- AND a cell that holds a breakable block the bot has not cleared still fails it
 - AND the clear can evaluate True once the breakable cells are cleared
 - AND it is not retried three times on a cell no bot can change
 
-#### Scenario: A box is verified in the dimension it was grounded in (2026-12-08)
-- GIVEN a box grounded at overworld coordinates
-- AND the bot is currently in the Nether
-- WHEN L2 evaluates the box's block-at criteria
-- THEN the blocks are read in the dimension the box was grounded in
-- AND Nether bedrock does not fail an overworld box
-- AND a hut that exists only in the Nether does not pass an overworld box
+#### Scenario: A breakable cell is never excused as unbreakable
+- GIVEN a derived clear criterion wanting `air` at a cell
+- AND that cell holds a block the bot can break
+- WHEN L2 evaluates the criterion
+- THEN the cell still fails the criterion, so a clear that skipped it is caught
 
 ### Requirement: Replan on Repeated Failure
 

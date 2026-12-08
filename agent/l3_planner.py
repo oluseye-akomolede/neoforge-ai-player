@@ -1527,6 +1527,28 @@ Constraints:
 """
 
 
+def _bound_error(error: str | None) -> str:
+    """The part of a failure that helps a replan, capped.
+
+    The whole error can be thousands of characters: the 2026-12 build_hut clear
+    failure named one bedrock cell per clause, and every one of them rode into
+    the replan prompt, making a ~6.1k prompt against the usual ~550-760. A
+    prompt that large is spent on tokens the gateway counts but the model does
+    not need, and on 2026-12-08 it burned the whole REPLAN budget twice.
+
+    The cause is at the front and the verdict often at the back, so both ends
+    are kept and the middle is elided with a count. An error that already fits
+    is returned unchanged (and None keeps its old "(unknown)" handling).
+    """
+    if not error:
+        return error
+    if len(error) <= _REPLAN_MAX_ERROR_CHARS:
+        return error
+    keep = _REPLAN_MAX_ERROR_CHARS // 2
+    elided = len(error) - 2 * keep
+    return f"{error[:keep]}\n... [{elided} chars elided] ...\n{error[-keep:]}"
+
+
 def call_replan(model: str, plan: Plan, failed_subtask: Subtask) -> Subtask:
     persona = BOT_PERSONAS.get(plan.bot, "generalist")
     log.info("[%s] L3 REPLAN call — subtask %d (attempts=%d)",
@@ -1536,7 +1558,7 @@ def call_replan(model: str, plan: Plan, failed_subtask: Subtask) -> Subtask:
         persona=persona,
         plan_json=json.dumps(_compact_plan(plan), indent=2),
         subtask_json=json.dumps(_compact_subtask(failed_subtask), indent=2),
-        error=failed_subtask.error or "(unknown)",
+        error=_bound_error(failed_subtask.error),
         attempts=failed_subtask.attempts,
         subtask_id=failed_subtask.id,
     )
@@ -1715,6 +1737,8 @@ def _compact_subtask(subtask: Subtask) -> dict[str, Any]:
     dirs = d.get("directives") or []
     if len(dirs) > 2:
         d["directives"] = dirs[-2:]
+    if "error" in d:
+        d["error"] = _bound_error(d.get("error"))
     return d
 
 
@@ -1792,19 +1816,46 @@ _PLAN_NUM_PREDICT = 4096
 _EXEC_NUM_PREDICT = 768
 
 
-# The REPLAN call's token budget. A replan reply is one Subtask object — the
-# same shape the EXEC call emits in 768 tokens and the PLAN call emits inside a
-# 4096 plan — yet it was sized at a literal 384, the smallest budget of any L3
-# call. On 2026-12-08 build_hut (r4q1) it hit exactly that cap: "L3 REPLAN usage
-# ... eval_count=384", then "call_replan hit the token limit before finishing
-# (done_reason=length, eval_count=384)", which the orchestrator reports as a
-# crash and the plan fails. As with the PLAN call, the budget is swallowed by a
-# thinking block the gateway does not strip, not by a long reply. Sized to the
-# EXEC call's measured 768, its nearest peer shape; kept below the PLAN call's
-# 4096 because a replan is a single subtask, not a plan of them.
+# The REPLAN call's token budget, set from measurement (2026-12-08).
+#
+# MEASURED, from every "L3 REPLAN usage" line in the r3/r4 trial logs
+# (/tmp/eval-trial-logs/*/agent.log), n=105 calls:
+#
+#   prompt_eval_count   eval_count   verdict
+#   ~520-760            58-273       normal (103 of these)
+#   6089                384          FAILED (r4q1 build_hut, done_reason=length)
+#   6092                384          FAILED (r4q5 build_hut, done_reason=length)
+#
+# Two facts fall out of that table, and the second is the one that matters:
+#
+#   1. A healthy replan reply is small. The largest of 103 successful calls was
+#      273 tokens; the median was ~79. The old literal 384 was never tight for
+#      a normal reply, so "384 was too small" is NOT the whole story.
+#   2. The two that died had a PROMPT of ~6.1k, against ~550-760 for the ones
+#      that lived — a 10x larger prompt. The budget was consumed by a thinking
+#      block on that oversized prompt (thinking is not stripped by the
+#      gateway), which is why more tokens helps but is not sufficient: at
+#      384 both were already at ~6x the typical reply.
+#
+# 768 is chosen as ~2.8x the largest healthy reply (273) — the EXEC call's
+# measured budget, its nearest peer shape (a replan reply is one Subtask) — NOT
+# as a guess. It is deliberately not sized to cover the 6k-prompt case: that
+# prompt is itself the defect (the old build_hut failure text, ~5.4k of it,
+# rides into REPLAN_SYSTEM_PROMPT and gets re-fed on each attempt), and hiding
+# it behind a bigger cap would spend tokens to retry a prompt that cannot work.
+# The oversized prompt is bounded separately so a replan fails fast instead of
+# being retried; see _REPLAN_MAX_ERROR_CHARS.
+#
 # This constant is the REPLAN call's only. Changing it MUST NOT change any
 # other call's num_predict.
 _REPLAN_NUM_PREDICT = 768
+
+# How much of the previous failure rides into the replan prompt. The 6.1k-prompt
+# failures above carried the whole accumulated error text (the build_hut clear
+# failure named one bedrock cell per clause, hundreds of them). The replan
+# needs to know WHY it failed, not read the entire transcript of it: the first
+# and last this many characters of the error carry the cause and the verdict.
+_REPLAN_MAX_ERROR_CHARS = 1200
 
 
 def preview_reply(raw: str) -> str:

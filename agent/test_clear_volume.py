@@ -268,10 +268,28 @@ class WholeVolumeCriteriaTest(unittest.TestCase):
 
 
 class UnbreakableSetTest(unittest.TestCase):
-    def test_bedrock_and_barrier_are_unbreakable(self):
-        self.assertTrue(criteria_eval.is_unbreakable("minecraft:bedrock"))
-        self.assertTrue(criteria_eval.is_unbreakable("barrier"))
-        self.assertTrue(criteria_eval.is_unbreakable("minecraft:light"))
+    def test_every_required_block_is_unbreakable(self):
+        # An EXPLICIT list, not the set itself: iterating _UNBREAKABLE_BLOCKS
+        # cannot see an entry go missing, because the loop shrinks with it.
+        # KILLS: dropping any of these from _UNBREAKABLE_BLOCKS.
+        required = (
+            "minecraft:bedrock", "minecraft:barrier",
+            "minecraft:command_block", "minecraft:chain_command_block",
+            "minecraft:repeating_command_block", "minecraft:structure_block",
+            "minecraft:structure_void", "minecraft:end_portal_frame",
+            "minecraft:end_portal", "minecraft:nether_portal",
+            "minecraft:reinforced_deepslate", "minecraft:spawner",
+            "minecraft:jigsaw", "minecraft:light",
+        )
+        for b in required:
+            self.assertTrue(criteria_eval.is_unbreakable(b), b)
+        self.assertTrue(criteria_eval.is_unbreakable("barrier"))   # un-namespaced
+
+    def test_the_nether_roof_ids_are_listed(self):
+        # Explicit: the ids that actually appear at the Nether ceiling in the
+        # failing build_hut trials must be present by name.
+        for b in ("minecraft:bedrock", "minecraft:barrier"):
+            self.assertIn(b, criteria_eval._UNBREAKABLE_BLOCKS)
 
     def test_ordinary_blocks_are_breakable(self):
         for b in ("minecraft:stone", "stone", "minecraft:dirt",

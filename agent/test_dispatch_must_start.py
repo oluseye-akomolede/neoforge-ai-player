@@ -516,7 +516,7 @@ def test_idle_only_non_announce_step_says_nothing():
 # The rule must close the trailing step, and must NOT close real work.
 
 def _run_trailing_step(trailing_directives, trailing_dispatch,
-                       earlier_status="complete", n=2):
+                       earlier_status="complete", n=2, criteria_met=False):
     """Drive one real _step for subtask 2 of a 2-subtask plan.
 
     Subtask 1's status is `earlier_status` (the plan's real work). Returns
@@ -552,8 +552,9 @@ def _run_trailing_step(trailing_directives, trailing_dispatch,
         mock.patch.object(plan_orchestrator.plan_store, "write"),
         mock.patch.object(plan_orchestrator.telemetry, "push"),
         mock.patch.object(plan_orchestrator, "evaluate_criteria",
-                         return_value=(False, "result_text",
-                                       "last directive result contained failure token")),
+                         return_value=(criteria_met, "world_state",
+                                       "holdings 16/16" if criteria_met
+                                       else "last directive result contained failure token")),
         mock.patch.object(plan_orchestrator.api, "chat", side_effect=fake_chat),
     ]
     ev = None
@@ -613,26 +614,46 @@ def test_trailing_unknown_kind_does_not_close_unmet_work():
           (sub.error or "").startswith("unknown_kind"), f"error={sub.error!r}")
 
 
-def test_trailing_dispatch_failure_closes_when_work_is_done():
-    """A2: a dispatch that never started closes the trailing step.
+def test_trailing_work_that_never_started_does_not_close():
+    """A2, the lead's mutant: real work that never started is NOT a success.
 
-    Fails on the OLD code (smelt_iron r4q5, r3q3): the dispatch returned a
-    'FAILED ...' string, no directive reached the mod, the criteria read it as
-    a failure token, and the step retried three times. With the plan's work
-    already done the step must close instead.
+    'Earlier steps are done' is not 'this step has nothing to do'. A trailing
+    MINE that failed to start is work the plan asked for; closing it as
+    complete would make the grader lie (2026-12 lead review of 7ff54e2). It
+    must fail honestly — attempts climb, the step does not complete.
     """
-    print("5c. a trailing never-started dispatch closes when earlier work is done")
+    print("5c. a trailing MINE that never started is NOT closed as complete")
     cont, dispatched, sub, chat, ev, earlier = _run_trailing_step(
-        [{"kind": "SKILL", "target": "mine_and_smelt"}],
+        [{"kind": "MINE", "target": "stone", "count": 16}],
         lambda d: "FAILED dispatch_error: mod not reachable")
 
-    check("the directive was attempted", dispatched == ["SKILL"],
+    check("the directive was attempted", dispatched == ["MINE"],
           f"dispatched={dispatched}")
-    check("subtask 2 completed at once", sub.status == "complete",
+    check("subtask did NOT complete", sub.status != "complete",
           f"status={sub.status}")
+    check("an attempt was counted", sub.attempts == 1, f"attempts={sub.attempts}")
+    check("the failure is named", "dispatch_error" in (sub.error or ""),
+          f"error={sub.error!r}")
+
+
+def test_trailing_work_that_never_started_closes_when_its_own_criteria_hold():
+    """The second close reason: the step's own criteria already evaluate True.
+
+    A trailing step may also close if what it asked for is observably done.
+    Here the dispatch never started, but the step's criteria pass, so there is
+    nothing left to do and the step closes instead of failing.
+    """
+    print("5c3. a never-started work step closes when its own criteria are met")
+    cont, dispatched, sub, chat, ev, earlier = _run_trailing_step(
+        [{"kind": "MINE", "target": "stone", "count": 16}],
+        lambda d: "FAILED dispatch_error: mod not reachable",
+        criteria_met=True)
+
+    check("the directive was attempted", dispatched == ["MINE"],
+          f"dispatched={dispatched}")
+    check("subtask 2 completed", sub.status == "complete", f"status={sub.status}")
+    check("criteria WERE consulted", ev.call_count == 1, f"calls={ev.call_count}")
     check("no attempt burned", sub.attempts == 0, f"attempts={sub.attempts}")
-    check("criteria were not consulted", ev.call_count == 0, f"calls={ev.call_count}")
-    check("plan continues", cont is True, f"cont={cont}")
 
 
 def test_trailing_dispatch_failure_does_not_close_unmet_work():
@@ -727,7 +748,8 @@ def main():
                test_idle_only_non_announce_step_says_nothing,
                test_trailing_unknown_kind_closes_when_work_is_done,
                test_trailing_unknown_kind_does_not_close_unmet_work,
-               test_trailing_dispatch_failure_closes_when_work_is_done,
+               test_trailing_work_that_never_started_does_not_close,
+               test_trailing_work_that_never_started_closes_when_its_own_criteria_hold,
                test_trailing_dispatch_failure_does_not_close_unmet_work,
                test_no_directives_trailing_step_closes_when_work_is_done,
                test_a_real_work_step_still_evaluates_after_a_closed_trailer):

@@ -670,21 +670,37 @@ def _earlier_subtasks_complete(plan: Plan, subtask: Subtask) -> bool:
 def _has_no_work_of_its_own(directives: list[dict[str, Any]]) -> bool:
     """True when a subtask's directives contain no work of their own.
 
-    Two pre-dispatch shapes, both observed in the 2026-12 trials (spec:
-    "Subtask Lifecycle State Machine"):
+    "Work of its own" is the question this predicate answers, and it is NOT
+    "did anything start". A trailing MINE that never started is still work the
+    plan asked for; closing it as complete would be a false success (2026-12
+    lead review of 7ff54e2). The step may only close without doing anything
+    when there was never anything for it to do:
 
       - L3 returned no directives at all for the step (nothing to dispatch);
       - its directives are all IDLE (IdleBehavior.tick always returns RUNNING,
-        so an IDLE directive is "stand by" and never finishes).
+        so an IDLE directive is "stand by" and never finishes);
+      - its directives are all outside both vocabularies — a kind that is
+        neither bindable nor dispatchable (e.g. CHAT), so the dispatch layer
+        refuses it by construction. Observed 2026-12 smelt_iron r4q2.
 
-    The third shape — a directive the dispatch layer refused or failed to
-    start — is only known after dispatch, so it is checked in `_step` with
-    `_dispatch_started` rather than here.
+    A directive that STARTED and then failed (MINE timing out, a CHANNEL that
+    ran) is work: it is not covered here, and the caller keeps its honest
+    attempts/replan path. Shapes 2 and 3 are checked before dispatch; the
+    never-started variant of a real-work directive is checked after dispatch
+    in `_step`, and it fails rather than closes.
     """
     if not directives:
         return True
     kinds = [str(d.get("kind", "")).upper() for d in directives if isinstance(d, dict)]
-    return bool(kinds) and all(k == "IDLE" for k in kinds)
+    if not kinds:
+        return False
+    return all(k in _NON_WORK_KINDS for k in kinds)
+
+
+# Kinds that ask the bot to do nothing: "stand by" and "say something". Neither
+# can make progress, so a step made only of them is a trailing announce, not
+# work. Everything else (MINE, BUILD, GOTO, CHANNEL, SKILL, ...) is work.
+_NON_WORK_KINDS = frozenset({"IDLE", "CHAT"})
 
 
 def _close_trailing_step(plan: Plan, subtask: Subtask, why: str, *, write) -> bool:
@@ -934,10 +950,30 @@ def _step(plan: Plan, subtask: Subtask, model: str,
         # FAILED string, the result-text strategy read it as failure, x3).
         # When earlier work is NOT done, this is a genuine failure and keeps
         # its honest attempts/replan path.
+        #
+        # "Earlier steps are done" is NOT "this step has nothing to do": a
+        # trailing MINE that failed to start is work the plan asked for, and
+        # closing it would be a false success (2026-12 lead review of
+        # 7ff54e2). So the close needs one more reason, and there are two:
+        #
+        #   - the step's directives were never work (`_has_no_work_of_its_own`:
+        #     empty, all IDLE, or all outside both vocabularies like CHAT);
+        #   - the step's own criteria already evaluate True, so the work it
+        #     asked for is observably done despite nothing starting.
+        #
+        # Anything else fails honestly and fast — the attempts/replan path
+        # below, which is bounded by MAX_ATTEMPTS.
         if _earlier_subtasks_complete(plan, subtask):
-            _close_trailing_step(plan, subtask, f"dispatch_never_started:{reason[:60]}",
-                                 write=plan_store.write)
-            return True
+            no_work = _has_no_work_of_its_own(directives)
+            met = False if no_work else evaluate_criteria(
+                bot_name=plan.bot, subtask=subtask,
+                last_result_text=last_result, model=model, plan=plan,
+            )[0]
+            if no_work or met:
+                why = (f"dispatch_never_started:{reason[:60]}" if no_work
+                       else f"own_criteria_met:{reason[:60]}")
+                _close_trailing_step(plan, subtask, why, write=plan_store.write)
+                return True
         telemetry.push(plan.bot, "dispatch_never_started",
                        f"[criteria_skipped] {reason}")
         subtask.attempts += 1
