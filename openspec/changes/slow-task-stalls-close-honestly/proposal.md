@@ -47,17 +47,26 @@ verified in another. (The eval world is `minecraft:normal`, seed 20261130;
 `reset_arena` places no blocks. Nothing in the harness puts bedrock at y=124 —
 this is bot behaviour plus criteria, not world setup.)
 
-**Cause C — a replan that runs out of tokens kills the plan.** r4q1 log:111-113:
-`L3 REPLAN call — subtask 2 (attempts=3)`, `eval_count=384`, then `crashed:
-call_replan hit the token limit before finishing (done_reason=length,
-eval_count=384)`. `call_replan`'s budget is 384 (`l3_planner.py:1554`), the
-smallest of any L3 call. The same file carries a measured record
-(`l3_planner.py:1752-1782`) that at 1024 the plan call returned
-`done=LENGTH eval 1024 thinking 3978-4108 content 0` in 3 of 6 goals — the
-thinking block ate the whole budget and the visible reply was empty — which is
-why `_PLAN_NUM_PREDICT` is 4096. 384 is far below even that failing 1024, so a
-thinking block of the observed size guarantees truncation with no content, and
-the crash takes the plan with it.
+**Cause C — an oversized replan prompt exhausts the reply budget and kills the
+plan.** r4q1 log:111-113: `L3 REPLAN call — subtask 2 (attempts=3)`,
+`eval_count=384`, then `crashed: call_replan hit the token limit before
+finishing (done_reason=length, eval_count=384)`. `call_replan`'s budget is 384
+(`l3_planner.py:1554`).
+
+The measured cause is prompt size, not a thinking block. Across 105 replan
+calls in the r3/r4 logs, the 103 completed calls returned `eval_count` 7..288
+(median 75, p90 137), so 384 was already ample for a normal replan. The only two
+calls that hit the cap — build_hut r4q1 and r4q5 — were also the only two with
+`prompt_eval_count` 6089/6092, against ~500-680 for every completed call. Their
+prompt carried the failing subtask's criteria error **whole**: that string is
+21,950 chars on the build_hut path. A ~12x prompt is what consumed the budget.
+A replan on these calls reports `reasoning=None`, so the older thinking-block
+explanation recorded for `_PLAN_NUM_PREDICT` does not apply here.
+
+The lever that actually removes the cause is bounding that error string on the
+replan prompt (to 1,200 chars). The budget rise to 768 is defence in depth:
+2.7x the largest completed replan observed (288). Containing the truncation is
+what stops a repeat from taking the plan down.
 
 Goal: the bot finishes the work it can finish, or fails honestly and quickly.
 No timeout is raised and no grader is loosened.
@@ -74,10 +83,10 @@ No timeout is raised and no grader is loosened.
   unbreakable, and a box is verified in the dimension it was grounded in. A hut
   built in the Nether MUST NOT pass on overworld coordinates, and an overworld
   hut MUST NOT be failed for Nether bedrock.
-- **R3.** `call_replan` gets a budget that clears the thinking block (the
-  measured remedy already applied to `_PLAN_NUM_PREDICT`), and a
-  length-truncated replan no longer crashes the plan: it is treated as a
-  no-op that leaves the plan able to finish honestly.
+- **R3.** The replan prompt is bounded so one oversized error string cannot
+  exhaust the reply budget, `call_replan`'s budget is raised to 2.7x the largest
+  completed replan observed, and a length-truncated replan no longer crashes the
+  plan: it is treated as a no-op that leaves the plan able to finish honestly.
 
 Explicitly out of scope (proposed, not built here): teaching the planner to
 send a return TELEPORT after a Nether excursion. Recorded as an open question

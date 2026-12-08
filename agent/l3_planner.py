@@ -1822,22 +1822,24 @@ _EXEC_NUM_PREDICT = 768
 # (/tmp/eval-trial-logs/*/agent.log), n=105 calls:
 #
 #   prompt_eval_count   eval_count   verdict
-#   ~520-760            58-273       normal (103 of these)
+#   ~500-760            48-288       normal (103 of these)
 #   6089                384          FAILED (r4q1 build_hut, done_reason=length)
 #   6092                384          FAILED (r4q5 build_hut, done_reason=length)
 #
 # Two facts fall out of that table, and the second is the one that matters:
 #
 #   1. A healthy replan reply is small. The largest of 103 successful calls was
-#      273 tokens; the median was ~79. The old literal 384 was never tight for
+#      288 tokens; the median was 75. The old literal 384 was never tight for
 #      a normal reply, so "384 was too small" is NOT the whole story.
 #   2. The two that died had a PROMPT of ~6.1k, against ~550-760 for the ones
-#      that lived — a 10x larger prompt. The budget was consumed by a thinking
-#      block on that oversized prompt (thinking is not stripped by the
-#      gateway), which is why more tokens helps but is not sufficient: at
-#      384 both were already at ~6x the typical reply.
+#      that lived — a 10x larger prompt. That oversized prompt is the cause:
+#      their reply was cut at the cap. Their reasoning was None, so a thinking
+#      block is NOT what ate the budget here (the older thinking-block note
+#      above _PLAN_NUM_PREDICT is a different call and does not transfer). More
+#      tokens alone would not have saved them cleanly, which is why the prompt
+#      is bounded as well: at 384 both were already at ~6x the typical reply.
 #
-# 768 is chosen as ~2.8x the largest healthy reply (273) — the EXEC call's
+# 768 is chosen as ~2.7x the largest healthy reply (288) — the EXEC call's
 # measured budget, its nearest peer shape (a replan reply is one Subtask) — NOT
 # as a guess. It is deliberately not sized to cover the 6k-prompt case: that
 # prompt is itself the defect (the old build_hut failure text, ~5.4k of it,

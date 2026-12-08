@@ -236,12 +236,13 @@ subtask `id`. The number of replans is tracked per subtask and bounded: once a
 subtask has exhausted `MAX_REPLANS_PER_SUBTASK` replans, the plan is marked
 `failed`.
 
-The replan call's token budget MUST leave room for the model's thinking block,
-not only for the replacement subtask: a budget that a thinking block can consume
-entirely returns `done_reason=length` with empty content. A replan response that
-is truncated at the token limit MUST NOT crash the plan; L2 MUST treat it as a
-replan that produced no replacement, leaving the plan in a state it can finalize
-honestly rather than aborting with a crash.
+The replan prompt MUST be bounded so that a single oversized input — the failed
+subtask's error or criteria text, for example — cannot consume the reply budget.
+The replan call's token budget MUST exceed the largest replan reply observed in
+practice, so that a normal replan is never truncated by budget alone. A replan
+response that is truncated at the token limit MUST NOT crash the plan; L2 MUST
+treat it as a replan that produced no replacement, leaving the plan in a state it
+can finalize honestly rather than aborting with a crash.
 
 #### Scenario: Replan splices new subtask
 - GIVEN subtask 2 has failed and replans=0
