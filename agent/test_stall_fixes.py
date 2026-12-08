@@ -8,6 +8,8 @@ and R3's replan token budget + truncation containment.
 Every test states the mutant it kills. A test that cannot be reddened is not
 evidence, so each was run against its named mutant before being kept.
 """
+import contextlib
+import io
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -196,6 +198,68 @@ class ReplanTruncationIsContainedTest(unittest.TestCase):
             plan_orchestrator._replan(plan, sub, "model")
         self.assertEqual(sub.replans, 0)
         self.assertEqual(sub.attempts, 3)
+
+
+class DispatchFailureIsVisibleTest(unittest.TestCase):
+    """A failed L3 dispatch must leave a log line naming the directive kind.
+
+    2026-12 smelt_iron r4q5/r3q3: subtask 2's directive returned a FAILED
+    string and NOTHING was printed, so the trial log could not say what
+    subtask 2 had asked for (2 of 3 smelt fails unexplained). The wrapper
+    around _l3_orchestrator_dispatch logs kind + result.
+    """
+
+    @staticmethod
+    def _load_agent():
+        # agent.py imports psycopg2/uvicorn at module scope; load it with the
+        # same stubs test_worked_area_memory uses, so the REAL methods run.
+        import test_worked_area_memory as _twa  # installs the stubs on import
+        import agent
+        return agent
+
+    def _runner(self):
+        agent = self._load_agent()
+        r = object.__new__(agent.BotRunner)
+        r.name = "scout"
+        r._l3_orchestrator_dispatch_impl = mock.Mock(
+            return_value="FAILED PROVISION_TERMINAL no iron")
+        return r
+
+    def test_a_failed_dispatch_logs_the_kind_and_result(self):
+        # KILLS: forwarding the FAILED string without logging it.
+        agent = self._load_agent()
+        r = self._runner()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            out = agent.BotRunner._l3_orchestrator_dispatch(
+                r, {"kind": "PROVISION", "target": "iron"})
+        self.assertEqual(out, "FAILED PROVISION_TERMINAL no iron")
+        printed = buf.getvalue()
+        self.assertIn("kind=PROVISION", printed)
+        self.assertIn("FAILED PROVISION_TERMINAL", printed)
+
+    def test_a_successful_dispatch_logs_nothing(self):
+        # The line must be failure-only: logging every dispatch would flood
+        # the trial log and bury the real signal.
+        agent = self._load_agent()
+        r = self._runner()
+        r._l3_orchestrator_dispatch_impl = mock.Mock(return_value="COMPLETED MINE")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            out = agent.BotRunner._l3_orchestrator_dispatch(
+                r, {"kind": "MINE"})
+        self.assertEqual(out, "COMPLETED MINE")
+        self.assertEqual(buf.getvalue(), "")
+
+    def test_logging_cannot_change_the_returned_result(self):
+        # The wrapper is a passthrough: even a directive that makes the log
+        # call itself fail must return the original result unchanged.
+        agent = self._load_agent()
+        r = self._runner()
+        with mock.patch("builtins.print", side_effect=RuntimeError("boom")):
+            out = agent.BotRunner._l3_orchestrator_dispatch(
+                r, {"kind": "PROVISION"})
+        self.assertEqual(out, "FAILED PROVISION_TERMINAL no iron")
 
 
 if __name__ == "__main__":

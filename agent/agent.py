@@ -1511,6 +1511,26 @@ class BotRunner:
     # ── L3 spec-driven planning: orchestrator entry point + adapters ──────
 
     def _l3_orchestrator_dispatch(self, directive: dict):
+        """Log-and-forward wrapper: every FAILED result is recorded with the
+        directive kind, so a failed dispatch is not invisible in the trial
+        log. 2026-12 smelt_iron r4q5/r3q3: subtask 2 returned a FAILED string
+        with no log line at all, and there was no way to tell what it was.
+        No secrets: only the kind and the (already textual) result.
+        """
+        result = self._l3_orchestrator_dispatch_impl(directive)
+        try:
+            if isinstance(result, str) and result.startswith("FAILED"):
+                kind = (directive.get("kind") if isinstance(directive, dict)
+                        else None)
+                # Same shape as the other agent.py lines ([name] ...), so it
+                # lands in the trial log beside the planner's own output.
+                print(f"[{self.name}] L3 dispatch FAILED kind={kind} -> "
+                      f"{result[:200]}", flush=True)
+        except Exception:
+            pass  # logging must never change dispatch behaviour
+        return result
+
+    def _l3_orchestrator_dispatch_impl(self, directive: dict):
         """dispatch_fn for plan_orchestrator: send a directive via api, wait
         for completion, return a result string. Directive shape from L3:
         {"kind": "MINE", "target": "iron_ore", "count": 16, ...}.
