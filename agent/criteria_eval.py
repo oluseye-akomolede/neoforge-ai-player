@@ -37,9 +37,10 @@ _BLOCK_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Blocks no bot can break in survival (hardness -1). A clear/excavate criterion
-# demands `air` at every cell in its box; where a cell ends up holding one of
-# these, no amount of digging can make it air, so the clause can never pass.
+# Blocks no bot can make air by digging. A clear/excavate criterion demands
+# `air` at every cell in its box; where a cell ends up holding one of these,
+# no amount of digging can make it air, so the clause can never pass.
+# (Not every entry is hardness -1: see is_unbreakable's docstring.)
 # Requiring air there is a criteria bug, not a failed build (2026-12 build_hut:
 # the clear ran in the Nether and its top layer sat on the y=124 bedrock roof,
 # so "block at (0,124,0) is minecraft:bedrock (wanted minecraft:air)" looped
@@ -57,8 +58,12 @@ _UNBREAKABLE_BLOCKS = frozenset({
     "minecraft:end_portal",
     "minecraft:nether_portal",
     "minecraft:reinforced_deepslate",
-    "minecraft:spawner",        # reads back so; registry id is mob_spawner
-    "minecraft:mob_spawner",    # keep both: a gateway may pass either spelling
+    # Kept in both spellings on purpose; see is_unbreakable's docstring. A mod
+    # in this pack (ApothicSpawners) overrides the spawner block, so block_at's
+    # registry lookup yields "minecraft:spawner" while the block-entity id and
+    # vanilla's registry report "minecraft:mob_spawner".
+    "minecraft:spawner",
+    "minecraft:mob_spawner",
     "minecraft:jigsaw",
     "minecraft:light",
     "minecraft:moving_piston",
@@ -75,13 +80,18 @@ def is_unbreakable(block_id: str) -> bool:
     removed by placing/lighting rules, so no dig ever yields air there —
     which is the property this guard exists to encode.
 
-    Ids are compared against what `block_at` actually returns, which is the
-    Java block name, not always the registry id. They agree for almost every
-    block, but not all: placing `minecraft:mob_spawner` reads back as
-    `minecraft:spawner` (verified 2026-12-08 against the live test server,
-    `data get block` -> id "minecraft:mob_spawner", `block_at` ->
-    "minecraft:spawner"). The set therefore carries the `block_at` spelling,
-    because that is the string the guard is handed.
+    Ids are compared against what `block_at` returns. `BotPlayer.blockAt` is
+    `BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString()`, i.e. the
+    registry key of the block instance actually placed in the world. That is
+    the registry id for almost every block. The spawner is the exception:
+    the mod ApothicSpawners (ApothicSpawners-1.21.1-1.3.4.jar, in /data/mods)
+    overrides the spawner block, so `getKey` yields `minecraft:spawner` while
+    vanilla's own registry and the block-entity's `id` both say
+    `minecraft:mob_spawner`. Verified 2026-12-08 on the live test server:
+    `setblock 36 77 49 minecraft:spawner`; `data get block 36 77 49` -> id
+    "minecraft:mob_spawner"; `block_at(Forge, 36,77,49)` -> "minecraft:spawner".
+    Both spellings are therefore carried, since the guard's string depends on
+    the pack's block overrides, not on a naming convention.
     """
     b = str(block_id or "").strip().lower()
     if ":" not in b:
