@@ -916,6 +916,101 @@ def test_criteria_not_evaluated_after_travel_out_of_dimension():
     check("plan continues", cont is True, f"cont={cont}")
 
 
+def test_after_a_named_dimension_trip_non_coordinate_steps_still_run():
+    """Reviewer finding 1 at dea6bda: the guard was broader than the spec.
+    An order that NAMES the nether keeps its TELEPORT (correct), but every
+    later non-coordinate step was then refused across the dimension change,
+    consuming an attempt each time until the plan burned out. That is the path
+    this change exists to allow.
+    KILLS: _dimension_mismatch refusing a non-coordinate directive.
+    """
+    print("\n8g. after a NAMED trip, non-coordinate steps are not refused")
+    plan = _plan(criteria="ore is stored", n=1)
+    plan.task = "go to the nether and store the ore in a chest"
+    store = {"kind": "STORE_ALL", "extra": {"container": "chest"}}
+    # NOT pre-stamped: the record is produced by the real _step, which is the
+    # behaviour under test. A pre-stamped fixture would agree with either code.
+    dispatched_seen = []
+
+    def _dispatch(d):
+        dispatched_seen.append(dict(d))
+        return "COMPLETED STORE_ALL"
+
+    with mock.patch.object(plan_orchestrator, "_current_dimension",
+                           return_value=NETHER), \
+         mock.patch.object(l3_planner, "call_exec",
+                           side_effect=lambda **kw: ([dict(store)], "c")), \
+         mock.patch.object(plan_orchestrator.plan_store, "write"), \
+         mock.patch.object(plan_orchestrator.telemetry, "push"), \
+         mock.patch.object(plan_orchestrator, "evaluate_criteria",
+                           return_value=(True, "m", "done")):
+        sub = plan.subtasks[0]
+        cont = plan_orchestrator._step(
+            plan, sub, "m", _dispatch, lambda: "world", dim_list=[],
+            cancel_event=None)
+    dispatched = [str(d.get("kind", "")).upper() for d in dispatched_seen]
+    check("the STORE_ALL was not stamped with a grounding dimension",
+          not any(plan_orchestrator._GROUNDED_DIM_KEY in d
+                  for d in dispatched_seen), f"seen={dispatched_seen}")
+    check("_is_coordinate_directive(STORE_ALL) is False",
+          not plan_orchestrator._is_coordinate_directive(store), "")
+    check("the STORE_ALL was dispatched", dispatched == ["STORE_ALL"],
+          f"dispatched={dispatched}")
+    check("it was not refused on the dimension", sub.error is None,
+          f"error={sub.error}")
+    check("no attempt was consumed by a refusal", sub.attempts == 0,
+          f"attempts={sub.attempts}")
+
+
+def test_a_stale_stamp_on_a_non_coordinate_step_does_not_refuse_it():
+    """Reviewer finding 1's second half: the record is never rewritten, so a
+    plan persisted BEFORE this fix can carry a stale stamp on a non-coordinate
+    step. The guard must ignore it, not refuse and consume an attempt.
+    KILLS: _dimension_mismatch checking every directive.
+    """
+    print("\n8i. a stale grounding stamp on a non-coordinate step is ignored")
+    plan = _plan(criteria="ore is stored", n=1)
+    plan.task = "go to the nether and store the ore in a chest"
+    store = {"kind": "STORE_ALL", "extra": {"container": "chest"},
+             plan_orchestrator._GROUNDED_DIM_KEY: NETHER}
+    cont, dispatched, sub = _run_step_in_dim(
+        plan, [store], lambda d: "COMPLETED STORE_ALL", MAIN)
+    check("the STORE_ALL was dispatched in the overworld",
+          dispatched == ["STORE_ALL"], f"dispatched={dispatched}")
+    check("the stale stamp caused no refusal", sub.error is None,
+          f"error={sub.error}")
+    check("no attempt was consumed", sub.attempts == 0, f"attempts={sub.attempts}")
+    # And a coordinate step with the same stale stamp IS still refused.
+    coord = {"kind": "BUILD", "x": 0, "y": 70, "z": 0,
+             plan_orchestrator._GROUNDED_DIM_KEY: NETHER}
+    plan2 = _plan(criteria="hut", n=1)
+    _c, disp2, sub2 = _run_step_in_dim(plan2, [coord], lambda d: "COMPLETED", MAIN)
+    check("a coordinate step with a stale stamp is still refused",
+          disp2 == [] and sub2.error and "dimension_mismatch" in sub2.error,
+          f"dispatched={disp2} error={sub2.error}")
+
+
+def test_coordinate_steps_are_still_refused_across_dimensions():
+    """The narrowing must not be a loosening: coordinate steps stay guarded.
+    KILLS: gating on the wrong predicate.
+    """
+    print("\n8h. coordinate steps stay guarded across dimensions")
+    for d, want in (
+        ({"kind": "BUILD", "x": 0, "y": 70, "z": 0}, True),
+        ({"kind": "CLEAR", "x1": 0, "y1": 70, "z1": 0}, True),
+        ({"kind": "MINE", "target": "iron_ore"}, False),
+        ({"kind": "MINE", "target": "iron_ore", "x": 1}, True),
+        ({"kind": "GOTO", "x": 1, "y": 70, "z": 1}, True),
+        ({"kind": "GOTO", "target": "home"}, False),
+        ({"kind": "COMBAT", "target": "zombie"}, False),
+        ({"kind": "SEND_ITEM", "target": "chat"}, False),
+        ({"kind": "CHAT", "text": "hi"}, False),
+    ):
+        got = plan_orchestrator._is_coordinate_directive(d)
+        check(f"{d.get('kind')} {sorted(set(d) & {'x','x1','target'})} -> {want}",
+              got is want, f"got={got}")
+
+
 def main():
     for fn in (test_invented_kind_is_not_dispatched,
                test_skill_exemption_is_exact_equality_not_prefix,
@@ -945,7 +1040,10 @@ def main():
                test_grounding_is_recorded_and_never_rewritten,
                test_nether_grounded_step_is_not_dispatched_in_overworld,
                test_same_dimension_grounded_step_dispatches,
-               test_criteria_not_evaluated_after_travel_out_of_dimension):
+               test_criteria_not_evaluated_after_travel_out_of_dimension,
+               test_after_a_named_dimension_trip_non_coordinate_steps_still_run,
+               test_a_stale_stamp_on_a_non_coordinate_step_does_not_refuse_it,
+               test_coordinate_steps_are_still_refused_across_dimensions):
         fn()
     print()
     if failures:

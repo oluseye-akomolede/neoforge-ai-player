@@ -1203,25 +1203,33 @@ def _has_coordinates(d: dict[str, Any]) -> bool:
         d.get(k) is not None for k in ("x1", "y1", "z1"))
 
 
-def _is_coordinate_step(directives: list[dict[str, Any]]) -> bool:
-    """True when any directive's outcome depends on block coordinates.
+def _is_coordinate_directive(d: Any) -> bool:
+    """True when this one directive's outcome depends on block coordinates.
 
     BUILD/CLEAR/DIG/EXCAVATE always do. MINE and GOTO only when they were
     issued at coordinates (a bare MINE searches locally and is fine anywhere).
+    Anything else (STORE_ALL, COMBAT, SEND_ITEM, CHAT, ...) means the same
+    thing in every dimension, so a dimension change must never refuse it:
+    an order that legitimately travels would otherwise burn its later steps
+    to MAX_ATTEMPTS (reviewer finding 1, dea6bda).
     """
-    for d in directives:
-        if not isinstance(d, dict):
-            continue
-        kind = str(d.get("kind", "")).upper()
-        if kind in ("BUILD", "CLEAR", "DIG", "EXCAVATE"):
-            return True
-        if kind in ("MINE", "GOTO") and _has_coordinates(d):
-            return True
+    if not isinstance(d, dict):
+        return False
+    kind = str(d.get("kind", "")).upper()
+    if kind in ("BUILD", "CLEAR", "DIG", "EXCAVATE"):
+        return True
+    if kind in ("MINE", "GOTO") and _has_coordinates(d):
+        return True
     return False
 
 
+def _is_coordinate_step(directives: list[dict[str, Any]]) -> bool:
+    """True when any directive's outcome depends on block coordinates."""
+    return any(_is_coordinate_directive(d) for d in directives)
+
+
 def _record_grounding(directives: list[dict[str, Any]], dim: str) -> None:
-    """Stamp the bot's dimension on every coordinate-carrying directive.
+    """Stamp the bot's dimension on each coordinate-carrying directive.
 
     Recorded at derivation time (first sight of the directives), never
     rewritten: the point of the record is what dimension the model's
@@ -1231,7 +1239,8 @@ def _record_grounding(directives: list[dict[str, Any]], dim: str) -> None:
     if not dim:
         return
     for d in directives:
-        if isinstance(d, dict) and d.get(_GROUNDED_DIM_KEY) is None:
+        if (_is_coordinate_directive(d)
+                and d.get(_GROUNDED_DIM_KEY) is None):
             d[_GROUNDED_DIM_KEY] = dim
 
 
@@ -1240,7 +1249,7 @@ def _dimension_mismatch(directives: list[dict[str, Any]], current: str) -> str |
     if not current:
         return None
     for d in directives:
-        if not isinstance(d, dict):
+        if not _is_coordinate_directive(d):
             continue
         grounded = d.get(_GROUNDED_DIM_KEY)
         if grounded and grounded != current:

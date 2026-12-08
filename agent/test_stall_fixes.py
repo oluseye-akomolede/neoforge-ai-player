@@ -287,3 +287,120 @@ class DispatchFailureIsVisibleTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class UnrequestedDimensionTravelTest(unittest.TestCase):
+    """Spec forbid-unrequested-dimension-travel (row 5192c8eb / f015ab39):
+    a plan must not gain cross-dimension travel the order did not ask for,
+    and a coordinate-grounded step must not be run in another dimension.
+
+    2026-12 build_hut r4q1/r4q5: the bot TELEPORTed to the Nether for quartz,
+    never returned, and the clear at (0,118,0) — grounded in the Nether, where
+    y=124 is the roof — looped in the overworld.
+    """
+
+    MAIN = "minecraft:overworld"
+
+    def _status(self, dim):
+        return mock.patch.object(plan_orchestrator, "_current_dimension",
+                                 return_value=dim)
+
+    # --- the drop ---------------------------------------------------------
+
+    def test_unrequested_nether_teleport_is_dropped(self):
+        # KILLS: dispatching every TELEPORT the planner emits.
+        d = {"kind": "TELEPORT", "x": 0, "y": 70, "z": 0,
+             "extra": {"dimension": "minecraft:the_nether"}}
+        kept, dropped = plan_orchestrator._drop_unrequested_travel(
+            [d], "Build a 5x5 hut", self.MAIN)
+        self.assertEqual(kept, [])
+        self.assertEqual(dropped, [d])
+
+    def test_requested_nether_teleport_is_kept(self):
+        # The rule is "unrequested", not "no travel". KILLS: dropping all travel.
+        d = {"kind": "TELEPORT", "x": 0, "y": 70, "z": 0,
+             "extra": {"dimension": "minecraft:the_nether"}}
+        kept, dropped = plan_orchestrator._drop_unrequested_travel(
+            [d], "Get to the nether and mine glowstone", self.MAIN)
+        self.assertEqual(kept, [d])
+        self.assertEqual(dropped, [])
+
+    def test_same_dimension_teleport_is_kept(self):
+        d = {"kind": "TELEPORT", "x": 5, "y": 70, "z": 5,
+             "extra": {"dimension": self.MAIN}}
+        kept, dropped = plan_orchestrator._drop_unrequested_travel(
+            [d], "Walk to the hill", self.MAIN)
+        self.assertEqual(kept, [d])
+
+    def test_short_dimension_name_in_the_order_counts_as_named(self):
+        d = {"kind": "TELEPORT", "x": 0, "y": 70, "z": 0,
+             "extra": {"dimension": "minecraft:the_nether"}}
+        kept, _ = plan_orchestrator._drop_unrequested_travel(
+            [d], "go nether-side and bring me quartz", self.MAIN)
+        self.assertEqual(kept, [d])
+
+    def test_the_rest_of_the_step_survives_a_dropped_travel(self):
+        tele = {"kind": "TELEPORT", "x": 0, "y": 70, "z": 0,
+                "extra": {"dimension": "minecraft:the_nether"}}
+        mine = {"kind": "MINE", "target": "minecraft:quartz", "count": 10}
+        kept, dropped = plan_orchestrator._drop_unrequested_travel(
+            [tele, mine], "Build a hut", self.MAIN)
+        self.assertEqual(kept, [mine])
+        self.assertEqual(dropped, [tele])
+
+    def test_unknown_current_dimension_drops_nothing(self):
+        # An unreadable position must not be read as "any travel is wrong".
+        d = {"kind": "TELEPORT", "x": 0, "y": 70, "z": 0,
+             "extra": {"dimension": "minecraft:the_nether"}}
+        kept, dropped = plan_orchestrator._drop_unrequested_travel([d], "hut", "")
+        self.assertEqual(kept, [d])
+        self.assertEqual(dropped, [])
+
+    # --- the grounding record --------------------------------------------
+
+    def test_grounding_is_recorded_once_and_not_rewritten(self):
+        # KILLS: re-stamping on every attempt (the record would follow the bot
+        # and the guard could never fire).
+        d = {"kind": "BUILD", "x": 0, "y": 118, "z": 0, "target": "clear"}
+        plan_orchestrator._record_grounding([d], "minecraft:the_nether")
+        plan_orchestrator._record_grounding([d], self.MAIN)
+        self.assertEqual(d[plan_orchestrator._GROUNDED_DIM_KEY],
+                         "minecraft:the_nether")
+
+    def test_grounding_is_skipped_when_dimension_is_unknown(self):
+        d = {"kind": "BUILD", "x": 0, "y": 118, "z": 0}
+        plan_orchestrator._record_grounding([d], "")
+        self.assertNotIn(plan_orchestrator._GROUNDED_DIM_KEY, d)
+
+    def test_nether_grounded_clear_in_overworld_is_a_mismatch(self):
+        # The exact 2026-12 shape. KILLS: judging a foreign-dimension step.
+        d = {"kind": "BUILD", "x": 0, "y": 118, "z": 0,
+             plan_orchestrator._GROUNDED_DIM_KEY: "minecraft:the_nether"}
+        reason = plan_orchestrator._dimension_mismatch([d], self.MAIN)
+        self.assertIsNotNone(reason)
+        self.assertIn("minecraft:the_nether", reason)
+        self.assertIn("minecraft:overworld", reason)
+
+    def test_same_dimension_step_has_no_mismatch(self):
+        d = {"kind": "BUILD", "x": 0, "y": 118, "z": 0,
+             plan_orchestrator._GROUNDED_DIM_KEY: self.MAIN}
+        self.assertIsNone(plan_orchestrator._dimension_mismatch([d], self.MAIN))
+
+    def test_ungrounded_step_has_no_mismatch(self):
+        d = {"kind": "BUILD", "x": 0, "y": 118, "z": 0}
+        self.assertIsNone(plan_orchestrator._dimension_mismatch([d], self.MAIN))
+
+    def test_unknown_current_dimension_has_no_mismatch(self):
+        d = {"kind": "BUILD", "x": 0, "y": 118, "z": 0,
+             plan_orchestrator._GROUNDED_DIM_KEY: "minecraft:the_nether"}
+        self.assertIsNone(plan_orchestrator._dimension_mismatch([d], ""))
+
+    def test_a_bare_mine_is_not_a_coordinate_step(self):
+        # A local search MINE carries no coordinates and is fine anywhere.
+        # KILLS: treating every MINE as coordinate-bound.
+        self.assertFalse(plan_orchestrator._is_coordinate_step(
+            [{"kind": "MINE", "target": "minecraft:stone"}]))
+
+    def test_a_mine_at_coordinates_is_a_coordinate_step(self):
+        self.assertTrue(plan_orchestrator._is_coordinate_step(
+            [{"kind": "MINE", "target": "minecraft:stone", "x": 3, "y": 40, "z": 3}]))
