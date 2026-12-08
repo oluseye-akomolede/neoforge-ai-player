@@ -25,18 +25,25 @@ Phase 2 (chest read-back, known-chests memory, map PNG) is a separate row.
 | | today | after |
 |---|---|---|
 | glasses have any endpoint | none | `GET /api/glasses/status` on its own listener |
-| glasses can write | n/a | nothing — GET only, one path, bearer token |
+| glasses can write | n/a | nothing — GET only, one path, no token |
 | glasses reach dashboard routes | every route, via port 5000 | none — 5001 answers 404 for them |
 | per-bot view text | none assembled | `view_text`, <= 300 chars, answer first |
 | inventory cost | `/api/bots/{name}/holdings` reads the vault and the mod per request | live read cached 30 s |
+| response time under a slow mod | unbounded | always < 1 s, serving stale data with its age |
 
-Lead rulings at 17:57Z (row 67bbc002), after the facts below: the route goes on
-a **second listener, port 5001**, in the same process, behind
-`Authorization: Bearer $GLASSES_TOKEN` (k8s secret; the listener refuses to
-start unset), fronted by its own ClusterIP Service `aibot-glasses:5001`. Port
-5000 is not opened to the bridge and gains no route. `benchmark` is dropped —
-there is no source, and an eval's `/tmp` table must never be scraped.
-`actions[]` is out of phase 1; actions go through the lead.
+Lead rulings at 17:57Z (row 67bbc002), amended 18:07Z (row ee9f8004, tested on
+the platform): the route goes on a **second listener, port 5001**, in the same
+process, fronted by its own ClusterIP Service `aibot-glasses:5001`. Port 5000
+is not opened to the bridge and gains no route. The listener separation is what
+keeps the POST routes away from the bridge. **No token**: the bridge reads the
+ClusterIP directly, the feed is non-secret by spec and NetworkPolicy is not
+relied on, so a bearer token was ruled not worth it in phase 1. Every response
+is **under 1 s**: the handler serves the last cached snapshot and never blocks
+on a refresh (0.8 s bound per mod call, concurrent or off-path), returning
+stale data with its age when the mod hangs. The bridge itself times out at 3 s
+and caches 30 s. `benchmark` is dropped — there is no source, and an eval's
+`/tmp` table must never be scraped. `actions[]` is out of phase 1; actions go
+through the lead.
 
 ## Source facts (read before writing this, at 7a85070 + 3b32605)
 

@@ -6,13 +6,12 @@ The glasses endpoint MUST be served from a **second FastAPI app on its own
 listener** in the same process, bound to a separate port (5001), and MUST NOT
 be added to the dashboard app on port 5000. That listener MUST serve only
 `GET /api/glasses/status`: every other path MUST be 404, including every
-dashboard route. The listener MUST require `Authorization: Bearer <token>`
-compared in constant time against the `GLASSES_TOKEN` environment variable,
-and MUST return 401 without a valid token.
+dashboard route.
 
-The process MUST refuse to start the glasses listener when `GLASSES_TOKEN` is
-unset or empty, and MUST log that refusal plainly; it MUST NOT start an
-unauthenticated listener and MUST NOT silently skip starting it.
+The glasses read carries **no token**: the feed is non-secret by spec and
+cluster NetworkPolicy is not relied on, so a read token was ruled not worth
+it in phase 1. The separation of listeners is what keeps the POST routes away
+from the bridge; the bridge reaches the ClusterIP and cluster DNS directly.
 
 Port 5000 and its ClusterIP Service are not changed. A separate ClusterIP
 Service (`aibot-glasses:5001`) fronts the glasses listener; adding it is a
@@ -23,19 +22,10 @@ manifest edit, applying it is the lead's.
   path is requested on the glasses listener
 - **THEN** the answer is 404
 
-#### Scenario: No token means 401
-- **WHEN** the glasses route is requested with no `Authorization` header, a
-  wrong token, or a non-Bearer scheme
-- **THEN** the answer is 401 and no data is returned
-
-#### Scenario: The right token returns the body
-- **WHEN** the glasses route is requested with `Authorization: Bearer $GLASSES_TOKEN`
-- **THEN** the answer is 200 with the specified JSON
-
-#### Scenario: Unset token refuses to start
-- **WHEN** `GLASSES_TOKEN` is unset or empty
-- **THEN** the glasses listener is not started
-- **AND** the log states why, by name
+#### Scenario: The read needs no credentials
+- **WHEN** `GET /api/glasses/status` is requested with no `Authorization`
+  header
+- **THEN** the answer is 200 with the specified JSON, not 401
 
 #### Scenario: The dashboard listener is untouched
 - **WHEN** the glasses listener is added
@@ -115,6 +105,33 @@ than raising (no 500).
 - **WHEN** no bots are running
 - **THEN** the response is 200 with `bots == []` and a `status_line` that
   says so
+
+### Requirement: Always Under One Second
+
+Every request to the glasses endpoint MUST be answered in under 1 s, always.
+The handler MUST serve the last cached per-bot snapshot and MUST NOT block on
+a live refresh: any refresh it performs MUST be bounded (0.8 s per mod call)
+and MUST run concurrently or off the request path. When a refresh times out or
+fails, the response MUST carry the stale value **with its age** and
+`server.up` false, and MUST still answer in under 1 s. The bridge's own client
+timeout is 3 s and caches 30 s, so a slow response is a failure the glasses
+show.
+
+#### Scenario: A hanging mod still answers fast
+- **WHEN** the mod status call hangs past the 0.8 s bound
+- **THEN** the response is 200 in under 1 s
+- **AND** it carries the stale snapshot with `server.up == false`
+- **AND** the payload states the age of the stale data
+
+#### Scenario: A cold cache answers fast too
+- **WHEN** the endpoint is called with no cached snapshot at all and the mod
+  is slow
+- **THEN** the response is still in under 1 s, with an empty or partially
+  filled body and `server.up == false`, never a block
+
+#### Scenario: A healthy mod is answered from fresh data
+- **WHEN** the mod answers within the 0.8 s bound
+- **THEN** the response is in under 1 s and `server.up` is true
 
 ### Requirement: Live Reads Are Cached And Reuse Observe Data
 

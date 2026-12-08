@@ -1,7 +1,7 @@
 # Tasks — G2 glasses status endpoint (phase 1)
 
 Lead rulings 17:57Z (67bbc002): second listener 5001, bearer from env
-`GLASSES_TOKEN`, separate ClusterIP `aibot-glasses:5001`; state derived from
+no token, separate ClusterIP `aibot-glasses:5001`; state derived from
 plan; since in-memory; blocks retained from observe; server.up from the status
 call; push_server_snapshot NOT wired; benchmark dropped; no actions[].
 
@@ -34,22 +34,23 @@ call; push_server_snapshot NOT wired; benchmark dropped; no actions[].
 - [ ] 3.1 Second FastAPI app on port 5001, same process, serving only
       `GET /api/glasses/status`; every other path 404. No route added to the
       5000 app.
-- [ ] 3.2 Bearer auth against `GLASSES_TOKEN`, `hmac.compare_digest`; 401 on
-      missing/wrong/non-Bearer.
-- [ ] 3.3 Refuse to start that listener when `GLASSES_TOKEN` is unset/empty,
-      with a named log line; never start unauthenticated, never skip silently.
-- [ ] 3.4 `view_text` builder: answer first, deterministic 300-char cap.
-- [ ] 3.5 30 s per-bot TTL cache for live reads; failures not cached as values.
-- [ ] 3.6 No secrets/hostnames in the payload.
-- [ ] 3.7 Manifest edits (write only, apply is the lead's): ClusterIP Service
-      `aibot-glasses:5001`, and `GLASSES_TOKEN` from a k8s secret in the
-      deployment. Reference the secret by name only; no value in the repo.
+- [ ] 3.2 Serve the last cached per-bot snapshot and never block on a
+      refresh: bounded 0.8 s per mod call, run concurrently or off-request;
+      on timeout answer < 1 s with the stale snapshot, `server.up=false`, and
+      the data's age in the payload.
+- [ ] 3.3 `view_text` builder: answer first, deterministic 300-char cap.
+- [ ] 3.4 30 s per-bot TTL cache for live reads; failures not cached as values.
+- [ ] 3.5 No secrets/hostnames in the payload.
+- [ ] 3.6 Manifest edits (write only, apply is the lead's): ClusterIP Service
+      `aibot-glasses:5001`. No token, no secret in phase 1.
 
 ## 4. Tests
 
 - [ ] 4.1 Dashboard path on 5001 -> 404; glasses path absent from 5000.
-- [ ] 4.2 No token / wrong token / non-Bearer -> 401; right token -> 200.
-- [ ] 4.3 Unset `GLASSES_TOKEN` -> listener not started, named log line.
+- [ ] 4.2 No `Authorization` header -> 200 with the body (no token in
+      phase 1).
+- [ ] 4.3 Hanging mod -> 200 in < 1 s with stale data, `up=false`, and an
+      age; cold cache with a slow mod also < 1 s. Wall-clock assertion.
 - [ ] 4.4 300-char cap: exactly <= 300, identical across two calls; answer
       preserved whole.
 - [ ] 4.5 `state` busy/idle derived from plan; no new runner field.
