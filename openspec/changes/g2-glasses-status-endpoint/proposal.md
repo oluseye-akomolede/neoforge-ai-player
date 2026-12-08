@@ -24,10 +24,19 @@ Phase 2 (chest read-back, known-chests memory, map PNG) is a separate row.
 
 | | today | after |
 |---|---|---|
-| glasses have any endpoint | none | `GET /api/glasses/status` |
-| glasses can write | n/a | nothing — one route, read-only |
+| glasses have any endpoint | none | `GET /api/glasses/status` on its own listener |
+| glasses can write | n/a | nothing — GET only, one path, bearer token |
+| glasses reach dashboard routes | every route, via port 5000 | none — 5001 answers 404 for them |
 | per-bot view text | none assembled | `view_text`, <= 300 chars, answer first |
 | inventory cost | `/api/bots/{name}/holdings` reads the vault and the mod per request | live read cached 30 s |
+
+Lead rulings at 17:57Z (row 67bbc002), after the facts below: the route goes on
+a **second listener, port 5001**, in the same process, behind
+`Authorization: Bearer $GLASSES_TOKEN` (k8s secret; the listener refuses to
+start unset), fronted by its own ClusterIP Service `aibot-glasses:5001`. Port
+5000 is not opened to the bridge and gains no route. `benchmark` is dropped —
+there is no source, and an eval's `/tmp` table must never be scraped.
+`actions[]` is out of phase 1; actions go through the lead.
 
 ## Source facts (read before writing this, at 7a85070 + 3b32605)
 
@@ -48,12 +57,11 @@ Phase 2 (chest read-back, known-chests memory, map PNG) is a separate row.
   `ClusterIP 10.107.19.170`.
 - **Consequence for the glasses.** ClusterIP means the bridge has to reach it
   from inside the cluster (a pod, or a port-forward). Whatever path the bridge
-  uses to reach port 5000 reaches *every* route on it, not only the new one.
-  "The glasses get only the new route" can be made true when the bridge is
-  given only that path; it cannot be made true by this route, which is a
-  sibling of the POST routes on the same listener. Narrowing what is reachable
-  per client needs a separate listener or an ingress rule — out of phase 1
-  scope, and a decision for the lead before the bridge is wired.
+  uses to reach port 5000 reaches *every* route on it, not only the new one;
+  the earlier draft's note that "giving the bridge only the new path" is a
+  wiring choice was rejected for that reason. Ruling: separate listener.
+  Glasses reach port 5001, whose only route is `GET /api/glasses/status`;
+  port 5000 keeps every route it has and the glasses have no path to it.
 
 **b. Field provenance.** Fields come from two places: `shared_state.snapshot()`
 (`agent/dashboard/state.py:56`), which holds `{version, bots, server}`, and the
@@ -78,11 +86,21 @@ pushed from `agent/agent.py:5128`.
 | `alerts[]` | no alert source in phase 1 | empty, and the response says `"alerts": []` |
 | `status_line` | new | build from `server.up`, player count, bot count |
 
-\* Note: the eval suite writes `TABLE.txt`/`table.json` per pass, but those sit
-in a scratch directory on the eval host, not on the agent's volume. The score
-the glasses show should not be scraped from a `/tmp` path.
+\* Ruling: `benchmark` is **dropped from phase 1**. The eval suite's
+`TABLE.txt`/`table.json` sit in a scratch directory on the eval host, not on
+the agent's volume, and must never be scraped.
 
-The design note's field `bots[].sees.blocks` is the one place the snapshot is
-thin: `_observe` fetches blocks for the observation prompt and then drops them.
-Either push them (payload grows by the block list each tick) or read them on
-request with the same 30 s cache as inventory. The second keeps the push lean.
+`bots[].sees.blocks`: `_observe` fetches blocks for the observation prompt
+(capped at 20 for the prompt) and then drops them. Ruling: retain what is
+already fetched, top few by count, and serve that — no new mod call, and no
+new observe tick from the endpoint.
+
+`bots[].state` / `bots[].since`: `state` is derived at the push point from the
+existing plan (`_plan_steps` / `_plan_instruction`, `agent/agent.py:531`), with
+no new runner bookkeeping: busy when a plan is active, else idle. `since` is an
+in-memory timestamp set when `plan.instruction` changes; null after a restart
+is spec'd and acceptable.
+
+`server.up` / `server.players`: `shared_state.server` stays unwired
+(`push_server_snapshot` still has no callers). `up` is whether the status call
+in the current cache window succeeded; `players` comes from `api.players()`.
