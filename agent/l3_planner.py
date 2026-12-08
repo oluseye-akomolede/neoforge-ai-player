@@ -1097,10 +1097,12 @@ RAW DIRECTIVE REFERENCE (fallback — use ONLY when NO skill above covers the su
                      emit a TELEPORT with x=0,y=0,z=0 AND no dimension change.
                      ONLY when the order itself asks for another dimension or
                      for something that exists ONLY there. Gathering ordinary
-                     materials (stone, wood, iron, quartz) is done in the
-                     dimension the bot is already in: a TELEPORT to another
-                     dimension on such an order is dropped before dispatch and
-                     wastes the step. Blocks with the same name exist in
+                     materials (stone, wood, iron) is done in the dimension the
+                     bot is already in: a TELEPORT to another dimension on such
+                     an order is dropped before dispatch and wastes the step.
+                     Nether quartz is the counter-example — it exists only in
+                     the Nether, so an order for quartz DOES justify the trip.
+                     Blocks with the same name exist in
                      several dimensions — being in the overworld is not a
                      reason to leave it.
   SEND_ITEM        — {{ "kind":"SEND_ITEM", "target":"<player>", "extra":{{"item":"minecraft:diamond","count":4}} }}
