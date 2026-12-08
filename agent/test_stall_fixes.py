@@ -66,9 +66,18 @@ class ImpossibleCriterionGateTest(unittest.TestCase):
         narrowing the set back to bedrock-only.
         """
         from criteria_eval import is_unbreakable
+        # Anchored on an explicit list, not on the set itself: iterating
+        # _UNBREAKABLE_BLOCKS cannot detect an entry going missing, because
+        # the loop simply shrinks. (That mutant survived before this fix.)
         for block in ("minecraft:bedrock", "minecraft:barrier",
                       "minecraft:reinforced_deepslate", "minecraft:end_portal",
-                      "minecraft:spawner", "minecraft:command_block"):
+                      "minecraft:end_portal_frame", "minecraft:spawner",
+                      "minecraft:mob_spawner", "minecraft:command_block",
+                      "minecraft:chain_command_block",
+                      "minecraft:repeating_command_block",
+                      "minecraft:structure_block", "minecraft:structure_void",
+                      "minecraft:jigsaw", "minecraft:light",
+                      "minecraft:moving_piston", "minecraft:nether_portal"):
             with self.subTest(block=block):
                 self.assertTrue(is_unbreakable(block), block)
         # And an ordinary block is still breakable: the set must not widen into
@@ -76,6 +85,20 @@ class ImpossibleCriterionGateTest(unittest.TestCase):
         for block in ("minecraft:stone", "minecraft:dirt", "minecraft:oak_log"):
             with self.subTest(block=block):
                 self.assertFalse(is_unbreakable(block), block)
+
+    def test_both_spawner_spellings_are_unbreakable(self):
+        """The id the guard is handed is the `block_at` spelling.
+
+        2026-12-08, live test server: `setblock ... minecraft:spawner` then
+        `data get block` reports id "minecraft:mob_spawner" (the registry id),
+        but `block_at` (Java block name) reports "minecraft:spawner". The
+        criteria compare against block_at output, so accepting only the
+        registry spelling would silently never match a real spawner -- the
+        same class of bug as omitting it. KILLS: dropping either spelling.
+        """
+        from criteria_eval import is_unbreakable
+        self.assertTrue(is_unbreakable("minecraft:spawner"))
+        self.assertTrue(is_unbreakable("minecraft:mob_spawner"))
 
     def test_void_position_is_still_impossible(self):
         # The pre-existing gate must not regress.

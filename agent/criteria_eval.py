@@ -57,15 +57,32 @@ _UNBREAKABLE_BLOCKS = frozenset({
     "minecraft:end_portal",
     "minecraft:nether_portal",
     "minecraft:reinforced_deepslate",
-    "minecraft:spawner",
+    "minecraft:spawner",        # reads back so; registry id is mob_spawner
+    "minecraft:mob_spawner",    # keep both: a gateway may pass either spelling
     "minecraft:jigsaw",
     "minecraft:light",
+    "minecraft:moving_piston",
 })
 
 
 def is_unbreakable(block_id: str) -> bool:
-    """True if `block_id` cannot be broken in survival (so 'make it air' is
-    impossible). Namespaced or bare ids are both accepted."""
+    """True if `block_id` cannot be made air by digging (so demanding air at
+    that cell is impossible). Namespaced or bare ids are both accepted.
+
+    The rule is "digging cannot make it air", NOT "hardness is -1". Two
+    entries here are not hardness -1 at all: `nether_portal` and `light`.
+    A portal block is replaced rather than mined, and a light block is only
+    removed by placing/lighting rules, so no dig ever yields air there —
+    which is the property this guard exists to encode.
+
+    Ids are compared against what `block_at` actually returns, which is the
+    Java block name, not always the registry id. They agree for almost every
+    block, but not all: placing `minecraft:mob_spawner` reads back as
+    `minecraft:spawner` (verified 2026-12-08 against the live test server,
+    `data get block` -> id "minecraft:mob_spawner", `block_at` ->
+    "minecraft:spawner"). The set therefore carries the `block_at` spelling,
+    because that is the string the guard is handed.
+    """
     b = str(block_id or "").strip().lower()
     if ":" not in b:
         b = f"minecraft:{b}"
