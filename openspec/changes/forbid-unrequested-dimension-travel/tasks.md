@@ -43,7 +43,8 @@ Code: dea6bda.
       same-dimension step must stay unaffected). Reviewer findings at dea6bda:
       the guard was narrow-only after e3532f6 -- coordinate steps are grounded
       and refused, non-coordinate steps are neither stamped nor checked.
-- [ ] 3.6 Reviewer PASS on the code.
+- [x] 3.6 Reviewer PASS on the code: PASS at e3532f6 (review e9cc8f4,
+      tip afc2f78). Minor (dead _COORDINATE_KINDS) closed at 277bccb.
 
 ## 4. After code lands
 
