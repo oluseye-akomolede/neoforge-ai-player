@@ -87,7 +87,29 @@ The live-server behaviour (a real bot travelling and continuing) was not
 re-driven; I verified the decision functions and the guard's effect on attempts
 in-process. The mod-side dispatch is unchanged by this commit.
 
+## Update — minor closed at 277bccb (tip cc9b5b8)
+
+`_is_coordinate_directive` now reads `_COORDINATE_KINDS`, with `_SEARCHABLE_KINDS`
+(MINE/GOTO) as the bare-OK subset — one source of truth, no restated literals.
+Behaviour is unchanged at the rev; I re-drove the predicate over 12 kinds and
+got the same table as above (BUILD/CLEAR/DIG/EXCAVATE always; MINE/GOTO only at
+coordinates; the rest dimension-independent), and the stale-stamp pair still
+gives `STORE_ALL -> None`, `BUILD -> dimension_mismatch`.
+
+My mutants at 277bccb, real rcs, scratch `/tmp/rr-277`:
+
+| Mutant | Change | rc | Result |
+|---|---|---|---|
+| empty-searchable | `_SEARCHABLE_KINDS = frozenset()` | 1 | `FAILED (2 check(s))` |
+| all-coordinate | predicate `-> return True` | 1 | `FAILED (2 check(s))` |
+| control | clean | 0 | `ALL PASS` (dispatch), `OK` (stall 18) |
+
+Both counts match the builder's "redden 2 checks". `cc9b5b8` is a `tasks.md`-only
+commit (3.6 ticked); no code after 277bccb. `validate --strict` valid, rc=0.
+The minor is closed; verdict remains PASS.
+
 ## Bottom line
 
-F1 and F2 are closed with evidence I re-derived at the rev. No new blocker. The
-change is safe to hand to the lead for the build from my side.
+F1 and F2 are closed with evidence I re-derived at the rev, and the one minor
+is closed too. No open finding. The change is safe to hand to the lead for the
+build from my side.
