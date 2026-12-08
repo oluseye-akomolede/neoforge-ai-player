@@ -1194,6 +1194,8 @@ def _current_dimension(bot_name: str) -> str:
 # build_hut's clear at (0,118,0) was grounded in the Nether, where y=124 is the
 # roof, then evaluated in the overworld, and looped on "wanted air").
 _COORDINATE_KINDS = {"BUILD", "CLEAR", "DIG", "EXCAVATE", "MINE", "GOTO"}
+# Of those, the kinds that are also meaningful bare (search locally).
+_SEARCHABLE_KINDS = frozenset({"MINE", "GOTO"})
 
 _GROUNDED_DIM_KEY = "_grounded_dim"
 
@@ -1216,11 +1218,11 @@ def _is_coordinate_directive(d: Any) -> bool:
     if not isinstance(d, dict):
         return False
     kind = str(d.get("kind", "")).upper()
-    if kind in ("BUILD", "CLEAR", "DIG", "EXCAVATE"):
-        return True
-    if kind in ("MINE", "GOTO") and _has_coordinates(d):
-        return True
-    return False
+    if kind not in _COORDINATE_KINDS:
+        return False
+    # MINE and GOTO can also be issued bare (search locally), which is
+    # dimension-independent; the other kinds only make sense at coordinates.
+    return kind not in _SEARCHABLE_KINDS or _has_coordinates(d)
 
 
 def _is_coordinate_step(directives: list[dict[str, Any]]) -> bool:
