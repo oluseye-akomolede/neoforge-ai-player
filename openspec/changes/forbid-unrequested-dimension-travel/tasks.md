@@ -1,7 +1,7 @@
 # Tasks — forbid unrequested dimension travel
 
-Spec-first. No code until the lead's order (rerun5 reported) — the spec work
-below is the part cleared to start now.
+Spec-first. Code started 2026-12-09 after the lead's order (rerun5 reported).
+Code: dea6bda.
 
 ## 1. Spec (cleared to start now)
 
@@ -20,19 +20,25 @@ below is the part cleared to start now.
       returns the dimension in the position record.
 - [x] 2.2 No eval task names the Nether or requires TELEPORT: 14 tasks, all
       overworld (hut, ocean, fishing, mining, tree, animals).
-- [ ] 2.3 Confirm the `bot_name`/dimension reaches the L2 dispatch site in the
-      same process (no cross-process hop drops it).
+- [x] 2.3 Confirm the `bot_name`/dimension reaches the L2 dispatch site in the
+      same process (no cross-process hop drops it). DONE 2026-12-09, read from
+      source: `world_state_fn` (`agent/agent.py:2580` ->
+      `_l3_orchestrator_world_state`, :1694) already emits `dim=` from
+      `api.status(self.name)` (:1700), and the dispatch site
+      (`_l3_orchestrator_dispatch_impl`, :1533) runs in the same process and
+      holds `self.name`. The world-state string is the per-step grounding
+      record: it needs no new mod call and no cross-process hop.
 
-## 3. Code (BLOCKED — only after rerun5 is reported)
+## 3. Code (UNBLOCKED 2026-12-09 — rerun5 reported to the lead)
 
-- [ ] 3.1 Planner prompt: general no-unrequested-travel rule. No task names, no
+- [x] 3.1 Planner prompt: general no-unrequested-travel rule. No task names, no
       item names, no `task_suite` wording.
-- [ ] 3.2 L2: drop/reject a cross-dimension TELEPORT on an order naming no
+- [x] 3.2 L2: drop/reject a cross-dimension TELEPORT on an order naming no
       dimension; replan rather than rewrite.
-- [ ] 3.3 Record the grounding dimension on every coordinate-grounded step.
-- [ ] 3.4 Dispatch/evaluate guard: refuse when current dimension ≠ grounding
+- [x] 3.3 Record the grounding dimension on every coordinate-grounded step.
+- [x] 3.4 Dispatch/evaluate guard: refuse when current dimension ≠ grounding
       dimension; fail with a reason naming both.
-- [ ] 3.5 Tests that redden on a mutant (the guard removed must fail; a
+- [x] 3.5 Tests that redden on a mutant (the guard removed must fail; a
       same-dimension step must stay unaffected).
 - [ ] 3.6 Reviewer PASS on the code.
 
