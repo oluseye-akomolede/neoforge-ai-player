@@ -96,26 +96,61 @@ one was wrong for those two entries.
 
 ## Non-blocking notes
 
-**N1-a (docstring attribution).** The commit body says it placed
-`minecraft:spawner`; the docstring says it placed `minecraft:mob_spawner` and
-that this read back as `minecraft:spawner`. Those disagree on which spelling
-was placed, and I cannot re-run the probe to settle it here. The guard's
-behaviour is unaffected (both spellings accepted). If the builder still has
-the probe session, worth pinning the exact command so the docstring records
-the same act the commit describes. If not, fine to leave — the behaviour is
-right either way.
+**Both notes below were CLOSED at 7a85070** (docs/comment only; no behaviour
+change). I re-read the commit and then verified its new mechanism claim
+against the live pack, because a docstring that swaps one wrong attribution
+for another is worse than the original. See "7a85070 re-check" below.
 
-**N1-b (comment polarity).** Inline comment at `criteria_eval.py:60`,
-`"minecraft:spawner",  # reads back so; registry id is mob_spawner`, is
-correct only if `block_at` genuinely returns the Java block name while
-`data get block` returns the registry id. Given the producer code uses the
-umbrella `getKey().toString()`, it is plausible but unconfirmed here. Left as
-a note because it does not change any result; if the probe is re-pinned,
-re-pin this comment too.
+**N1-a (docstring attribution).** The commit body said it placed
+`minecraft:spawner`; the docstring at 73a379d said it placed
+`minecraft:mob_spawner`. Those disagreed on which spelling was placed. At
+7a85070 the docstring records the commands actually run (`setblock 36 77 49
+minecraft:spawner`; `data get block` -> `minecraft:mob_spawner`; `block_at` ->
+`minecraft:spawner`), so the docstring and the commit now describe the same
+act. Closed.
+
+**N1-b (comment polarity).** The 73a379d comment
+(`# reads back so; registry id is mob_spawner`) implied `block_at` returns a
+Java block name distinct from the registry id. That was wrong about the
+mechanism. At 7a85070 it is replaced by the correct explanation: `BotPlayer.blockAt`
+is `getKey(state.getBlock()).toString()`, i.e. the registry key of the
+*placed instance*, and the divergence comes from a mod overriding the block —
+not from a naming convention. Closed.
+
+## 7a85070 re-check — the ApothicSpawners claim is TRUE
+
+7a85070 attributes the divergence to `ApothicSpawners-1.21.1-1.3.4.jar`
+overriding the spawner block. A provenance claim like that needs checking,
+not quotation. Verified on `minecraft-test` (pod
+`minecraft-test-server-6867bf65fc-mmhbc`), 2026-12-08:
+
+- The jar is present, exact name and version: `/data/mods/ApothicSpawners-1.21.1-1.3.4.jar`.
+- Its mixin config (`apothic_spawners.mixins.json`) lists `BlocksMixin`.
+- Extract strings from `dev/shadowsoffire/apothic_spawners/mixin/BlocksMixin.class`:
+  `apoth_overrideSpawnerBlock`, target `net/minecraft/world/level/block/SpawnerBlock`,
+  result type `dev/shadowsoffire/apothic_spawners/block/ApothSpawnerBlock`.
+
+So the mod does replace the vanilla `SpawnerBlock`, which is exactly why
+`getKey()` on the placed block yields `minecraft:spawner` while the
+block-entity id and `data get block` still say `minecraft:mob_spawner`. The
+docstring's mechanism is correct.
+
+**Consequence for ship — worth stating plainly.** The guard's id for the
+spawner depends on whether this mod is in the running pack. Both spellings
+are in the set, so both packs are covered; that is why keeping both is right,
+and the docstring now says so.
+
+## Verification at 7a85070 (post-fix)
+
+- `openspec validate slow-task-stalls-close-honestly --strict` in the deepseek
+  worktree holding the rev: valid, rc=0.
+- `test_stall_fixes`: Ran 18, OK, rc=0.
+- Diff of 7a85070 is `agent/criteria_eval.py` only (+22/-12), all comments and
+  docstrings — no code path changed.
 
 ## What ships
 
 No behavioural change beyond the set contents and the two new/changed tests.
 The guard accepts a superset of real spawner ids, so the only observable
 change is fewer false "impossible" verdicts on spawner cells — the intended
-direction.
+direction. 7a85070 is documentation only and changes nothing that runs.
