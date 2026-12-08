@@ -907,6 +907,76 @@ class WaitForBotPositionTest(unittest.TestCase):
         self.assertEqual((got["x"], got["y"], got["z"]), (0.0, 118.0, 0.0))
 
 
+class PodLostPositionReadTest(unittest.TestCase):
+    """A gone pod must not be polled as "the bot has not joined yet".
+
+    r5q1 give_and_count (12-08): the pod vanished after 221s of boot; the
+    position read polled NotFound for the full 180s (36 execs) and the trial
+    was booked "ERROR (434s) verdict recovered from disk after teardown
+    error". The cause was a lost pod, not a teardown, and 434s is 6-16x the
+    26-72s the task takes.
+
+    KILLS: remove the NotFound/GONE_GRACE_S branch from read_bot_position ->
+    test_a_gone_pod_raises_promptly times out at the full join timeout
+    (reddens on the elapsed assertion) and leaves `last` as the NotFound text.
+    """
+
+    def test_a_gone_pod_raises_promptly(self):
+        world = mock.MagicMock()
+        world.namespace, world.pod_name = "minecraft-test", "eval-r5q1-x"
+        gone = mock.MagicMock(returncode=1, stdout="",
+                              stderr='Error from server (NotFound): pods '
+                                     '"eval-r5q1-x" not found')
+        n = {"execs": 0}
+
+        def fake_kubectl(*a, **k):
+            n["execs"] += 1
+            return gone
+
+        saved = EW._kubectl, EW.time.sleep, EW.time.time
+        clock = {"t": 1000.0}
+        EW._kubectl = fake_kubectl
+        EW.time.sleep = lambda s: clock.__setitem__("t", clock["t"] + s)
+        EW.time.time = lambda: clock["t"]
+        try:
+            t0 = clock["t"]
+            with self.assertRaises(EW.WorldReadingError) as cm:
+                EW.read_bot_position(world, "Evaluator", timeout_s=180, poll_s=5)
+            elapsed = clock["t"] - t0
+        finally:
+            EW._kubectl, EW.time.sleep, EW.time.time = saved
+        self.assertLess(elapsed, 60,
+                        f"polled a gone pod for {elapsed}s of the 180s timeout")
+        self.assertIn("is gone (NotFound", str(cm.exception))
+        self.assertEqual(n["execs"], 4,
+                         f"{n['execs']} execs: grace is 15s at poll 5s = 4 reads")
+
+    def test_a_transient_not_found_does_not_raise(self):
+        # The caller's own sweep may recreate the pod; a single NotFound that
+        # clears must be ridden out, not reported as a lost pod.
+        world = mock.MagicMock()
+        world.namespace, world.pod_name = "minecraft-test", "eval-r5q1-y"
+        gone = mock.MagicMock(returncode=1, stdout="",
+                              stderr='Error from server (NotFound): pods '
+                                     '"eval-r5q1-y" not found')
+        ok = mock.MagicMock(returncode=0, stdout=json.dumps(
+            {"position": {"x": 1.0, "y": 118.0, "z": 2.0},
+             "dimension": "minecraft:overworld"}), stderr="")
+        seq = [gone, gone, ok]
+
+        def fake_kubectl(*a, **k):
+            return seq.pop(0) if seq else ok
+
+        saved = EW._kubectl, EW.time.sleep
+        EW._kubectl = fake_kubectl
+        EW.time.sleep = lambda s: None
+        try:
+            got = EW.read_bot_position(world, "Evaluator", timeout_s=180, poll_s=5)
+        finally:
+            EW._kubectl, EW.time.sleep = saved
+        self.assertEqual(got["dimension"], "minecraft:overworld")
+
+
 class RconCommandsTest(unittest.TestCase):
     """rcon_commands must EMBED the client, not import it in-pod.
 

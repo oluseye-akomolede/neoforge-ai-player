@@ -1399,6 +1399,13 @@ def read_inventory_counts(world: EvalWorld) -> dict[str, int]:
     return counts
 
 
+# How long a NotFound on `kubectl exec` is treated as "not the pod's final
+# word" before read_bot_position raises. Long enough to ride out a caller's
+# own sweep-and-recreate, short enough that a lost pod is not polled for the
+# whole join timeout (up to 36 execs at 5s).
+GONE_GRACE_S: int = 15
+
+
 def read_bot_position(world: EvalWorld, bot_name: str,
                       timeout_s: int = 180, poll_s: int = 5) -> dict:
     """The bot's live position, read through the product's own `api.status`.
@@ -1420,12 +1427,29 @@ def read_bot_position(world: EvalWorld, bot_name: str,
     )
     deadline = time.time() + timeout_s
     last = ""
+    gone_since: float | None = None
     while time.time() < deadline:
         proc = _kubectl("exec", "-i", "-n", world.namespace, world.pod_name,
                         "-c", "agent", "--", "python3", "-B", "-",
                         input_text=source)
         rc, out, err = proc.returncode, proc.stdout, proc.stderr
         last = (out or err or "").strip()
+        # A NotFound from exec means the POD is gone, not that the bot has not
+        # joined yet. Keep polling briefly (a caller's own sweep may be
+        # recreating it), but once it has been gone GONE_GRACE_S, fail now with
+        # the real reason. Without this, r5q1's give_and_count polled a deleted
+        # pod for the full 180s x16 execs and graded it "ERROR (teardown)" --
+        # a pod-lost event dressed as a teardown error, and 3.6x the 26-72s
+        # the task actually takes.
+        if rc != 0 and "NotFound" in (last or ""):
+            gone_since = gone_since if gone_since is not None else time.time()
+            if time.time() - gone_since >= GONE_GRACE_S:
+                raise WorldReadingError(
+                    f"pod {world.pod_name!r} is gone (NotFound on kubectl exec "
+                    f"for {GONE_GRACE_S}s); the bot cannot report a position. "
+                    f"Last output: {last[-200:]!r}")
+        else:
+            gone_since = None
         if rc == 0:
             lines = [ln for ln in (out or "").splitlines() if ln.strip()]
             if lines:

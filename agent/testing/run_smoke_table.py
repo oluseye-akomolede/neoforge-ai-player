@@ -101,6 +101,12 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
             # take the last balanced JSON object.
             report = _last_json_object(proc.stdout)
     row = {"task": task, "trial": tag, "rc": proc.returncode, "wall_s": wall}
+    # A pod that disappeared mid-trial IS teardown by the runner, whatever
+    # asked for the position: read_bot_position raises this when exec says
+    # NotFound past its grace, and nothing in the harness deletes the pod
+    # except teardown. Relabelling it "verdict recovered from disk" (r5q1
+    # give_and_count, 434s) hid the cause behind a word for something else.
+    pod_lost = "pod" in (proc.stderr or "") and "is gone (NotFound" in (proc.stderr or "")
     if report is None:
         # #2: the runner saves the graded verdict to disk BEFORE teardown, so a
         # teardown failure (e.g. `kubectl delete pod` timing out) can lose the
@@ -110,7 +116,11 @@ def _run_one(task: str, trial: str, plan_timeout: int, close_timeout: int,
         if saved.is_file():
             try:
                 report = json.loads(saved.read_text())
-                row["cause_extra"] = "verdict recovered from disk after teardown error"
+                row["cause_extra"] = (
+                    "unscored: pod lost mid-trial (no grade was taken; the "
+                    "saved report has no outcome)"
+                    if report.get("outcome") is None and pod_lost
+                    else "verdict recovered from disk after teardown error")
             except (OSError, json.JSONDecodeError):
                 report = None
     if report is None:
