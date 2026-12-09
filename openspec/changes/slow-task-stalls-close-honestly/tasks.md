@@ -26,6 +26,11 @@
 - [x] 4.7 Lead review of 7ff54e2 (B): `_REPLAN_NUM_PREDICT` set from measurement, not guessed. 105 replan calls across r3/r4: successful `eval_count` 48..288 (max 288, median 75); the only 2 failures (build_hut r4q1/r4q5) had `prompt_eval_count` 6089/6092 vs ~550-680 for successes and hit the 384 cap, `done_reason=length`. 768 is 2.7x the observed max. The failed subtask's error text is bounded on the replan prompt (`_bound_error` in `_compact_subtask`) so one huge error cannot blow the budget again. `TruncatedAnswer` is caught so a truncated replan fails the plan cleanly.
 - [x] 4.8 `_UNBREAKABLE_BLOCKS` widened to the omitted hardness-(-1) blocks; test asserts an explicit list (not the set itself, which cannot see an entry go missing).
 
+## 4b. Trailing IDLE after real work (2026-12-09, mine_stone r5q1/r5q5, d709bb1)
+- [x] 4b.1 `_step` strips TRAILING `IDLE` directives from a step that is not IDLE-only, so `[CHANNEL, IDLE]` dispatches the CHANNEL and is then judged, instead of dispatching an IDLE that never returns and dying at the 618 s deadline. Scenario (a).
+- [x] 4b.2 The work directives still dispatch and the step is still evaluated: a CHANNEL that fails or never starts fails the step honestly, no closing on an IDLE that was never dispatched. Scenarios (b) and (c: IDLE-only unchanged).
+- [x] 4b.3 Tests drive the real `_step`. Mutants killed: never strip (4 checks), strip any IDLE anywhere (1), compute but not apply (4). One equivalent mutant recorded rather than claimed: bypassing the IDLE-only guard leaves an all-IDLE step closing through the existing no-directives path with the same outcome, so no test can separate them.
+
 ## 5. Close out
 - [x] 5.1 Run the affected suites locally, bounded (`nice -n 19`, `ulimit -v 4194304`), and record the counts. 135 tests across 7 suites, 0 failures.
 - [ ] 5.2 Reviewer PASS against this spec.
