@@ -1614,8 +1614,48 @@ def _agent_module():
     return importlib.import_module("agent")
 
 
-if __name__ == "__main__":
-    unittest.main()
+class TestANamedPlaceIsReadAsHereNotClarified(unittest.TestCase):
+    """o1 (2026-12-04 frontier, 5/5 clarify). The order names a place the bot
+    cannot find on a map, and carries a verb it can do locally. The rule
+    already covered a MATERIAL referent with no bound ("all the trees around
+    here"); it said nothing about a PLACE name, so the model read an unbounded
+    place as an unbound referent and refused to act.
+
+    KILLS: dropping the place clause, which restores the 5/5 clarify; and
+    widening it so far that a place the server does not have stops being
+    refused."""
+
+    def _prompt(self):
+        import l3_planner
+        return " ".join(l3_planner._PLAN_SYSTEM_PROMPT.lower().split())
+
+    def test_the_prompt_reads_an_unfindable_place_as_around_the_bot(self):
+        p = self._prompt()
+        self.assertIn("named place", p,
+                      "the prompt does not name the place case at all")
+        self.assertIn("around the bot", p,
+                      "the prompt does not say what to read the place as")
+        self.assertIn("radius", p, "no finite bound is offered")
+
+    def test_the_place_reading_must_be_stated_out_loud(self):
+        p = self._prompt()
+        self.assertIn("which place", p,
+                      "the reading the bot chose must be announced, so the "
+                      "player can correct it")
+
+    def test_the_prompt_does_not_quote_an_eval_order_to_teach_the_case(self):
+        """The clause must describe the SHAPE, not hand over the order text.
+        This is the dc6e37a failure; the general guard derives from the suite,
+        and this one keeps the new clause from creeping back toward it."""
+        p = self._prompt()
+        self.assertNotIn("island", p,
+                         "the new clause quotes an eval order")
+
+    def test_an_absent_place_is_still_refused_not_invented(self):
+        p = self._prompt()
+        self.assertIn("does not have", p,
+                      "the refuse case for a place the server lacks was lost "
+                      "when the place clause was added")
 
 
 class TestAFailureNamesItsOwnCause(unittest.TestCase):
@@ -2169,3 +2209,7 @@ class TestAnEmptyPlanWithNoScriptFailsTheGoal(unittest.TestCase):
                         "a refused bind must be reported as a bind failure")
         self.assertFalse(result.meta.get("empty_plan"),
                          "a refused bind is not an empty plan")
+
+
+if __name__ == "__main__":
+    unittest.main()

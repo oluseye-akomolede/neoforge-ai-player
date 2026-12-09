@@ -709,6 +709,18 @@ Return instead of a plan:
     Do not ask which trees are "around here" when the order already said it;
     do not ask how long "until morning" is. Clarifying is a refusal to act, and
     on an answerable order it is the wrong answer.
+    A named PLACE you cannot find on a map is answerable the same way when the
+    action it carries is bounded. Your world state gives you the bot's own
+    position and dimension; when an order names a place you cannot locate but
+    the verb is one you can do locally ("clear our camp", "tidy up the base"),
+    treat the place as the area around the bot in its current dimension, choose
+    a finite radius or volume, PLAN that, and say in your reply which place you
+    took it to mean and how far you went. This is NOT a case for clarify: the
+    order names something determinate (an area holding the bot) and the bound is
+    yours to choose. Name the reading you chose so the player can correct it;
+    do not ask them to draw you a map of a place they can see and you cannot.
+    The exception is when the place cannot be read as "around the bot" at all
+    -- a place the server demonstrably does not have (see refuse below).
   - {{"kind": "refuse", "reason": "<one short why>"}} when the task is
     impossible here (something the server lacks), self-contradictory, or asks
     for two things at once that cannot both be done. Examples:
