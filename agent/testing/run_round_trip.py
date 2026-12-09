@@ -642,6 +642,26 @@ def _gather_world_readings(world, task, anchor, night_start, box=None,
     raise OP.HarnessError(f"unknown world_check {task.world_check!r}")
 
 
+def night_deadline_needed_s(tps: float) -> int:
+    """ActiveDeadlineSeconds needed to cover the night at `tps` ticks/second.
+
+    Mirrors how the pod is actually sized at creation: `activeDeadlineSeconds`
+    is `EVAL_BOOT_MARGIN_S + 2 * task_timeout_s`, and `task_timeout_s` is
+    `survive_night_task_timeout_s(tps) = 2 * survive_night_wait_s(tps)`. So the
+    deadline a rate `tps` needs is `boot + 4 * wait(tps)` -- twice the single
+    `boot + 2 * wait` this check demanded before the 10-54Z review, which is why
+    the guard fired at ~1.94 tps while the floor named 4. Sizing the demand the
+    same way the pod is sized makes the crossover equal the named floor.
+    Pure so a test pins it without driving the whole trial seam.
+    """
+    return EW.EVAL_BOOT_MARGIN_S + 2 * EW.survive_night_task_timeout_s(tps)
+
+
+def _baked_deadline_covers(baked_s: int, tps: float) -> bool:
+    """True when the deadline actually written to the pod covers this night."""
+    return baked_s >= night_deadline_needed_s(tps)
+
+
 def _run_against_world(world, task, args, report, step, name) -> int:
     """The body of `main` once the world exists. Kept separate so the whole
     thing can sit inside one try/finally without re-indenting the report code.
@@ -812,8 +832,8 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         # report then claimed a raise that never landed (10-41Z review). So
         # VERIFY the baked deadline covers this trial and fail honestly if the
         # server is slower than the floor we accept, rather than pretend.
-        needed_deadline = EW.EVAL_BOOT_MARGIN_S + 2 * night_wait_s
-        if world.pod_deadline_baked_s < needed_deadline:
+        needed_deadline = night_deadline_needed_s(tps)
+        if not _baked_deadline_covers(world.pod_deadline_baked_s, tps):
             report["outcome"] = (
                 f"setup_failed: pod deadline {world.pod_deadline_baked_s}s "
                 f"cannot cover the night at {tps:.2f} tps "

@@ -76,6 +76,15 @@ at. `survive_night_task_timeout_s(tps)` returns `2 * survive_night_wait_s(tps)`
 night at the floor. A faster measured rate only ever needs less and never
 rejects the trial.
 
+The floor names the rate the deadline is SIZED at. The `setup_failed` demand
+MUST be computed the SAME way the pod is sized at creation — `EVAL_BOOT_MARGIN_S
++ 2 * task_timeout_s`, i.e. `boot + 4 * wait(tps)` — so the rate at which the
+guard refuses a trial equals the named floor. Demanding only `boot + 2 * wait`
+(the single-night shape) made the guard refuse 2–3.9 tps servers whose pods were
+in fact sized to survive them: a false `setup_failed` on a healthy slow server,
+which the direction hides (it never reaps a healthy pod) but is still wrong. A
+test pins the crossover to the named floor, so halving the demand again reddens.
+
 At trial time the harness MUST compare the night at the MEASURED rate against
 the deadline ACTUALLY baked into the pod (`pod_deadline_baked_s`, captured when
 the template is submitted), not against a recomputed property, and MUST fail the
@@ -144,6 +153,8 @@ sufficient.
 - THEN the trial is reported `setup_failed`, naming the measured rate and the
   needed seconds
 - AND it is not run to a mid-night reap or reported as passed
+- AND a rate at or above `TICKS_PER_SECOND_FLOOR` is NOT refused: the pod was
+  sized to cover it, so refusing it would be a false `setup_failed`
 
 
 #### Scenario: A slower server lengthens the window

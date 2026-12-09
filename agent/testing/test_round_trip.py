@@ -2290,3 +2290,64 @@ class TheRunLedgerCarriesSpendAcrossTrials(unittest.TestCase):
         self.assertFalse(os.path.exists(ledger) and
                          open(ledger).read().strip(),
                          "an unmeasured frontier trial must not append a row")
+
+
+class TheBakedDeadlineGuardBitestheRightRate(unittest.TestCase):
+    """The pod-deadline guard must fire at the rate its own constant names.
+
+    10-54Z review note 2: before this fix the guard demanded `boot + 2*wait`
+    while the pod is baked at `boot + 2*task_timeout = boot + 4*wait`, so it
+    fired at ~1.94 tps while `TICKS_PER_SECOND_FLOOR` named 4. The demand now
+    mirrors the pod's real sizing, so the crossover IS the named floor. These
+    pin that, and redden if the demand is halved again (the old bug) or the
+    comparison flips.
+    """
+
+    def _baked_at_floor(self, EW):
+        return EW.EVAL_BOOT_MARGIN_S + 2 * EW.survive_night_task_timeout_s(
+            EW.TICKS_PER_SECOND_FLOOR)
+
+    def test_a_night_at_the_floor_is_covered_with_zero_slack(self):
+        import eval_world as EW
+        import run_round_trip as R
+        baked = self._baked_at_floor(EW)
+        self.assertEqual(baked, 13320)
+        # At exactly the floor the demand equals the pod's own size: covered.
+        self.assertTrue(R._baked_deadline_covers(baked,
+                                                EW.TICKS_PER_SECOND_FLOOR))
+        self.assertEqual(R.night_deadline_needed_s(EW.TICKS_PER_SECOND_FLOOR),
+                         baked)
+
+    def test_a_rate_slower_than_the_floor_is_refused(self):
+        import eval_world as EW
+        import run_round_trip as R
+        baked = self._baked_at_floor(EW)          # sized for 4 tps
+        self.assertFalse(R._baked_deadline_covers(baked, 3.9),
+                         "a 3.9 tps night outgrows the floor-sized pod")
+        self.assertFalse(R._baked_deadline_covers(baked, 1.0),
+                         "a 1.0 tps night must be refused, not reaped")
+
+    def test_the_crossover_equals_the_named_floor_not_half_of_it(self):
+        # The regression this pins: halving the demand (boot + 2*wait) made the
+        # guard tolerate ~1.94 tps. Assert 2.0 tps -- which the old demand
+        # would have PASSED -- now FAILS, so the bug cannot return silently.
+        import eval_world as EW
+        import run_round_trip as R
+        baked = self._baked_at_floor(EW)          # 13320
+        self.assertFalse(R._baked_deadline_covers(baked, 2.0),
+                         "2.0 tps must be refused; the floor names 4")
+        self.assertEqual(R.night_deadline_needed_s(2.0),
+                         EW.EVAL_BOOT_MARGIN_S +
+                         2 * EW.survive_night_task_timeout_s(2.0))
+
+    def test_the_demand_tracks_the_pod_sizing_function(self):
+        # If EVAL_BOOT_MARGIN_S or the 2x shape changed, the demand must follow
+        # the same function the pod is sized with -- not a parallel formula.
+        import eval_world as EW
+        import run_round_trip as R
+        for tps in (1.0, 2.0, 4.0, 10.0):
+            self.assertEqual(
+                R.night_deadline_needed_s(tps),
+                EW.EVAL_BOOT_MARGIN_S +
+                2 * EW.survive_night_task_timeout_s(tps),
+                f"demand must mirror pod sizing at {tps} tps")
