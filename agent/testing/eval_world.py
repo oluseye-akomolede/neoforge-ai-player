@@ -178,6 +178,18 @@ PLAN_CLOSE_WAIT_S = 900
 DEFAULT_TICKS_PER_SECOND = 20.0   # vanilla; MEASURED in-trial, see measure_tick_rate
 SURVIVE_NIGHT_MARGIN_S = 180      # plan start-up + final readback, stated below
 
+# The slowest tick rate we are willing to run a survive_night trial on. The
+# pod's activeDeadlineSeconds is fixed at creation (eval_world.py, where the
+# template is submitted) and cannot be raised later -- the API server enforces
+# the value it was created with, so mutating world.task_timeout_s afterwards
+# moves the Python property but NOT the running pod. Sizing the deadline at
+# creation from a FLOOR guarantees the pod outlasts the longest night at the
+# worst rate we accept, WITHOUT a measurement that does not exist yet (the tick
+# rate can only be measured once the pod is running -- circular otherwise).
+# Measured tps still sizes the CLOSE WAIT at the real rate; the floor only
+# sizes the pod deadline, and must never exceed any rate we will run at.
+TICKS_PER_SECOND_FLOOR = 4.0      # 1/5 vanilla: night 6000 s + margin
+
 
 def night_span_ticks() -> int:
     """Ticks from dusk, through midnight, to dawn — derived from the bounds."""
@@ -195,6 +207,22 @@ def survive_night_wait_s(tps: float = DEFAULT_TICKS_PER_SECOND) -> int:
     if tps <= 0:
         raise ValueError(f"tick rate must be positive, got {tps!r}")
     return int(round(night_span_ticks() / tps)) + SURVIVE_NIGHT_MARGIN_S
+
+
+def survive_night_task_timeout_s(
+        tps: float = TICKS_PER_SECOND_FLOOR) -> int:
+    """task_timeout_s to create the pod with, so its deadline covers the night.
+
+    pod_deadline_s is EVAL_BOOT_MARGIN_S + 2 * task_timeout_s and is BAKED into
+    the pod at creation, so the whole deadline must be right BEFORE the pod
+    exists. A night of survive_night_wait_s(tps) can run in the plan phase and
+    again while waiting for close, hence 2x -- the same shape as pod_deadline_s.
+    Sized at TICKS_PER_SECOND_FLOOR so it holds at the slowest rate we accept;
+    a faster measured rate only ever needs less and never rejects the trial.
+    """
+    if tps <= 0:
+        raise ValueError(f"tick rate must be positive, got {tps!r}")
+    return 2 * survive_night_wait_s(tps)
 
 
 SURVIVE_NIGHT_WAIT_S = survive_night_wait_s()
@@ -300,6 +328,12 @@ class EvalWorld:
         # test_db must stay a bare SQL identifier: world._psql issues an
         # UNQUOTED `CREATE DATABASE {db}`. Only '-' is illegal there.
         self.test_db = f"botmemory_test_eval_{safe.replace('-', '_')}"
+        # The deadline ACTUALLY written into the pod, captured when the template
+        # is submitted (patch_pod). Initialised to the computed value so it is
+        # always present; once the pod is submitted it holds the baked value, so
+        # a report quotes what the API server enforces rather than a property
+        # recomputed from a field that could later change.
+        self.pod_deadline_baked_s = self.pod_deadline_s
 
     @property
     def pod_deadline_s(self) -> int:
@@ -406,7 +440,13 @@ def patch_pod(pod: dict, world: EvalWorld) -> dict:
     meta["annotations"]["test-world/ttl"] = str(world.ttl)
     meta["annotations"]["test-world/eval-run"] = world.name
     # Enforced by the kubelet/API server, so it survives the runner's death.
-    pod["spec"]["activeDeadlineSeconds"] = world.pod_deadline_s
+    # Capture the value actually written as a plain attribute: the report must
+    # quote the deadline the API server will enforce, not a property recomputed
+    # from a field that could later change (the 10-41Z review: a mutated
+    # task_timeout_s moved pod_deadline_s while the pod kept the old value, so
+    # the report claimed a raise that never reached the running pod).
+    world.pod_deadline_baked_s = world.pod_deadline_s
+    pod["spec"]["activeDeadlineSeconds"] = world.pod_deadline_baked_s
 
     # 0 — the eval path must be credential-free. Assert it rather than assume
     # it: if a future template change sets a key on the server, every order

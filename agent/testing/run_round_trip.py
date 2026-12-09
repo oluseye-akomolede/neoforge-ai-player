@@ -404,13 +404,26 @@ def main(argv=None) -> int:
         s["ledger"] = {"path": args.ledger,
                        "prior_usd": _ledger_total_usd(args.ledger)}
 
+    # The pod deadline is fixed at creation and the API server enforces exactly
+    # that value, so survive_night's night-sized window has to be sized HERE,
+    # before the pod exists -- it cannot be raised later by mutating a field on
+    # the running world (that moves the property, not the pod). Sized from a
+    # worst-case tps FLOOR so it holds at the slowest rate we accept without a
+    # measurement that is impossible yet. Measured tps sizes the close wait only.
+    pod_task_timeout_s = max(
+        args.plan_timeout, args.close_timeout,
+        EW.survive_night_task_timeout_s())
     world = EW.create_eval_world(
         name, args.bot, seed=args.seed,
-        task_timeout_s=max(args.plan_timeout, args.close_timeout),
+        task_timeout_s=pod_task_timeout_s,
         frontier_model=(args.frontier_model if args.frontier else ""),
         frontier_url=(args.frontier_url if args.frontier else ""))
     report["pod"] = world.pod_name
-    report["pod_deadline_s"] = world.pod_deadline_s
+    # The deadline ACTUALLY baked into the pod at creation (captured onto
+    # pod_deadline_baked_s when the template was submitted), never a recomputed
+    # property -- so the report cannot claim a window the API server is not
+    # enforcing.
+    report["pod_deadline_s"] = world.pod_deadline_baked_s
     report["db"] = world.test_db
     s = step("create_eval_world")
     # Reaching here means create_eval_world returned a world and did not raise,
@@ -790,16 +803,26 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         report["tick_rate_tps"] = round(tps, 3)
         report["night_wait_s"] = night_wait_s
         close_timeout_s = max(close_timeout_s, night_wait_s)
-        # The pod's API-server deadline must cover this trial, or a live runner
-        # is reaped mid-night and the fix looks broken. Covers plan + close (the
-        # wait may sit in either) plus the boot margin, the same shape as
-        # EvalWorld.pod_deadline_s, sized per task.
-        needed_deadline = EW.EVAL_BOOT_MARGIN_S + night_wait_s + args.plan_timeout
-        if world.pod_deadline_s < needed_deadline:
-            world.task_timeout_s = max(
-                world.task_timeout_s,
-                max(args.plan_timeout, night_wait_s))
-            report["pod_deadline_raised_to"] = world.pod_deadline_s
+        # The pod's activeDeadlineSeconds was fixed at creation from a tps FLOOR
+        # (see EW.survive_night_task_timeout_s), so it must already cover the
+        # night measured at the REAL rate -- a faster rate than the floor only
+        # needs less. It CANNOT be raised now: the API server enforces the value
+        # the pod was created with, and mutating world.task_timeout_s here would
+        # move the property while the running pod kept the old deadline -- the
+        # report then claimed a raise that never landed (10-41Z review). So
+        # VERIFY the baked deadline covers this trial and fail honestly if the
+        # server is slower than the floor we accept, rather than pretend.
+        needed_deadline = EW.EVAL_BOOT_MARGIN_S + 2 * night_wait_s
+        if world.pod_deadline_baked_s < needed_deadline:
+            report["outcome"] = (
+                f"setup_failed: pod deadline {world.pod_deadline_baked_s}s "
+                f"cannot cover the night at {tps:.2f} tps "
+                f"({needed_deadline}s needed); server slower than the "
+                f"{EW.TICKS_PER_SECOND_FLOOR:g} tps floor")
+            report["cause"] = "setup_failed"
+            print(f"    [night] SETUP FAILED: {report['outcome']}")
+            return 1
+        report["pod_deadline_covers_night_s"] = needed_deadline
         print(f"    [night] start {night_start}, {tps:.2f} tps, "
               f"close wait {close_timeout_s}s")
     # o1 "mine all the island": the starting inventory, read BEFORE the plan,

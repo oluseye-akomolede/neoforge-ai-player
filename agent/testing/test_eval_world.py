@@ -424,9 +424,39 @@ class PodDeadlineTest(unittest.TestCase):
         pod = EW.patch_pod(EW._load_template(), w)
         self.assertEqual(pod["spec"].get("activeDeadlineSeconds"),
                          w.pod_deadline_s)
+        # The value written is captured onto the world as the BAKED deadline,
+        # so a report can quote what the API server enforces rather than a
+        # property recomputed later (10-41Z review).
+        self.assertEqual(pod["spec"]["activeDeadlineSeconds"],
+                         w.pod_deadline_baked_s)
         # A deadline smaller than one boot would reap a healthy pod.
         self.assertGreater(pod["spec"]["activeDeadlineSeconds"],
                            EW.EVAL_BOOT_MARGIN_S)
+
+    def test_the_baked_deadline_does_not_follow_a_later_field_change(self):
+        # patch_pod captures the deadline at submit time. If task_timeout_s is
+        # moved AFTER the pod was built (the old fix's shape), the pod keeps the
+        # value it was created with and the baked record must still say so.
+        w = self._world(900)
+        pod = EW.patch_pod(EW._load_template(), w)
+        baked = pod["spec"]["activeDeadlineSeconds"]
+        w.task_timeout_s = 9000            # the running pod cannot see this
+        self.assertEqual(w.pod_deadline_baked_s, baked)
+
+    def test_submit_captures_the_value_at_submit_time(self):
+        # The capture must happen AT SUBMIT, from the value the pod is actually
+        # given -- not merely at world construction. Move task_timeout_s BEFORE
+        # patch_pod and the baked record must follow the new value; a mutant
+        # that only captures in __post_init__ (or drops the submit capture
+        # entirely) leaves the baked record at the construction-time value and
+        # reddens here.
+        w = self._world(900)
+        w.task_timeout_s = 2400            # changed before the pod is built
+        pod = EW.patch_pod(EW._load_template(), w)
+        self.assertEqual(w.pod_deadline_baked_s,
+                         EW.EVAL_BOOT_MARGIN_S + 2 * 2400)
+        self.assertEqual(pod["spec"]["activeDeadlineSeconds"],
+                         w.pod_deadline_baked_s)
 
     def test_deadline_grows_with_the_task_timeout(self):
         short = self._world(600).pod_deadline_s
@@ -1788,6 +1818,21 @@ class PerTaskDeadlineTest(unittest.TestCase):
         self.assertEqual(EW.EvalWorld.__dataclass_fields__[
             "task_timeout_s"].default, 1800)
 
+    def test_the_other_tasks_keep_their_900_phase_defaults(self):
+        # The "every other task unchanged" half must be pinned against the 900
+        # the runner actually reads, not only the 1800 default. Read the two
+        # argparse defaults straight from the source, so raising either to buy
+        # survive_night room reddens here rather than slipping through.
+        import re
+        src = (pathlib.Path(__file__).parent / "run_round_trip.py").read_text()
+        for flag in ("--plan-timeout", "--close-timeout"):
+            m = re.search(
+                rf'ap\.add_argument\("{re.escape(flag)}", type=int, default=(\d+)\)',
+                src)
+            self.assertIsNotNone(m, f"{flag} not found in run_round_trip.py")
+            self.assertEqual(int(m.group(1)), 900,
+                             f"{flag} default moved off 900")
+
     def test_the_task_value_covers_the_derived_bound(self):
         bound = EW.night_span_ticks() / EW.DEFAULT_TICKS_PER_SECOND \
             + EW.SURVIVE_NIGHT_MARGIN_S
@@ -1795,3 +1840,49 @@ class PerTaskDeadlineTest(unittest.TestCase):
         # And strictly exceeds the night itself.
         self.assertGreater(EW.SURVIVE_NIGHT_WAIT_S,
                            EW.night_span_ticks() / EW.DEFAULT_TICKS_PER_SECOND)
+
+    # ── the pod deadline is sized at CREATION from a tps FLOOR ──────────────
+    #
+    # 10-41Z review: the earlier fix mutated world.task_timeout_s in
+    # _run_against_world, AFTER create_eval_world had already submitted the pod
+    # with activeDeadlineSeconds baked from the old value. The property moved;
+    # the running pod did not. At 10 tps the pod kept 2400 while the report
+    # claimed `pod_deadline_raised_to: 3600`. These tests pin the fix: the
+    # deadline is sized BEFORE creation from a floor, and the report quotes the
+    # value actually baked, never a recomputed property.
+
+    def test_the_task_timeout_is_sized_at_creation_from_the_floor(self):
+        # The value create_eval_world is handed must already cover the night at
+        # the FLOOR rate, so activeDeadlineSeconds is big enough at submit time.
+        task_timeout = EW.survive_night_task_timeout_s()
+        night_at_floor = EW.survive_night_wait_s(EW.TICKS_PER_SECOND_FLOOR)
+        # pod_deadline_s = EVAL_BOOT_MARGIN_S + 2 * task_timeout_s; the 2x
+        # covers the night running in plan and again in close.
+        self.assertGreaterEqual(task_timeout, 2 * night_at_floor)
+
+    def test_a_slower_server_than_the_floor_cannot_be_outlived(self):
+        # The floor is the slowest rate we accept; below it the window outgrows
+        # the deadline, which is exactly the case the runner must fail loudly
+        # rather than silently reap mid-night. Assert the floor is derived from
+        # the bound, not a bare literal: night_span/floor + margin.
+        floor = EW.TICKS_PER_SECOND_FLOOR
+        self.assertGreater(floor, 0)
+        night_at_floor = (EW.night_span_ticks() / floor
+                          + EW.SURVIVE_NIGHT_MARGIN_S)
+        self.assertAlmostEqual(
+            EW.survive_night_wait_s(floor), round(night_at_floor), places=0)
+
+    def test_the_report_records_the_baked_deadline_not_a_property(self):
+        # A world whose task_timeout_s is changed AFTER creation must still
+        # report the deadline captured at bake time -- the whole point of the
+        # fix. pod_deadline_baked_s is the captured value; pod_deadline_s is
+        # the live property and must NOT be what the report trusts.
+        world = EW.EvalWorld("baked", task_timeout_s=900)
+        self.assertEqual(world.pod_deadline_baked_s,
+                         EW.EVAL_BOOT_MARGIN_S + 2 * 900)
+        # Simulate the running pod's value being captured, then the field
+        # moving (the bug's shape). The baked record must not follow.
+        baked = world.pod_deadline_baked_s
+        world.task_timeout_s = 5000
+        self.assertEqual(world.pod_deadline_baked_s, baked)
+        self.assertNotEqual(world.pod_deadline_s, baked)

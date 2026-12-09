@@ -41,6 +41,9 @@ class _World:
     bot_name = "Evaluator"
     test_db = "botmemory_test_unittest"
     pod_deadline_s = 4000
+    # The value actually baked into the pod at creation (see EvalWorld); the
+    # runner reads THIS for the report, never the recomputed property.
+    pod_deadline_baked_s = 4000
 
 
 def _records_jsonl(records):

@@ -46,40 +46,65 @@ chosen by feel. The derivation, recorded so it can be re-checked:
   margin MUST therefore be positive and MUST be stated in the code beside the
   constant, together with the measured tps it was computed from.
 
-### Requirement: The survival deadline is bounded, per task, and provable
+### Requirement: The survival deadline is sized at creation from a tps floor, and provable
 
-The harness's trial deadline MUST be raised for `survive_night` and it MUST be
-raised only for `survive_night`. A general raise would hide stalls in tasks that
-have nothing to do with the night, so the change is expressed as a per-task
-override, not a constant bump.
+The harness's trial deadline MUST cover a full `survive_night` night, and it MUST
+do so without hiding a stall in a task that has nothing to do with the night.
 
-The knob is `task_timeout_s` on `EvalWorld` (`agent/testing/eval_world.py:228`,
-dataclass default 1800), which `create_eval_world` accepts per run
-(`eval_world.py:536`) and which the pod's `activeDeadlineSeconds` is computed
-from as `EVAL_BOOT_MARGIN_S + 2 * task_timeout_s` (`eval_world.py:263`, with
-`EVAL_BOOT_MARGIN_S = 600` at `eval_world.py:68`). `run_round_trip.py:409`
-currently sets it to `max(args.plan_timeout, args.close_timeout)` from two
-defaults of 900 each (`run_round_trip.py:317-318`), i.e. 900 today. These are
-the numbers the override MUST be expressed against. There is no 618 s constant
-in the harness; the only "~618 s" in the tree is a comment at
-`agent/plan_orchestrator.py:846` narrating a timeout one run happened to hit,
-and it MUST NOT be used as a configured value.
+The pod is created ONCE for the whole run (`create_eval_world`), and its
+`activeDeadlineSeconds` is written into the pod spec at creation
+(`agent/testing/eval_world.py`, `pod["spec"]["activeDeadlineSeconds"] =
+world.pod_deadline_s`) as `EVAL_BOOT_MARGIN_S + 2 * task_timeout_s`
+(`EVAL_BOOT_MARGIN_S = 600` at `eval_world.py:68`; the `pod_deadline_s`
+property). The API server then enforces exactly that value. A deadline therefore
+CANNOT be raised after the pod exists: mutating `world.task_timeout_s` once
+`create_eval_world` has returned moves the Python property while the running pod
+keeps the value it was created with, and a report that quotes the recomputed
+property then claims a raise that never reached the pod (shown at 10-41Z, at
+10 tps: pod created with 2400, report claimed 3600). So the deadline MUST be
+sized BEFORE the pod is created, and MUST NOT be sized from a measurement that
+does not exist yet.
 
-The `survive_night` deadline MUST be at least the night window above plus the
-close margin: a night-sized close wait is useless if the runner kills the trial
-before the night has elapsed. The bound is derived, not chosen:
-`task_timeout_s(survive_night) >= window + close_margin`, with `window` computed
-as above. Every other task MUST keep the value the harness computes for it today
-(`max(plan_timeout, close_timeout)` = 900, and the dataclass default 1800 where
-that default is what is read).
+Because the real tick rate can only be measured once the pod is running, the
+creation-time deadline MUST be sized from a worst-case tick-rate FLOOR —
+`TICKS_PER_SECOND_FLOOR`, the slowest rate the harness will run `survive_night`
+at. `survive_night_task_timeout_s(tps)` returns `2 * survive_night_wait_s(tps)`
+(the night may run in the plan phase and again in the close wait, the same 2x as
+`pod_deadline_s`), and `run_round_trip.py` passes
+`max(plan_timeout, close_timeout, survive_night_task_timeout_s())` to
+`create_eval_world`, so the baked `activeDeadlineSeconds` already covers the
+night at the floor. A faster measured rate only ever needs less and never
+rejects the trial.
 
-The override MUST be provable from a test: a test MUST assert that no task other
-than `survive_night` gained a deadline, and that the `survive_night` deadline is
-at least the derived bound. A test that only checks `survive_night`'s own value
-does not establish the per-task bound and is not sufficient. The "every other
-task" half MUST be asserted against the 900 / 1800 values the code actually
-reads, at the lines above, so that the test reddens if either default moves —
-not against a literal that nothing else in the tree depends on.
+At trial time the harness MUST compare the night at the MEASURED rate against
+the deadline ACTUALLY baked into the pod (`pod_deadline_baked_s`, captured when
+the template is submitted), not against a recomputed property, and MUST fail the
+trial loudly as `setup_failed` if the measured night outgrows the baked deadline
+(the server is slower than the floor) rather than let a live runner reap it
+mid-night. The report MUST record the baked value, not a recomputed property.
+
+The close wait MUST still be sized from the MEASURED rate (`survive_night_wait_s(tps)`).
+The two existing knobs that bound every other task MUST NOT move: the
+`EvalWorld` dataclass default `task_timeout_s = 1800` (`eval_world.py:307`) and
+the per-phase defaults `--plan-timeout` / `--close-timeout` = 900 each
+(`run_round_trip.py:317-318`). The pod-level `max(plan_timeout, close_timeout)`
+the runner computes is now also floored by `survive_night_task_timeout_s()`
+(`run_round_trip.py:413-415`); that floor is what sizes the SHARED pod deadline,
+so it is stated here as the only place the night reaches a deadline that every
+task shares — the per-task close wait above is what stays specific to
+`survive_night`.
+There is no 618 s constant in the harness; the only "~618 s" in the tree is a
+comment at `agent/plan_orchestrator.py:846` narrating a timeout one run happened
+to hit, and it MUST NOT be used as a configured value.
+
+The bound MUST be provable from tests: a test MUST assert that the creation-time
+`task_timeout_s` covers the night at the FLOOR, that the baked deadline is
+captured at submit and does not follow a later field change, and that no task
+other than `survive_night` gained a deadline. The "every other task" half MUST
+be asserted against the 900 / 1800 values the code actually reads, at the lines
+above, so that the test reddens if either default moves. A test that only checks
+`survive_night`'s own value does not establish the per-task bound and is not
+sufficient.
 
 #### Scenario: A survival trial begins at dusk
 - GIVEN the `survive_night` task is about to start
@@ -94,16 +119,32 @@ not against a literal that nothing else in the tree depends on.
 - THEN the setup is reported failed, naming the value read
 - AND the trial is not scored as a legitimate survival attempt
 
+#### Scenario: The deadline is sized at creation, before any tick rate is known
+- GIVEN the pod is created before the world clock exists to be measured
+- WHEN `create_eval_world` is called
+- THEN `task_timeout_s` is at least `survive_night_task_timeout_s()` at the
+  `TICKS_PER_SECOND_FLOOR`
+- AND the pod's baked `activeDeadlineSeconds` already covers the night at the floor
+- AND no field is mutated after creation in an attempt to raise it
+
 #### Scenario: The window is the night plus a margin, for this task only
 - GIVEN the close wait and the trial deadline for `survive_night`
 - WHEN they are computed
-- THEN both are derived from `24000 - DUSK_TICK + DAWN_TICK` and the tps
-  measured on the server, not from a literal or a vanilla guess
+- THEN the close wait is derived from `24000 - DUSK_TICK + DAWN_TICK` and the
+  tps MEASURED on the server, not from a literal or a vanilla guess
 - AND the window carries a positive, stated margin
-- AND `task_timeout_s` for `survive_night` is at least the window plus that margin
 - AND every other task's `task_timeout_s` is unchanged, asserted against the
-  900 that `run_round_trip.py:409` computes and the 1800 dataclass default at
-  `eval_world.py:228`
+  `--plan-timeout` / `--close-timeout` defaults of 900 (`run_round_trip.py:317-318`)
+  and the 1800 dataclass default at
+  `eval_world.py:307`
+
+#### Scenario: A server slower than the floor fails loudly, not silently reaped
+- GIVEN the measured tick rate is so low that the night outgrows the baked deadline
+- WHEN the trial compares the night at the measured rate to `pod_deadline_baked_s`
+- THEN the trial is reported `setup_failed`, naming the measured rate and the
+  needed seconds
+- AND it is not run to a mid-night reap or reported as passed
+
 
 #### Scenario: A slower server lengthens the window
 - GIVEN the measured tps is below 20
