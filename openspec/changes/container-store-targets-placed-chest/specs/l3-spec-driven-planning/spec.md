@@ -50,6 +50,27 @@ only — no judgment):
 - WHEN the attempt is prepared for dispatch
 - THEN that directive is not dispatched and the attempt fails with `unknown_kind:<KIND>`
 
+## ADDED Requirements
+
+### Requirement: A store step targets the chest the plan placed
+
+When a plan places a chest at a stated position and a later step must put items
+in it, the planner MUST emit that step's `CONTAINER_STORE` carrying that chest's
+coordinates as `x`, `y`, `z`. The coordinates identify the container the store
+must target, so the behaviour stores into the planned chest rather than the
+nearest registered container.
+
+This belongs here, and not under "Directive Normalization", because that
+requirement normalizes a directive's spelling and does not judge what a
+directive should contain. This requirement constrains plan content.
+
+When the plan has no chest position to carry — because the earlier place step
+did not establish one, or the order named no chest — the planner MUST NOT emit a
+coordinate-less store while still claiming to use the placed chest. A
+coordinate-less `CONTAINER_STORE` is correct only for an order that genuinely
+stores into whatever container is available, and the behaviour's registry search
+then serves it.
+
 #### Scenario: A CONTAINER_STORE names the chest the plan placed (2026-12-09, store_in_chest r5q4)
 - GIVEN a plan whose earlier step placed a chest at a stated position
 - AND a later step must store items in that chest
@@ -58,4 +79,10 @@ only — no judgment):
 - AND the behaviour stores into that chest rather than the nearest registered
   container
 - AND the eval's read of the placed chest finds the items
+
+#### Scenario: A store is not coordinate-less when the plan placed a chest
+- GIVEN a plan whose earlier step placed a chest at a stated position
+- WHEN L3 emits a `CONTAINER_STORE` for a later step with no `x`, `y`, `z`
+- THEN the plan is rejected as inconsistent with the chest it established
+- AND it does not fall through to the registry search and deposit elsewhere
 

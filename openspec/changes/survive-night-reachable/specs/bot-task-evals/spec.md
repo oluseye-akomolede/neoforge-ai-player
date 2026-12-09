@@ -49,20 +49,37 @@ chosen by feel. The derivation, recorded so it can be re-checked:
 ### Requirement: The survival deadline is bounded, per task, and provable
 
 The harness's trial deadline MUST be raised for `survive_night` and it MUST be
-raised only for `survive_night`. Every other task keeps the current deadline
-(618 s). A general raise would hide stalls in tasks that have nothing to do with
-the night, so the change is expressed as a per-task override, not a constant
-bump.
+raised only for `survive_night`. A general raise would hide stalls in tasks that
+have nothing to do with the night, so the change is expressed as a per-task
+override, not a constant bump.
+
+The knob is `task_timeout_s` on `EvalWorld` (`agent/testing/eval_world.py:228`,
+dataclass default 1800), which `create_eval_world` accepts per run
+(`eval_world.py:536`) and which the pod's `activeDeadlineSeconds` is computed
+from as `EVAL_BOOT_MARGIN_S + 2 * task_timeout_s` (`eval_world.py:263`, with
+`EVAL_BOOT_MARGIN_S = 600` at `eval_world.py:68`). `run_round_trip.py:409`
+currently sets it to `max(args.plan_timeout, args.close_timeout)` from two
+defaults of 900 each (`run_round_trip.py:317-318`), i.e. 900 today. These are
+the numbers the override MUST be expressed against. There is no 618 s constant
+in the harness; the only "~618 s" in the tree is a comment at
+`agent/plan_orchestrator.py:846` narrating a timeout one run happened to hit,
+and it MUST NOT be used as a configured value.
 
 The `survive_night` deadline MUST be at least the night window above plus the
 close margin: a night-sized close wait is useless if the runner kills the trial
 before the night has elapsed. The bound is derived, not chosen:
-`deadline >= window + close_margin`, with `window` computed as above.
+`task_timeout_s(survive_night) >= window + close_margin`, with `window` computed
+as above. Every other task MUST keep the value the harness computes for it today
+(`max(plan_timeout, close_timeout)` = 900, and the dataclass default 1800 where
+that default is what is read).
 
 The override MUST be provable from a test: a test MUST assert that no task other
 than `survive_night` gained a deadline, and that the `survive_night` deadline is
 at least the derived bound. A test that only checks `survive_night`'s own value
-does not establish the per-task bound and is not sufficient.
+does not establish the per-task bound and is not sufficient. The "every other
+task" half MUST be asserted against the 900 / 1800 values the code actually
+reads, at the lines above, so that the test reddens if either default moves —
+not against a literal that nothing else in the tree depends on.
 
 #### Scenario: A survival trial begins at dusk
 - GIVEN the `survive_night` task is about to start
@@ -83,8 +100,10 @@ does not establish the per-task bound and is not sufficient.
 - THEN both are derived from `24000 - DUSK_TICK + DAWN_TICK` and the tps
   measured on the server, not from a literal or a vanilla guess
 - AND the window carries a positive, stated margin
-- AND the deadline is at least the window plus that margin
-- AND every other task's deadline is unchanged at 618 s
+- AND `task_timeout_s` for `survive_night` is at least the window plus that margin
+- AND every other task's `task_timeout_s` is unchanged, asserted against the
+  900 that `run_round_trip.py:409` computes and the 1800 dataclass default at
+  `eval_world.py:228`
 
 #### Scenario: A slower server lengthens the window
 - GIVEN the measured tps is below 20

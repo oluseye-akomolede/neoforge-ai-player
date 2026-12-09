@@ -15,8 +15,8 @@
 - [ ] 3.3 A test asserts the window is strictly greater than the derived night at the measured tps and that no other task's window changed.
 
 ## 3b. Harness: the survival deadline is bounded per task
-- [ ] 3b.1 Raise the trial deadline for `survive_night` only, to at least `window + close_margin`, as a per-task override. Every other task keeps the current 618 s.
-- [ ] 3b.2 A test asserts BOTH halves: `survive_night`'s deadline is at least the derived bound, AND no other task's deadline gained anything. A test checking only `survive_night` is not sufficient.
+- [ ] 3b.1 Raise `task_timeout_s` for `survive_night` only, to at least `window + close_margin`, as a per-task override on the field at `eval_world.py:228`. Every other task keeps what the harness computes today: `max(plan_timeout, close_timeout)` = 900 (`run_round_trip.py:317-318`, `:409`) and the 1800 dataclass default. NOT 618 — that figure is a comment at `plan_orchestrator.py:846`, not a constant; an earlier draft of this task cited it and was wrong.
+- [ ] 3b.2 A test asserts BOTH halves: `survive_night`'s `task_timeout_s` is at least the derived bound, AND no other task's gained anything — asserted against the 900/1800 the code reads, so the test reddens if either default moves. A test checking only `survive_night` is not sufficient.
 - [ ] 3b.3 Confirm on a real trial that the runner no longer kills `survive_night` before dawn; a close wait longer than the deadline is not a fix.
 
 ## 4. Agent: a zero-subtask plan never closes complete
