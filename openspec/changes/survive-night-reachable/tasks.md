@@ -10,9 +10,14 @@
 - [ ] 2.3 Leave `survive_night_ok` untouched. A test asserts it still fails a short night and still fails any death.
 
 ## 3. Harness: the wait window is the night plus a margin
-- [ ] 3.1 Add a per-task close wait: `survive_night` gets `_SURVIVE_NIGHT_WAIT_S`, every other task keeps its current window. Derivation beside the constant: 24000 − 13000 + 1000 = 12000 ticks; at 20 ticks/s = 600 s; plus a stated margin.
-- [ ] 3.2 Verify the 20 ticks/s assumption against the running server before relying on it: measure how many wall-clock seconds advance the clock 12000 ticks. Record the measurement; if it differs, recompute the constant from it.
-- [ ] 3.3 A test asserts the window is strictly greater than the 600 s night and that no other task's window changed.
+- [ ] 3.1 Add a per-task close wait: `survive_night` gets `_SURVIVE_NIGHT_WAIT_S`, every other task keeps its current window. Compute it as `(24000 - DUSK_TICK + DAWN_TICK) / measured_tps + margin`, importing `DUSK_TICK`/`DAWN_TICK` from `agent/testing/world_checks.py` rather than repeating 13000/1000/12000 as literals. At the vanilla 20 ticks/s that is 600 s plus a margin, but the constant is written from the formula so it moves with the bounds.
+- [ ] 3.2 Measure the server's real tick rate in-trial before the constant is relied on: record the wall-clock seconds for the clock to advance a known tick count, compute tps, and write that measured value beside the constant with the date. If it differs from 20, the window is recomputed from the measurement.
+- [ ] 3.3 A test asserts the window is strictly greater than the derived night at the measured tps and that no other task's window changed.
+
+## 3b. Harness: the survival deadline is bounded per task
+- [ ] 3b.1 Raise the trial deadline for `survive_night` only, to at least `window + close_margin`, as a per-task override. Every other task keeps the current 618 s.
+- [ ] 3b.2 A test asserts BOTH halves: `survive_night`'s deadline is at least the derived bound, AND no other task's deadline gained anything. A test checking only `survive_night` is not sufficient.
+- [ ] 3b.3 Confirm on a real trial that the runner no longer kills `survive_night` before dawn; a close wait longer than the deadline is not a fix.
 
 ## 4. Agent: a zero-subtask plan never closes complete
 - [ ] 4.1 In `l3_planner`/`plan_orchestrator`: when the plan has no subtasks and no usable script was bound, do not close complete. Replan if a replan is available, else fail the plan with a reason.

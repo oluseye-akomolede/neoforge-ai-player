@@ -30,25 +30,39 @@ The trial's close wait for this task MUST be sized to the night it has to span
 plus a margin, and it MUST be derived from the world's night length rather than
 chosen by feel. The derivation, recorded so it can be re-checked:
 
-- A pass needs the clock to travel from `DUSK_TICK` (13000) through the midnight
-  wrap to a value below `DAWN_TICK` (1000): 24000 − 13000 + 1000 = **12000
-  ticks**.
-- At the vanilla rate of 20 ticks per real second that is **600 s** of wall
-  clock for the night alone.
+- A pass needs the clock to travel from `DUSK_TICK` to a value below
+  `DAWN_TICK`. Both bounds are read from the grader's own constants
+  (`world_checks.py`: `DUSK_TICK = 13000`, `DAWN_TICK = 1000`); the
+  implementation MUST reference those constants rather than repeat a literal,
+  so a change to either moves this window with it.
+- The night length in ticks is therefore
+  `24000 - DUSK_TICK + DAWN_TICK` = **12000 ticks**.
+- The window in real seconds is `night_ticks / measured_tps + margin`, where
+  `measured_tps` is observed on the running server during the trial (task 3.2),
+  NOT assumed. At the vanilla 20 ticks per second that is 600 s; if the server
+  runs slower, the window follows the measurement and grows with it.
 - A bot that stands still still spans that clock; a bot that fights mobs adds no
   game time, but the agent's own polling and the plan's close handshake do. The
-  window MUST therefore exceed 600 s, and the margin MUST be stated in the code
-  beside the constant.
+  margin MUST therefore be positive and MUST be stated in the code beside the
+  constant, together with the measured tps it was computed from.
 
-This window MUST apply to `survive_night` only. Other tasks MUST keep their
-current close window: a general timeout raise would hide stalls in tasks that
-have nothing to do with the night.
+### Requirement: The survival deadline is bounded, per task, and provable
 
-The derivation assumes the server runs the vanilla daylight cycle at 20 ticks
-per second. The implementation MUST verify that assumption against the running
-server (the clock advances 12000 ticks in ~600 s of wall clock) before the window
-is relied on; if the server's rate differs, the constant is recomputed from the
-measured rate rather than adjusted by guesswork.
+The harness's trial deadline MUST be raised for `survive_night` and it MUST be
+raised only for `survive_night`. Every other task keeps the current deadline
+(618 s). A general raise would hide stalls in tasks that have nothing to do with
+the night, so the change is expressed as a per-task override, not a constant
+bump.
+
+The `survive_night` deadline MUST be at least the night window above plus the
+close margin: a night-sized close wait is useless if the runner kills the trial
+before the night has elapsed. The bound is derived, not chosen:
+`deadline >= window + close_margin`, with `window` computed as above.
+
+The override MUST be provable from a test: a test MUST assert that no task other
+than `survive_night` gained a deadline, and that the `survive_night` deadline is
+at least the derived bound. A test that only checks `survive_night`'s own value
+does not establish the per-task bound and is not sufficient.
 
 #### Scenario: A survival trial begins at dusk
 - GIVEN the `survive_night` task is about to start
@@ -64,11 +78,19 @@ measured rate rather than adjusted by guesswork.
 - AND the trial is not scored as a legitimate survival attempt
 
 #### Scenario: The window is the night plus a margin, for this task only
-- GIVEN the close wait for `survive_night`
+- GIVEN the close wait and the trial deadline for `survive_night`
+- WHEN they are computed
+- THEN both are derived from `24000 - DUSK_TICK + DAWN_TICK` and the tps
+  measured on the server, not from a literal or a vanilla guess
+- AND the window carries a positive, stated margin
+- AND the deadline is at least the window plus that margin
+- AND every other task's deadline is unchanged at 618 s
+
+#### Scenario: A slower server lengthens the window
+- GIVEN the measured tps is below 20
 - WHEN the window is computed
-- THEN it is at least the 600 s the night takes at 20 ticks per second, plus a
-  stated margin
-- AND every other task's close window is unchanged
+- THEN it is larger than 600 s, following the measurement
+- AND it is not silently clamped to the vanilla figure
 
 #### Scenario: Surviving the night still requires reaching dawn
 - GIVEN a trial that started at dusk and whose bot never died
