@@ -148,6 +148,46 @@ DB_READY_WAIT_S = 300
 # and the harness also stops on the decline itself -- see round_trip.wait_for_close.
 PLAN_CLOSE_WAIT_S = 900
 
+
+# ── survive_night: a night-sized window, sized from the bounds it spans ─────
+#
+# The task is "survive one night", and a pass requires the clock to wrap past
+# dawn (world_checks.survive_night_ok). Every other task closes in seconds, so
+# the shared 900 s ceiling is right for them and far too short for this one: a
+# full night at vanilla speed is most of the window.
+#
+# The span is DERIVED, not a literal, so it moves with the bounds:
+#     (24000 - DUSK_TICK + DAWN_TICK)   ticks from dusk, through midnight, to dawn
+# Dividing by the measured tick rate gives seconds. Vanilla is 20 tps, but the
+# eval server's config decides and the harness sets no gamerules, so the rate is
+# MEASURED in-trial (see measure_tick_rate) rather than assumed. The margin
+# covers plan start-up and the final readback.
+#
+# Lead ruling 10:05Z: the longer deadline applies to survive_night ONLY.
+DEFAULT_TICKS_PER_SECOND = 20.0   # vanilla; MEASURED in-trial, see measure_tick_rate
+SURVIVE_NIGHT_MARGIN_S = 180      # plan start-up + final readback, stated below
+
+
+def night_span_ticks() -> int:
+    """Ticks from dusk, through midnight, to dawn — derived from the bounds."""
+    import world_checks as WC
+    return 24000 - WC.DUSK_TICK + WC.DAWN_TICK
+
+
+def survive_night_wait_s(tps: float = DEFAULT_TICKS_PER_SECOND) -> int:
+    """The night's real duration plus the margin, at `tps` ticks per second.
+
+    Strictly greater than the night itself, as task 3.3 requires: at vanilla
+    20 tps that is 600 s + 180 s = 780 s. A slower server lengthens it rather
+    than being silently clamped — a 10 tps server needs 1200 s + margin.
+    """
+    if tps <= 0:
+        raise ValueError(f"tick rate must be positive, got {tps!r}")
+    return int(round(night_span_ticks() / tps)) + SURVIVE_NIGHT_MARGIN_S
+
+
+SURVIVE_NIGHT_WAIT_S = survive_night_wait_s()
+
 # Where the copies land on the host. Untracked (see .git/info/exclude): these
 # are evidence for one run, not source.
 TRIAL_LOG_DIR = Path("/tmp/eval-trial-logs")
@@ -1789,6 +1829,72 @@ def read_daytime(world: EvalWorld) -> int:
     if val is None:
         raise WorldReadingError(f"could not read daytime: {reply!r}")
     return val
+
+
+class DuskStartFailure(Exception):
+    """The world was not put at dusk. A SETUP fault, not a survival verdict.
+
+    Kept a distinct type so a caller books "setup failed" rather than "the bot
+    did not survive": a world that never reached dusk says nothing about the
+    bot, and grading the order against it would measure the bot on a
+    precondition it was never given.
+    """
+
+
+def set_dusk(world: EvalWorld) -> int:
+    """Put the eval world's clock at dusk and verify it by readback.
+
+    Returns the daytime read back (which the caller uses as `start_daytime`).
+    Raises DuskStartFailure naming the value actually read when the clock is
+    not at dusk afterwards. The set uses the same RCON route the rest of the
+    harness uses (rcon_commands); `probe_world_checks` already drives
+    `time set` through it, so this is not a second mechanism.
+    """
+    import world_checks as WC
+    reply = rcon_commands(world, [f"time set {WC.DUSK_TICK}"])
+    got = read_daytime(world)
+    # Read it back rather than trusting the set: an RCON reply of "0" is not
+    # proof the clock moved, and a trial that starts at noon cannot span a
+    # night however well the bot plays.
+    if got != WC.DUSK_TICK:
+        raise DuskStartFailure(
+            f"dusk start did not take: set daytime to {WC.DUSK_TICK}, read "
+            f"back {got} (reply {reply!r})")
+    return got
+
+
+def measure_tick_rate(world: EvalWorld, *, probe_ticks: int = 100,
+                      timeout_s: float = 60.0) -> float:
+    """Measure the server's real tick rate from the world clock.
+
+    Waits for the daytime to advance `probe_ticks` and divides by the elapsed
+    wall time. The harness sets no gamerules, so the server's own config decides
+    the rate and 20 tps is an assumption; this makes the night window follow the
+    real value instead. Raises WorldReadingError if the clock never advances or
+    moves backwards, rather than returning a fabricated number.
+    """
+    import time as _time
+    start_tick = read_daytime(world)
+    t0 = _time.monotonic()
+    while True:
+        now = read_daytime(world)
+        # daytime wraps at 24000; measure modulo the day so a wrap mid-probe
+        # does not read as a backwards clock.
+        advanced = (now - start_tick) % 24000
+        elapsed = _time.monotonic() - t0
+        if advanced >= probe_ticks:
+            if elapsed <= 0:
+                raise WorldReadingError(
+                    f"tick-rate probe elapsed {elapsed!r}s for {advanced} ticks")
+            return advanced / elapsed
+        if elapsed > timeout_s:
+            raise WorldReadingError(
+                f"tick-rate probe: daytime advanced {advanced} of "
+                f"{probe_ticks} ticks in {elapsed:.1f}s — the clock is stopped "
+                "or unreadable")
+        # Read cadence: a daytime tick is a server tick, so 200 ms of wall time
+        # moves several of them at any plausible rate without hammering RCON.
+        _time.sleep(0.2)
 
 
 # ── stand-in player for come_to_me (lead ruling 2026-11-30, 22:43Z) ─────────

@@ -2094,3 +2094,78 @@ class TestATruncatedPlanBecomesAFailurePlan(unittest.TestCase):
         self.assertEqual(plan.status, "failed")
         self.assertEqual(plan.subtasks, [])
         self.assertEqual(plan.task, "keep the furnace fed")
+
+
+class TestAnEmptyPlanWithNoScriptFailsTheGoal(unittest.TestCase):
+    """2026-12-09, survive_night r5q1/r5q2/r5q3/r5q5: the planner replied
+    `wants_script: true` with no steps and the script call came back empty, so
+    the plan reached phase 2 with zero subtasks. `current_subtask()` was None
+    on the first pass and the plan finalized COMPLETE -- 24 eval-minutes of
+    doing nothing reported as a finished goal. An empty plan is a failure."""
+
+    def _run(self, subtasks, script=None, on_script_returns=False):
+        import plan_orchestrator
+        from plan_schema import Plan
+
+        plan = Plan(
+            task="survive the night", bot="Scout",
+            created_at="2026-12-09T00:00:00",
+            status="executing", subtasks=subtasks,
+            current_subtask_id=0,
+        )
+        if script is not None:
+            plan.script = script
+        dispatched = []
+
+        with mock.patch.object(plan_orchestrator.l3_planner, "call_plan",
+                               side_effect=lambda *a, **kw: plan), \
+             mock.patch.object(plan_orchestrator.l3_planner, "call_exec",
+                               side_effect=lambda *a, **kw: ([], None)), \
+             mock.patch.object(plan_orchestrator.plan_store, "write"), \
+             mock.patch.object(plan_orchestrator.plan_store, "archive"), \
+             mock.patch.object(plan_orchestrator.trajectory_log,
+                               "log_plan_close"):
+            result = plan_orchestrator.execute_task(
+                bot_name="Scout", model="m", task="survive the night",
+                dispatch_fn=lambda d: dispatched.append(d) or "COMPLETED",
+                world_state_fn=lambda: "",
+                on_script=lambda p, s: on_script_returns,
+            )
+        return result, dispatched
+
+    def test_a_plan_with_no_subtasks_and_no_script_fails(self):
+        """KILLS: letting an empty plan fall into phase 2, where it finalizes
+        'complete' having done nothing (the r5q1/r5q5 shape)."""
+        result, dispatched = self._run([])
+        self.assertEqual(dispatched, [], "an empty plan dispatched something")
+        self.assertEqual(result.status, "failed",
+                         "an empty plan must not finalize complete")
+        self.assertTrue(result.meta.get("empty_plan"))
+
+    def test_the_failure_is_recorded_with_a_reason(self):
+        """KILLS: failing the plan silently, so a reader cannot tell an empty
+        plan from a cancelled one."""
+        result, _ = self._run([])
+        self.assertIn("no subtasks", result.meta.get("empty_plan_reason", ""))
+
+    def test_a_handed_over_script_is_not_failed_by_the_empty_plan_guard(self):
+        """KILLS: overcorrecting -- failing every zero-subtask plan, including
+        one whose script actually took the goal. The handover returns
+        'handed_over' before the guard is reached."""
+        result, dispatched = self._run([], script="api.do('wait');",
+                                       on_script_returns=True)
+        self.assertEqual(result.status, "handed_over",
+                         "a script that took the goal must not be failed")
+        self.assertFalse(result.meta.get("empty_plan"))
+
+    def test_a_refused_script_with_no_steps_fails_naming_the_bind(self):
+        """A refused bind with zero steps has nothing to run either, but it is
+        the BIND failure (the guard above), not the empty-plan guard, so the
+        two reasons stay distinguishable."""
+        result, _ = self._run([], script="api.do('wait');",
+                              on_script_returns=False)
+        self.assertEqual(result.status, "failed")
+        self.assertTrue(result.meta.get("script_bind_refused"),
+                        "a refused bind must be reported as a bind failure")
+        self.assertFalse(result.meta.get("empty_plan"),
+                         "a refused bind is not an empty plan")

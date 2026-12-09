@@ -760,8 +760,48 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # world over RCON and decides. We capture the daytime BEFORE for
     # survive_night, run the plan, then read and settle.
     night_start = None
+    # The close wait and the task deadline are per-task: survive_night must span
+    # a whole night, every other task keeps the shared ceiling (lead 10:05Z).
+    close_timeout_s = args.close_timeout
     if task.world_check == "survive_night":
-        night_start = EW.read_daytime(world)
+        # Put the clock at dusk BEFORE the start mark. Without this the trial
+        # starts at whatever time the server is at, and world_checks rejects a
+        # start before DUSK_TICK -- so the task was unpassable unless a trial
+        # happened to begin near dusk.
+        try:
+            night_start = EW.set_dusk(world)
+        except EW.DuskStartFailure as exc:
+            # A SETUP fault, distinct from failed survival: the world never
+            # reached dusk, so this trial says nothing about the bot.
+            report["outcome"] = f"setup_failed: {exc}"
+            report["cause"] = "setup_failed"
+            print(f"    [night] SETUP FAILED: {exc}")
+            return 1
+        report["night_start"] = night_start
+        # Size the window from the MEASURED rate, not an assumed 20 tps.
+        try:
+            tps = EW.measure_tick_rate(world)
+        except EW.WorldReadingError as exc:
+            report["outcome"] = f"setup_failed: tick-rate probe: {exc}"
+            report["cause"] = "setup_failed"
+            print(f"    [night] SETUP FAILED: tick-rate probe: {exc}")
+            return 1
+        night_wait_s = EW.survive_night_wait_s(tps)
+        report["tick_rate_tps"] = round(tps, 3)
+        report["night_wait_s"] = night_wait_s
+        close_timeout_s = max(close_timeout_s, night_wait_s)
+        # The pod's API-server deadline must cover this trial, or a live runner
+        # is reaped mid-night and the fix looks broken. Covers plan + close (the
+        # wait may sit in either) plus the boot margin, the same shape as
+        # EvalWorld.pod_deadline_s, sized per task.
+        needed_deadline = EW.EVAL_BOOT_MARGIN_S + night_wait_s + args.plan_timeout
+        if world.pod_deadline_s < needed_deadline:
+            world.task_timeout_s = max(
+                world.task_timeout_s,
+                max(args.plan_timeout, night_wait_s))
+            report["pod_deadline_raised_to"] = world.pod_deadline_s
+        print(f"    [night] start {night_start}, {tps:.2f} tps, "
+              f"close wait {close_timeout_s}s")
     # o1 "mine all the island": the starting inventory, read BEFORE the plan,
     # so the verdict is the INCREASE in mined drops over what the bot began
     # with, not the absolute total (a pre-stocked bot must not pass idle).
@@ -880,7 +920,9 @@ def _run_against_world(world, task, args, report, step, name) -> int:
 
     rt = RT.run_one(world, task, trial=args.trial,
                     plan_timeout_s=args.plan_timeout,
-                    close_timeout_s=args.close_timeout,
+                    # Per-task: survive_night's night-sized window, the shared
+                    # ceiling for every other task (see the night block above).
+                    close_timeout_s=close_timeout_s,
                     model=(report.get("model_resolved") or {}).get("model"),
                     player="eval-harness")
     report["round_trip"] = rt.as_dict()

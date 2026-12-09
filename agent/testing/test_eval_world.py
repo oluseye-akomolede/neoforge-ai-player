@@ -1621,3 +1621,134 @@ class BootFailureCauseTest(unittest.TestCase):
         finally:
             EW.wait_booted, EW._kubectl_json, EW._kubectl = orig_wait, orig_json, orig_k
         self.assertNotIn("init_containers", res)
+
+
+class SurviveNightWindowTest(unittest.TestCase):
+    """The night window is derived from the bounds, never a literal.
+
+    KILLS:
+      * hardcoding 12000 instead of deriving it from DUSK_TICK/DAWN_TICK ->
+        test_the_span_follows_the_bounds
+      * clamping tps at 20 (a slower server then truncates the night) ->
+        test_a_slower_server_gets_a_longer_window
+      * dropping the margin so the window is exactly the night ->
+        test_the_window_exceeds_the_night_itself
+      * not validating tps -> test_a_nonpositive_tick_rate_is_refused
+    """
+
+    def test_the_span_follows_the_bounds(self):
+        import world_checks as WC
+        self.assertEqual(EW.night_span_ticks(),
+                         24000 - WC.DUSK_TICK + WC.DAWN_TICK)
+        # Do not assert the literal 12000: that is the value TODAY, and
+        # asserting it is what lets a hardcoded constant pass.
+
+    def test_the_window_exceeds_the_night_itself(self):
+        night_s = EW.night_span_ticks() / EW.DEFAULT_TICKS_PER_SECOND
+        self.assertGreater(EW.survive_night_wait_s(), night_s,
+                           "the close wait must outlast the night, not equal it")
+
+    def test_a_slower_server_gets_a_longer_window(self):
+        # A 10 tps server needs twice the wall time for the same ticks. A
+        # max(..., vanilla) clamp would hand it the vanilla window and cut the
+        # night short.
+        self.assertGreater(EW.survive_night_wait_s(10.0),
+                           EW.survive_night_wait_s(20.0))
+        self.assertEqual(EW.survive_night_wait_s(10.0),
+                         EW.night_span_ticks() // 10 + EW.SURVIVE_NIGHT_MARGIN_S)
+
+    def test_a_nonpositive_tick_rate_is_refused(self):
+        for bad in (0, -1):
+            with self.assertRaises(ValueError):
+                EW.survive_night_wait_s(bad)
+
+
+class DuskStartTest(unittest.TestCase):
+    """Setting dusk is verified by readback; a miss is a SETUP fault.
+
+    KILLS:
+      * trusting the set without reading back -> test_a_silent_no_op_is_caught
+      * raising a generic error so the caller books a survival failure ->
+        test_the_failure_is_its_own_type
+    """
+
+    def _world(self):
+        return types.SimpleNamespace(bot_name="b", pod_name="p")
+
+    def test_a_silent_no_op_is_caught(self):
+        # The set replies fine but the clock did not move: exactly the case
+        # that made the task unpassable for months.
+        import world_checks as WC
+        with mock.patch.object(EW, "rcon_commands", return_value=[""]), \
+             mock.patch.object(EW, "read_daytime", return_value=6000):
+            with self.assertRaises(EW.DuskStartFailure) as ctx:
+                EW.set_dusk(self._world())
+        self.assertIn(str(WC.DUSK_TICK), str(ctx.exception))
+        self.assertIn("6000", str(ctx.exception))
+
+    def test_a_verified_dusk_returns_the_start_mark(self):
+        import world_checks as WC
+        with mock.patch.object(EW, "rcon_commands", return_value=[""]), \
+             mock.patch.object(EW, "read_daytime", return_value=WC.DUSK_TICK):
+            self.assertEqual(EW.set_dusk(self._world()), WC.DUSK_TICK)
+
+    def test_the_failure_is_its_own_type(self):
+        # Must not be a WorldReadingError: the caller books setup, not survival.
+        self.assertFalse(issubclass(EW.DuskStartFailure, EW.WorldReadingError))
+
+
+class MeasureTickRateTest(unittest.TestCase):
+    """The rate is measured, and a stopped clock is UNREAD, not a number.
+
+    KILLS:
+      * returning a fabricated 20 on a clock that never moves ->
+        test_a_stopped_clock_is_unread
+      * reading a wrap as a backwards clock -> test_a_wrap_mid_probe_counts
+    """
+
+    def test_a_stopped_clock_is_unread(self):
+        with mock.patch.object(EW, "read_daytime", return_value=13000):
+            with self.assertRaises(EW.WorldReadingError):
+                EW.measure_tick_rate(types.SimpleNamespace(), probe_ticks=10,
+                                     timeout_s=0.3)
+
+    def test_a_wrap_mid_probe_counts(self):
+        # 23990 -> 40 is 50 ticks forward across the wrap, not 23950 back.
+        seq = iter([23990, 23995, 40])
+        with mock.patch.object(EW, "read_daytime", side_effect=lambda w: next(seq)):
+            rate = EW.measure_tick_rate(types.SimpleNamespace(), probe_ticks=50)
+        self.assertGreater(rate, 0)
+
+
+class PerTaskDeadlineTest(unittest.TestCase):
+    """survive_night gets a longer deadline; nothing else moves.
+
+    The shared ceiling the code reads today is max(plan_timeout, close_timeout)
+    = 900 (run_round_trip.py:317-318, :409), and EvalWorld's dataclass default
+    is 1800 (eval_world.py:228). There is NO 618 s constant anywhere -- an
+    earlier draft of the spec asserted one, taken from a COMMENT at
+    plan_orchestrator.py:846 narrating a single observed timeout.
+
+    KILLS:
+      * raising the global default instead of a per-task value ->
+        test_the_shared_default_is_unchanged
+      * making "no other task changed" vacuous (assert only survive_night) ->
+        test_the_shared_default_is_unchanged (it compares the default itself)
+      * tying the window to a literal rather than the derived bound ->
+        test_the_task_value_covers_the_derived_bound
+    """
+
+    def test_the_shared_default_is_unchanged(self):
+        # Compare the DATACLASS DEFAULT, which is what every other task gets.
+        # If someone raises it to buy survive_night room, this reddens -- that
+        # is the property that was missing from the first draft.
+        self.assertEqual(EW.EvalWorld.__dataclass_fields__[
+            "task_timeout_s"].default, 1800)
+
+    def test_the_task_value_covers_the_derived_bound(self):
+        bound = EW.night_span_ticks() / EW.DEFAULT_TICKS_PER_SECOND \
+            + EW.SURVIVE_NIGHT_MARGIN_S
+        self.assertGreaterEqual(EW.SURVIVE_NIGHT_WAIT_S, bound)
+        # And strictly exceeds the night itself.
+        self.assertGreater(EW.SURVIVE_NIGHT_WAIT_S,
+                           EW.night_span_ticks() / EW.DEFAULT_TICKS_PER_SECOND)

@@ -427,6 +427,38 @@ def execute_task(
         )
         return plan
 
+    # A plan with NO subtasks and NO script has nothing to drive the goal at
+    # all. The guard above catches "a script was written but would not start";
+    # this catches "nothing was produced" -- the planner replied
+    # `wants_script: true` with no steps and the script call came back empty,
+    # unoffered, or never happened. Falling through would reach
+    # `current_subtask() is None` on the first pass and mark the plan COMPLETE:
+    # the player is told nothing and the goal looks done. Observed live
+    # 2026-12-09 (survive_night r5q1/r5q2/r5q3/r5q5): "plan written with 0
+    # subtasks" then "plan finalized: complete" 24 eval-minutes later, having
+    # done nothing. A goal with no work behind it has FAILED, not completed.
+    if not plan.subtasks:
+        plan.status = "failed"
+        plan.meta["empty_plan"] = True
+        plan.meta["empty_plan_reason"] = (
+            "the planner produced no subtasks and no usable script, so the "
+            "plan had nothing to run; an empty plan is not a completed goal")
+        log.warning("[%s] plan has no subtasks and no script; failing the goal "
+                    "rather than reporting it complete", bot_name)
+        plan_store.write(plan)
+        plan_store.archive(plan)
+        telemetry.push(bot_name, "fail",
+                       "plan finalized: failed (empty plan, nothing to run)")
+        try:
+            on_finalized(plan)
+        except Exception:
+            log.exception("[%s] on_finalized hook raised", bot_name)
+        trajectory_log.log_plan_close(
+            bot=bot_name, plan_ref=plan.created_at, status=plan.status,
+            task=task, subtasks_total=0, subtasks_complete=0,
+        )
+        return plan
+
     # Phase 2: drive subtasks
     last_subtask_id = -1
     while plan.status == "executing":
