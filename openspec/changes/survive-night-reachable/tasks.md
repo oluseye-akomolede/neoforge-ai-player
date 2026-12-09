@@ -26,5 +26,5 @@
 
 ## 5. Close out
 - [ ] 5.1 Run the affected suites locally, bounded (`nice -n 19`, `ulimit -v 4194304`), and record the counts.
-- [ ] 5.2 Reviewer PASS against this spec.
+- [x] 5.2 Reviewer PASS against this spec at 850ca1b (review 72fd0aa).
 - [ ] 5.3 Run `survive_night` x5 on the reviewer-passed rev and report per trial on row `qitem-20261209045052-f82d8ac1ae898038`.
