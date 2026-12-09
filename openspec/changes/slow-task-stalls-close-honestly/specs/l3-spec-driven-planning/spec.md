@@ -70,9 +70,8 @@ step that has nothing left to do; it never masks work that did not happen.
 - GIVEN subtask 2 holds `[CHANNEL {...}, IDLE]`
 - AND the CHANNEL fails, or its dispatch never starts
 - WHEN Phase 2 processes subtask 2
-- THEN the trailing-IDLE rule does not apply
-- AND the step fails on the CHANNEL's own failure, not on an IDLE that was
-  never dispatched
+- THEN the trailing `IDLE` is still not dispatched, and the step fails on the
+  CHANNEL's own failure, not on an IDLE that was never dispatched
 - AND it is retried, and at `MAX_ATTEMPTS` follows the replan path
 
 #### Scenario: An IDLE-only step without announce text also closes
