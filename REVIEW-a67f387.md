@@ -65,39 +65,48 @@ a blocker (it needs a one-line test off `_run` with a baked deadline below the
 night; the branch is dead until a server runs below ~1.94 tps, which is why an
 untested arm survived this long).
 
-## Note 1 (non-blocking): `test_submit_captures_the_value_at_submit_time` is vacuous
+## Note 1 — WITHDRAWN at 90edb7b. The test is not vacuous; my claim was false.
 
-The builder's commit message says this test "did NOT bite, the mutant survived, I
-rewrote it". The rewrite still does not bite. `__post_init__` sets
-`pod_deadline_baked_s = self.pod_deadline_s`, so at construction it already
-holds `600 + 2*2400`; the test then moves `task_timeout_s` to 2400 *before*
-`patch_pod` and asserts baked `== 600 + 2*2400`. That value is what the
-constructor would have stored with **no submit-time capture at all**. A mutant
-that deletes the `pod_deadline_baked_s = ...` line in `patch_pod` passes
-unchanged.
+> **Correction (10-58Z, before 90edb7b was offered).** At the time this review
+> was written I reported this test as vacuous and its mutant as surviving. That
+> was wrong, and the builder was right to refuse to change the test on it.
+>
+> The test constructs `_world(900)` and *then* sets `task_timeout_s = 2400`.
+> `pod_deadline_s` is a property over `task_timeout_s`, so `__post_init__`
+> stores `600 + 2*900 = 2400`, not `600 + 2*2400`. The assertion is `5400`.
+> Only a submit-time recapture closes that gap. Deleting the capture line in
+> `patch_pod` gives `AssertionError: 2400 != 5400` — the test bites.
+>
+> My error was an instrument error, not a code finding: I had a run whose real
+> output was `Ran 184 tests … FAILED (failures=1)` and I read it as `184 OK`.
+> The red was there in my own capture file. I reported a survivor I had not
+> actually observed. The mutation also reddens
+> `test_the_report_records_the_baked_deadline_not_a_property` (`None != 2400`),
+> so the capture is doubly pinned.
 
-Verified: removing the submit-time capture leaves all 184 tests OK, because the
-other two tests that touch `patch_pod` use `_world()` at the default 900 where
-initializer and submit-capture agree.
+What *is* separately true: dropping the `__post_init__` initializer reddens
+exactly one test, and `patch_pod` is the only submitter, so the production path
+is safe either way. But nothing needed fixing here.
 
-What *is* pinned is separately established: dropping the `__post_init__`
-initializer reddens one test (`FAILED (failures=1)` in 184). The production path
-is also safe either way, since `patch_pod` is the only thing that submits. So
-this is a test claiming more than it shows, not a defect in the code — but the
-requirement text below leans on it.
+## Note 2 — CONFIRMED as a real defect at 90edb7b, see below.
 
-## Note 2 (non-blocking): the floor names 4 and the guard fires at ~1.94
+## Note 2 — the builder was right and I under-called it
 
-`TICKS_PER_SECOND_FLOOR = 4.0` sizes a deadline (13320 s) that the trial-time
-check compares against a night at the *measured* rate, which crosses over at
-1.94 tps. A 2.5 tps server therefore runs with a deadline sized for 4 tps, and
-the `setup_failed` message ("server slower than the 4 tps floor") only fires far
-past the floor it names. The actual rule is "slower than ~1.94 tps". The
-direction is safe (more headroom, no false reaps), and the test
-`test_a_slower_server_than_the_floor_cannot_be_outlived` pins the floor's
-derivation rather than the crossover, so nothing here is wrong — the prose and
-the constant just describe two different rates. Worth one sentence in the spec
-if the floor is ever retuned.
+`TICKS_PER_SECOND_FLOOR = 4.0` sizes a pod to `600 + 4*wait(tps)`. The
+trial-time check demanded only `600 + 2*wait(tps)`, so it crossed over at
+1.94 tps. I called that safe on the grounds that more headroom means no false
+reaps. **True but incomplete:** the pod is sized `boot + 2*task_timeout` while
+the check demanded `boot + task_timeout`, so a pod sized for the 4 tps floor
+can survive to ~1.94 tps, and the check refused servers at 2–3.9 tps whose pods
+could in fact cover them. That is a false **failure**, not a false reap. My
+"safe direction" framing missed the asymmetry between how the pod is sized and
+how the demand was computed. The builder's fix makes the demand mirror the pod
+sizing function, so the refusal crossover is the named floor.
+
+Verified at 90edb7b (`night_deadline_needed_s` = `boot + 2*task_timeout`):
+a pod baked at 13320 s now refuses 2.0 tps and 3.9 tps, and accepts 4.0.
+Mutant (demand halved back to `boot + wait`): **4 failures / 89**, rc=1. The
+four new tests bite. Clean tree: 188 tests OK, rc=0.
 
 ## Spec delta — PASS
 
@@ -120,9 +129,9 @@ baked before any measurement) and "a server slower than the floor fails loudly"
 (rc=1, `setup_failed`, naming rate and needed seconds).
 
 One wording gap, tied to note 1: the delta says the tests prove "the baked
-deadline is captured at submit and does not follow a later field change". The
-second half is proven; the first half is not (note 1). Fix the test or soften the
-sentence — either is acceptable.
+deadline is captured at submit and does not follow a later field change". Both
+halves are in fact proven — the withdrawl above explains why I was wrong —
+so the sentence stands as written.
 
 ## What I did not re-litigate
 
@@ -132,11 +141,21 @@ beyond the deadline work.
 
 ## Measurements (this rev, bounded)
 
+At **90edb7b** (the rev offered against note 2), re-run on a synced copy:
+
+| suite | result |
+|---|---|
+| `testing.test_eval_world` + `testing.test_round_trip` | **188 tests, OK, rc=0** |
+| mutant: demand halved to `boot + wait` | **4 failures / 89, rc=1 — bites** |
+| crossover (pod baked 13320 s) | refuses 2.0 / 3.9 tps, accepts 4.0 |
+
+At **a67f387** (the rev this review originally passed):
+
 | suite | result |
 |---|---|
 | `testing.test_eval_world` + `testing.test_round_trip` | 184 tests, OK, rc=0 |
 | `openspec validate survive-night-reachable --strict` | valid |
-| mutant: submit-time capture deleted | 184 OK — **survives** (note 1) |
+| mutant: submit-time capture deleted | **2 failures / 184 — bites** (note 1 withdrawn) |
 | mutant: `__post_init__` capture dropped | 1 failure / 184 — bites |
 | probe: guard live, 1.0 tps | rc=1, `setup_failed` |
 | probe: guard disabled, 1.0 tps | runs the trial, no `setup_failed` |
