@@ -1696,6 +1696,34 @@ class DuskStartTest(unittest.TestCase):
         # Must not be a WorldReadingError: the caller books setup, not survival.
         self.assertFalse(issubclass(EW.DuskStartFailure, EW.WorldReadingError))
 
+    def test_a_near_dusk_readback_is_accepted(self):
+        # A live server ticks forward between the set and the read, so a strict
+        # equality check would fail against the real world. Just inside the
+        # band must pass; this is the case that made the fix hang in tests.
+        import world_checks as WC
+        tol = EW._DUSK_READBACK_TOLERANCE_TICKS
+        for delta in (-tol, -1, 0, 1, tol):
+            with mock.patch.object(EW, "rcon_commands", return_value=[""]), \
+                 mock.patch.object(EW, "read_daytime",
+                                   return_value=WC.DUSK_TICK + delta):
+                # The start mark is the TRUE read-back, not the requested tick:
+                # the caller records where the clock actually was.
+                self.assertEqual(EW.set_dusk(self._world()), WC.DUSK_TICK + delta,
+                                 f"delta {delta} is inside the band but was refused")
+
+    def test_just_outside_the_band_is_refused(self):
+        # The boundary must bite: a tolerance that swallows anything is the
+        # same bug as no check at all. Kills `if False` and a too-wide band.
+        import world_checks as WC
+        tol = EW._DUSK_READBACK_TOLERANCE_TICKS
+        for delta in (-(tol + 1), tol + 1):
+            with mock.patch.object(EW, "rcon_commands", return_value=[""]), \
+                 mock.patch.object(EW, "read_daytime",
+                                   return_value=WC.DUSK_TICK + delta):
+                with self.assertRaises(EW.DuskStartFailure,
+                                       msg=f"delta {delta} is outside the band"):
+                    EW.set_dusk(self._world())
+
 
 class MeasureTickRateTest(unittest.TestCase):
     """The rate is measured, and a stopped clock is UNREAD, not a number.
@@ -1711,6 +1739,21 @@ class MeasureTickRateTest(unittest.TestCase):
             with self.assertRaises(EW.WorldReadingError):
                 EW.measure_tick_rate(types.SimpleNamespace(), probe_ticks=10,
                                      timeout_s=0.3)
+
+    def test_a_stopped_clock_fails_fast_not_at_the_full_timeout(self):
+        # A clock that never moves is a SETUP fault, not a slow server. Without
+        # the fast-fail the probe burns the whole timeout_s (60 s in production)
+        # before naming it, and every trial on a broken clock pays that.
+        stopped = EW._STALLED_CLOCK_GRACE_S
+        t0 = __import__("time").monotonic()
+        with mock.patch.object(EW, "read_daytime", return_value=13000):
+            with self.assertRaises(EW.WorldReadingError):
+                # timeout_s far above the grace: only the fast-fail can end this
+                # promptly, so a mutant that removes it stalls for 300 s.
+                EW.measure_tick_rate(types.SimpleNamespace(), probe_ticks=10,
+                                     timeout_s=300)
+        self.assertLess(__import__("time").monotonic() - t0, stopped + 5,
+                        "a stopped clock should be named within the grace window")
 
     def test_a_wrap_mid_probe_counts(self):
         # 23990 -> 40 is 50 ticks forward across the wrap, not 23950 back.

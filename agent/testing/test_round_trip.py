@@ -1337,11 +1337,45 @@ class DeclineEndsTheTrialTest(unittest.TestCase):
         self.assertFalse(rt.passed)
 
 
+_FAKE_CLOCK = {"t": "1000"}
+
+
+def _fake_rcon(world, commands):
+    """Stand in for the RCON that answers the arena's `time set`.
+
+    A constant reply cannot answer a write: the survive_night dusk setup sets
+    the time and reads it back, so a stub returning "1000" for everything makes
+    the read-back see a clock that never moved and reports failed SETUP. That
+    is the stub being too blunt for a world that now writes, not the check being
+    too strict -- so the stub answers `time set N` with N, which is what the
+    real server does."""
+    out = []
+    for c in commands:
+        parts = str(c).split()
+        if len(parts) >= 3 and parts[0] == "time" and parts[1] == "set":
+            # The clock outlives the call: set_dusk sets it and read_daytime
+            # reads it back on a LATER call, so a per-call value makes the
+            # read-back see a clock that never moved.
+            _FAKE_CLOCK["t"] = parts[2]
+            out.append(parts[2])
+        elif parts[:3] == ["time", "query", "daytime"]:
+            # A real server's clock advances between reads. Standing still
+            # would make the tick-rate probe (rightly) call it stopped, and
+            # every test would pay the probe's full grace window.
+            cur = int(_FAKE_CLOCK["t"])
+            _FAKE_CLOCK["t"] = str((cur + 4) % 24000)
+            out.append(_FAKE_CLOCK["t"])
+        else:
+            out.append("1000")
+    return out
+
+
 class DeclineInReportTest(unittest.TestCase):
     """The report must say fail-with-cause, not incomplete (or error)."""
 
     def _report(self, declined):
         import run_round_trip as R
+        _FAKE_CLOCK["t"] = "1000"   # each trial starts at its own clock
 
         class _RT:
             plan_found = True
@@ -1393,7 +1427,7 @@ class DeclineInReportTest(unittest.TestCase):
                                return_value=types.SimpleNamespace(
                                    ok=True, failures=[],
                                    __dict__={"ok": True, "failures": []})), \
-             mock.patch.object(EW, "rcon_commands", return_value=["1000"]), \
+             mock.patch.object(EW, "rcon_commands", side_effect=_fake_rcon), \
              mock.patch.object(EW, "bot_status", return_value={"health": 20}), \
              mock.patch.object(EW, "read_inventory_counts",
                                return_value={"minecraft:oak_log": 5}), \

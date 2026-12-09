@@ -67,6 +67,17 @@ DEFAULT_RUN_TTL = 8 * 3600
 # sit for the 8 h run TTL.
 EVAL_BOOT_MARGIN_S = 600
 
+# How long a tick-rate probe waits on a clock that has not moved one tick
+# before calling it stopped. Long enough to ride out one slow RCON round trip,
+# short enough that a broken clock is a fast, named setup failure.
+_STALLED_CLOCK_GRACE_S = 10.0
+
+# How far from DUSK_TICK a read-back may land and still count as dusk. A live
+# server ticks the clock forward between `time set` and the read, so exact
+# equality is unachievable there; 200 ticks is 10 s at 20 tps, and the noon
+# that breaks a night is 11000 ticks away.
+_DUSK_READBACK_TOLERANCE_TICKS = 200
+
 # PLAN_DIRS: per-trial, pod-local, and wiped by `reset_plan_memory`.
 PLANS_DIR = "/tmp/eval-plans"
 TRAJECTORY_DIR = "/tmp/eval-trajectories"
@@ -1856,7 +1867,11 @@ def set_dusk(world: EvalWorld) -> int:
     # Read it back rather than trusting the set: an RCON reply of "0" is not
     # proof the clock moved, and a trial that starts at noon cannot span a
     # night however well the bot plays.
-    if got != WC.DUSK_TICK:
+    # Within a stone's throw of dusk, not exactly on the tick: a running server
+    # advances the clock between the set and the read-back, so an equality
+    # check fails against a live world. The band is small (a few seconds of
+    # ticks) and still far from the noon that makes a night unspannable.
+    if abs(got - WC.DUSK_TICK) > _DUSK_READBACK_TOLERANCE_TICKS:
         raise DuskStartFailure(
             f"dusk start did not take: set daytime to {WC.DUSK_TICK}, read "
             f"back {got} (reply {reply!r})")
@@ -1887,6 +1902,14 @@ def measure_tick_rate(world: EvalWorld, *, probe_ticks: int = 100,
                 raise WorldReadingError(
                     f"tick-rate probe elapsed {elapsed!r}s for {advanced} ticks")
             return advanced / elapsed
+        # Fail fast on a clock that has not moved AT ALL: a stopped or
+        # unreadable clock is a setup fault, and waiting the full window for it
+        # hides that fault behind a 60 s stall. A clock that moves too slowly is
+        # still waited on (it may be a genuinely loaded server).
+        if advanced == 0 and elapsed > _STALLED_CLOCK_GRACE_S:
+            raise WorldReadingError(
+                f"tick-rate probe: daytime never advanced in "
+                f"{elapsed:.1f}s — the clock is stopped or unreadable")
         if elapsed > timeout_s:
             raise WorldReadingError(
                 f"tick-rate probe: daytime advanced {advanced} of "
