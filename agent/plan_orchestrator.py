@@ -858,6 +858,30 @@ def _step(plan: Plan, subtask: Subtask, model: str,
         plan_store.write(plan)
         return True
 
+    # A trailing IDLE on a step that also owns real work is the same hazard in
+    # a mixed shape: [CHANNEL, IDLE] slips past the IDLE-only guard above
+    # because not ALL directives are IDLE, the IDLE is dispatched, and
+    # IdleBehavior never returns by design — so the step sits until the 900 s
+    # directive timeout and the plan is killed mid-dispatch with no criteria
+    # evaluated (2026-12 mine_stone r5q1/r5q5). Strip TRAILING IDLE only: the
+    # work directives still dispatch and the step is still evaluated, so a
+    # CHANNEL that fails or never starts fails the step honestly. An IDLE in
+    # the middle is left alone -- it is not what held these trials open, and
+    # dropping it would change when the remaining work is ordered after it.
+    if directives and not all(str(d.get("kind", "")).upper() == "IDLE"
+                              for d in directives):
+        stripped = list(directives)
+        while stripped and str(stripped[-1].get("kind", "")).upper() == "IDLE":
+            stripped.pop()
+        if len(stripped) != len(directives):
+            log.info("[%s] subtask %d: dropping %d trailing IDLE directive(s) "
+                     "after the step's real work",
+                     plan.bot, subtask.id, len(directives) - len(stripped))
+            telemetry.push(plan.bot, "trailing_idle_stripped",
+                           f"[subtask {subtask.id}] "
+                           f"{len(directives) - len(stripped)} trailing IDLE")
+            directives = stripped
+
     # A step with no directives to dispatch has no work of its own. When the
     # plan's earlier work is already done, close it now rather than let the
     # criteria fall through to a result-text verdict on an empty result and

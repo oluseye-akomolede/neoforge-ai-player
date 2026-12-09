@@ -1011,6 +1011,122 @@ def test_coordinate_steps_are_still_refused_across_dimensions():
               got is want, f"got={got}")
 
 
+# ── 9. A trailing IDLE after real work (2026-12-09 mine_stone r5q1/r5q5) ────
+
+def _run_mixed_step(directives, dispatch_results, criteria_true):
+    """Drive one real _step whose L3 reply mixes work and IDLE."""
+    dispatched = []
+    results = list(dispatch_results)
+
+    def fake_exec(**kw):
+        return ([dict(d) for d in directives], "call-1")
+
+    def fake_dispatch(d):
+        dispatched.append(str(d.get("kind", "")).upper())
+        return results.pop(0) if results else "OK"
+
+    plan = _plan(n=2)
+    sub = plan.subtasks[1]          # subtask 2, as in the real trials
+    plan.current_subtask_id = 2
+    sub.status = "pending"
+    ev = mock.Mock(return_value=(criteria_true, "world_state",
+                                 "16/16" if criteria_true else "not satisfied"))
+    with mock.patch.object(l3_planner, "call_exec", side_effect=fake_exec), \
+         mock.patch.object(plan_orchestrator.plan_store, "write"), \
+         mock.patch.object(plan_orchestrator.telemetry, "push"), \
+         mock.patch.object(plan_orchestrator, "evaluate_criteria", ev):
+        cont = plan_orchestrator._step(
+            plan, sub, "m", fake_dispatch, lambda: "world", dim_list=[],
+            cancel_event=None)
+    return cont, dispatched, sub, ev
+
+
+def test_trailing_idle_after_completed_work_closes():
+    """[CHANNEL, IDLE]: the IDLE is never dispatched; the step is judged.
+
+    The r5q1/r5q5 shape. Fails on the old code: it dispatched IDLE to the mod,
+    IdleBehavior never returned, and the plan died at the 618 s deadline with
+    criteria never evaluated.
+    """
+    print("9a. a trailing IDLE after completed work is not dispatched")
+    cont, dispatched, sub, ev = _run_mixed_step(
+        [{"kind": "CHANNEL", "target": "minecraft:stone", "count": 16},
+         {"kind": "IDLE"}],
+        ["Directive sent: CHANNEL -> accepted (id=2)\nCOMPLETED "
+         "{'items_channeled': 16}"],
+        criteria_true=True)
+
+    check("IDLE was NOT dispatched to the mod", "IDLE" not in dispatched,
+          f"dispatched={dispatched}")
+    check("the CHANNEL still dispatched", dispatched == ["CHANNEL"],
+          f"dispatched={dispatched}")
+    check("the step's criteria were evaluated", ev.call_count == 1,
+          f"calls={ev.call_count}")
+    check("subtask completed once its criteria held", sub.status == "complete",
+          f"status={sub.status}")
+    check("plan continues", cont is True, f"cont={cont}")
+
+
+def test_trailing_idle_does_not_rescue_failed_work():
+    """[MINE(fail), IDLE]: the step fails on the MINE, not on the IDLE."""
+    print("9b. a trailing IDLE does not close a failed work directive")
+    cont, dispatched, sub, ev = _run_mixed_step(
+        [{"kind": "MINE", "target": "minecraft:stone", "count": 16},
+         {"kind": "IDLE"}],
+        ["DISPATCH_ERROR: mod refused"],
+        criteria_true=False)
+
+    check("IDLE was NOT dispatched", "IDLE" not in dispatched,
+          f"dispatched={dispatched}")
+    check("the step did not complete", sub.status != "complete",
+          f"status={sub.status}")
+    check("it failed honestly on the work", sub.error is not None,
+          f"error={sub.error}")
+
+
+def test_trailing_idle_does_not_rescue_work_that_never_started():
+    """[MINE(never started), IDLE]: no false success from the trailing IDLE."""
+    print("9c. a trailing IDLE does not close work that never started")
+    cont, dispatched, sub, ev = _run_mixed_step(
+        [{"kind": "MINE", "target": "minecraft:stone", "count": 16},
+         {"kind": "IDLE"}],
+        [""],
+        criteria_true=False)
+
+    check("IDLE was NOT dispatched", "IDLE" not in dispatched,
+          f"dispatched={dispatched}")
+    check("the step did not complete", sub.status != "complete",
+          f"status={sub.status}")
+
+
+def test_mid_list_idle_is_not_dropped():
+    """[MINE, IDLE, CHANNEL]: only the TRAILING IDLE is stripped.
+
+    Without this, "strip IDLE" and "strip TRAILING IDLE" are the same code to
+    the suite, and a change that drops an ordered mid-list IDLE would pass.
+    """
+    print("9e. a mid-list IDLE is left in the order")
+    cont, dispatched, sub, ev = _run_mixed_step(
+        [{"kind": "MINE", "target": "minecraft:stone", "count": 16},
+         {"kind": "IDLE"},
+         {"kind": "CHANNEL", "target": "minecraft:stone", "count": 16}],
+        ["OK", "", "OK"],
+        criteria_true=True)
+
+    check("the trailing IDLE only is removed", dispatched == ["MINE", "IDLE", "CHANNEL"],
+          f"dispatched={dispatched}")
+
+
+def test_idle_only_is_unchanged():
+    """[IDLE] alone still closes through the IDLE-only path (scenario c)."""
+    print("9d. an IDLE-only step is unchanged")
+    cont, dispatched, sub, ev = _run_mixed_step(
+        [{"kind": "IDLE", "text": "done"}], [], criteria_true=True)
+
+    check("IDLE was NOT dispatched", dispatched == [], f"dispatched={dispatched}")
+    check("subtask completed", sub.status == "complete", f"status={sub.status}")
+
+
 def main():
     for fn in (test_invented_kind_is_not_dispatched,
                test_skill_exemption_is_exact_equality_not_prefix,
@@ -1043,7 +1159,12 @@ def main():
                test_criteria_not_evaluated_after_travel_out_of_dimension,
                test_after_a_named_dimension_trip_non_coordinate_steps_still_run,
                test_a_stale_stamp_on_a_non_coordinate_step_does_not_refuse_it,
-               test_coordinate_steps_are_still_refused_across_dimensions):
+               test_coordinate_steps_are_still_refused_across_dimensions,
+               test_trailing_idle_after_completed_work_closes,
+               test_trailing_idle_does_not_rescue_failed_work,
+               test_trailing_idle_does_not_rescue_work_that_never_started,
+               test_mid_list_idle_is_not_dropped,
+               test_idle_only_is_unchanged):
         fn()
     print()
     if failures:

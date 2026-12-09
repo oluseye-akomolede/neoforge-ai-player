@@ -58,6 +58,23 @@ step that has nothing left to do; it never masks work that did not happen.
 - AND the bot says the announcement through the existing chat path
 - AND `current_subtask_id` advances and the plan file is rewritten
 
+#### Scenario: A step whose only remaining directives are IDLE closes when the work ahead of them completed (2026-12-09, mine_stone r5q1, r5q5)
+- GIVEN subtask 2 holds `[CHANNEL {target: stone, count: 16}, IDLE]`
+- AND L1 reports the CHANNEL COMPLETED (`items_channeled: 16`)
+- WHEN Phase 2 processes subtask 2
+- THEN the trailing `IDLE` is not dispatched to the mod
+- AND subtask 2 is evaluated and completes once its own criteria are met
+- AND the plan is not held open to the 900 s directive timeout
+
+#### Scenario: Work ahead of a trailing IDLE that did not complete still fails honestly
+- GIVEN subtask 2 holds `[CHANNEL {...}, IDLE]`
+- AND the CHANNEL fails, or its dispatch never starts
+- WHEN Phase 2 processes subtask 2
+- THEN the trailing-IDLE rule does not apply
+- AND the step fails on the CHANNEL's own failure, not on an IDLE that was
+  never dispatched
+- AND it is retried, and at `MAX_ATTEMPTS` follows the replan path
+
 #### Scenario: An IDLE-only step without announce text also closes
 - GIVEN subtask 3 has only `IDLE` directives and its text says nothing to report
 - WHEN Phase 2 processes the subtask
