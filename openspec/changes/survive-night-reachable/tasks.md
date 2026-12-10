@@ -21,8 +21,13 @@
 
 ## 4. Agent: a zero-subtask plan never closes complete
 - [ ] 4.1 In `l3_planner`/`plan_orchestrator`: when the plan has no subtasks and no usable script was bound, do not close complete. Replan if a replan is available, else fail the plan with a reason.
-- [ ] 4.2 Keep the one legitimate zero-subtask case: a script that was produced and bound drives the goal and may complete.
-- [ ] 4.3 Tests: (a) `wants_script` + empty subtasks + no script does not close complete; (b) the same with a bound script does; (c) a normal step-list plan is unaffected. Each reddens on its named mutant.
+- [ ] 4.2 A bound script drives the goal, but the bind alone is NOT completion: the plan does not close `complete` until the script reports `done: true`. (Narrowed 12-10 after r8s1: the earlier wording said a bound script "may complete", which read the bind as finished work.)
+- [ ] 4.3 Tests: (a) `wants_script` + empty subtasks + no script does not close complete; (b) the same with a bound script does not close complete on the bind, and does on `done: true`; (c) a normal step-list plan is unaffected. Each reddens on its named mutant.
+
+## 4b. Agent: a bound script keeps running until it reports done
+- [ ] 4b.1 The tick loop re-enters a bound planner script on every pass while its goal is unfinished, regardless of what the previous pass returned; a held script (`_script_hold`) is not re-entered.
+- [ ] 4b.2 A goal whose script reported `done: false` is not finalized at the bind: it closes on `done: true`, or fails when the existing per-task deadline arrives. No timeout added or raised.
+- [ ] 4b.3 Tests, each reddening on a named mutant: (a) a `done: false` script is evaluated again on the next pass and its goal stays open; (b) the r8s1 shape — one tick, then a `handed_over` close — fails; (c) a script that never reports done closes as a failure at the existing deadline, naming that; (d) a held script is not dispatched twice. The r8s1 log (`/tmp/eval-trial-logs/r8s1-survive_night/agent.log:201-213`) is the failing shape (b) must reproduce.
 
 ## 5. Close out
 - [ ] 5.1 Run the affected suites locally, bounded (`nice -n 19`, `ulimit -v 4194304`), and record the counts.
