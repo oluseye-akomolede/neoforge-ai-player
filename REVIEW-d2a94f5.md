@@ -106,8 +106,35 @@ that second, verified application. `agent/agent.py` was restored and
 
 - `test_agent_script_branch.IdleInFlightDoesNotTakeThePassTest`: 4 tests, OK.
 - `test_agent_script_branch` (whole module): **139 tests, OK**, rc=0.
-- Full agent suite at the rev: see below (figure confirmed, not restated
-  from the builder's message).
+- Full agent suite at the rev: **Ran 1374 tests, `FAILED (failures=29,
+  errors=1)`** = the builder's 30, rc=1.
+- Full agent suite at parent 92135a3: **Ran 1370 tests, `FAILED (failures=29,
+  errors=1)`** — the same 30, rc=1. The rev adds exactly the 4 new tests and
+  no red.
+
+### The 30 reds are pre-existing — checked, not taken on trust
+
+The builder says "identical failure names at parent 92135a3, diffed both ways,
+both empty". I reproduced that rather than accepting it, and the first attempt
+was invalid: I checked the parent out in `/tmp`, where
+`test_scout_script._runner_root()` (`test_scout_script.py:82-101`) cannot see
+the sibling `agent-script-runner` checkout, so its `NoSilentSkipTest` guard
+went red there for a reason that has nothing to do with the rev. That showed a
+30-vs-29 difference and nearly became a false finding.
+
+Re-checked with the parent worktree placed as a sibling of
+`minecraft-wt-deepseek/agent-script-runner`, i.e. where the lookup works:
+
+| tree | result |
+|---|---|
+| parent 92135a3, `test_scout_script` | 27 tests, 29 failures |
+| rev d2a94f5, `test_scout_script` | 27 tests, 29 failures |
+| diff of red names | **IDENTICAL** (empty both ways) |
+
+So the module's red set is exactly the parent's. None of the 30 in the full
+suite names `_run_script_tick`, `IdleInFlightDoesNotTakeThePassTest`, or
+`_directive_in_progress`. The four "idle"-naming reds are all in
+`test_scout_script` and red at the parent too.
 
 ## Non-blocking notes
 
