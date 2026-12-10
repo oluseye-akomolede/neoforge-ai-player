@@ -456,6 +456,14 @@ would claim work that never happened. An
 `IDLE` is not re-sent while one is already active; a later non-`IDLE` directive
 replaces it and is polled normally, exactly as any other work directive.
 
+This rule is scoped to an `IDLE` dispatched by a bound script. An `IDLE` that
+comes from the L3 planner or from an L1 step keeps the behaviour it had before
+this change: it is sent and then polled like any other directive. Those callers
+share `_run_directive` with the script path, so the distinction is carried by
+an explicit argument from the script dispatch site, not inferred from the
+directive's type — keying it on the type alone silently changed both, which is
+the regression the scoping scenario below pins.
+
 The bound stays the goal's existing per-task deadline.
 
 The bounds in `SCRIPT_DIRECTIVE_MAX_BY_TYPE` and `SCRIPT_DIRECTIVE_MAX_TICKS`
@@ -490,6 +498,15 @@ added or raised, and grading is unchanged.
 - THEN that directive replaces the idle
 - AND it is polled for completion exactly as any other work directive
 - AND an `IDLE` is not sent again until the work directive settles
+
+#### Scenario: A planner or L1 IDLE is still polled
+- GIVEN an `IDLE` directive that no bound script dispatched — it came from the
+  L3 planner's `dispatch_fn` or from an L1 step
+- WHEN it is sent
+- THEN the caller still waits for it to complete, as before this change
+- AND its result is the polled result, not the script path's `SENT` line
+- AND a test asserting this reddens if the scoping argument is dropped from
+  the two guards in `_run_directive`, so that the rule applies to every `IDLE`
 
 #### Scenario: A real work directive still blocks the script
 - GIVEN a bound script under an unfinished goal

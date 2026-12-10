@@ -489,7 +489,10 @@ class NormalisationReachesDispatchTest(unittest.TestCase):
     def test_the_l3_dispatch_hands_a_normalised_volume_downstream(self):
         handed = []
 
-        def fake_run_directive(params):
+        def fake_run_directive(params, **kwargs):
+            # `_l3_orchestrator_dispatch_impl` threads `not_awaited_idle` (the
+            # script-path scoping flag). A stub that refused it made the dispatch
+            # report FAILED and the directive never arrived.
             handed.append(params)
             return {"success": True, "progress": {}}
 
@@ -511,7 +514,8 @@ class NormalisationReachesDispatchTest(unittest.TestCase):
         handed = []
         self.r._task_sender = ""
         with mock.patch.object(self.r, "_run_directive",
-                               lambda p: (handed.append(p), {"success": True, "progress": {}})[1]):
+                               lambda p, **kw: (handed.append(p),
+                                                {"success": True, "progress": {}})[1]):
             self.r._l3_orchestrator_dispatch({
                 "kind": "BUILD", "target": "wall", "x": 0, "y": 64, "z": 0,
                 "extra": {"size": "21", "height": "8"}})

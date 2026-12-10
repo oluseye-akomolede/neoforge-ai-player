@@ -158,8 +158,14 @@ def _script_dispatched_directives(tick_action, dispatcher, agent_mod):
     a._code_time = agent_mod.CodeTimeMeter()
 
     passed, results = [], []
+    script_kwargs = []
 
-    def recording_dispatch(d):
+    def recording_dispatch(d, **kwargs):
+        # The script path passes `from_script=True` -- that keyword is how a
+        # script's IDLE is told apart from a planner's. A stand-in that refused
+        # it made the tick raise TypeError and fall back to the planner, so the
+        # harness must accept and record it or it would be testing the fallback.
+        script_kwargs.append(dict(kwargs))
         passed.append(d)
         r = dispatcher(d)
         results.append(r)
@@ -199,10 +205,10 @@ class ScriptPlannerParityTest(unittest.TestCase):
             br._task_sender = ""
             br._run_directive = mock.Mock(return_value={"success": True, "reason": "ok"})
 
-            def disp(d):
+            def disp(d, **kwargs):
                 with mock.patch.object(self.agent_mod, "api", mock.Mock()):
                     with mock.patch.dict(sys.modules, {"escalation": mock.Mock()}):
-                        return real(br, d)
+                        return real(br, d, **kwargs)
             return disp
 
         p_pass, p_res = _planner_dispatched_directives([action], make_dispatcher())
@@ -223,13 +229,13 @@ class ScriptPlannerParityTest(unittest.TestCase):
             br.profile = {}
             br._task_sender = "alice"
             br._run_directive = mock.Mock(
-                side_effect=lambda params: (sink.append(dict(params)),
+                side_effect=lambda params, **kw: (sink.append(dict(params)),
                                             {"success": True, "reason": "ok"})[1])
 
-            def disp(d):
+            def disp(d, **kwargs):
                 with mock.patch.object(self.agent_mod, "api", mock.Mock()):
                     with mock.patch.dict(sys.modules, {"escalation": mock.Mock()}):
-                        return real(br, d)
+                        return real(br, d, **kwargs)
             return disp
 
         p_seen, s_seen = [], []

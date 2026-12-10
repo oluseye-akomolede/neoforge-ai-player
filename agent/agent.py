@@ -1560,14 +1560,20 @@ class BotRunner:
 
     # ── L3 spec-driven planning: orchestrator entry point + adapters ──────
 
-    def _l3_orchestrator_dispatch(self, directive: dict):
+    def _l3_orchestrator_dispatch(self, directive: dict, from_script=False):
         """Log-and-forward wrapper: every FAILED result is recorded with the
         directive kind, so a failed dispatch is not invisible in the trial
         log. 2026-12 smelt_iron r4q5/r3q3: subtask 2 returned a FAILED string
         with no log line at all, and there was no way to tell what it was.
         No secrets: only the kind and the (already textual) result.
+
+        `from_script` is True only when a BOUND SCRIPT dispatched this
+        directive (agent.py:4460). The L3 planner reaches this through
+        `dispatch_fn` (agent.py:2636) and leaves it False, so a planner-issued
+        IDLE is still polled.
         """
-        result = self._l3_orchestrator_dispatch_impl(directive)
+        result = self._l3_orchestrator_dispatch_impl(
+            directive, from_script=from_script)
         try:
             if isinstance(result, str) and result.startswith("FAILED"):
                 kind = (directive.get("kind") if isinstance(directive, dict)
@@ -1580,7 +1586,7 @@ class BotRunner:
             pass  # logging must never change dispatch behaviour
         return result
 
-    def _l3_orchestrator_dispatch_impl(self, directive: dict):
+    def _l3_orchestrator_dispatch_impl(self, directive: dict, from_script=False):
         """dispatch_fn for plan_orchestrator: send a directive via api, wait
         for completion, return a result string. Directive shape from L3:
         {"kind": "MINE", "target": "iron_ore", "count": 16, ...}.
@@ -1721,7 +1727,7 @@ class BotRunner:
             if extra:
                 params["extra"] = extra
         try:
-            res = self._run_directive(params)
+            res = self._run_directive(params, not_awaited_idle=from_script)
         except Exception as e:
             return f"FAILED dispatch_error {e}"
         if res.get("success"):
@@ -3318,8 +3324,17 @@ class BotRunner:
             return False
         return str(directive.get("status") or "").upper() == "ACTIVE"
 
-    def _run_directive(self, directive_params):
-        """L2 layer: send directive to L1 brain, poll, retry with adjustments on failure."""
+    def _run_directive(self, directive_params, not_awaited_idle=False):
+        """L2 layer: send directive to L1 brain, poll, retry with adjustments on failure.
+
+        `not_awaited_idle` says the caller is the SCRIPT dispatch path, whose
+        IDLE means "stand by until I say otherwise" and must be sent without
+        being awaited. It defaults to False, so every other caller (the L3
+        planner at agent.py:1724, the L1 step path at agent.py:5068) keeps the
+        historic behaviour: an IDLE they send is polled like any other
+        directive. Keying this on the IDLE type alone was wrong -- it silently
+        changed planner/L1 IDLE, which this change is not scoped to.
+        """
         original_params = dict(directive_params)
         retries = 0
 
@@ -3346,8 +3361,10 @@ class BotRunner:
             # Send-once: while an IDLE is already the active directive, sending
             # another is a no-op the mod would accept, and re-issuing it every
             # pass would spam directive_started events. Checked before the send
-            # so nothing goes out.
-            if str(dtype or "").upper() == _IDLE_TYPE and self._idle_is_active():
+            # so nothing goes out. Script-path only: a planner/L1 IDLE keeps the
+            # historic always-send behaviour.
+            if (not_awaited_idle and str(dtype or "").upper() == _IDLE_TYPE
+                    and self._idle_is_active()):
                 print(f"[{self.name}/L1] IDLE already active; not re-sending")
                 return {"success": True, "reason": "idle_already_active",
                         "idle": True, "progress": {"counters": {}}}
@@ -3364,14 +3381,19 @@ class BotRunner:
                 print(f"[{self.name}/L1] Failed to send directive: {e}")
                 return {"success": False, "reason": str(e)}
 
-            # An IDLE is sent so the bot really stands idle, but it is never
-            # polled: an IdleBehavior has no completion condition, so waiting on
-            # it blocks the caller until DIRECTIVE_MAX_SECONDS and nothing after
-            # this line ever runs (r10s1: the script's one IDLE dispatch never
-            # returned, and the trial died at 860.3s inside the poll). Report it
-            # accepted and let the caller carry on. A later work directive
-            # replaces the idle and is polled normally.
-            if str(dtype or "").upper() == _IDLE_TYPE:
+            # A SCRIPT's IDLE is sent so the bot really stands idle, but it is
+            # never polled: an IdleBehavior has no completion condition, so
+            # waiting on it blocks the caller until DIRECTIVE_MAX_SECONDS and
+            # nothing after this line ever runs (r10s1: the script's one IDLE
+            # dispatch never returned, and the trial died at 860.3s inside the
+            # poll). Report it accepted and let the caller carry on. A later
+            # work directive replaces the idle and is polled normally.
+            #
+            # This is scoped by `not_awaited_idle` to the script path only. The
+            # planner and L1 also dispatch IDLE (plan_orchestrator.py:932-967
+            # guards the common shapes, but a mid-list IDLE is deliberately
+            # dispatched), and those keep the historic polled behaviour.
+            if not_awaited_idle and str(dtype or "").upper() == _IDLE_TYPE:
                 # SENT, not COMPLETED: nothing was awaited and nothing is claimed
                 # to have finished. The dispatch layer adds the single result
                 # line for this dispatch (see `_l3_orchestrator_dispatch_impl`),
@@ -4441,7 +4463,8 @@ Respond with ONLY a JSON array. Example:
                 directive = dict(act)
                 seq = seqs[i] if i < len(seqs) else None
                 print(f"[{self.name}/script] dispatch: {kind} seq={seq} {directive}")
-                result = self._l3_orchestrator_dispatch(directive)
+                result = self._l3_orchestrator_dispatch(directive,
+                                                        from_script=True)
                 if isinstance(result, str) and result.startswith("FAILED"):
                     # Refused or unroutable: this action did not happen. Leave
                     # `ran` alone so the tick falls through to the planner

@@ -128,7 +128,8 @@ class ScriptTickBranchTest(unittest.TestCase):
         self._with_tick((True, [{"kind": "STORE_ALL"}], [], "ok"))
         self.assertTrue(self.a._run_script_tick(),
                         "a handled tick must tell the loop to skip the planner")
-        self.a._l3_orchestrator_dispatch.assert_called_once_with({"kind": "STORE_ALL"})
+        self.a._l3_orchestrator_dispatch.assert_called_once_with(
+            {"kind": "STORE_ALL"}, from_script=True)
 
     def test_bound_arguments_survive_the_hop_to_the_dispatcher(self):
         # A bound action carries its allowed args beside `kind`. All of them must
@@ -138,7 +139,8 @@ class ScriptTickBranchTest(unittest.TestCase):
                          [], "ok"))
         self.assertTrue(self.a._run_script_tick())
         self.a._l3_orchestrator_dispatch.assert_called_once_with(
-            {"kind": "STORE_ALL", "x": "10", "y": "64", "z": "10"})
+            {"kind": "STORE_ALL", "x": "10", "y": "64", "z": "10"},
+            from_script=True)
 
     def test_agent_side_kinds_reach_the_orchestrator(self):
         # EQUIP_ALL is NOT a mod directive -- the mod has no such directive
@@ -146,7 +148,8 @@ class ScriptTickBranchTest(unittest.TestCase):
         # tick. The orchestrator maps it to api.equip_all (agent.py:901).
         self._with_tick((True, [{"kind": "EQUIP_ALL"}], [], "ok"))
         self.assertTrue(self.a._run_script_tick())
-        self.a._l3_orchestrator_dispatch.assert_called_once_with({"kind": "EQUIP_ALL"})
+        self.a._l3_orchestrator_dispatch.assert_called_once_with(
+            {"kind": "EQUIP_ALL"}, from_script=True)
 
     def test_a_refused_action_does_not_consume_the_tick(self):
         # The bot must not go quiet because a script asked for impossible work.
@@ -3155,7 +3158,14 @@ class ScriptIdleIsSentButNotPolledTest(unittest.TestCase):
         self.a._run_directive = agent_mod.BotRunner._run_directive.__get__(self.a)
         self.sent = []
 
-    def _run(self, dtype):
+    def _run(self, dtype, from_script=True):
+        """Dispatch `dtype` through `_run_directive`.
+
+        `from_script` defaults to True because this class is the SCRIPT path.
+        The planner/L1 path passes False and is pinned by
+        `PlannerIdleStillPollsTest` — the scoping flag is what keeps a
+        planner-issued IDLE on its historic polled behaviour.
+        """
         with mock.patch.object(self.agent_mod, "api", create=True), \
              mock.patch.object(self.agent_mod.api, "set_directive",
                                side_effect=lambda bot, dt, **kw: (
@@ -3164,7 +3174,8 @@ class ScriptIdleIsSentButNotPolledTest(unittest.TestCase):
              mock.patch.object(self.agent_mod.api, "system_chat"), \
              mock.patch.object(self.a, "_poll_directive") as poll, \
              mock.patch("builtins.print"):
-            res = self.a._run_directive({"type": dtype})
+            res = self.a._run_directive({"type": dtype},
+                                        not_awaited_idle=from_script)
         return res, poll
 
     def test_an_idle_is_sent_and_not_polled(self):
@@ -3194,7 +3205,7 @@ class ScriptIdleIsSentButNotPolledTest(unittest.TestCase):
                         side_effect=lambda *a, **k: lines.append(a[-1])), \
              mock.patch("builtins.print"):
             out = self.agent_mod.BotRunner._l3_orchestrator_dispatch_impl(
-                self.a, {"kind": "IDLE"})
+                self.a, {"kind": "IDLE"}, from_script=True)
             poll.assert_not_called()
         directive_lines = [ln for ln in lines if "IDLE" in str(ln)]
         self.assertEqual(len(directive_lines), 1,
@@ -3213,7 +3224,8 @@ class ScriptIdleIsSentButNotPolledTest(unittest.TestCase):
              mock.patch.object(self.agent_mod.api, "system_chat"), \
              mock.patch.object(self.a, "_poll_directive") as poll, \
              mock.patch("builtins.print"):
-            out = self.a._l3_orchestrator_dispatch({"kind": "IDLE"})
+            out = self.a._l3_orchestrator_dispatch({"kind": "IDLE"},
+                                                   from_script=True)
         poll.assert_not_called()
         self.assertIsInstance(out, str)
         self.assertFalse(out.startswith("FAILED"),
@@ -3230,7 +3242,8 @@ class ScriptIdleIsSentButNotPolledTest(unittest.TestCase):
              mock.patch.object(self.agent_mod.api, "set_directive") as send, \
              mock.patch.object(self.agent_mod.api, "system_chat"), \
              mock.patch("builtins.print"):
-            res = self.a._run_directive({"type": "IDLE"})
+            res = self.a._run_directive({"type": "IDLE"},
+                                        not_awaited_idle=True)
         send.assert_not_called()
         self.assertTrue(res.get("success"))
 
@@ -3263,6 +3276,101 @@ class ScriptIdleIsSentButNotPolledTest(unittest.TestCase):
                                              "directive": {"id": 1}}) as send, \
              mock.patch.object(self.agent_mod.api, "system_chat"), \
              mock.patch("builtins.print"):
-            res = self.a._run_directive({"type": "IDLE"})
+            res = self.a._run_directive({"type": "IDLE"},
+                                        not_awaited_idle=True)
         send.assert_called_once()
         self.assertTrue(res.get("success"))
+
+
+class PlannerIdleStillPollsTest(unittest.TestCase):
+    """An IDLE the PLANNER or L1 sends is still polled to completion.
+
+    The script path sends an IDLE that must not be awaited (r10s1). That is not
+    true of every IDLE: `plan_orchestrator.py:932-967` guards the IDLE-only and
+    trailing-IDLE shapes, but a MID-LIST IDLE (`[CHANNEL, IDLE, MINE]`) is
+    deliberately dispatched because dropping it "would change when the
+    remaining work is ordered after it" (plan_orchestrator.py:966). Those
+    callers reach `_run_directive` at agent.py:1730 (impl) and agent.py:5090
+    (L1 step) and must keep the historic behaviour: send, then poll.
+
+    Keying the no-poll rule on the IDLE type alone silently changed both. This
+    class is the regression test for that; the mutant is dropping
+    `not_awaited_idle` from the two guards in `_run_directive`.
+    """
+
+    def setUp(self):
+        agent_mod = _agent_module()
+        self.agent_mod = agent_mod
+        self.a = agent_mod.BotRunner.__new__(agent_mod.BotRunner)
+        self.a._lock = threading.Lock()
+        self.a.name = "Scout"
+        self.a.profile = {}
+        self.a._stop_event = threading.Event()
+        self.a._directive_missing_count = 0
+        self.a.semantic_mem = None
+        self.a._run_directive = agent_mod.BotRunner._run_directive.__get__(self.a)
+        self.sent = []
+
+    def _dispatch(self, directive, **kwargs):
+        with mock.patch.object(self.agent_mod, "api", create=True), \
+             mock.patch.object(self.agent_mod.api, "set_directive",
+                               side_effect=lambda bot, dt, **kw: (
+                                   self.sent.append(dt) or {"status": "accepted",
+                                                            "directive": {"id": 1}})), \
+             mock.patch.object(self.agent_mod.api, "system_chat"), \
+             mock.patch.object(self.a, "_poll_directive",
+                               return_value={"success": True,
+                                             "progress": {"counters": {}}}) as poll, \
+             mock.patch.object(self.a, "_store_success_memory"), \
+             mock.patch("builtins.print"):
+            out = self.agent_mod.BotRunner._l3_orchestrator_dispatch_impl(
+                self.a, directive, **kwargs)
+        return out, poll
+
+    def test_a_planner_idle_is_polled(self):
+        """from_script=False (the planner's dispatch_fn): send, then wait."""
+        out, poll = self._dispatch({"kind": "IDLE"}, from_script=False)
+        self.assertEqual(self.sent, ["IDLE"])
+        poll.assert_called_once()
+        self.assertIn("COMPLETED", str(out),
+                      "with the fix scoped to the script path, a planner IDLE "
+                      "must still report the polled COMPLETED result")
+
+    def test_the_default_is_the_planner_behaviour(self):
+        """`dispatch_fn` calls with one argument; the default must not idle."""
+        out, poll = self._dispatch({"kind": "IDLE"})
+        self.assertEqual(self.sent, ["IDLE"])
+        poll.assert_called_once()
+
+    def test_an_l1_idle_is_polled(self):
+        """The L1 step path calls `_run_directive` directly (agent.py:5090)."""
+        with mock.patch.object(self.agent_mod, "api", create=True), \
+             mock.patch.object(self.agent_mod.api, "set_directive",
+                               side_effect=lambda bot, dt, **kw: (
+                                   self.sent.append(dt) or {"status": "accepted",
+                                                            "directive": {"id": 1}})), \
+             mock.patch.object(self.agent_mod.api, "system_chat"), \
+             mock.patch.object(self.a, "_poll_directive",
+                               return_value={"success": True,
+                                             "progress": {"counters": {}}}) as poll, \
+             mock.patch.object(self.a, "_store_success_memory"), \
+             mock.patch("builtins.print"):
+            self.a._run_directive({"type": "IDLE"})
+        self.assertEqual(self.sent, ["IDLE"])
+        poll.assert_called_once()
+
+    def test_a_planner_idle_is_not_subject_to_send_once(self):
+        """Send-once is a script-path rule too; a planner IDLE always sends."""
+        with mock.patch.object(self.a, "_idle_is_active", return_value=True), \
+             mock.patch.object(self.agent_mod, "api", create=True), \
+             mock.patch.object(self.agent_mod.api, "set_directive",
+                               return_value={"status": "accepted",
+                                             "directive": {"id": 1}}) as send, \
+             mock.patch.object(self.agent_mod.api, "system_chat"), \
+             mock.patch.object(self.a, "_poll_directive",
+                               return_value={"success": True,
+                                             "progress": {"counters": {}}}), \
+             mock.patch.object(self.a, "_store_success_memory"), \
+             mock.patch("builtins.print"):
+            self.a._run_directive({"type": "IDLE"})
+        send.assert_called_once()
