@@ -560,6 +560,16 @@ added or raised, and grading is unchanged.
 - AND a test asserting this reddens if the spin counter stops counting non-`IDLE`
   completions
 
+#### Scenario: A wait that is reported alongside a non-awaited IDLE is still a wait
+- GIVEN a bound script whose daytime tick dispatches only the not-awaited `IDLE`
+  and reports `done: false` with a reason
+- WHEN that repeats past `SCRIPT_IDLE_MAX` consecutive passes
+- THEN the script is still bound to the goal
+- AND the idle run is reset on each such pass because the script reported a wait,
+  exactly as it already is for a script that dispatches nothing
+- AND a test asserting this reddens if a reported wait is only honoured when the
+  tick dispatched no actions at all
+
 ### Requirement: A script tick records the world clock it was decided on
 
 Every script tick MUST log, once per tick, the world clock values the script's
@@ -585,3 +595,44 @@ clock is visible rather than reading as daytime.
 - WHEN the tick logs
 - THEN the log distinguishes that from `is_night: false`
 - AND the tick otherwise behaves as it does today
+
+### Requirement: A script tick records the result the script returned
+
+Every script tick that produces a result MUST log, once for that tick, the
+`done` flag, the reason text, and the goal id the result will be held under, in
+a line distinguishable from the script's own source text. This exists because
+r12s1 could not be diagnosed: the script ran past dawn with the world clock
+reported as `is_night=False` and produced no visible result at all, so nothing
+recorded whether it returned `done:true`, returned `done:false`, returned
+nothing, or returned a result that was discarded before it could be held.
+Reading the result MUST NOT change the result, the snapshot or the script's
+behaviour, and the line MUST distinguish an absent reason from an empty one.
+
+#### Scenario: A tick records the result it returned
+- GIVEN a bound script tick that returns a result
+- WHEN the tick completes
+- THEN exactly one line reports that result's `done`, reason and goal id
+- AND the line is not part of the dumped script source
+
+#### Scenario: A tick that returns no result is visibly silent
+- GIVEN a bound script tick whose script returns no result
+- WHEN the tick completes
+- THEN the log distinguishes that from a result whose `done` is `false`
+- AND the tick otherwise behaves as it does today
+
+### Requirement: A result discarded before it is held is reported
+
+When the agent path that consumes a script's held result declines to act on it,
+it MUST print one line naming which check declined and the goal ids involved,
+for every such early return, rather than returning silently. This exists because
+r12s1's log contained no result-consumer line at all, so a discarded result and
+an absent result were indistinguishable. Reporting MUST NOT change what is
+discarded or held.
+
+#### Scenario: An early return in the result consumer is reported
+- GIVEN a held result that the consumer declines before reaching the
+  goal-id comparison
+- WHEN the consumer returns
+- THEN one line names the check that declined
+- AND a held result that is discarded for a goal-id mismatch is reported as it
+  is today
