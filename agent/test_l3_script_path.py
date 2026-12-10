@@ -303,6 +303,28 @@ class TestThePlanPromptStatesWhenToScript(unittest.TestCase):
         self.assertIn("plan it", prompt)
         self.assertIn("finite", prompt)
 
+    def test_the_place_clause_is_not_gated_on_a_bounded_action(self):
+        """KILLS: ecf8422's wording, which made the place reading answerable
+        only 'when the action it carries is bounded'. That gate contradicts the
+        subject-determinacy rule above it and re-opened the o1 clarify: a named
+        place with a determinate referent, offline in an order carrying 'all',
+        was read as unbounded and clarified 4/4 (r7o). Determinacy is a property
+        of the SUBJECT (a place holding the bot), never of the action's extent;
+        'all of X around here' is a finite extent the bot picks."""
+        import l3_planner
+        prompt = " ".join(l3_planner._PLAN_SYSTEM_PROMPT.lower().split())
+        # The old precondition, whitespace-normalised so a line-wrapped mutant
+        # cannot survive on a raw-substring accident.
+        self.assertNotIn("when the action it carries is bounded", prompt,
+                         "the place clause still gates on a bounded action; "
+                         "that is the ecf8422 defect that re-opened o1")
+        # The rule that replaces it: an 'all' quantity is a finite extent the
+        # bot chooses, not an unbounded one it must ask about.
+        self.assertIn("finite extent you pick", prompt,
+                      "the prompt no longer says an 'all' quantity is a finite "
+                      "extent the bot picks")
+        self.assertIn("even when it says", prompt)
+
     def test_the_prompt_keeps_the_no_referent_ask_a_clarify(self):
         """KILLS: over-tightening. 'go get some stuff' MUT still clarify --
         the narrowing must not turn a genuinely unanswerable ask into a
@@ -497,7 +519,9 @@ class TestExactlyOneDriver(unittest.TestCase):
                                side_effect=fake_call_plan), \
              mock.patch.object(plan_orchestrator.l3_planner, "call_exec",
                                side_effect=lambda *a, **kw: (
-                                   [{"kind": "IDLE"}], None)), \
+                                   [{"kind": "MINE",
+                                     "target": "minecraft:oak_log", "count": 1}],
+                                   None)), \
              mock.patch.object(plan_orchestrator.l3_planner, "call_replan",
                                side_effect=lambda *a, **kw: Subtask(
                                    id=99, description="retry", criteria="fed")), \
@@ -541,6 +565,81 @@ class TestExactlyOneDriver(unittest.TestCase):
         self.assertEqual(calls, [], "on_script ran for a script-free reply")
         self.assertTrue(dispatched, "the step list did not execute")
         self.assertFalse(result.meta.get("handed_to_script"))
+
+    def test_a_refused_script_falls_back_to_a_step_plan(self):
+        """KILLS: the raw failure path. When the planner answered
+        `wants_script: true` but the bind was refused (RUNNER_TOKEN unset ->
+        script_tick.py:1319-1320) and the plan carries no subtasks, the goal
+        must be re-planned ONCE with the script surface withheld and driven by
+        its steps -- not failed as an empty plan. Observed live: survive_night
+        5/5 bad_plan, script bind refused with no steps to run."""
+        import plan_orchestrator
+        from plan_schema import Plan, Subtask
+
+        empty = Plan(
+            task="survive the night", bot="Scout",
+            created_at="2026-12-10T00:00:00",
+            status="executing",
+            subtasks=[],               # the planner wanted a script, got none
+            current_subtask_id=0,
+        )
+        stepped = Plan(
+            task="survive the night", bot="Scout",
+            created_at="2026-12-10T00:00:01",
+            status="executing",
+            subtasks=[Subtask(id=1, description="build a shelter",
+                              criteria="a roof over the bot")],
+            current_subtask_id=1,
+        )
+        seen = {"calls": 0, "overrides": []}
+
+        def fake_call_plan(*a, **kw):
+            seen["calls"] += 1
+            seen["overrides"].append(kw.get("offered_override"))
+            # First plan: wants a script, no steps. Fallback re-plan (offered
+            # withheld): a real step plan.
+            if kw.get("offered_override") is False:
+                return stepped
+            return empty
+
+        dispatched = []
+
+        def dispatch(directive):
+            dispatched.append(directive)
+            return "COMPLETED"
+
+        with mock.patch.object(plan_orchestrator.l3_planner, "call_plan",
+                               side_effect=fake_call_plan), \
+             mock.patch.object(plan_orchestrator.l3_planner, "call_exec",
+                               side_effect=lambda *a, **kw: (
+                                   [{"kind": "MINE",
+                                     "target": "minecraft:oak_log", "count": 1}],
+                                   None)), \
+             mock.patch.object(plan_orchestrator.l3_planner, "call_replan",
+                               side_effect=lambda *a, **kw: Subtask(
+                                   id=99, description="retry", criteria="ok")), \
+             mock.patch.object(plan_orchestrator.plan_store, "write"), \
+             mock.patch.object(plan_orchestrator.plan_store, "archive"), \
+             mock.patch.object(plan_orchestrator.trajectory_log,
+                               "log_plan_close"):
+            result = plan_orchestrator.execute_task(
+                bot_name="Scout", model="m", task="survive the night",
+                dispatch_fn=dispatch,
+                world_state_fn=lambda: "",
+            )
+
+        self.assertEqual(seen["calls"], 2,
+                         "the fallback did not re-plan exactly once")
+        self.assertIn(False, seen["overrides"],
+                      "the fallback re-plan did not withhold the script "
+                      "surface (offered_override=False)")
+        self.assertNotEqual(result.status, "failed",
+                            "a script-refused plan with no steps was failed "
+                            "instead of re-planned to steps")
+        self.assertTrue(result.meta.get("script_refused_fallback"),
+                        "the fallback re-plan was not recorded on the plan")
+        self.assertTrue(dispatched,
+                        "the fallback step plan was not executed")
 
     def test_a_refused_handover_still_executes_the_steps(self):
         """KILLS: returning early on a failed bind (e.g. a hand-written

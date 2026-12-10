@@ -709,16 +709,18 @@ Return instead of a plan:
     Do not ask which trees are "around here" when the order already said it;
     do not ask how long "until morning" is. Clarifying is a refusal to act, and
     on an answerable order it is the wrong answer.
-    A named PLACE you cannot find on a map is answerable the same way when the
-    action it carries is bounded. Your world state gives you the bot's own
-    position and dimension; when an order names a place you cannot locate but
-    the verb is one you can do locally ("clear our camp", "tidy up the base"),
-    treat the place as the area around the bot in its current dimension, choose
-    a finite radius or volume, PLAN that, and say in your reply which place you
-    took it to mean and how far you went. This is NOT a case for clarify: the
-    order names something determinate (an area holding the bot) and the bound is
-    yours to choose. Name the reading you chose so the player can correct it;
-    do not ask them to draw you a map of a place they can see and you cannot.
+    A named PLACE you cannot find on a map is answerable the same way. Your
+    world state gives you the bot's own position and dimension; when an order
+    names a determinate place you cannot locate but the verb is one you can do
+    locally ("clear our camp", "tidy up the base"), treat the place as the area
+    around the bot in its current dimension, choose a finite radius or volume,
+    PLAN that, and say in your reply which place you took it to mean and how
+    far you went. This is NOT a case for clarify: the order names something
+    determinate (an area holding the bot) and the bound is yours to choose,
+    even when the order states no bound and even when it says "all" — "all of X
+    around here" is a finite extent you pick, not an unbounded one you must ask
+    about. Name the reading you chose so the player can correct it; do not ask
+    them to draw you a map of a place they can see and you cannot.
     The exception is when the place cannot be read as "around the bot" at all
     -- a place the server demonstrably does not have (see refuse below).
   - {{"kind": "refuse", "reason": "<one short why>"}} when the task is
@@ -850,7 +852,8 @@ def render_plan_prompt(bot_name: str, dimensions: str = "",
 
 def call_plan(model: str, bot_name: str, task: str,
               world_state_summary: str = "",
-              dimensions: list[str] | None = None) -> Plan:
+              dimensions: list[str] | None = None,
+              offered_override: bool | None = None) -> Plan:
     persona = BOT_PERSONAS.get(bot_name, "generalist")
     log.info("[%s] L3 PLAN call — task: %s", bot_name, task[:60])
     dim_lines = _dim_lines(dimensions)
@@ -858,7 +861,15 @@ def call_plan(model: str, bot_name: str, task: str,
     # not taught how to ask for one, so the model never spends a second call
     # learning that the surface is missing. call_plan ALSO refuses the fetch
     # below, because a prompt is not a contract.
+    #
+    # `offered_override` lets a caller force a step-plan: the script-refused
+    # fallback in plan_orchestrator re-plans with offered=False once, so a model
+    # that answered `wants_script: true` with no steps is asked for steps
+    # instead of failing the goal. It overrides the capability probe; the fetch
+    # gate below still honours it, so no script call is made on that re-plan.
     offered, why = script_mode(bot_name)
+    if offered_override is not None:
+        offered = offered_override
     sys_prompt = render_plan_prompt(
         bot_name, dimensions=dim_lines, offered=offered)
     user = f"World state: {world_state_summary}\n\nTask: {task}" if world_state_summary else task

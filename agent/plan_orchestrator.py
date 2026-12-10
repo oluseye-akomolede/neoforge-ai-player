@@ -427,6 +427,40 @@ def execute_task(
         )
         return plan
 
+    # Script-refused -> step-plan fallback (lead 12-10, f82d8ac1). When the
+    # planner answered `wants_script: true` but no usable script came back (the
+    # runner bind was refused, e.g. RUNNER_TOKEN unset -- see
+    # agent/script_tick.py:1319-1320), the plan can arrive with no subtasks. The
+    # failure block below exists so that does not read as "complete"; but a goal
+    # that CAN be planned as steps must not simply die. So before failing, re-plan
+    # ONCE with the script surface withheld (`offered_override=False`), which
+    # makes the model answer with steps instead of asking for a script again. A
+    # genuine clarify/refuse never reaches here: those set `declined` in meta and
+    # returned a failed plan earlier, and their status is already "failed".
+    if not plan.subtasks and not plan.meta.get("declined"):
+        try:
+            step_plan = l3_planner.call_plan(
+                model, bot_name, task, world_state_fn(),
+                dimensions=dim_list, offered_override=False)
+            if step_plan.subtasks:
+                log.info("[%s] script-refused fallback: re-planned with the "
+                         "script surface withheld, %d step(s) to run",
+                         bot_name, len(step_plan.subtasks))
+                step_plan.meta["script_refused_fallback"] = True
+                telemetry.push(bot_name, "plan",
+                               f"script-refused fallback: {len(step_plan.subtasks)} steps")
+                plan = step_plan
+                plan_store.write(plan)
+            else:
+                log.info("[%s] script-refused fallback produced no steps either",
+                         bot_name)
+        except (l3_planner.PlanValidationError, l3_planner.TruncatedAnswer,
+                l3_planner.PlanClarification) as e:
+            # The fallback is best-effort: if the re-plan declines or fails, fall
+            # through to the honest failure below rather than masking it.
+            log.warning("[%s] script-refused fallback re-plan did not produce a "
+                        "step plan: %s", bot_name, e)
+
     # A plan with NO subtasks and NO script has nothing to drive the goal at
     # all. The guard above catches "a script was written but would not start";
     # this catches "nothing was produced" -- the planner replied
