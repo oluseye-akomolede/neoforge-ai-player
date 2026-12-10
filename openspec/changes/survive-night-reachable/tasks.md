@@ -29,6 +29,11 @@
 - [ ] 4b.2 A goal whose script reported `done: false` is not finalized at the bind: it closes on `done: true`, or fails when the existing per-task deadline arrives. No timeout added or raised.
 - [ ] 4b.3 Tests, each reddening on a named mutant: (a) a `done: false` script is evaluated again on the next pass and its goal stays open; (b) the r8s1 shape — one tick, then a `handed_over` close — fails; (c) a script that never reports done closes as a failure at the existing deadline, naming that; (d) a held script is not dispatched twice. The r8s1 log (`/tmp/eval-trial-logs/r8s1-survive_night/agent.log:201-213`) is the failing shape (b) must reproduce.
 
+## 4c. Agent: an IDLE in flight does not take the pass from its script
+- [ ] 4c.1 In `_run_script_tick`, decide whether a directive in flight is real work rather than whether any directive is in flight: while the only directive in flight is an `IDLE`, evaluate the bound script on that pass and consult its reported result. Any other directive type in flight still keeps the pass. Do not touch `SCRIPT_DIRECTIVE_MAX_BY_TYPE` or `SCRIPT_DIRECTIVE_MAX_TICKS`.
+- [ ] 4c.2 A script that keeps dispatching `IDLE` while reporting `done: false` is bounded only by the existing per-task deadline; no `IDLE`-specific timer is added or lowered.
+- [ ] 4c.3 Tests, each reddening on a named mutant: (a) the r9s1 shape — one `IDLE`, then no further script call until the deadline — fails; (b) a real work directive in flight still keeps the script from taking the pass; (c) `done: true` on a pass after an `IDLE` closes the goal `complete` with a recorded `plan_close` and archived plan; (d) a repeated-`IDLE` script that never reports done closes as a failure at the existing deadline. The r9s1 log (`/tmp/eval-trial-logs/r9s1-survive_night/agent.log:146-151`) is the failing shape (a) must reproduce.
+
 ## 5. Close out
 - [ ] 5.1 Run the affected suites locally, bounded (`nice -n 19`, `ulimit -v 4194304`), and record the counts.
 - [x] 5.2 Reviewer PASS against this spec at 850ca1b (review 72fd0aa).

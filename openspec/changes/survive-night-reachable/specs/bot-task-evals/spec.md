@@ -334,18 +334,22 @@ night.
 
 `_run_script_tick` returning `False` for a tick that dispatched no actions and
 reported a wait (`agent/agent.py:4275-4295`) is correct and stays as it is: the
-tick genuinely did not handle the pass, so L1 must be free to run. The defect is
-that `False` is also the last thing that ever happens to a bound script under a
-goal. The result slot already carries the intended contract — a `done: false`
-result is delivered nowhere and the binding is kept
-(`agent/agent.py:4002-4017`) — but a contract that depends on a later call only
-holds if a later call happens.
+tick genuinely did not handle the pass, so L1 must be free to run. The result
+slot carries the intended contract — a `done: false` result is delivered nowhere
+and the binding is kept (`agent/agent.py:4002-4017`) — so the contract holds only
+while a later tick reaches it.
 
 So the loop MUST re-enter the script for every pass while the goal is
 unfinished, regardless of what the previous pass returned. A held script (a goal
 owning the script, `_script_hold`) MUST NOT be re-entered: the hold's own
 requirement governs, and the hold and a bound planner script are mutually
 exclusive by construction because the bind releases the hold.
+
+Re-entry alone is not sufficient, and the r9s1 trial showed why: the loop did
+call the script each pass, but an `IDLE` directive in flight diverted the pass
+before the script's reported result was read (see "An IDLE order in flight does
+not take the pass from its script"). Both requirements are needed; this one
+guarantees the call, the other guarantees the call is reached.
 
 The goal MUST NOT be finalized as if it were complete at the bind. Closing it
 `complete` is forbidden for the same reason it is forbidden for a zero-subtask
@@ -397,3 +401,72 @@ passes only by reaching dawn alive.
 - WHEN the goal is finalized
 - THEN it closes as a failure, naming that the script never reported done
 - AND no new timeout was introduced or existing one raised to reach that end
+
+### Requirement: An IDLE order in flight does not take the pass from its script
+
+An `IDLE` directive means the bot is doing nothing and waiting. While the only
+directive in flight for a bound script's goal is an `IDLE`, the script MUST still
+be evaluated on every tick loop pass, so that its own reported result — not the
+idle directive's lack of one — decides what happens next. A directive that is
+real work still owns the pass and still keeps the script from running, exactly as
+it does today. This requirement changes only the `IDLE` case.
+
+The r9s1 trial (`survive_night` on image `c11a9e3`, `/tmp/eval-trial-logs/
+r9s1-survive_night/agent.log`) shows the failure this requirement prevents. The
+script bound at `:148`, delivered its `say` lines (`:149`), dispatched one `IDLE`
+(`:150-151`) — and was never called again. `:146` records that in the very same
+tick the script had already reported `{done: false, reason: 'night still active;
+holding position'}`. The next 400 lines are L1 `Standing by` passes to an 845.5 s
+trial timeout.
+
+The mechanism is an ordering defect, not a missing call. The loop does re-enter
+the script (`agent/agent.py:4937`), but in `_run_script_tick` the reported-wait
+branch is only consulted when the tick dispatched no actions
+(`agent/agent.py:4313`). The `IDLE` dispatch made `actions` non-empty, so that
+branch was skipped; the `IDLE` then went out as a directive the mod marks
+`ACTIVE` (`agent/agent.py:4723`), and on the following pass the
+`_directive_in_progress` branch (`agent/agent.py:4278`) claimed the run instead.
+Because `IDLE` is deliberately not in `SCRIPT_DIRECTIVE_MAX_BY_TYPE`
+(`agent/agent.py:187-192`) it inherits the largest bound, 9000 ticks
+(`agent/agent.py:186`), so the goal is held under it long past the trial's own
+deadline and the script's report is never read.
+
+The fix is therefore to decide whether a directive in flight is real work,
+rather than whether any directive is in flight. An `IDLE` in flight is treated
+as no work: the script is evaluated on that pass and its reported result is
+consulted. Any other directive type in flight keeps the pass.
+
+The bounds in `SCRIPT_DIRECTIVE_MAX_BY_TYPE` and `SCRIPT_DIRECTIVE_MAX_TICKS`
+MUST NOT be changed by this requirement: an `IDLE` that never finishes is not
+made acceptable by a shorter timer for it, and a repeated `IDLE` is bounded by
+the goal's existing per-task deadline rather than by a new one. No timeout is
+added or raised, and grading is unchanged.
+
+#### Scenario: A script is evaluated while only an IDLE is in flight (r9s1 shape)
+- GIVEN a bound script under an unfinished goal
+- AND its last tick dispatched an `IDLE` and reported `done: false`
+- WHEN the next tick loop pass runs
+- THEN the script is evaluated on that pass
+- AND its reported result is consulted
+- AND a test asserting the r9s1 log shape (one `IDLE`, then no further script
+  call until the deadline) reddens on today's code
+
+#### Scenario: A real work directive still blocks the script
+- GIVEN a bound script under an unfinished goal
+- AND a directive other than `IDLE` is in flight for that goal
+- WHEN a tick loop pass runs
+- THEN the script does not take the pass
+- AND the directive in flight keeps it, as before
+
+#### Scenario: A script reporting done: true after an IDLE closes the goal complete
+- GIVEN a bound script whose last tick dispatched an `IDLE`
+- WHEN a later pass evaluates the script and it reports `done: true`
+- THEN the goal closes `complete`
+- AND a `plan_close` with status `complete` is recorded and the plan archived
+
+#### Scenario: A script that keeps dispatching IDLE is still bounded
+- GIVEN a bound script that dispatches an `IDLE` and reports `done: false` forever
+- AND the goal's per-task deadline arrives
+- WHEN the goal is finalized
+- THEN it closes as a failure, naming that the script never reported done
+- AND no `IDLE`-specific timer was added or existing one lowered to reach that end
