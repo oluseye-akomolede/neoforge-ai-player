@@ -1261,6 +1261,7 @@ class ScriptTick:
             return False, [], [], "no script"
 
         envelope, snap_errors = self._build_snapshot()
+        self._log_world_clock(envelope)
         # The declared searches, fetched AFTER the snapshot: `locate` has its
         # own (bounded) timeout and none of the four reads is needed to build
         # the snapshot itself. A read that fails becomes that NAME's
@@ -1480,6 +1481,31 @@ class ScriptTick:
             self.last_result = {"text": text,
                                 "truncated": bool(reported.get("truncated")) or cut,
                                 "ok": result_verdict(text)}
+
+    def _log_world_clock(self, envelope):
+        """Print the world clock this tick was decided on, once per tick.
+
+        Read-only, and deliberately outside the dumped script source: r11s1
+        could not be diagnosed because the only `is_night` in its log was text
+        inside that dump, so nothing recorded what the snapshot held.
+
+        `repr` is required, not cosmetic: it keeps a missing value (`None`) and
+        an absent `world` distinct from `False`. A snapshot that cannot report
+        the clock must not read as daytime.
+        """
+        state = (envelope or {}).get("state")
+        if not isinstance(state, dict) or "world" not in state:
+            print(f"[{getattr(self, '_bot', '?')}/script] world day_time=None "
+                  "is_night=None (snapshot carried no world)")
+            return
+        world = state.get("world")
+        if not isinstance(world, dict):
+            print(f"[{getattr(self, '_bot', '?')}/script] world day_time=None "
+                  f"is_night=None (world was {type(world).__name__})")
+            return
+        print(f"[{getattr(self, '_bot', '?')}/script] world "
+              f"day_time={world.get('day_time')!r} "
+              f"is_night={world.get('is_night')!r}")
 
     def _build_snapshot(self):
         """Return `(envelope, errors)` -- an ENVELOPE on both paths.

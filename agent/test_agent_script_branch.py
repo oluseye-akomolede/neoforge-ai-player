@@ -3374,3 +3374,169 @@ class PlannerIdleStillPollsTest(unittest.TestCase):
              mock.patch("builtins.print"):
             self.a._run_directive({"type": "IDLE"})
         send.assert_called_once()
+
+
+class UnawaitedIdleDoesNotCountAsSpinTest(unittest.TestCase):
+    """An IDLE sent but not awaited must not accrue to the spin counter.
+
+    Spec: survive-night-reachable, "A script that keeps idling stays bound
+    (r11s1 shape)". `_run_script_tick` counts every dispatch that is not
+    FAILED toward SCRIPT_REPEAT_MAX (agent.py:125). Before 76f1c44 an IDLE
+    blocked and never returned, so it could not reach that counter; once it
+    returns at once, counting it made five correct idle ticks look exactly
+    like a script spinning on one action whose completion never fires. The
+    r11s1 log shows the consequence: "yielding goal (spin: the same action
+    completed 5 times in a row)" at :180-199, a re-plan with zero subtasks,
+    and a timeout at 865.2 s.
+
+    The mutant is counting the unawaited IDLE again: append it to ran_keys
+    unconditionally.
+    """
+
+    def setUp(self):
+        agent_mod = _agent_module()
+        self.agent_mod = agent_mod
+        self.a = agent_mod.BotRunner.__new__(agent_mod.BotRunner)
+        self.a._lock = threading.Lock()
+        self.a.name = "Scout"
+        self.a.profile = {}
+        self.a._script_say_guard = agent_mod.ScriptSayGuard()
+        self.a._script_loaded = True
+        self.a._script_halted_for_stop = False
+        self.a._script_hold = None
+        self.a._script_idle_run = 0
+        self.a._script_active_run = 0
+        self.a._planner_script = "while(true){}"
+        self.a._active_goal_id = "goal-1"
+        # __new__ skips __init__, so the slot the tick path stores into must be
+        # built here. Without it every tick raised AttributeError, was swallowed
+        # by the loop's `except Exception` ("a script must never kill the
+        # loop"), and returned False -- so this test passed on a tick that never
+        # ran. Found by tracing _script_repeat_count, which stayed None.
+        self.a._result_slot = self.agent_mod.ResultSlot()
+        # The script path's honest result for an IDLE: sent, not awaited.
+        self.a._l3_orchestrator_dispatch = mock.Mock(
+            return_value="SENT IDLE idle (not awaited)")
+        self.a._plan_steps = []
+        self.a._plan_instruction = ""
+        self.yields = []
+        self.a._yield_script_to_planner = lambda reason: self.yields.append(reason)
+
+    def _idle_script(self):
+        """A script bound to a goal that dispatches IDLE every tick.
+
+        `actions` carry `kind`, which is what the dispatch loop reads and what
+        `_is_idle_kind` checks -- a `{"type": "IDLE"}` fixture would pass
+        through the loop untouched and prove nothing.
+        """
+        class Stub:
+            last_result = {"text": '{"done": false, "reason": "waiting for night"}',
+                           "truncated": False}
+            last_deliveries = []
+            last_action_seqs = [1]
+
+            def tick(_self):
+                return (True, [{"kind": "IDLE"}], [], "ok")
+
+        return Stub()
+
+    def test_five_idle_ticks_do_not_yield_the_script(self):
+        """KILLS: counting an unawaited IDLE toward the spin bound. Five is
+        exactly SCRIPT_REPEAT_MAX, so the old behaviour yielded on tick 5."""
+        self.a._script_tick = self._idle_script()
+        with mock.patch("builtins.print"):
+            for _ in range(6):
+                self.a._run_script_tick()
+        self.assertEqual(self.yields, [],
+                         "a script that correctly stood idle for six ticks "
+                         f"was yielded: {self.yields}")
+        self.assertTrue((getattr(self.a, "_planner_script", "") or "").strip(),
+                        "the idle script was unbound")
+
+    def test_real_work_still_trips_the_spin_bound(self):
+        """KILLS: exempting too much. A non-IDLE action repeating
+        SCRIPT_REPEAT_MAX times must still yield -- the guard this change
+        must not disarm."""
+        class Stub:
+            last_result = {"text": '{"done": false, "reason": "still going"}',
+                           "truncated": False}
+            last_deliveries = []
+            last_action_seqs = [1]
+
+            def tick(_self):
+                return (True, [{"kind": "GOTO", "x": 1, "y": 64, "z": 2}], [], "ok")
+
+        self.a._script_tick = Stub()
+        self.a._l3_orchestrator_dispatch = mock.Mock(return_value="COMPLETED GOTO {}")
+        with mock.patch("builtins.print"):
+            for _ in range(6):
+                self.a._run_script_tick()
+        self.assertTrue(
+            any("spin" in r for r in self.yields),
+            "a script re-completing the SAME non-IDLE action six times was "
+            f"not yielded; the spin guard was disarmed: {self.yields}")
+
+
+class ScriptWorldClockIsLoggedTest(unittest.TestCase):
+    """Every script tick logs the world clock it decided on.
+
+    Spec: survive-night-reachable, "A script tick records the world clock it
+    decided on". r11s1 could not be diagnosed because the only is_night in the
+    log was text inside the dumped script source; nothing recorded what the
+    snapshot actually held.
+    """
+
+    def _helper(self):
+        from script_tick import ScriptTick
+        return ScriptTick._log_world_clock.__get__(object())
+
+    def _capture(self, envelope):
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self._helper()(envelope)
+        return buf.getvalue()
+
+    def test_logs_day_time_and_is_night(self):
+        out = self._capture({"state": {"world": {"day_time": 13024,
+                                                 "is_night": True}}})
+        self.assertIn("day_time=13024", out)
+        self.assertIn("is_night=True", out)
+
+    def test_null_is_night_is_not_daytime(self):
+        # The trap: a snapshot that cannot report the clock must not read as
+        # day. repr keeps None distinct from False in the log.
+        out = self._capture({"state": {"world": {"day_time": None,
+                                                 "is_night": None}}})
+        self.assertIn("is_night=None", out)
+        self.assertNotIn("is_night=False", out)
+
+    def test_missing_world_says_so(self):
+        out = self._capture({"state": {}})
+        self.assertIn("carried no world", out)
+
+    def test_no_envelope_prints_a_line_not_a_crash(self):
+        out = self._capture(None)
+        self.assertIn("is_night=None", out)
+
+    def test_the_real_tick_calls_the_logger(self):
+        # Drives the call site, not the helper: the four tests above would
+        # stay green if `tick()` stopped calling it at all.
+        from unittest import mock
+        from script_tick import ScriptTick
+
+        tick = ScriptTick.__new__(ScriptTick)
+        tick._source = "night continues"
+        tick.last_logs = []
+        tick._build_snapshot = lambda: (
+            {"state": {"world": {"day_time": 13024, "is_night": True}}}, [])
+        tick._api = mock.Mock()
+        tick._bot = "Scout"
+        tick.queries = {}
+        logged = mock.Mock()
+        tick._log_world_clock = logged
+        try:
+            tick.tick()
+        except Exception:
+            pass  # later stages need a runner; the call site is what we check
+        logged.assert_called_once()

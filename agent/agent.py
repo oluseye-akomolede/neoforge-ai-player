@@ -204,6 +204,15 @@ def _directive_max_ticks(directive_type: str) -> int:
     return SCRIPT_DIRECTIVE_MAX_BY_TYPE.get(directive_type, SCRIPT_DIRECTIVE_MAX_TICKS)
 
 
+def _is_idle_kind(directive: dict) -> bool:
+    """True if a bound action asks the bot to stand idle.
+
+    Script actions carry `kind`; directives use `type`. Both are checked so the
+    spin-counter exemption cannot be missed by one spelling.
+    """
+    return str(directive.get("kind") or directive.get("type") or "").upper() == _IDLE_TYPE
+
+
 def _script_action_key(directive: dict) -> str:
     """A stable identity for one bound action, for the spin counter.
 
@@ -4472,7 +4481,14 @@ Respond with ONLY a JSON array. Example:
                     print(f"[{self.name}/script] not executed: {result}")
                     continue
                 ran += 1
-                ran_keys.append(_script_action_key(directive))
+                # An IDLE that was sent but not awaited is the bot standing
+                # still, not the script completing work. Counting it would make
+                # five consecutive idle ticks indistinguishable from a script
+                # spinning on one action whose completion check never fires, and
+                # would yield a goal that is working correctly. See "An IDLE
+                # order in flight does not take the pass from its script".
+                if not _is_idle_kind(directive):
+                    ran_keys.append(_script_action_key(directive))
                 if "interrupted_by_chat" in str(result):
                     return True
             if ran == 0:

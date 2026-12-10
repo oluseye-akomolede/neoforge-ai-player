@@ -464,13 +464,23 @@ an explicit argument from the script dispatch site, not inferred from the
 directive's type — keying it on the type alone silently changed both, which is
 the regression the scoping scenario below pins.
 
-The bound stays the goal's existing per-task deadline.
+An `IDLE` that was sent but not awaited MUST NOT count toward the script's spin
+counter. `_run_script_tick` counts every dispatch that is not `FAILED` toward
+`SCRIPT_REPEAT_MAX` (`agent/agent.py:125`), so that a script re-issuing one
+identical action whose completion check never fires is stopped
+(`:4509`). Before this change an `IDLE` dispatch blocked and so never reached
+that counter; because it now returns at once, counting it would make five
+consecutive idle ticks — a script correctly standing still while it waits —
+indistinguishable from a script spinning, and would yield a goal that is
+working. A dispatch of any other kind counts as it does today, and a non-`IDLE`
+action resets the counter as it does today. The r11s1 trial
+(`survive_night` on image `76f1c44`, digest `6c1b5022`,
+`/tmp/eval-trial-logs/r11s1-survive_night/agent.log`) shows the failure this
+clause prevents: the script idled for five ticks, was yielded with
+"the same action completed 5 times in a row" (`:180-199`), the orchestrator
+re-planned with zero subtasks, and the trial timed out at 865.2 s.
 
-The bounds in `SCRIPT_DIRECTIVE_MAX_BY_TYPE` and `SCRIPT_DIRECTIVE_MAX_TICKS`
-MUST NOT be changed by this requirement: an `IDLE` that never finishes is not
-made acceptable by a shorter timer for it, and a repeated `IDLE` is bounded by
-the goal's existing per-task deadline rather than by a new one. No timeout is
-added or raised, and grading is unchanged.
+The bound stays the goal's existing per-task deadline.
 
 #### Scenario: A script is not held waiting for its IDLE (r10s1 shape)
 - GIVEN a bound script whose tick dispatches an `IDLE` and reports `done: false`
@@ -527,3 +537,51 @@ added or raised, and grading is unchanged.
 - WHEN the goal is finalized
 - THEN it closes as a failure, naming that the script never reported done
 - AND no `IDLE`-specific timer was added or existing one lowered to reach that end
+
+#### Scenario: A script that keeps idling stays bound (r11s1 shape)
+- GIVEN a bound script under an unfinished goal
+- WHEN its tick dispatches an `IDLE` that is sent but not awaited, for N > 5
+  consecutive passes
+- THEN the script is still bound to the goal after the N-th pass
+- AND no spin yield was recorded for it
+- AND a test asserting this reddens if an unawaited `IDLE` is counted toward the
+  spin counter again
+
+#### Scenario: Real work still trips the spin bound
+- GIVEN a bound script that dispatches the identical non-`IDLE` action
+- WHEN that action completes `SCRIPT_REPEAT_MAX` times in a row
+- THEN the script is yielded with the spin reason, as before this change
+- AND a test asserting this reddens if the spin counter stops counting non-`IDLE`
+  completions
+
+### Requirement: A script tick records the world clock it was decided on
+
+Every script tick MUST log, once per tick, the world clock values the script's
+decision was made against: the snapshot's `world.day_time` and
+`world.is_night`, in a line distinguishable from the script's own source text.
+This exists because r11s1 could not be diagnosed: the agent log printed
+`isNight = s.state.world.is_night` only as lines of the script source it
+dumped, so no log recorded what the snapshot actually held, and "the world
+stayed night" was an assertion nothing measured. Reading these values MUST NOT
+change the snapshot or the script's behaviour, and the line MUST distinguish a
+null or absent value from `false`, so that a snapshot that fails to report the
+clock is visible rather than reading as daytime.
+
+#### Scenario: A tick records day_time and is_night
+- GIVEN a bound script tick runs against a snapshot
+- WHEN the tick logs
+- THEN exactly one line per tick reports that snapshot's `day_time` and
+  `is_night`
+- AND the line is not part of the dumped script source
+
+#### Scenario: A missing clock is visibly missing
+- GIVEN a snapshot whose `world.is_night` is null or absent
+- WHEN the tick logs
+- THEN the log distinguishes that from `is_night: false`
+- AND the tick otherwise behaves as it does today
+
+The bounds in `SCRIPT_DIRECTIVE_MAX_BY_TYPE` and `SCRIPT_DIRECTIVE_MAX_TICKS`
+MUST NOT be changed by this requirement: an `IDLE` that never finishes is not
+made acceptable by a shorter timer for it, and a repeated `IDLE` is bounded by
+the goal's existing per-task deadline rather than by a new one. No timeout is
+added or raised, and grading is unchanged.
