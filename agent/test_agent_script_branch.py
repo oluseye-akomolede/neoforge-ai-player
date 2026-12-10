@@ -2979,6 +2979,43 @@ class ScriptGoalCloseRecordsCompleteTest(unittest.TestCase):
         self.assertEqual(self.a._active_goal_id, "")
         self.assertIsNone(self.a._planner_script)
 
+    def test_the_plan_is_read_before_the_goal_state_is_cleared(self):
+        """Ordering is load-bearing: the plan_close must be written while the
+        plan it references is the one that was live when the goal closed.
+
+        Honest scope: this is a pin, not a mutant, and it cannot be killed by
+        reordering today's close. `_unbind_planner_script` clears only
+        _planner_script/_script_tick under a lock and never touches plan_store,
+        so moving the record after the unbind changes nothing observable. It
+        guards against a FUTURE close step that rotates _current.json before
+        the read, which the other tests here cannot see because they only
+        check that a record exists."""
+        plan_store = sys.modules["plan_store"]
+        seen = {}
+
+        trajectory_log = sys.modules["trajectory_log"]
+        real_log = trajectory_log.log_plan_close
+
+        def _spy(*a, **kw):
+            seen["record"] = kw
+            return real_log(*a, **kw)
+
+        self._write_executing_plan()
+        # The live plan's identity, captured before the close runs.
+        live = plan_store.read("Scout")
+        self.assertIsNotNone(live, "fixture did not write a live plan")
+        with mock.patch.object(trajectory_log, "log_plan_close", _spy):
+            with mock.patch("builtins.print"):
+                self.a._close_result_goal("goal-9", {"done": True, "text": "ok"})
+        rec = seen.get("record")
+        self.assertIsNotNone(rec, "no plan_close was logged at all")
+        self.assertEqual(
+            rec.get("plan_ref"), live.created_at,
+            "plan_close references a plan other than the one that was live "
+            "when the goal closed: the read did not precede the unbind")
+        self.assertEqual(rec.get("bot"), "Scout")
+        self.assertEqual(rec.get("status"), "complete")
+
     def test_a_recording_failure_still_closes_the_goal(self):
         """A broken recorder must not leave the goal forever open."""
         self._write_executing_plan()
