@@ -468,7 +468,7 @@ An `IDLE` that was sent but not awaited MUST NOT count toward the script's spin
 counter. `_run_script_tick` counts every dispatch that is not `FAILED` toward
 `SCRIPT_REPEAT_MAX` (`agent/agent.py:125`), so that a script re-issuing one
 identical action whose completion check never fires is stopped
-(`:4509`). Before this change an `IDLE` dispatch blocked and so never reached
+(`:4525`). Before this change an `IDLE` dispatch blocked and so never reached
 that counter; because it now returns at once, counting it would make five
 consecutive idle ticks — a script correctly standing still while it waits —
 indistinguishable from a script spinning, and would yield a goal that is
@@ -481,6 +481,12 @@ clause prevents: the script idled for five ticks, was yielded with
 re-planned with zero subtasks, and the trial timed out at 865.2 s.
 
 The bound stays the goal's existing per-task deadline.
+
+The bounds in `SCRIPT_DIRECTIVE_MAX_BY_TYPE` and `SCRIPT_DIRECTIVE_MAX_TICKS`
+MUST NOT be changed by this requirement: an `IDLE` that never finishes is not
+made acceptable by a shorter timer for it, and a repeated `IDLE` is bounded by
+the goal's existing per-task deadline rather than by a new one. No timeout is
+added or raised, and grading is unchanged.
 
 #### Scenario: A script is not held waiting for its IDLE (r10s1 shape)
 - GIVEN a bound script whose tick dispatches an `IDLE` and reports `done: false`
@@ -579,9 +585,3 @@ clock is visible rather than reading as daytime.
 - WHEN the tick logs
 - THEN the log distinguishes that from `is_night: false`
 - AND the tick otherwise behaves as it does today
-
-The bounds in `SCRIPT_DIRECTIVE_MAX_BY_TYPE` and `SCRIPT_DIRECTIVE_MAX_TICKS`
-MUST NOT be changed by this requirement: an `IDLE` that never finishes is not
-made acceptable by a shorter timer for it, and a repeated `IDLE` is bounded by
-the goal's existing per-task deadline rather than by a new one. No timeout is
-added or raised, and grading is unchanged.
