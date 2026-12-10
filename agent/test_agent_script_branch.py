@@ -3446,8 +3446,8 @@ class UnawaitedIdleDoesNotCountAsSpinTest(unittest.TestCase):
 
         Narrowed when the idle+wait requirement landed. This fixture's stub
         reports `{done:false, reason:"waiting for night"}` -- the r12s1 shape --
-        so under "A tick that only idles and reports a wait is a reported wait"
-        it ALSO trips the IDLE bound at SCRIPT_IDLE_MAX and yields. That is the
+        so under "An IDLE order in flight does not take the pass from its
+        script" it ALSO trips the IDLE bound at SCRIPT_IDLE_MAX and yields. That is the
         other requirement working, not this one regressing. Asserting
         `yields == []` conflated the two bounds; this test guards the SPIN
         bound, so it asserts that bound specifically.
@@ -3566,9 +3566,9 @@ class AnIdleOnlyTickThatReportsAWaitIsAReportedWaitTest(unittest.TestCase):
     an IDLE makes `actions` non-empty, so a script that waited correctly still
     idle-yielded at SCRIPT_IDLE_MAX and lost the goal before dawn.
 
-    The spec requirement is "A tick that only idles and reports a wait is a
-    reported wait". The bound still applies, so an endless wait cannot hold
-    the goal forever.
+    The scenarios pinning this are under the spec requirement "An IDLE order in
+    flight does not take the pass from its script". The bound still applies, so
+    an endless wait cannot hold the goal forever.
     """
 
     def setUp(self):
@@ -3793,8 +3793,8 @@ class TheResultConsumerIsNotSilentTest(unittest.TestCase):
                       f"a result held for a running planner returned silently: {text!r}")
 
     def test_a_consumed_result_names_the_goal_it_was_matched_to(self):
-        """The requirement logs `done, reason, AND the goal id it is held
-        under`. The done path and the delivery line each name a goal, but a
+        """The requirement logs the goal id on the consumer's line, not on the
+        per-tick result line, because `ScriptTick` does not own the goal. The done path and the delivery line each name a goal, but a
         result that is consumed and then refused by the caps -- or whose
         trigger is not `done` -- used to pass through naming none, so "held
         under a stale goal id" and "held under the right one" read the same.

@@ -475,10 +475,16 @@ indistinguishable from a script spinning, and would yield a goal that is
 working. A dispatch of any other kind counts as it does today, and a non-`IDLE`
 action resets the counter as it does today. The r11s1 trial
 (`survive_night` on image `76f1c44`, digest `6c1b5022`,
-`/tmp/eval-trial-logs/r11s1-survive_night/agent.log`) shows the failure this
-clause prevents: the script idled for five ticks, was yielded with
-"the same action completed 5 times in a row" (`:180-199`), the orchestrator
-re-planned with zero subtasks, and the trial timed out at 865.2 s.
+`/tmp/eval-trial-logs/r11s1-survive_night/agent.log`) is the case this
+clause is measured against: the script idled for five ticks and was yielded as
+a spin with "the same action completed 5 times in a row" (`:199`), the
+orchestrator re-planned with zero subtasks, and the trial timed out at 865.2 s.
+What must differ from r11s1 is not the absence of a yield but what the script
+reported when it idled, and what the log now shows: an `IDLE` a script issues
+while reporting `done: false` is a wait, and the tick is then exempt from the
+spin counter. The yield at `SCRIPT_IDLE_MAX` documented below is intended
+behaviour and stays; the r11s1 failure was reaching it without the script ever
+having reported that it was waiting, which left nothing in the log to say so.
 
 The bound stays the goal's existing per-task deadline.
 
@@ -575,8 +581,9 @@ added or raised, and grading is unchanged.
   reports `done: false`, forever
 - WHEN it reaches `SCRIPT_IDLE_MAX` consecutive such passes
 - THEN the goal is yielded to the planner so the wait cannot outlive the bound
-- AND the idle run restarts from zero, so one further period yields once more
-  rather than every pass after the bound
+- AND the idle run is zeroed before the yield, so the next period counts from
+  zero and one further period yields once more rather than every pass after the
+  bound
 - AND a test asserting this reddens if the idle run is reset on the same pass it
   is counted, which leaves the counter unable to exceed one
 
@@ -609,8 +616,12 @@ clock is visible rather than reading as daytime.
 ### Requirement: A script tick records the result the script returned
 
 Every script tick that produces a result MUST log, once for that tick, the
-`done` flag, the reason text, and the goal id the result will be held under, in
-a line distinguishable from the script's own source text. This exists because
+`done` flag and the reason text, in
+a line distinguishable from the script's own source text. The goal id the
+result will be held under is logged by the agent's consumer instead, on the
+line that consumes or declines the result, because `ScriptTick` does not own
+the goal and cannot know which one the result will be held under.
+This exists because
 r12s1 could not be diagnosed: the script ran past dawn with the world clock
 reported as `is_night=False` and produced no visible result at all, so nothing
 recorded whether it returned `done:true`, returned `done:false`, returned
@@ -621,8 +632,9 @@ behaviour, and the line MUST distinguish an absent reason from an empty one.
 #### Scenario: A tick records the result it returned
 - GIVEN a bound script tick that returns a result
 - WHEN the tick completes
-- THEN exactly one line reports that result's `done`, reason and goal id
+- THEN exactly one line reports that result's `done` and reason
 - AND the line is not part of the dumped script source
+- AND the goal id it is held under appears on the consumer's line, not this one
 
 #### Scenario: A tick that returns no result is visibly silent
 - GIVEN a bound script tick whose script returns no result
@@ -633,8 +645,11 @@ behaviour, and the line MUST distinguish an absent reason from an empty one.
 ### Requirement: A result discarded before it is held is reported
 
 When the agent path that consumes a script's held result declines to act on it,
-it MUST print one line naming which check declined and the goal ids involved,
-for every such early return, rather than returning silently. This exists because
+it MUST print one line naming which check declined, for each of the checks that
+can reject a held result before it is acted on: no result slot, a planner
+already running, and a goal id that no longer matches. Only the goal-mismatch
+check has goal ids to name; the other two name the check and nothing more, and
+none of them may return silently. This exists because
 r12s1's log contained no result-consumer line at all, so a discarded result and
 an absent result were indistinguishable. Reporting MUST NOT change what is
 discarded or held.
@@ -644,5 +659,6 @@ discarded or held.
   goal-id comparison
 - WHEN the consumer returns
 - THEN one line names the check that declined
+- AND that line names no goal ids, because that check resolves none
 - AND a held result that is discarded for a goal-id mismatch is reported as it
   is today
