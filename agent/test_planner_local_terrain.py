@@ -159,5 +159,77 @@ class LocalTerrainSummaryTest(unittest.TestCase):
         self.assertIn("near_blocks", out, "the plan prompt still has no terrain")
 
 
+class TerrainSummaryIsLoggedTest(unittest.TestCase):
+    """The summary is recorded, so a trial can show it reached the planner.
+
+    In r17o* the summary was present (prompt_eval_count 4309 vs r8o1's 4074) but
+    no line named it. These pin the line, and pin that it is a RECORD: it must
+    not change what the planner gets, and a failure to log must not cost a plan.
+    """
+
+    def _world_state(self, blocks_result):
+        stub = _Stub()
+        with mock.patch.object(agent_mod, "api") as fake_api:
+            fake_api.status.return_value = {
+                "position": {"x": 0, "y": 118, "z": 0}, "dimension": "overworld",
+                "health": 20}
+            fake_api.effective_inventory.return_value = {"inventory": []}
+            fake_api.inventory.return_value = {"inventory": []}
+            fake_api.vault.return_value = {"vault": []}
+            fake_api.blocks.return_value = blocks_result
+            for attr in ("_recent_locations", "_squad_context"):
+                setattr(stub, attr, lambda: "")
+            # agent.py logs with print (it has no module logger): the pod log is
+            # stdout, so this is the same surface a trial reads.
+            import io
+            from contextlib import redirect_stdout
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                out = agent_mod.BotRunner._l3_orchestrator_world_state(stub)
+        return out, buf.getvalue()
+
+    def test_a_plan_call_logs_the_terrain_summary(self):
+        """KILLS: the summary reaching the planner but leaving no record."""
+        out, logged = self._world_state(
+            {"blocks": [{"block": "minecraft:stone"}, {"block": "minecraft:stone"}]})
+        lines = [ln for ln in logged.splitlines() if "plan terrain summary" in ln]
+        self.assertEqual(len(lines), 1, "expected exactly one terrain summary line")
+        self.assertIn("near_blocks", lines[0], "the line does not carry the summary")
+        self.assertIn("stone", lines[0], "the line does not report what was seen")
+
+    def test_the_line_does_not_change_what_the_planner_gets(self):
+        """KILLS: logging that mutates or truncates the summary it records."""
+        out, logged = self._world_state(
+            {"blocks": [{"block": "minecraft:stone"}, {"block": "minecraft:stone"}]})
+        line = [ln for ln in logged.splitlines() if "plan terrain summary" in ln][0]
+        self.assertIn("near_blocks" + out.split("near_blocks", 1)[1].rstrip(), line,
+                      "the logged text is not the text the planner received")
+
+    def test_an_unavailable_read_is_logged_as_unavailable(self):
+        """KILLS: a failed read logging nothing, so absence reads as 'not run'."""
+        out, logged = self._world_state(RuntimeError("api down"))
+        lines = [ln for ln in logged.splitlines() if "plan terrain summary" in ln]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("unavailable", lines[0])
+        self.assertIn("near_blocks", out, "the plan still needs its unavailable note")
+
+    def test_a_failure_to_log_does_not_fail_the_plan(self):
+        """KILLS: a print raising and taking the world state (and plan) with it."""
+        stub = _Stub()
+        with mock.patch.object(agent_mod, "api") as fake_api:
+            fake_api.status.return_value = {
+                "position": {"x": 0, "y": 118, "z": 0}, "dimension": "overworld",
+                "health": 20}
+            fake_api.effective_inventory.return_value = {"inventory": []}
+            fake_api.inventory.return_value = {"inventory": []}
+            fake_api.vault.return_value = {"vault": []}
+            fake_api.blocks.return_value = {"blocks": [{"block": "minecraft:stone"}]}
+            for attr in ("_recent_locations", "_squad_context"):
+                setattr(stub, attr, lambda: "")
+            with mock.patch("builtins.print", side_effect=RuntimeError("log")):
+                out = agent_mod.BotRunner._l3_orchestrator_world_state(stub)
+        self.assertIn("near_blocks", out, "a logging failure lost the terrain summary")
+
+
 if __name__ == "__main__":
     unittest.main()

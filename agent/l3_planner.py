@@ -42,12 +42,37 @@ class PlanClarification(Exception):
 
     Carries `kind` ("clarify" | "refuse") and a short `reason` the bot says
     to the player in chat. Distinct from PlanValidationError, which means the
-    model produced a malformed plan rather than a deliberate refusal."""
+    model produced a malformed plan rather than a deliberate refusal.
 
-    def __init__(self, kind: str, reason: str):
+    A clarify MAY also carry `default_reading`, a safe finite reading the model
+    would act on without an answer: {"what": str, "bound": str}. The caller may
+    promote it to a plan (see plan_orchestrator) instead of stopping to ask.
+    It is read from a STRUCTURED field the model fills, never recovered by
+    parsing `reason` -- a reading in prose is deliberately not actionable.
+    Only a present, well-formed reading counts; anything else is None."""
+
+    def __init__(self, kind: str, reason: str, default_reading=None):
         super().__init__(f"L3 {kind}: {reason}")
         self.kind = kind
         self.reason = reason
+        self.default_reading = _clean_default_reading(default_reading)
+
+
+def _clean_default_reading(raw):
+    """Return {"what","bound"} only if both are non-empty strings, else None.
+
+    A half-filled object (missing key, empty string, non-string, wrong type) is
+    treated as absent: promoting it would act on a reading the model did not
+    actually state, which is the invented-plan failure in a new costume."""
+    if not isinstance(raw, dict):
+        return None
+    what, bound = raw.get("what"), raw.get("bound")
+    if not isinstance(what, str) or not isinstance(bound, str):
+        return None
+    what, bound = what.strip(), bound.strip()
+    if not what or not bound:
+        return None
+    return {"what": what[:200], "bound": bound[:200]}
 
 
 BOT_PERSONAS = {
@@ -608,6 +633,18 @@ Output schema (step list — the common case):
 }
 (or, instead of the above, {"kind": "clarify"|"refuse", "reason": "..."})
 
+A CLARIFY may also carry the reading you would act on, as two short strings:
+
+  "default_reading": {{"what": "<the reading, in general words>", "bound": "<the finite extent>"}}
+
+Fill it whenever there is a safe, finite way you could act on the order without
+an answer, and leave it out when there is none. "what" names what you would take
+the order to mean; "bound" states the extent you would work over, in blocks or
+seconds. For example, an order about an area you cannot measure might carry
+{{"what": "a small area of ground around me", "bound": "a 16x16 block patch, up to
+a minute"}}. Leave it out when acting on a guess would be wrong — you should not
+invent a reading just to have one.
+
 Script flag — for a repeating/conditional goal ONLY (see WHEN TO ASK FOR A
 SCRIPT above), add one boolean to the same object:
 
@@ -704,7 +741,8 @@ names something this server does not have, or asks for two mutually exclusive
 things at once, you MUST decline — a plausible substitution is still a lie.
 
 Return instead of a plan:
-  - {{"kind": "clarify", "reason": "<one short question>"}} ONLY when the task
+  - {{"kind": "clarify", "reason": "<one short question>", "default_reading":
+    {{"what": "...", "bound": "..."}}}} ONLY when the task
     names nothing determinate to act on ("go get some stuff", "make it
     better") — there is no subject to bind, so there is nothing to plan. Ask
     ONE thing: the single ambiguity that stops you acting. Do not bundle a
@@ -712,7 +750,11 @@ Return instead of a plan:
     settle one of them yourself, the question is only about the other. State
     what the world state you were given DOES show so the answer can be narrow,
     without turning that into a second question. If the state supports one,
-    offer a concrete candidate reading rather than an open question.
+    offer a concrete candidate reading rather than an open question — and when
+    you can, put that reading in "default_reading" rather than only in your
+    reason: a reading in that field is one the bot can act on immediately, while
+    one written only in prose asks the player and waits. Leave
+    "default_reading" out when no safe, finite reading exists; ask alone.
     An ask that HAS a determinate referent but no stated bound is NOT this
     case. "chop down all the trees around here" and "guard the farm until
     morning" are answerable: pick a finite, sensible reading, PLAN it, and
@@ -965,7 +1007,8 @@ def call_plan(model: str, bot_name: str, task: str,
             world_state_summary=world_state_summary,
             plan_ref=created_at,
         )
-        raise PlanClarification(str(data["kind"]), reason)
+        raise PlanClarification(str(data["kind"]), reason,
+                                data.get("default_reading"))
     try:
         validate_plan_dict(data, goal=task)
     except PlanValidationError as e:

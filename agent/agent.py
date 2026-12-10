@@ -1885,7 +1885,20 @@ class BotRunner:
                 parts.append("situation: " + situ)
         except Exception:
             pass
-        parts.append(self._local_terrain_summary())
+        terrain = self._local_terrain_summary()
+        # Recorded so a trial shows from the log alone whether the terrain summary
+        # reached the planner: in r17o* it was present (prompt_eval_count 4309 vs
+        # r8o1's 4074) but no line named it, so its effect had to be inferred from
+        # a token count. One line per world-state assembly, i.e. per plan call.
+        # A record only -- the string sent to the planner is unchanged, and a
+        # failure to log cannot fail the plan.
+        try:
+            print(f"[{self.name}] plan terrain summary: {terrain}")
+        except Exception:  # noqa: BLE001
+            # A record must never cost a plan: a closed stdout must not take the
+            # world state (and with it every planning call) down.
+            pass
+        parts.append(terrain)
         return "  ".join(parts) or "(no state)"
 
     # Fixed small radius for the planner's local terrain summary. The read is a

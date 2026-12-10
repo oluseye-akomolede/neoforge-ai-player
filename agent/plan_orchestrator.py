@@ -283,22 +283,40 @@ def execute_task(
             # L3 declined to plan (too vague / impossible / contradictory).
             # Speak the reason to the player instead of inventing steps.
             log.warning("[%s] planning declined (%s): %s", bot_name, e.kind, e.reason)
-            plan = Plan(
-                task=task, bot=bot_name,
-                created_at=datetime.datetime.utcnow().isoformat(),
-                status="failed",
-                subtasks=[],
-                current_subtask_id=0,
-                meta={"declined": e.kind, "reason": e.reason},
-            )
-            plan_store.write(plan)
-            plan_store.archive(plan)
-            trajectory_log.log_plan_close(
-                bot=bot_name, plan_ref=plan.created_at, status=plan.status,
-                task=task, subtasks_total=0, subtasks_complete=0,
-            )
-            on_finalized(plan)
-            return plan
+            # PROMOTE A NAMED DEFAULT (o1 M1s). When the model declines but states
+            # a safe finite reading in the STRUCTURED field, that reading is the
+            # answer the player would have given: act on it once instead of
+            # stopping to ask. Trial evidence: r17o1 named "a ~16x16 patch around
+            # my feet" and still asked; the reading was in prose, so nothing could
+            # act on it. Only a clarify promotes -- a refuse is not answerable --
+            # and only a reading the model actually filled in (see
+            # _clean_default_reading), never one parsed back out of `reason`.
+            if e.kind == "clarify" and e.default_reading:
+                promoted = _promote_default_reading(
+                    model, bot_name, task, e, world_state_fn, dim_list)
+                if promoted is not None:
+                    plan = promoted
+            if plan is None:
+                plan = Plan(
+                    task=task, bot=bot_name,
+                    created_at=datetime.datetime.utcnow().isoformat(),
+                    status="failed",
+                    subtasks=[],
+                    current_subtask_id=0,
+                    meta={"declined": e.kind, "reason": e.reason},
+                )
+                plan_store.write(plan)
+                plan_store.archive(plan)
+                trajectory_log.log_plan_close(
+                    bot=bot_name, plan_ref=plan.created_at, status=plan.status,
+                    task=task, subtasks_total=0, subtasks_complete=0,
+                )
+                on_finalized(plan)
+                return plan
+            log.info("[%s] promoted the default reading to a plan: %s (bound: %s)",
+                     bot_name, e.default_reading["what"], e.default_reading["bound"])
+            plan.meta["promoted_from_clarify"] = dict(e.default_reading)
+            plan.meta["decline_reason"] = e.reason
         except (PlanValidationError, l3_planner.TruncatedAnswer) as e:
             # A truncated plan is a failed call, not a malformed plan: the
             # model was cut off before it finished. It is caught HERE because
@@ -1258,6 +1276,51 @@ def _probe_block(bot_name: str, x: int, y: int, z: int) -> str | None:
         return got.get("block") if isinstance(got, dict) else None
     except Exception:
         return None
+
+
+def _promote_default_reading(model, bot_name, task, decline, world_state_fn, dim_list):
+    """Re-call the planner ONCE with the decline's default reading as a premise.
+
+    Returns the resulting Plan when the re-call yields a runnable plan, else None
+    so the caller takes today's failed-plan path. `decline` is the
+    PlanClarification whose `default_reading` was already validated present.
+
+    The premise goes through the world-state channel, as the geometry retry does,
+    so promotion needs no new call signature and cannot itself be keyed on the
+    order text. One call only: a decline that survives promotion does not
+    escalate or loop.
+    """
+    reading = decline.default_reading
+    try:
+        base_state = world_state_fn() or ""
+    except Exception as e:  # noqa: BLE001
+        # Promotion must never be worse than asking: a failing world-state read
+        # falls back to today's failed-plan path rather than escaping.
+        log.warning("[%s] promoted reading could not read world state: %s", bot_name, e)
+        return None
+    premise = (
+        base_state
+        + "\n\nSTATED PREMISE — the player has not answered, but you named this "
+        "reading yourself and it is safe to act on it. Treat the order as meaning: "
+        + reading["what"] + ". Work over a finite extent of " + reading["bound"]
+        + ". Do not ask again and do not clarify this point: return the plan you "
+        "would execute for that reading, and say in the first subtask which "
+        "reading and bound you took."
+    )
+    try:
+        promoted = l3_planner.call_plan(model, bot_name, task, premise,
+                                        dimensions=dim_list)
+    except l3_planner.PlanClarification as e:
+        log.info("[%s] promoted reading still declined (%s); asking instead",
+                 bot_name, e.kind)
+        return None
+    except (l3_planner.PlanValidationError, l3_planner.TruncatedAnswer) as e:
+        log.warning("[%s] promoted reading produced no valid plan: %s", bot_name, e)
+        return None
+    if promoted is None or not promoted.subtasks:
+        log.info("[%s] promoted reading returned no subtasks; asking instead", bot_name)
+        return None
+    return promoted
 
 
 def _validate_criteria_geometry(plan: Plan) -> list[str]:

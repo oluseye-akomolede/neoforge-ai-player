@@ -186,3 +186,143 @@ still clarifies, and an impossible task still refuses.
 - WHEN the plan is made
 - THEN the answerable-order rule still applies and the bot does not clarify
 - AND the single-question rule changes nothing about when clarifying is permitted
+
+#### A clarify that names a safe default is promoted to a plan (2026-12-10, o1 M1s)
+
+The answerable-order rule above is stated in the prompt and is still not followed.
+In ten trials on `c3b286c` the planner clarified on the place-bounded order 0 of 5
+(trials `r17o1`..`r17o5`, `/tmp/eval-trial-logs/r17o*/`). In three of those five the
+model NAMED a safe, bounded reading of its own accord and asked anyway: `r17o1` said
+"I can clear a ~16x16 patch around my feet and inventory it", `r17o2` gave a 16x16x5
+volume, `r17o3` "a 16x16 area around my position". The prompt already instructs
+exactly that behaviour at `agent/l3_planner.py:712` ("offer a concrete candidate
+reading rather than an open question") and the model produces the reading, in prose,
+and then declines. Adding more prompt text has been tried and measured; the prompt
+route is used up.
+
+The missing thing is not the instruction but the CHANNEL. A reading offered in the
+reason string cannot be acted on, because the only consumer of a decline is the
+failed-plan path. The planner's clarify output SHALL therefore carry an optional,
+structured **default reading**: a safe, finite reading of the order that the bot is
+willing to act on.
+
+- The clarify object MAY carry `default_reading`, an object with exactly two string
+  fields: `what` (the reading, in general words — "a small area of ground around the
+  bot") and `bound` (the finite extent, stated in blocks or ticks). Both MUST be
+  non-empty for the field to count as present. A `default_reading` with a missing,
+  empty, or non-string field is NOT present and MUST be treated as absent.
+- The rule is general and MUST NOT be keyed on, matched against, or conditioned by
+  the order text. The planner fills the field whenever a safe, finite reading exists
+  and leaves it out when none does. No mechanism in the product may parse, match,
+  regex, or otherwise inspect the decline's `reason` to find a reading: the model
+  writes the reading into the field, and the product reads that field.
+- A `refuse` MUST NOT be promoted. Impossible or self-contradictory orders are not
+  answerable, and a refusal that happens to carry a `default_reading` MUST still
+  fail the plan unchanged.
+- A clarify that carries no `default_reading` MUST still ask the player, unchanged.
+  Asking when the bot cannot find a safe reading is correct behaviour and this
+  requirement does not narrow it.
+
+At the single seam where a decline is handled (`agent/l3_planner.py` raises, the
+orchestrator catches), the bot SHALL, when the decline is a clarify AND a
+`default_reading` is present, re-call the planner ONCE with that reading supplied as
+a stated premise of the order, and run the resulting plan if the planner returns
+subtasks. It SHALL state in chat which reading it chose, so the player can correct
+it. If the re-call declines again, or returns no subtasks, the bot SHALL fall back to
+the existing failed-plan path with the original decline unchanged. The promotion is
+ONE additional call: a decline that survives it does not trigger another.
+
+The premise is supplied through the planner's existing world-state channel, as the
+existing geometry-retry does, so that promotion needs no new call signature and the
+promotion cannot itself be keyed on order text.
+
+#### Scenario: A clarify carrying a default reading is planned and run (r17o1-shaped)
+- GIVEN an order bounded by a place the bot cannot delineate
+- AND the planner answers with a clarify whose `default_reading` is present
+- WHEN the decline is handled
+- THEN the planner is re-called once with that reading as a stated premise
+- AND if subtasks are returned they are run
+- AND the bot says in chat which reading it chose
+- AND the plan is not failed on account of the original decline
+
+#### Scenario: A clarify with no default reading still asks
+- GIVEN the planner answers with a clarify carrying no `default_reading` (r17o5-shaped)
+- WHEN the decline is handled
+- THEN the bot asks the player and executes no subtask
+- AND the plan is recorded as failed with the decline preserved
+- AND no promotion is attempted
+
+#### Scenario: A refuse is not promoted
+- GIVEN the planner answers with a `refuse` that carries a `default_reading`
+- WHEN the decline is handled
+- THEN the plan is recorded as failed with kind `refuse` preserved
+- AND no re-call is made and no subtask is executed
+
+#### Scenario: A malformed default reading is treated as absent
+- GIVEN the planner answers with a clarify whose `default_reading` has a missing,
+  empty, or non-string `what` or `bound`
+- WHEN the decline is handled
+- THEN the field is treated as absent
+- AND the bot asks the player as it would with no default reading
+
+#### Scenario: A promotion that declines again does not loop
+- GIVEN a clarify carrying a present `default_reading`
+- AND the re-call declines again
+- WHEN the decline is handled
+- THEN the existing failed-plan path is taken with the original decline
+- AND no further re-call is made
+
+#### Scenario: The promotion does not name the eval task
+- GIVEN the rendered plan prompt and the promotion code
+- WHEN they are checked
+- THEN neither contains an eval task name, task-suite order text, or a reference to
+  a specific order
+- AND the default-reading instruction is stated in general words
+
+#### The terrain summary is logged once per plan call
+
+The terrain summary requirement above makes the summary present in every planning
+call, but nothing records whether it was present or what it held: the `r17o*` logs
+carry no line naming it, so its effect had to be inferred from the prompt's token
+count. Each planning call SHALL therefore emit ONE information line reporting the
+local terrain summary, so that a later trial can show from the log alone whether the
+summary reached the planner.
+
+The line MUST report the summary as given to the planner (or that it was
+unavailable), MUST be at information level, MUST NOT include individual block
+positions from the read, and MUST NOT change the summary's content. It is a record,
+not a second consumer: it MUST NOT alter the plan, and its failure MUST NOT fail the
+plan.
+
+#### Scenario: A plan call logs the terrain summary it used
+- GIVEN a planning call where the local terrain summary was available
+- WHEN the call is made
+- THEN exactly one information line reports that summary
+- AND the summary sent to the planner is unchanged by the logging
+
+#### Scenario: A plan call logs that the summary was unavailable
+- GIVEN a planning call where the terrain read failed, timed out, or returned nothing
+- WHEN the call is made
+- THEN one line records that the terrain summary was unavailable
+- AND the plan proceeds unchanged
+
+#### An ask that offers no default is unfixed by design
+
+Two of the five `r17o*` clarifies named no bounded reading and asked an open question
+(`r17o4`, `r17o5`). This change does not fix them and MUST NOT try to: with no safe
+reading offered by the planner, asking is the honest answer, and the product has no
+basis for inventing a bound the model would not stand behind. Making a bot act anyway
+would reintroduce the invented-plan failure that the clarify exit exists to prevent
+(Tiller's "go get some stuff" becoming a fabricated loot-village plan).
+
+The behaviour is therefore specified, not merely left: an ask carrying no
+`default_reading` asks the player, and that is correct. The next trial run SHALL
+measure how many asks land in this class, so the residual is known rather than
+assumed.
+
+#### Scenario: An ask with no default is measured, not suppressed
+- GIVEN a trial run of the place-bounded order
+- WHEN the plans are made
+- THEN asks carrying a `default_reading` are promoted to plans
+- AND asks carrying none still ask the player
+- AND the run reports both counts separately
