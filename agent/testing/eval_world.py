@@ -2183,6 +2183,8 @@ TAIL_POLL_S = 3.0
 def read_night_readings(world: EvalWorld, bot_name: str,
                         start_daytime: int, *,
                         tail_until: float | None = None,
+                        tail_ticks_until_wrap: int | None = None,
+                        tps: float | None = None,
                         tail_poll_s: float = TAIL_POLL_S,
                         clock=time.time,
                         sleep=time.sleep) -> dict:
@@ -2203,6 +2205,17 @@ def read_night_readings(world: EvalWorld, bot_name: str,
     [0, DAWN_TICK), the bot dies, or the deadline passes. Then take the end
     readings as today. The tail sends the bot no orders and relaxes no bound.
 
+    ANCHORED TO THE WRAP, NOT ONLY TO THE CLOSE WAIT. `tail_until` alone is the
+    survive_night wait measured from the night's start, and a close that TIMES
+    OUT returns at that same instant (round_trip sizes the close wait to
+    `max(close_timeout, night_wait_s)`), so the tail would expire on its first
+    check without sampling and grade the pre-dawn daytime — the r15s1 misgrade
+    by the other route. When `tail_ticks_until_wrap` and `tps` are given the
+    deadline is extended by the time the clock still needs to reach the wrap
+    plus the window, at the MEASURED rate. That keeps the tail inside the night
+    already being watched; it does not invent a new bound, and `survive_night_ok`
+    is unchanged.
+
     Misses. Samples are taken every `tail_poll_s`, far under the window's
     duration (~50 s at 20 tps), so in practice one lands inside it. If every
     sample steps over [0, DAWN_TICK) the harness missed the window, which is a
@@ -2220,8 +2233,16 @@ def read_night_readings(world: EvalWorld, bot_name: str,
     close_daytime = end_daytime
     samples = [end_daytime]
     waited = False
+    tail_sample_count = 0
     if tail_until is not None and not _in_morning_window(close_daytime):
         waited = True
+        # Size the deadline to the stretch of night still ahead, so a close
+        # that times out at the close wait does not leave a tail that cannot
+        # sample. Uses the measured rate; never shortens an existing deadline.
+        if tail_ticks_until_wrap is not None and tps:
+            tail_until = max(
+                tail_until,
+                clock() + tail_ticks_until_wrap / tps + TAIL_POLL_S)
         while not _in_morning_window(samples[-1]):
             if clock() >= tail_until:
                 break            # graded with survive_night_ok, as today: fail
@@ -2233,6 +2254,7 @@ def read_night_readings(world: EvalWorld, bot_name: str,
                     "could not read daytime during the dawn tail: "
                     f"{tail_reply!r}")
             samples.append(tail_daytime)
+            tail_sample_count += 1
             print(f"    [night] tail sample {len(samples) - 1}: "
                   f"day_time={tail_daytime}", flush=True)
             if _in_morning_window(tail_daytime):
@@ -2266,7 +2288,21 @@ def read_night_readings(world: EvalWorld, bot_name: str,
             # then say the bot stopped at sunrise.
             "close_daytime": close_daytime,
             "waited": waited,
+            # `waited` says the tail was ENTERED; this says it actually
+            # sampled, so "watched to dawn" cannot be read from a tail that
+            # expired before its first poll.
+            "tail_sample_count": tail_sample_count if waited else 0,
             "tail_samples": samples if waited else []}
+
+
+def ticks_to_wrap(daytime: int) -> int:
+    """Ticks from `daytime` forward until the clock passes 24000.
+
+    The dawn the harness grades (survive_night_ok) sits AFTER the wrap, but the
+    bot stops on the game's own `is_night` flip, which comes before it. This is
+    the distance still to travel before the clock can reach [0, DAWN_TICK).
+    """
+    return max(0, 24000 - daytime)
 
 
 def _in_morning_window(daytime: int) -> bool:

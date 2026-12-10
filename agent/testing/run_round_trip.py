@@ -584,7 +584,7 @@ def _print_report(report, task, args, name) -> None:
 
 def _gather_world_readings(world, task, anchor, night_start, box=None,
                            inventory_start=None,
-                           night_tail_until=None,
+                           night_tail_until=None, tps=None,
                            tail_clock=None, tail_sleep=None) -> dict:
     """Collect, over RCON, whatever `task.world_check` needs to decide.
 
@@ -654,6 +654,9 @@ def _gather_world_readings(world, task, anchor, night_start, box=None,
             tail_kw["sleep"] = tail_sleep
         return EW.read_night_readings(world, world.bot_name, night_start,
                                       tail_until=night_tail_until,
+                                      tail_ticks_until_wrap=EW.ticks_to_wrap(
+                                          night_start),
+                                      tps=tps,
                                       **tail_kw)
     raise OP.HarnessError(f"unknown world_check {task.world_check!r}")
 
@@ -1009,6 +1012,7 @@ def _run_against_world(world, task, args, report, step, name, *,
                                           box=box,
                                           inventory_start=inventory_start,
                                           night_tail_until=night_tail_until,
+                                          tps=report.get("tick_rate_tps"),
                                           tail_clock=tail_clock,
                                           tail_sleep=tail_sleep)
         if isinstance(readings, dict) and "chest_cells" in readings:

@@ -1905,7 +1905,8 @@ class DawnTailTest(unittest.TestCase):
     """
 
     def _drive(self, daytimes, *, health=20.0, deadline_after=10,
-               close_daytime=None, samples_until_deadline=True):
+               close_daytime=None, samples_until_deadline=True,
+               ticks_until_wrap=None, tps=None):
         """Run read_night_readings over a scripted clock + RCON.
 
         `daytimes` is the sequence of daytime values the harness will read;
@@ -1935,7 +1936,9 @@ class DawnTailTest(unittest.TestCase):
                            lambda *a, **k: printed.append(" ".join(map(str, a)))):
             out = EW.read_night_readings(
                 object(), "Evaluator", 13024,
-                tail_until=deadline_after, tail_poll_s=1.0,
+                tail_until=deadline_after,
+                tail_ticks_until_wrap=ticks_until_wrap, tps=tps,
+                tail_poll_s=1.0,
                 clock=lambda: clock[0], sleep=fake_sleep)
         return out, reads, printed
 
@@ -1952,6 +1955,32 @@ class DawnTailTest(unittest.TestCase):
         self.assertTrue(out["tail_samples"], "each tail sample must be recorded")
         self.assertTrue(any("tail sample" in p for p in printed),
                         "each tail sample's daytime must be logged")
+
+    def test_a_timed_out_close_still_watches_to_the_wrap(self):
+        # THE TIMEOUT ROUTE. A close that TIMES OUT returns at the close
+        # deadline, which round_trip sizes to night_wait_s -- the same instant
+        # `tail_until` names -- so an unanchored tail expires on its first
+        # check and grades the pre-dawn daytime: the r15s1 misgrade by the
+        # other door. Anchored to the wrap, it samples through to dawn.
+        #
+        # tps=1 makes the 985 ticks from 23015 to the wrap ~985 s of scripted
+        # clock, far past the 10 s deadline_after, so only the wrap anchor can
+        # keep the tail alive.
+        # deadline_after=0 means the close deadline is ALREADY spent -- the
+        # state a timed-out close leaves behind. With the clock one second per
+        # poll, an unanchored tail breaks on its first check at clock 1 >= 0
+        # and grades 23015. tps=0.001 puts the wrap 985/0.001 = 985000 s away,
+        # so only the wrap anchor can carry the tail through the wrap to 400.
+        out, _, _ = self._drive([23015, 24500, 26000, 400],
+                                deadline_after=0,
+                                ticks_until_wrap=985, tps=0.001)
+        self.assertTrue(out["waited"])
+        self.assertEqual(out["close_daytime"], 23015)
+        self.assertTrue(EW._in_morning_window(out["end_daytime"]),
+                        f"a timed-out close must still be graded in the window, "
+                        f"got {out['end_daytime']}")
+        self.assertGreater(out["tail_sample_count"], 0,
+                           "a tail entered at a spent deadline must still sample")
 
     def test_the_deadline_ends_the_tail(self):
         # The clock never reaches the window before the deadline: this must
