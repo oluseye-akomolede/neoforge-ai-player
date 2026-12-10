@@ -115,3 +115,74 @@ the extent is the bot's to choose, bounded by the reading it states.
 - THEN it does not condition the reading on the action being bounded
 - AND an unbounded-extent verb over a determinate subject is treated as
   answerable, its extent chosen by the bot and stated in chat
+
+#### The world state carries a local terrain summary, unconditionally
+
+The clause above asserted that the bot's position alone makes a bounded reading
+"always available". A recorded trial shows that premise is insufficient. At
+`agent.log:66` in that trial's log the planner declined on the grounds that it
+had no account of the place's extent, and the state it was given carried its
+position and one container sighting (`:64`) but **no terrain** around it: the
+prompt was assembled from a world-state string holding `pos`, `dim`, `hp`,
+holdings, inventory and known locations, and nothing about what was nearby. The
+rule told the model to scope the place to the area around the bot; the input gave
+it no area to scope.
+
+The world-state summary given to the planner MUST therefore carry a summary of
+the terrain immediately around the bot — not the bot's position alone — so that a
+reading of "the area around me" has something to refer to. The summary MUST be
+drawn from a BOUNDED read already available to the agent, taken at a small fixed
+radius and under a bounded wait, and MUST be a summary (what kinds of block, in
+what quantity) rather than a dump of individual positions.
+
+This summary MUST be present in every planning call, whether or not the order
+names a place, so that its presence does not depend on the order's wording. The
+read MUST NOT be keyed on, matched against, or conditioned by the order text.
+
+The read MUST NOT block or fail the plan. If it fails, times out, or returns
+nothing usable, the plan proceeds without the summary and one line records that
+the summary was unavailable.
+
+#### Scenario: The plan call is given a local terrain summary
+- GIVEN a planning call for any order
+- WHEN the world-state summary is assembled
+- THEN it includes a summary of the blocks around the bot at a small fixed radius
+- AND the summary reports kinds and quantities, not individual block positions
+
+#### Scenario: A place-bounded order no longer rests on position alone
+- GIVEN an order whose subject is determinate, bounded by a place the bot cannot
+  delineate
+- AND the world-state summary includes the local terrain summary
+- WHEN the plan is made
+- THEN the model is not asked to scope the place from its position alone
+
+#### Scenario: A failed terrain read does not fail the plan
+- GIVEN the local terrain read fails, times out, or returns nothing usable
+- WHEN the plan is made
+- THEN the plan proceeds without the terrain summary
+- AND one line records that the summary was unavailable
+- AND no subtask is skipped and the plan is not failed on account of the read
+
+#### A clarification asks one thing
+
+When a clarification is genuinely required, it MUST ask about the single
+ambiguity that blocks the action, in one short question. It MUST NOT bundle a
+second, independently answerable choice into the same decline: a decline that
+asks for several things at once is harder to answer and is not the one thing
+that blocked the plan.
+
+This constrains the SHAPE of a clarification, not when one is allowed. The
+answerable/indeterminate boundary above is unchanged: an indeterminate subject
+still clarifies, and an impossible task still refuses.
+
+#### Scenario: A legitimate clarification asks one question
+- GIVEN an order that genuinely cannot be acted on until one thing is settled
+- WHEN the bot declines to clarify
+- THEN it asks one short question about that one thing
+- AND it does not join a second independent choice into the same question
+
+#### Scenario: The single-question rule does not widen clarify
+- GIVEN an order with a determinate subject and a place the bot cannot delineate
+- WHEN the plan is made
+- THEN the answerable-order rule still applies and the bot does not clarify
+- AND the single-question rule changes nothing about when clarifying is permitted

@@ -1769,6 +1769,38 @@ class TestANamedPlaceIsReadAsHereNotClarified(unittest.TestCase):
                       "the refuse case for a place the server lacks was lost "
                       "when the place clause was added")
 
+    def test_the_clarify_question_is_capped_at_one_thing(self):
+        """o1 (r8o1, 2026-12-10): the place clause was in the prompt and the
+        bot STILL clarified, bundling extent and depth into one ask. The prompt
+        said 'one short question' but modelled a two-part one in its worked
+        example, and invited a second thing ('say what the state DOES show').
+
+        KILLS: dropping the one-thing cap, which restores the r8o1 bundle."""
+        p = self._prompt()
+        self.assertIn("one thing", p,
+                      "the prompt no longer caps the clarify at a single "
+                      "ambiguity; a multi-part ask is answerable again by "
+                      "refusing it")
+        self.assertIn("do not bundle", p,
+                      "the explicit no-bundle instruction was lost")
+
+    def test_the_clarify_example_does_not_model_a_bundled_question(self):
+        """KILLS: the worked example 'which stuff, and how much' -- a two-part
+        question taught by example, which outweighs the one-line rule above it.
+        The example must show a single ask."""
+        p = self._prompt()
+        self.assertNotIn("which stuff, and how much", p,
+                         "the clarify example models exactly the bundling the "
+                         "rule forbids")
+
+    def test_the_state_offer_is_not_a_second_question(self):
+        """The r8o1 ask's second half came from 'offer a concrete candidate
+        reading'. It may inform the ONE question but must not become another."""
+        p = self._prompt()
+        self.assertIn("without turning that into a second question", p,
+                      "nothing stops the state offer from becoming a second "
+                      "question, which is the r8o1 bundle")
+
 
 class TestAFailureNamesItsOwnCause(unittest.TestCase):
     """The 2026-11-20 21:23Z trial reached the dry gate and logged a bare

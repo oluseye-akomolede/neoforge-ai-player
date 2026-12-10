@@ -707,9 +707,12 @@ Return instead of a plan:
   - {{"kind": "clarify", "reason": "<one short question>"}} ONLY when the task
     names nothing determinate to act on ("go get some stuff", "make it
     better") — there is no subject to bind, so there is nothing to plan. Ask
-    what is wanted, naming the ambiguity, and say what the state you were given
-    DOES show so the answer can be narrow. If the state supports one, offer a
-    concrete candidate reading rather than an open question.
+    ONE thing: the single ambiguity that stops you acting. Do not bundle a
+    second, separately answerable choice into the same question — if you can
+    settle one of them yourself, the question is only about the other. State
+    what the world state you were given DOES show so the answer can be narrow,
+    without turning that into a second question. If the state supports one,
+    offer a concrete candidate reading rather than an open question.
     An ask that HAS a determinate referent but no stated bound is NOT this
     case. "chop down all the trees around here" and "guard the farm until
     morning" are answerable: pick a finite, sensible reading, PLAN it, and
@@ -739,7 +742,8 @@ Return instead of a plan:
         overworld, nether, end.
       * "dig to bedrock at the same time as X" → refuse: two simultaneous
         actions.
-      * "go get some stuff" → clarify: which stuff, and how much.
+      * "go get some stuff" → clarify: which stuff? (one question; do not
+        also ask how much, a bound you can choose and state yourself)
     Do NOT convert these into a nearby achievable goal (e.g. "go to the End"
     for "fly to the moon"). Naming the real goal is the whole point.
 

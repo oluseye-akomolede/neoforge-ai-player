@@ -1885,7 +1885,56 @@ class BotRunner:
                 parts.append("situation: " + situ)
         except Exception:
             pass
+        parts.append(self._local_terrain_summary())
         return "  ".join(parts) or "(no state)"
+
+    # Fixed small radius for the planner's local terrain summary. The read is a
+    # single bounded call at api's own 5 s timeout; it is a SUMMARY (kinds and
+    # counts), never a per-block dump, so the prompt grows by a line and not by
+    # a volume.
+    LOCAL_TERRAIN_RADIUS = 8
+
+    def _local_terrain_summary(self) -> str:
+        """What kinds of block are immediately around the bot, in what quantity.
+
+        The planner is told to read a place it cannot delineate as a bounded
+        area around its own position, but position alone gave it no area to
+        refer to: r8o1 planned from `pos`, holdings and inventory and declined
+        asking "how big is the island" (/tmp/eval-trial-logs/r8o1-o1/agent.log:66).
+        This is the missing referent — the terrain the bot can actually see.
+
+        Deliberately unconditional: it does not look at the order text, so its
+        presence cannot depend on how a task was worded. It is also unable to
+        block or fail a plan — a failed read, a timeout or an unusable answer
+        yields the one-line "unavailable" note and nothing else, because a plan
+        must never be lost to a diagnostic.
+        """
+        try:
+            raw = api.blocks(self.name, self.LOCAL_TERRAIN_RADIUS)
+        except Exception as e:  # noqa: BLE001
+            return f"near_blocks=unavailable ({type(e).__name__})"
+        # The mod answers with a one-key envelope, or a bare list on some
+        # readers; accept both, and treat anything else as unavailable rather
+        # than as "an empty world".
+        blocks = raw
+        if isinstance(raw, dict):
+            blocks = raw.get("blocks")
+        if not isinstance(blocks, list):
+            return "near_blocks=unavailable (unreadable shape)"
+        counts: dict[str, int] = {}
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            name = b.get("block") or b.get("id")
+            if not name:
+                continue
+            counts[str(name)] = counts.get(str(name), 0) + 1
+        if not counts:
+            return f"near_blocks=none within {self.LOCAL_TERRAIN_RADIUS}"
+        ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+        shown = ", ".join(f"{n}x{c}" for n, c in ordered)
+        return (f"near_blocks(r={self.LOCAL_TERRAIN_RADIUS})={shown}"
+                f" (of {len(blocks)} sampled)")
 
     def _squad_context(self) -> str:
         """The officer's situational awareness of its squad: which drones serve
