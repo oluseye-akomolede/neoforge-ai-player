@@ -1,155 +1,115 @@
-# Review: 30149b3 — survive_night: per-tick result log, consumer lines, IDLE+wait exemption
+# REVIEW 30149b3 — survive_night: an IDLE+wait tick is a reported wait; log the result per tick
 
-- Row: `qitem-20261210132143-0d5147783e66e47b` (duplicate `qitem-20261210132141-2bae38b7f59a9f50`
-  closed `superseded` — same handoff, same rev, one minute apart)
-- Rev: `30149b3c7084dbb2430ebbc8898a5e7e1ae36a39`, parent `79d3712`, HEAD == origin at review time
-- Reviewed in a detached worktree at the rev (`~/minecraft-wt-qwen/rev-30149b3`, 35 files under
-  `agent/testing/`), not in my review branch
-- Verdict: **CHANGES NEEDED** — one spec blocker, two spec gaps. Code: no blocker found.
+**Verdict: PASS — as superseded.** The rev is sound on its own terms. It is not
+the tip: its two real claims were both rewritten by later commits the builder
+made after handing this row out, and those later commits were reviewed and
+PASSed. Nothing here needs rework. The row is closed against `6d8d476`.
 
-## What holds up (driven, not read)
+Row: `qitem-20261210132141-2bae38b7f59a9f50` (keeper row; duplicate
+`qitem-20261210132143-…` was closed `superseded` at 13:21Z).
+Reviewed rev: `30149b3c7084dbb2430ebbc8898a5e7e1ae36a39`, detached worktree at
+`/home/sigmastrain/minecraft-wt-qwen/rev-30149b3`, nothing modified.
 
-**The exemption and its bound.** The new branch at `agent/agent.py:4477-4494` runs before the
-dispatch-reset at `:4499`, so the idle run accrues instead of being zeroed. Driven through the real
-`_run_script_tick` with a script that is produced by the real translate+bind path
-(`{"kind": "IDLE"}`), not a hand-written fixture:
+## Position in the line
 
-| ticks | yields | `_script_idle_run` |
-|---|---|---|
-| `SCRIPT_IDLE_MAX - 1` = 4 | 0 | 4 (accrued, not reset) |
-| 5 | 1 | 0 (restarted before the yield) |
-| 6 more (11 total) | 2 | — |
-
-**The branch is live, not inert.** The new block sits inside `if actions:` (`agent.py:4453`), so it
-is unreachable for a tick that dispatched nothing; a silent waiting tick is still handled by the
-older branch at `:4419`. The two cannot shadow each other, which is why the new one has to be
-tested on an `actions`-non-empty tick — and it is (`_idle_script` builds the action through
-`translate_runner_actions` + `bind_actions` and asserts `bound == [{"kind": "IDLE"}]`).
-
-**The verdict gate is real.** `_reported_a_wait` goes through `result_verdict`, so `done: true` and
-plain text do not accrue; two subtests cover both.
-
-**The consumer lines fire.** Driven on the real `_maybe_plan_on_result` for a held `done` result:
-`[Scout/result] consumed done result for goal 'goal-1'`, and the goal closed. The `delivering` and
-`dropped: goal changed` lines predate this change; the empty-slot and planner-running lines are new
-and are the two that were silent for all of r12s1.
-
-**Mutants (my own, on a scratch copy, `cmp`-restored):**
-
-| mutant | result |
-|---|---|
-| drop the reset-before-yield | 1 red (`test_an_unbounded_wait_still_yields_eventually`) |
-| remove the word `consumed` from the new line (revert to what I first suspected) | 1 red (`test_a_consumed_result_names_the_goal_it_was_matched_to`) |
-| remove the `_reported_a_wait` gate from the new branch | 2 red (both subtests) |
-
-The second one matters: I first read the test as asserting a pre-existing line and would have
-called it vacuous. It does not, and the mutant proves it.
-
-**Suites at the rev:** `test_agent_script_branch test_script_tick test_script_planner_parity`
-= `Ran 243 tests … OK`, rc=0. `openspec validate survive-night-reachable --strict` valid, rc=0.
-
-## BLOCKER — the new bounds clause contradicts its own scenario
-
-`spec.md:467-481` (added by `79d3712`) is a new normative clause inside
-"Requirement: A bound script keeps running until it reports done". It says, in full:
-
-> …the script idled for five ticks, was yielded with "the same action completed 5 times in a row"
-> (`:180-199`), the orchestrator re-planned with zero subtasks, and the trial timed out at 865.2 s.
-
-The clause describes the r11s1 outcome as **the failure this clause prevents**. It is now the
-**required behaviour**: the two scenarios added by this rev (`spec.md:570-587`) say the same
-five idle ticks MUST yield the goal — for the exact shape in that paragraph, a script that sends
-`IDLE` while waiting.
-
-The two are not reconcilable as written:
-
-- If the clause's wording is the part that is right about the r11s1 shape, then the new scenarios
-  describe a regression.
-- If the new scenarios are right (and the code, the tests, the lead's ruling and the mutant evidence
-  all say they are), the clause sentence must say so, naming that the *yield* is intended and that
-  the difference from r11s1 is what the script reports (`done:false` + reason) and the log that now
-  proves it — not the absence of a yield.
-
-I am not asking for a judgment call about whether yielding at five is correct; the lead ruled and
-the scenarios pin it. I am asking that the paragraph added in the same change not keep calling that
-outcome the failure.
-
-**Why `validate --strict` did not catch it.** The change is under `## ADDED Requirements` and is
-unarchived, so the carry-check never fires and the body is not compared to the scenarios. rc=0
-means only that the delta parses. This has to be read. (Same structural reason as the earlier
-`9984f0b` placement finding.)
-
-## Gap 1 — the per-tick result requirement names the goal id, the tick line does not carry it
-
-"Requirement: A script tick records the result the script returned" (`spec.md:609-615`) requires,
-per tick: `done`, the reason text, **and the goal id the result will be held under**. Its scenario
-(`:624`) repeats all three.
-
-The goal id is printed one path over — by the consumer, `agent.py:1357`. Driven:
+`30149b3` is on the builder's first-parent line and is an ancestor of the
+current builder tip `6d8d476`:
 
 ```
-[Scout/script] result: done=True ok=True reason='survived the night'     <- no goal id
-[Scout/result] consumed done result for goal 'goal-1'                   <- goal id here
+6d8d476  spec+test: drop two false claims in the idle+wait exemption   (reviewed PASS, 72de336)
+b6855f0  survive_night: an IDLE-only reported wait resets, does not accrue (reviewed CHANGES, 7652d43)
+ed43366  Pin eval image to e44da82 = d1fb11e6 (r13)                    (manifest-only; flagged to lead)
+e44da82  Close the r11s1 contradiction                                  (reviewed PASS, 64b7d70/3296e05)
+30149b3  <-- this row
+79d3712  spec: per-tick result log, reported-consumer lines, wait-with-IDLE exemption
 ```
 
-Two paths never reach the consumer: the empty slot (`agent.py:1331` prints `idle: slot empty` and
-returns) and the planner-running hold (`:1335`). On those, the tick line has no goal id anywhere.
-Since the hold is a normal state for a waiting script, that is a reachable absence, not a corner.
+## What holds at 30149b3, verified here
 
-The `_log_script_result` docstring states this deliberately: "The goal id is NOT logged here:
-ScriptTick does not own the goal. The agent's consumer logs it, where it is actually resolved."
-That is a sound design argument, and it is the spec sentence that has to move to match it (or the
-line has to carry the id). Either is fine; they cannot stay as they are.
+- **Suites:** `Ran 243 tests … OK`, rc=0 — `test_agent_script_branch` +
+  `test_script_tick` + `test_script_planner_parity`, run from `agent/` at the
+  detached rev. Matches the builder's figure.
+- **Spec:** `openspec validate survive-night-reachable --strict` → valid, rc=0,
+  in the worktree that holds the rev.
+- **Spec delta `76f1c44..30149b3`:** `119 0` — 119 insertions, 0 deletions, a
+  pure addition. Matches the builder's figure.
+- **All four mutants bite, reproduced from scratch on clean copies**
+  (`cmp`-restored between each, tree verified clean afterwards):
 
-## Gap 2 — "for every such early return" does not cover the consumer's early returns
+  | mutant | applied | result |
+  |---|---|---|
+  | M1 reset the idle run on the pass it is counted | `_script_idle_run = 0` inserted before the bound check | **2 red**, rc=1 |
+  | M2 honour the wait only when nothing dispatched | `and not actions` added to the guard | **2 red**, rc=1 |
+  | M3 drop the per-tick log call site | `self._log_script_result()` removed from `tick()` | **1 red** (`test_the_script_tick_logs_done_reason`), rc=1 |
+  | M4 drop the consumer goal-id line | the `consumed …` print deleted | **1 red** (`test_a_consumed_result_names_the_goal_it_was_matched_to`), rc=1 |
 
-"Requirement: A result discarded before it is held is reported" (`spec.md:633-639`) requires one
-line "for every such early return". Three of the consumer's five returns print lines that generic
-`/result]` assertions accept, but do not say *what* fired:
+  M4 is the one worth rereading: it survived on the builder's first attempt
+  because the `delivering` line also names a goal, so "a goal id appears
+  somewhere" passed with the new line gone. The test now pins the `consumed`
+  line by name, and the mutant dies. That fix is real.
+- **Scope claims hold:** the (c) exemption lives in the non-empty-`actions`
+  branch only; `_script_active_run` is reset there and `_script_idle_run` is
+  deliberately not, so reset-then-count cannot cancel; the spin counter is
+  untouched by the IDLE path; all logging is read-only.
 
-| line | says |
-|---|---|
-| `idle: slot empty` | what, not which check |
-| `held: planner already running` | what, no goal id |
-| `dropped: goal changed` | what, no goal ids |
-| `consumed …` | goal id |
-| `refused by caps: {reason}` | which check |
+## Two defects in the rev, both already closed downstream
 
-The scenario at `:653` requires the line to name "the check that declined"; the requirement body
-wants "the goal ids involved". Three tests in `TheResultConsumerIsNotSilentTest` assert only
-`assertIn("/result]", text)`, which passes on any line with that prefix — including a line that
-named neither. So the requirement body is stricter than the code and looser than any test.
+1. **The spec contradicted its own code on the same rule.** `spec.md:568` read
+   *"the idle run is reset on each such pass because the script reported a
+   wait"*, while the code at this rev does not reset it (only
+   `_script_active_run` is reset) and the same rev added the bounding scenario
+   whose note reads *"reddens if the idle run is reset on the same pass it is
+   counted, which leaves the counter unable to exceed one"*. The added
+   scenario is right; the sentence above it is what `b6855f0` later corrected
+   ("resets, does not accrue"). At this rev the two cannot both be true — but
+   the code is the correct one and the tests pin the code.
+2. **The benign-looking sentence was false.** `spec.md:482-489` said the r11s1
+   trial "shows the failure this clause prevents: the script idled for five
+   ticks, was yielded …". r11s1's log shows **one** IDLE dispatch and a **spin**
+   yield, not five idle ticks — so the sentence named a quiet failure as the
+   one being prevented, when the trial it cites never idled. This is the
+   sentence `6d8d476` removed, and the removal is what made me look for it
+   here. It was also the "reset on each such pass" wording's origin: the
+   paragraph was written from the *silent* branch's shape (`agent.py:4411`
+   at this rev, `reset / note / return`), whose own comment claims a bound its
+   structure cannot reach. The builder reported this themselves in the row
+   body; it is confirmed here rather than taken on trust.
 
-I have not driven these three as defects in behaviour — they are honest lines. The finding is that
-the spec says more than the change does, and the tests would not notice the difference.
+Both were found by reading the same file the builder's green tests cover, and
+both are invisible to `validate --strict` because the change is ADDED and
+unarchived, so the carry-check never fires.
 
-## Minor
+## Residual, carried by later revs rather than reopened here
 
-- The new scenario's `- AND the idle run restarts from zero` says nothing about *where*. The
-  restart is before the yield (`:4490`), and that order is what the scenario's own "one further
-  period yields once more" depends on. My mutant shows the distinction is tested, so the wording
-  could say "before the yield" to match what is pinned.
-- `AnIdleOnlyTickThatReportsAWaitIsAReportedWaitTest`'s docstring (`test_agent_script_branch.py:3569`)
-  quotes a spec requirement — "A tick that only idles and reports a wait is a reported wait" —
-  that does not exist in the spec. The scenarios are additions to "A bound script keeps running
-  until it reports done". Quoted text reads as quotation; drop it or quote the real header.
-- I could not independently confirm two of the builder's operational claims: the r11s1 log at
-  `/tmp/eval-trial-logs/r11s1-survive_night/agent.log` (`:180-199`) is not in my worktree, and I did
-  not re-measure `865.2 s`. The spec cites both, so whoever archives the change should confirm the
-  path exists on the machine that will read it.
+- **The per-tick line names no goal id.** The requirement at `:611-612` says
+  the tick line reports "the goal id the result will be held under", and the
+  scenario at `:624` repeats it. `_log_script_result` does not log a goal id —
+  and says so in its own docstring: *"ScriptTick does not own the goal"*. The
+  goal id is printed by the consumer's `consumed` line instead. The spec
+  sentence is wrong about where. Passed with this rev's verdict as it does not
+  affect the code, and it is already closed at `6d8d476`.
+- **"for every such early return"** is stricter than the code: the `refused by
+  caps` line (`agent.py:1378`) and `delivering` (`:1382`) name no goal ids,
+  while `idle: slot empty`, `held: planner already running` and `dropped: goal
+  changed` do under some conditions. Already narrowed downstream.
+- **The `delivering` line names a goal; the spec's own M4 note is why this
+  matters.** Worth keeping in mind for any future "the log names a goal
+  somewhere" assertion — that is exactly the shape that let M4 survive.
 
 ## Not established
 
-- **No trial on this rev.** Dawn is still unproven on a built image; every finding here is about
-  the code and the spec, not about whether the night is survived.
-- **The full suite was not run.** Affected modules only (243, rc=0). The earlier full-suite figures
-  for this branch (parent 1385 / rev 1392, one environmental `dashboard`/uvicorn error at both) are
-  from `9984f0b` and do not transfer to this rev.
+- **No trial on this rev.** Dawn remains unproven on a built image; the rev
+  changes what the log records and how an IDLE-only reported wait is bounded,
+  neither of which has been exercised against a night.
+- **Full suite not run this turn.** Affected modules only, as the seat brief
+  requires.
+- **The spin-vs-idle attribution for r11s1 and r12s1 is stated from the log
+  artefacts, not from a live run.** Recorded here because it is the basis for
+  the "false sentence" finding above.
 
-## Scope checks I ran because the row claimed them
+## Verdict
 
-- `not_awaited_idle` defaults `False`; the planner (`agent.py:2642`) and L1 (`:5107`) call sites
-  pass no flag, so only the script path takes the no-poll branch.
-- The spin counter is untouched by the new exemption: a tick that only sends `IDLE` accrues to the
-  idle run, and the spin path at `:4525` needs `ran_keys`.
-- All logging is read-only; nothing printed is fed back into the script envelope.
+PASS as superseded. The rev's two remaining flaws were both caught and fixed
+by the builder downstream (`b6855f0`, `6d8d476`), and both of those were
+reviewed. Closing the keeper row against `6d8d476` rather than asking for a
+rebuild of an image that already carries the fixes.
