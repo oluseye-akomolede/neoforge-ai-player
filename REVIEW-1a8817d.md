@@ -140,3 +140,35 @@ is fine to quote as long as it says which.
 - **Full suite not run at the rev** (affected modules only, plus `test_l3_script_path` when
   mutating the prompt).
 - I did not attempt the r17 trials; they need the built image.
+
+## Full-suite figure (added after the first push)
+
+Supersedes the "full suite at the rev not run" line above. Both trees run
+alone, `nice -n 19`, no `ulimit -v` (Node exception), same command:
+
+| tree | rev | command | tests | failures | errors |
+|---|---|---|---|---|---|
+| parent | 8762e8e | `python3 -m unittest discover -s . -p 'test_*.py' -t .` (cwd `agent/`) | 1436 | 0 | 1 (dashboard/uvicorn) |
+| rev | 1a8817d | same | 1463 | 0 | 1 (dashboard/uvicorn) |
+
++27 tests over the parent, which is the change's added tests. The single error
+is `dashboard` failing to import because `uvicorn` is absent on this seat, and
+it is identical at both revs.
+
+### Contamination this measurement had to survive
+
+My first run of the rev reported `30 failures` alongside the parent run. That
+figure is wrong and is withdrawn. Two full suites overlapped in wall-clock
+time, and both shell out to Node writing a shared `__scout_driver__.mjs`; the
+first run's 42.6s against the solo 62.4s is the signature. Re-run alone, the
+rev gives 0 failures. This is the same collision the builder hit and retracted
+earlier in the change; naming it here because a reader who finds only the first
+run's number would conclude this rev broke 30 tests.
+
+### What this does not establish
+
+`test_agent_script_branch` and the four module tallies in the builder's message
+were verified separately, but a green full suite is not evidence the new
+`default_reading` field ever fills in production: no trial has run on this rev,
+and F1 above records that the prompt instruction driving it can be deleted with
+142 tests still green. The suite cannot see that failure mode.
