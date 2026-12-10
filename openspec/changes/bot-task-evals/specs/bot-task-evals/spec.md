@@ -17,6 +17,14 @@ An eval run MUST execute in one long-lived eval world pod per run (not a fresh p
 - WHEN it starts, runs and is torn down
 - THEN no volume of `minecraft-data` or of the test server is mounted by any eval pod
 
+#### Scenario: The recorded agent image is the one that ran
+- GIVEN an eval trial whose pod reaches all-containers-ready
+- WHEN the trial record is written
+- THEN it carries the agent container's `status.containerStatuses[agent].imageID` read from that live pod
+- AND an image digest requested by a template or tag is NOT sufficient on its own, because it records what was asked for rather than what ran
+- AND when the image is not readable the record says so and MUST NOT carry a digest; an empty or not-yet-ready `imageID` is unreadable, never a value, because the field is populated at container creation, before readiness
+- AND the record states where an unreadable image came from, naming the containers that were present when the agent container was not
+
 ### Requirement: Orders Use the Player Order Path
 Each task's order MUST reach the bot through the same intake a player's order uses, with the task's natural-language wording, so that classification, planning and execution are all measured. Direct directive injection MUST NOT be used for the measured order.
 

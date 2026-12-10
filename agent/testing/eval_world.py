@@ -1142,9 +1142,12 @@ def measure_boot(world: EvalWorld, timeout_s: int = 1200) -> dict:
     result = {"boot_s": None, "boot_source": "", "memory_peak_bytes": None,
               "memory_peak_source": "", "ready_at": None,
               "memory_anon_bytes": None, "memory_anon_source": "",
-              "memory_inactive_file_bytes": None}
+              "memory_inactive_file_bytes": None,
+              "agent_image": None, "agent_image_source": ""}
     if not wait_booted(world, timeout_s):
         result["boot_source"] = f"pod did not reach all-containers-ready within {timeout_s}s"
+        result["agent_image_source"] = ("unreadable: pod never reached Ready, so no "
+                                        "running agent container was read")
         # A boot failure's CAUSE belongs in the trial record, not only in a
         # kubectl session somebody ran afterwards. The rerun-2 cause was
         # `mod-sync` OOMKilled (exit 137) against a 128Mi limit, and finding
@@ -1168,6 +1171,39 @@ def measure_boot(world: EvalWorld, timeout_s: int = 1200) -> dict:
     else:
         result["boot_source"] = (f"unreadable timestamps (creation={data.get('metadata', {}).get('creationTimestamp')!r}, "
                                  f"ready={ready_raw!r})")
+
+    # The image the agent container is ACTUALLY running, read from the live pod
+    # once every container is ready. A repo-pinned digest records what was
+    # requested, and the tag it came from can drift; this is what ran. Read
+    # after readiness on purpose: imageID is set when the container is created,
+    # which precedes Ready (and is empty while PodInitializing), so a read any
+    # earlier records a non-answer as an answer.
+    #
+    # Enumerate every container and report the ones present on a miss, rather
+    # than filtering by a guessed name -- a filtered miss prints nothing and
+    # cannot be told from "the container is absent".
+    agent_image = None
+    agent_image_source = ""
+    statuses = (data.get("status", {}) or {}).get("containerStatuses", []) or []
+    present = [c.get("name", "") for c in statuses]
+    for cs in statuses:
+        if cs.get("name") == "agent":
+            image = cs.get("imageID") or ""
+            if image and cs.get("ready") is True:
+                agent_image = image
+                agent_image_source = ("status.containerStatuses[agent].imageID "
+                                      "(live pod, container ready)")
+            elif not image:
+                agent_image_source = ("unreadable: agent imageID empty "
+                                      "(container not created yet)")
+            else:
+                agent_image_source = (f"unreadable: agent imageID present but "
+                                      f"container not ready (ready={cs.get('ready')!r})")
+    if agent_image is None and not agent_image_source:
+        agent_image_source = (f"unreadable: no agent containerStatuses; "
+                              f"present={present}")
+    result["agent_image"] = agent_image
+    result["agent_image_source"] = agent_image_source
 
     peak = _kubectl("exec", "-n", world.namespace, world.pod_name, "-c", "mc-server", "--",
                     "sh", "-c", "cat /sys/fs/cgroup/memory.peak 2>/dev/null || "

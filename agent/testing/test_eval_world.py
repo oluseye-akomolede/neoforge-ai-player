@@ -238,7 +238,8 @@ class MeasureBootMemoryTest(unittest.TestCase):
     distinction.
     """
 
-    def _run(self, stat_text, stat_rc=0, peak_text="8589991936"):
+    def _run(self, stat_text, stat_rc=0, peak_text="8589991936",
+             container_statuses=None):
         world = types.SimpleNamespace(namespace="ns", pod_name="pod")
         calls = []
 
@@ -250,10 +251,13 @@ class MeasureBootMemoryTest(unittest.TestCase):
 
         orig_wait, orig_json, orig_k = EW.wait_booted, EW._kubectl_json, EW._kubectl
         EW.wait_booted = lambda w, t: True
+        status = {"conditions": [{"type": "Ready", "status": "True",
+                                  "lastTransitionTime": "2026-11-30T20:10:00Z"}]}
+        if container_statuses is not None:
+            status["containerStatuses"] = container_statuses
         EW._kubectl_json = lambda *a, **k: {
             "metadata": {"creationTimestamp": "2026-11-30T20:00:00Z"},
-            "status": {"conditions": [{"type": "Ready", "status": "True",
-                                       "lastTransitionTime": "2026-11-30T20:10:00Z"}]}}
+            "status": status}
         EW._kubectl = fake_kubectl
         try:
             return EW.measure_boot(world), calls
@@ -275,6 +279,42 @@ class MeasureBootMemoryTest(unittest.TestCase):
         self.assertIn("unreadable", res["memory_anon_source"])
         # A missing number must never be recorded as a memory of 0 bytes.
         self.assertNotEqual(res["memory_anon_bytes"], 0)
+
+    def test_the_live_agent_imageid_is_recorded_from_the_running_container(self):
+        # What ran, not what was requested: the pin records the ask, the tag can
+        # drift, and this field is what a trial is gated on.
+        digest = ("docker-pullable://harbor.arcadia-ecs.local/aiplayermod/agent@"
+                  "sha256:2ecef95bd774a2f6e08b71336ea5ebcb8634e7fc52b1d6626e9d6797a1f5dabe")
+        res, _ = self._run("", container_statuses=[
+            {"name": "mc-server", "ready": True, "imageID": "docker-pullable://x@sha256:11"},
+            {"name": "agent", "ready": True, "imageID": digest}])
+        self.assertEqual(res["agent_image"], digest)
+        self.assertIn("imageID", res["agent_image_source"])
+
+    def test_an_empty_imageid_is_unreadable_not_a_digest(self):
+        # imageID is empty while the container is still being created. Recording
+        # that as a value would let a trial report an image it never ran.
+        res, _ = self._run("", container_statuses=[
+            {"name": "agent", "ready": False, "imageID": ""}])
+        self.assertIsNone(res["agent_image"])
+        self.assertIn("unreadable", res["agent_image_source"])
+
+    def test_an_imageid_on_a_not_ready_container_is_not_trusted(self):
+        # The value is set at container creation, before Ready. The gate is on
+        # readiness, matching "a live read of the running image".
+        digest = "docker-pullable://x@sha256:9ecef95b"
+        res, _ = self._run("", container_statuses=[
+            {"name": "agent", "ready": False, "imageID": digest}])
+        self.assertIsNone(res["agent_image"])
+        self.assertIn("not ready", res["agent_image_source"])
+
+    def test_a_missing_agent_container_names_the_ones_that_are_present(self):
+        # A filtered miss prints nothing, which cannot be told from "absent".
+        res, _ = self._run("", container_statuses=[
+            {"name": "mc-server", "ready": True, "imageID": "docker-pullable://x@sha256:11"}])
+        self.assertIsNone(res["agent_image"])
+        self.assertIn("mc-server", res["agent_image_source"])
+        self.assertIn("unreadable", res["agent_image_source"])
 
 
 class ProfileReadinessTest(unittest.TestCase):
