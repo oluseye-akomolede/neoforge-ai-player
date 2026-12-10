@@ -75,6 +75,15 @@ reaching the goal-id comparison") to the two pre-comparison checks, where the
 code does name no goals, so the scenario already reads correctly as written.
 I did not report it.
 
+Provenance correction (post-review, no change to the verdict): the builder
+stated the "because that check resolves none" clause had been in the scenario
+since 30149b3. It had not. At `e44da82^` the scenario has four bullets and no
+such clause; the clause is an added line in this rev's own diff
+(`+ AND that line names no goal ids, because that check resolves none`). It is
+present at `e44da82:662`, which is the text this review checked. Nothing to
+fix — anchor and clause agree with the code — but the archive note should not
+credit the anchor to a rev that did not carry it.
+
 ## The docstrings now cite a requirement that exists
 
 Both replaced docstrings name "An IDLE order in flight does not take the pass
