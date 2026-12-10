@@ -2770,3 +2770,109 @@ class PlannerForPassDeliversItsGoalIdTest(unittest.TestCase):
         self.assertEqual(len(calls_b), 1, f"bot B: {calls_b!r}")
         self.assertEqual(len(self.plan_calls), 1,
                          f"the second bot must get its own call: {self.plan_calls!r}")
+
+
+class BoundScriptKeepsRunningTest(unittest.TestCase):
+    """4b.1: the tick loop re-enters a bound script on every pass while its
+    goal is unfinished, and never re-enters a held one.
+
+    Spec: survive-night-reachable, "A bound script keeps running until it
+    reports done". The r8s1 log (agent.log:201-213) is the shape these
+    reproduce: bind, one tick, then nothing but the L1 fallback to the
+    deadline.
+    """
+
+    def setUp(self):
+        agent_mod = _agent_module()
+        self.agent_mod = agent_mod
+        self.a = agent_mod.BotRunner.__new__(agent_mod.BotRunner)
+        self.a._lock = threading.Lock()
+        self.a.name = "Scout"
+        self.a.profile = {}
+        self.a._script_say_guard = agent_mod.ScriptSayGuard()
+        self.a._script_loaded = True
+        self.a._script_halted_for_stop = False
+        self.a._script_hold = None
+        self.a._script_idle_run = 0
+        self.a._script_active_run = 0
+        self.a._planner_script = "while(true){}"
+        self.a._active_goal_id = "goal-1"
+        self.a._l3_orchestrator_dispatch = mock.Mock(
+            return_value="COMPLETED IDLE {}")
+        self.a._run_directive = mock.Mock(return_value={"success": True})
+        self.a._plan_steps = []
+        self.a._plan_instruction = ""
+
+    def _tick_that_waits(self):
+        """A script reporting done:false -- 'waiting for dawn'.
+
+        The fixture is the shape `ScriptTick.tick()` ACTUALLY returns for a
+        script that chose not to act: `handled=True` (the script ran and made
+        a decision), `actions=[]`, and `last_result` carrying the raw
+        `{"text","truncated"}` slot. An earlier version of this test used
+        `handled=False`, which returns at the `not handled` branch well above
+        the wait exemption -- it asserted a wait while exercising the
+        fall-through path, and its mutant survived.
+        """
+        calls = []
+
+        class Stub:
+            # A REAL reported wait: the verdict is parsed from JSON with a
+            # boolean `done` (script_tick.result_verdict). An earlier version
+            # used the prose "waiting for night to end", which parses to None
+            # -- "no verdict" -- so `_reported_a_wait` was False and the test
+            # exercised the silent-tick path, not the waiting one. Its mutant
+            # survived for exactly that reason.
+            last_result = {"text": '{"done": false, "reason": "waiting for night"}',
+                           "truncated": False}
+            last_deliveries = []
+
+            def tick(_self):
+                calls.append(1)
+                return (True, [], [], "ok")
+
+        self.a._script_tick = Stub()
+        return calls
+
+    def test_a_waiting_script_survives_a_pass(self):
+        """KILLS: unbinding a script that reported done:false. The wait IS
+        the goal; discarding the binding here is the r8s1 failure."""
+        calls = self._tick_that_waits()
+        with mock.patch("builtins.print"):
+            self.a._run_script_tick()
+        self.assertEqual(len(calls), 1)
+        # The binding must still be there for the next pass.
+        self.assertTrue((getattr(self.a, "_planner_script", "") or "").strip(),
+                        "a waiting script was unbound; its goal can never end")
+
+    def test_the_script_is_called_again_on_the_next_pass(self):
+        """KILLS: the r8s1 defect -- one tick then never again. Two passes
+        must produce two runner calls."""
+        calls = self._tick_that_waits()
+        with mock.patch("builtins.print"):
+            self.a._run_script_tick()
+            self.a._run_script_tick()
+            self.a._run_script_tick()
+        self.assertEqual(len(calls), 3,
+                         "the bound script was not re-entered on later "
+                         "passes; the goal would sit open with nothing "
+                         "evaluating it (r8s1)")
+
+    def test_a_held_script_is_not_dispatched(self):
+        """4b.3(d): a hold wins over the re-entry. Re-ticking must not become
+        a second driver on a goal the planner owns."""
+        calls = self._tick_that_waits()
+        self.a._script_hold = {"goal_id": "goal-2", "text": "planner owns it"}
+        with mock.patch("builtins.print"):
+            result = self.a._run_script_tick()
+        self.assertEqual(len(calls), 0,
+                         "a held script was ticked: two drivers on one goal")
+        self.assertIs(result, self.agent_mod.SCRIPT_HELD)
+
+    def test_a_stopped_script_gets_no_tick(self):
+        """The player's stop wins over re-entry too."""
+        calls = self._tick_that_waits()
+        self.a._script_halted_for_stop = True
+        with mock.patch("builtins.print"):
+            self.a._run_script_tick()
+        self.assertEqual(len(calls), 0, "a stopped script was ticked")

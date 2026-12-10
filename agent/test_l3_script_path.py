@@ -548,15 +548,20 @@ class TestExactlyOneDriver(unittest.TestCase):
                          "the goal — two drivers on one bot")
         # NOT "complete": no subtask ran, so claiming success would be a false
         # win and would skip the honest-finalize guard.
-        self.assertEqual(result.status, "handed_over",
-                         "a handed-over plan must not claim 'complete': no "
-                         "subtask ran, and skill_author.py:140 widens its "
-                         "success set on status=='complete'")
+        # NOT "handed_over" either (r8s1): the bind proves the script STARTED,
+        # not that the goal is met. A waiting script reports done:false every
+        # tick, so the plan stays open until the script itself closes the goal.
+        self.assertEqual(result.status, "executing",
+                         "a bind must not close the plan: the script has not "
+                         "reported done, and closing here unbinds the script "
+                         "before its wait can end (r8s1: one tick, then eight "
+                         "'Standing by' to the deadline)")
         self.assertTrue(result.meta.get("handed_to_script"),
                         "the goal did not record the handover")
-        self.assertTrue(self.archive.called,
-                        "the handed-over plan was written but never archived; "
-                        "the normal finalize does both")
+        self.assertFalse(self.archive.called,
+                         "a plan whose script has only STARTED was archived: "
+                         "archive means the goal is over, and this goal is "
+                         "still waiting on its script (r8s1)")
 
     def test_a_script_free_reply_still_executes_its_steps(self):
         """KILLS: skipping phase 2 whenever the plan object exists, or
@@ -2295,14 +2300,15 @@ class TestAnEmptyPlanWithNoScriptFailsTheGoal(unittest.TestCase):
         result, _ = self._run([])
         self.assertIn("no subtasks", result.meta.get("empty_plan_reason", ""))
 
-    def test_a_handed_over_script_is_not_failed_by_the_empty_plan_guard(self):
+    def test_a_bound_script_plan_stays_open_not_failed_by_the_empty_plan_guard(self):
         """KILLS: overcorrecting -- failing every zero-subtask plan, including
-        one whose script actually took the goal. The handover returns
-        'handed_over' before the guard is reached."""
+        one whose script actually took the goal. The bind returns 'executing'
+        before the guard is reached."""
         result, dispatched = self._run([], script="api.do('wait');",
                                        on_script_returns=True)
-        self.assertEqual(result.status, "handed_over",
-                         "a script that took the goal must not be failed")
+        self.assertEqual(result.status, "executing",
+                         "a script that took the goal must not be failed, and "
+                         "must not be closed before it reports done")
         self.assertFalse(result.meta.get("empty_plan"))
 
     def test_a_refused_script_with_no_steps_fails_naming_the_bind(self):

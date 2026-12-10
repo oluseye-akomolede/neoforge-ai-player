@@ -372,22 +372,29 @@ def execute_task(
                 # this early return -- and skill_author.py:140 keys on
                 # status=="complete" to widen its success set. "handed_over"
                 # says what actually happened.
-                plan.status = "handed_over"
+                #
+                # A BIND IS NOT COMPLETION (spec, "A bound script keeps
+                # running until it reports done"). The bind proves the script
+                # started; it says nothing about whether the goal is met. A
+                # script that waits for dawn reports `done: false` every tick
+                # until it can check the condition, and closing the goal here
+                # was the r8s1 failure: one tick, then handed_over, then the
+                # goal gone and the script unbound (agent.py:1395) before its
+                # wait could end. The plan stays "executing" -- deliberately
+                # not a terminal status -- so the goal outlives the bind and
+                # the script is re-ticked on every pass until it reports done
+                # or the goal's deadline arrives.
+                plan.status = "executing"
                 plan.meta["handed_to_script"] = True
                 telemetry.push(bot_name, "script",
                                f"handed to planner script for '{task[:80]}'")
                 plan_store.write(plan)
-                plan_store.archive(plan)
-                try:
-                    on_finalized(plan)
-                except Exception:
-                    log.exception("[%s] on_finalized hook raised", bot_name)
-                trajectory_log.log_plan_close(
-                    bot=bot_name, plan_ref=plan.created_at, status=plan.status,
-                    task=task, subtasks_total=len(plan.subtasks),
-                    subtasks_complete=sum(1 for s in plan.subtasks
-                                          if s.status == "complete"),
-                )
+                # NOT archived and NOT on_finalized: both mean "this goal is
+                # over". The script's own done:true path closes the goal and
+                # reports it (agent.py:_close_result_goal), which is the one
+                # place that knows the wait finished. Finalizing here would
+                # announce FAILED for a goal that is still running, and the
+                # archive would make the open plan unreadable to the re-tick.
                 return plan
             log.info("[%s] goal not handed to its script; executing the step "
                      "list", bot_name)
