@@ -583,6 +583,14 @@ class TestExactlyOneDriver(unittest.TestCase):
             subtasks=[],               # the planner wanted a script, got none
             current_subtask_id=0,
         )
+        # Model the REAL refused bind: l3_planner sets plan.script when the
+        # script call built one (l3_planner:1008) and a refused bind does not
+        # clear it, so planner_script is truthy and the old early-return at
+        # plan_orchestrator "planner_script and not plan.subtasks" fired for
+        # exactly this plan. Without this attribute the test models a plan that
+        # never asked for a script -- a branch that cannot reach the bug
+        # (reviewer 06197fd).
+        empty.script = "while (true) { behave(); }"
         stepped = Plan(
             task="survive the night", bot="Scout",
             created_at="2026-12-10T00:00:01",

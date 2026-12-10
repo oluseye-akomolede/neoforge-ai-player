@@ -392,51 +392,22 @@ def execute_task(
             log.info("[%s] goal not handed to its script; executing the step "
                      "list", bot_name)
 
-    # A refused (or unavailable) script whose reply carried NO steps has
-    # nothing left to drive the goal. Falling through to phase 2 would find
-    # `current_subtask() is None` on its first pass and mark the plan
-    # COMPLETE -- the player is told nothing and the goal looks done. Prod
-    # Mystic, 2026-11-22 12:55-13:00Z, did exactly this: the bind was refused
-    # for a dry-tick timeout, the reply had no steps, and the log read
-    # "goal not handed to its script; executing the step list" followed by
-    # "plan finalized: complete".
-    #
-    # A goal that could not start the thing it was planned for has FAILED.
-    # The refusal reason is carried on the plan so the caller can tell the
-    # player; the orchestrator stays decoupled from chat.
-    if planner_script and not plan.subtasks:
-        plan.status = "failed"
-        plan.meta["script_bind_refused"] = True
-        plan.meta["script_bind_refused_reason"] = (
-            "the planner wrote a script for this goal but it could not be "
-            "started, and the plan had no steps to fall back on")
-        log.warning("[%s] script bind refused with no steps to run; failing "
-                    "the goal rather than reporting it complete", bot_name)
-        plan_store.write(plan)
-        plan_store.archive(plan)
-        telemetry.push(bot_name, "fail",
-                       f"plan finalized: {plan.status} (script bind refused, "
-                       f"no steps)")
-        try:
-            on_finalized(plan)
-        except Exception:
-            log.exception("[%s] on_finalized hook raised", bot_name)
-        trajectory_log.log_plan_close(
-            bot=bot_name, plan_ref=plan.created_at, status=plan.status,
-            task=task, subtasks_total=0, subtasks_complete=0,
-        )
-        return plan
-
     # Script-refused -> step-plan fallback (lead 12-10, f82d8ac1). When the
     # planner answered `wants_script: true` but no usable script came back (the
     # runner bind was refused, e.g. RUNNER_TOKEN unset -- see
-    # agent/script_tick.py:1319-1320), the plan can arrive with no subtasks. The
-    # failure block below exists so that does not read as "complete"; but a goal
-    # that CAN be planned as steps must not simply die. So before failing, re-plan
-    # ONCE with the script surface withheld (`offered_override=False`), which
-    # makes the model answer with steps instead of asking for a script again. A
-    # genuine clarify/refuse never reaches here: those set `declined` in meta and
-    # returned a failed plan earlier, and their status is already "failed".
+    # agent/script_tick.py:1319-1320), the plan arrives with `plan.script` SET
+    # (l3_planner:1008 sets it; a refused bind does not clear it) but NO
+    # subtasks. A goal that CAN be planned as steps must not simply die, so
+    # before the failure branches below, re-plan ONCE with the script surface
+    # withheld (`offered_override=False`), which makes the model answer with
+    # steps instead of asking for a script again.
+    #
+    # This MUST run before the `planner_script and not plan.subtasks` failure
+    # below: that branch returns for exactly the plans this targets (a refused
+    # bind leaves plan.script truthy). Sitting after it, the fallback was
+    # unreachable from the real path (reviewer 06197fd). A genuine clarify/refuse
+    # never reaches here: those set `declined` in meta and returned a failed plan
+    # earlier.
     if not plan.subtasks and not plan.meta.get("declined"):
         try:
             step_plan = l3_planner.call_plan(
@@ -460,6 +431,42 @@ def execute_task(
             # through to the honest failure below rather than masking it.
             log.warning("[%s] script-refused fallback re-plan did not produce a "
                         "step plan: %s", bot_name, e)
+
+    # A refused (or unavailable) script whose reply carried NO steps has
+    # nothing left to drive the goal. Falling through to phase 2 would find
+    # `current_subtask() is None` on its first pass and mark the plan
+    # COMPLETE -- the player is told nothing and the goal looks done. Prod
+    # Mystic, 2026-11-22 12:55-13:00Z, did exactly this: the bind was refused
+    # for a dry-tick timeout, the reply had no steps, and the log read
+    # "goal not handed to its script; executing the step list" followed by
+    # "plan finalized: complete".
+    #
+    # Reached only if the fallback above did not produce steps. A goal that
+    # could not start the thing it was planned for has FAILED. The refusal
+    # reason is carried on the plan so the caller can tell the player; the
+    # orchestrator stays decoupled from chat.
+    if planner_script and not plan.subtasks:
+        plan.status = "failed"
+        plan.meta["script_bind_refused"] = True
+        plan.meta["script_bind_refused_reason"] = (
+            "the planner wrote a script for this goal but it could not be "
+            "started, and the plan had no steps to fall back on")
+        log.warning("[%s] script bind refused with no steps to run; failing "
+                    "the goal rather than reporting it complete", bot_name)
+        plan_store.write(plan)
+        plan_store.archive(plan)
+        telemetry.push(bot_name, "fail",
+                       f"plan finalized: {plan.status} (script bind refused, "
+                       f"no steps)")
+        try:
+            on_finalized(plan)
+        except Exception:
+            log.exception("[%s] on_finalized hook raised", bot_name)
+        trajectory_log.log_plan_close(
+            bot=bot_name, plan_ref=plan.created_at, status=plan.status,
+            task=task, subtasks_total=0, subtasks_complete=0,
+        )
+        return plan
 
     # A plan with NO subtasks and NO script has nothing to drive the goal at
     # all. The guard above catches "a script was written but would not start";

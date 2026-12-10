@@ -69,5 +69,57 @@ class ConfigMapDriftTest(unittest.TestCase):
                          "Update both, and this test, together.")
 
 
+class EvalPodTemplateCoversScriptRunner(unittest.TestCase):
+    """The eval pod template must carry RUNNER_TOKEN, by secretKeyRef.
+
+    survive_night scored 0/5 in r7s because the eval pod offered script mode
+    (SCRIPT_BOTS + SCRIPT_RUNNER_URL) but had no RUNNER_TOKEN, so script bind was
+    refused (no_token_detail) and the script plan failed empty_plan every time.
+    The fix is an env entry by reference in testing/pod-template.yaml; without it
+    the trial repeats r7. This pins the binding so the template losing it goes
+    red, rather than silently re-running the same failure.
+    """
+
+    _TEMPLATE = os.path.join(_HERE, "testing", "pod-template.yaml")
+
+    def setUp(self):
+        # Same convention as ConfigMapDriftTest: absence is a failure, not a skip.
+        if yaml is None:
+            self.fail("PyYAML is required for the eval pod-template check "
+                      "(pip install pyyaml). It must not be skipped: a silent "
+                      "no-op here is the RUNNER_TOKEN binding nobody notices is gone.")
+
+    def _agent_env(self):
+        doc = yaml.safe_load(open(self._TEMPLATE, encoding="utf-8"))
+        # pod-template.yaml is a bare Pod (kind: Pod), so containers sit at
+        # .spec.containers -- not under .spec.template.spec like a Deployment.
+        containers = (doc.get("spec") or {}).get("containers") or []
+        agent = next((c for c in containers if c.get("name") == "agent"), None)
+        self.assertIsNotNone(agent, "pod-template.yaml has no 'agent' container")
+        return {e.get("name"): e for e in (agent.get("env") or [])}
+
+    def test_runner_token_is_a_secret_ref_not_a_value(self):
+        env = self._agent_env()
+        self.assertIn("RUNNER_TOKEN", env,
+                      "the agent container lost RUNNER_TOKEN: the eval pod would "
+                      "offer script mode it cannot execute (survive_night 0/5).")
+        entry = env["RUNNER_TOKEN"]
+        self.assertNotIn("value", entry,
+                         "RUNNER_TOKEN must be a reference, never a literal value.")
+        ref = (entry.get("valueFrom") or {}).get("secretKeyRef") or {}
+        self.assertEqual(ref.get("name"), "agent-script-runner-token")
+        self.assertEqual(ref.get("key"), "minecraft")
+
+    def test_the_binding_is_not_orphaned_from_the_runner_url(self):
+        # RUNNER_TOKEN is only used because the pod points at a script runner;
+        # the token is dead weight without SCRIPT_RUNNER_URL. (SCRIPT_BOTS is not
+        # an env in this template -- the eval harness names the bots per trial --
+        # so it is not asserted here.)
+        env = self._agent_env()
+        self.assertIn("SCRIPT_RUNNER_URL", env,
+                      "script mode's runner URL is gone but RUNNER_TOKEN remains: "
+                      "remove both together, and update this test.")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

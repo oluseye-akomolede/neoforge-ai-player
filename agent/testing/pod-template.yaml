@@ -180,7 +180,7 @@ spec:
         initialDelaySeconds: 90
         periodSeconds: 30
     - name: agent
-      image: harbor.arcadia-ecs.local/aiplayermod/agent@sha256:f5e823bc5103b3a2459ab3c7f8419fdb4150c6171dbadb1c7d783965c9898246
+      image: harbor.arcadia-ecs.local/aiplayermod/agent@sha256:a9191b79aec7bb949c6258c4d39f5fbaa3bf55ce4156d0e2ea8d949f04a6abbf
       imagePullPolicy: IfNotPresent
       env:
         - name: MOD_API_URL
@@ -203,6 +203,15 @@ spec:
         # this URL carries no credential.
         - name: SCRIPT_RUNNER_URL
           value: "http://agent-script-runner.minecraft-test.svc.cluster.local:8080"
+        # The runner token, by reference only. Without it script bind is refused
+        # (no_token_detail) and survive_night's script plan fails empty_plan every
+        # time (r7s 5/5). The value never appears in this file, a manifest, a
+        # report or this process — libpq-style secretKeyRef, same as PGUSER above.
+        - name: RUNNER_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: agent-script-runner-token
+              key: minecraft
         - name: SCRIPTS_DIR
           value: "/srv/aibot-scripts"
         - name: PG_DSN
