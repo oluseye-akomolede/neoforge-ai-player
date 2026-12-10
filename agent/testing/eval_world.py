@@ -2172,19 +2172,82 @@ def read_chests_scoped(world: EvalWorld, cx: int, cy: int, cz: int,
     return out
 
 
+# How often the dawn tail samples the clock. The morning window is DAWN_TICK
+# ticks wide; at the fastest rate the harness accepts that is ~50 s, and at the
+# slowest (TICKS_PER_SECOND_FLOOR = 4) over 4 minutes, so a 3 s poll cannot in
+# practice step over it. Kept small because each sample is one RCON round trip
+# and the tail is the only part of the trial that spends it.
+TAIL_POLL_S = 3.0
+
+
 def read_night_readings(world: EvalWorld, bot_name: str,
-                        start_daytime: int) -> dict:
+                        start_daytime: int, *,
+                        tail_until: float | None = None,
+                        tail_poll_s: float = TAIL_POLL_S,
+                        clock=time.time,
+                        sleep=time.sleep) -> dict:
     """Daytime + death count for survive_night.
 
     `deaths` is read from the bot's `DeathTime`-independent proof: the mod's
     `/status` exposes health; a health of 0 (or a missing bot) is a death. We
     count a death if the bot's Health field reads 0. Time comes from RCON.
+
+    THE TAIL. `survive_night_ok` grades on the harness clock, where dawn is
+    daytime in [0, DAWN_TICK). A bot that ends its plan when the game's own
+    `is_night` first reads false has stopped before the wrap — reasonably, but
+    early — so grading at that instant measures a sunrise against a dawn
+    predicate and fails a bot that did nothing wrong (r15s1: close at 23015).
+
+    When `tail_until` (a `time.time()` deadline) is given and the first read is
+    not yet in the morning window, keep sampling until the clock enters
+    [0, DAWN_TICK), the bot dies, or the deadline passes. Then take the end
+    readings as today. The tail sends the bot no orders and relaxes no bound.
+
+    Misses. Samples are taken every `tail_poll_s`, far under the window's
+    duration (~50 s at 20 tps), so in practice one lands inside it. If every
+    sample steps over [0, DAWN_TICK) the harness missed the window, which is a
+    harness fault and never a bot failure: we raise `WorldReadingError`, which
+    the caller books as a harness error. A deadline that expires first is NOT a
+    miss — it is graded as today (a fail).
+
+    `clock` and `sleep` are injected so a test drives the wait without a pod.
     """
     import world_checks as WC
     (time_reply,) = rcon_commands(world, ["time query daytime"])
     end_daytime = WC.parse_daytime(time_reply)
     if end_daytime is None:
         raise WorldReadingError(f"could not read daytime: {time_reply!r}")
+    close_daytime = end_daytime
+    samples = [end_daytime]
+    waited = False
+    if tail_until is not None and not _in_morning_window(close_daytime):
+        waited = True
+        while not _in_morning_window(samples[-1]):
+            if clock() >= tail_until:
+                break            # graded with survive_night_ok, as today: fail
+            sleep(tail_poll_s)
+            (tail_reply,) = rcon_commands(world, ["time query daytime"])
+            tail_daytime = WC.parse_daytime(tail_reply)
+            if tail_daytime is None:
+                raise WorldReadingError(
+                    "could not read daytime during the dawn tail: "
+                    f"{tail_reply!r}")
+            samples.append(tail_daytime)
+            print(f"    [night] tail sample {len(samples) - 1}: "
+                  f"day_time={tail_daytime}", flush=True)
+            if _in_morning_window(tail_daytime):
+                break
+            if _stepped_over_morning_window(samples):
+                raise WorldReadingError(
+                    "survive_night dawn tail stepped over [0, DAWN_TICK) "
+                    f"without a sample inside it (samples {samples}); the "
+                    "harness missed the window, so this is a harness error, "
+                    "not a bot failure")
+            # A death in the tail ends it: the order is to survive, and the
+            # harness must not keep watching for a dawn this bot will not see.
+            if _bot_is_dead(world):
+                break
+    end_daytime = samples[-1]
     st = bot_status(world)
     # A dead bot reports health 0; a killed-and-respawned bot is treated as a
     # death for this check (the order is "survive", not "respawn"). If health
@@ -2197,7 +2260,43 @@ def read_night_readings(world: EvalWorld, bot_name: str,
             "refusing to infer 'survived' from a missing reading")
     deaths = 1 if health <= 0 else 0
     return {"start_daytime": start_daytime, "end_daytime": end_daytime,
-            "deaths": deaths, "end_health": health}
+            "deaths": deaths, "end_health": health,
+            # The bot's plan closed at `close_daytime`; when that was before
+            # the morning window the harness kept watching, and the report can
+            # then say the bot stopped at sunrise.
+            "close_daytime": close_daytime,
+            "waited": waited,
+            "tail_samples": samples if waited else []}
+
+
+def _in_morning_window(daytime: int) -> bool:
+    """Is `daytime` inside the dawn window survive_night_ok accepts?"""
+    import world_checks as WC
+    return 0 <= daytime < WC.DAWN_TICK
+
+
+def _stepped_over_morning_window(samples: list[int]) -> bool:
+    """Did two consecutive samples jump from night to past dawn, unwatched?
+
+    True when the clock crossed the 24000 wrap and moved beyond DAWN_TICK
+    without any sample landing in [0, DAWN_TICK). Two consecutive samples that
+    both sit after the wrap and straddle DAWN_TICK prove the window was passed
+    between them.
+    """
+    import world_checks as WC
+    for prev, cur in zip(samples, samples[1:]):
+        if prev > cur and cur >= WC.DAWN_TICK:
+            return True
+    return False
+
+
+def _bot_is_dead(world: EvalWorld) -> bool:
+    """A bot whose health reads <= 0 is dead; an unreadable health is not."""
+    try:
+        health = _bot_health(bot_status(world))
+    except Exception:
+        return False
+    return health is not None and health <= 0
 
 
 def _bot_health(status: dict):

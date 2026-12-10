@@ -583,7 +583,9 @@ def _print_report(report, task, args, name) -> None:
 
 
 def _gather_world_readings(world, task, anchor, night_start, box=None,
-                           inventory_start=None) -> dict:
+                           inventory_start=None,
+                           night_tail_until=None,
+                           tail_clock=None, tail_sleep=None) -> dict:
     """Collect, over RCON, whatever `task.world_check` needs to decide.
 
     Every read raises WorldReadingError if the world cannot be read; that
@@ -638,7 +640,21 @@ def _gather_world_readings(world, task, anchor, night_start, box=None,
         if night_start is None:
             raise OP.HarnessError(
                 "survive_night: no start daytime was captured before the plan ran")
-        return EW.read_night_readings(world, world.bot_name, night_start)
+        # The tail: a bot that closed its plan at sunrise (before the wrap) has
+        # not failed; the harness watches on until dawn so the grade is taken
+        # in the window survive_night_ok accepts. Bounded by the EXISTING
+        # survive_night deadline (`night_tail_until`), so no bound is raised.
+        # `tail_clock`/`tail_sleep` are injected by tests so the dawn tail is
+        # driven by a scripted clock instead of the wall clock; production
+        # leaves them None and `read_night_readings` uses time.time/time.sleep.
+        tail_kw = {}
+        if tail_clock is not None:
+            tail_kw["clock"] = tail_clock
+        if tail_sleep is not None:
+            tail_kw["sleep"] = tail_sleep
+        return EW.read_night_readings(world, world.bot_name, night_start,
+                                      tail_until=night_tail_until,
+                                      **tail_kw)
     raise OP.HarnessError(f"unknown world_check {task.world_check!r}")
 
 
@@ -662,7 +678,8 @@ def _baked_deadline_covers(baked_s: int, tps: float) -> bool:
     return baked_s >= night_deadline_needed_s(tps)
 
 
-def _run_against_world(world, task, args, report, step, name) -> int:
+def _run_against_world(world, task, args, report, step, name, *,
+                       tail_clock=None, tail_sleep=None) -> int:
     """The body of `main` once the world exists. Kept separate so the whole
     thing can sit inside one try/finally without re-indenting the report code.
     """
@@ -793,6 +810,7 @@ def _run_against_world(world, task, args, report, step, name) -> int:
     # world over RCON and decides. We capture the daytime BEFORE for
     # survive_night, run the plan, then read and settle.
     night_start = None
+    night_tail_until = None
     # The close wait and the task deadline are per-task: survive_night must span
     # a whole night, every other task keeps the shared ceiling (lead 10:05Z).
     close_timeout_s = args.close_timeout
@@ -823,6 +841,10 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         report["tick_rate_tps"] = round(tps, 3)
         report["night_wait_s"] = night_wait_s
         close_timeout_s = max(close_timeout_s, night_wait_s)
+        # The dawn tail's bound, anchored to when the night began: the EXISTING
+        # survive_night wait, not a new or raised one. A bot that closes early
+        # is watched until this expires, then graded as today.
+        night_tail_until = time.time() + night_wait_s
         # The pod's activeDeadlineSeconds was fixed at creation from a tps FLOOR
         # (see EW.survive_night_task_timeout_s), so it must already cover the
         # night measured at the REAL rate -- a faster rate than the floor only
@@ -985,7 +1007,10 @@ def _run_against_world(world, task, args, report, step, name) -> int:
         anchor = world_anchor or RT.world_placeholders(world, task).get("spawn") or {}
         readings = _gather_world_readings(world, task, anchor, night_start,
                                           box=box,
-                                          inventory_start=inventory_start)
+                                          inventory_start=inventory_start,
+                                          night_tail_until=night_tail_until,
+                                          tail_clock=tail_clock,
+                                          tail_sleep=tail_sleep)
         if isinstance(readings, dict) and "chest_cells" in readings:
             # Where the scan looked and every chest block it saw, kept even
             # when the verdict is withheld: the 12-02 chase needs to answer

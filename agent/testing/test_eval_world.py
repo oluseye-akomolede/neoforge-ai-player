@@ -1886,3 +1886,110 @@ class PerTaskDeadlineTest(unittest.TestCase):
         world.task_timeout_s = 5000
         self.assertEqual(world.pod_deadline_baked_s, baked)
         self.assertNotEqual(world.pod_deadline_s, baked)
+
+
+class DawnTailTest(unittest.TestCase):
+    """The survive_night dawn tail: grade in the window, not at sunrise.
+
+    KILLS:
+      * dropping the tail (grading at the close daytime, the r15s1 shape) ->
+        test_a_close_before_dawn_is_watched_into_the_window
+      * not stopping on a death in the tail ->
+        test_a_death_in_the_tail_ends_it
+      * polling past the deadline instead of grading as today ->
+        test_the_deadline_ends_the_tail
+      * treating a stepped-over window as a bot failure ->
+        test_a_stepped_over_window_is_a_harness_error
+      * not recording the close daytime and that it waited ->
+        test_the_record_names_the_close_and_the_wait
+    """
+
+    def _drive(self, daytimes, *, health=20.0, deadline_after=10,
+               close_daytime=None, samples_until_deadline=True):
+        """Run read_night_readings over a scripted clock + RCON.
+
+        `daytimes` is the sequence of daytime values the harness will read;
+        the first is the close-time read and the rest are tail samples.
+        """
+        EW.reset_rcon_for_test() if hasattr(EW, "reset_rcon_for_test") else None
+        replies = list(daytimes)
+        reads = []
+
+        def fake_rcon(world, cmds):
+            self.assertEqual(cmds, ["time query daytime"])
+            reads.append(replies[0])
+            v = replies.pop(0) if len(replies) > 1 else replies[0]
+            return [str(reads[-1])]
+
+        clock = [0.0]
+
+        def fake_sleep(_s):
+            clock[0] += 1.0
+
+        printed = []
+
+        with mock.patch.object(EW, "rcon_commands", fake_rcon), \
+                mock.patch.object(EW, "bot_status",
+                                  lambda w: {"health": health}), \
+                mock.patch("builtins.print",
+                           lambda *a, **k: printed.append(" ".join(map(str, a)))):
+            out = EW.read_night_readings(
+                object(), "Evaluator", 13024,
+                tail_until=deadline_after, tail_poll_s=1.0,
+                clock=lambda: clock[0], sleep=fake_sleep)
+        return out, reads, printed
+
+    def test_a_close_before_dawn_is_watched_into_the_window(self):
+        # Close at 23015 (the r15s1 shape), then the clock wraps and dawn
+        # arrives at 400.
+        out, reads, printed = self._drive([23015, 23255, 400])
+        self.assertTrue(out["waited"], "the harness must wait past a sunrise close")
+        self.assertEqual(out["close_daytime"], 23015,
+                         "the bot's close daytime must be recorded, not overwritten")
+        self.assertEqual(out["end_daytime"], 400,
+                         "the end grade must be taken INSIDE [0, DAWN_TICK)")
+        self.assertEqual(out["deaths"], 0)
+        self.assertTrue(out["tail_samples"], "each tail sample must be recorded")
+        self.assertTrue(any("tail sample" in p for p in printed),
+                        "each tail sample's daytime must be logged")
+
+    def test_the_deadline_ends_the_tail(self):
+        # The clock never reaches the window before the deadline: this must
+        # NOT loop forever and must NOT raise -- it grades as today, a fail.
+        out, _, _ = self._drive([23015, 23100, 23200, 23300], deadline_after=3)
+        self.assertTrue(out["waited"])
+        self.assertNotEqual(out["end_daytime"], 0)
+        self.assertFalse(
+            EW._in_morning_window(out["end_daytime"]),
+            "a deadline-expired tail keeps the un-windowed daytime so "
+            "survive_night_ok fails it, exactly as today")
+
+    def test_a_death_in_the_tail_ends_it(self):
+        out, _, _ = self._drive([23015, 23100, 23200], health=0.0,
+                                deadline_after=100)
+        self.assertEqual(out["deaths"], 1, "a death in the tail is a death")
+        self.assertEqual(out["end_daytime"], 23100,
+                         "the tail must stop at the death, not past it")
+
+    def test_a_stepped_over_window_is_a_harness_error(self):
+        # 23900 -> 1500: the clock wrapped and moved PAST DAWN_TICK without a
+        # sample landing in [0, DAWN_TICK). (23900 -> 500 would have landed
+        # inside the window, which is a success, not a miss.)
+        with self.assertRaises(EW.WorldReadingError) as cm:
+            self._drive([23015, 23900, 1500], deadline_after=100)
+        self.assertIn("stepped over", str(cm.exception))
+        self.assertIn("harness error", str(cm.exception))
+
+    def test_a_wrap_landing_inside_the_window_is_a_pass_not_a_miss(self):
+        # The positive control for the test above: the same wrap, but the
+        # sample lands at 500, inside [0, DAWN_TICK).
+        out, _, _ = self._drive([23015, 23900, 500], deadline_after=100)
+        self.assertTrue(out["waited"])
+        self.assertEqual(out["end_daytime"], 500)
+        self.assertTrue(EW._in_morning_window(out["end_daytime"]))
+
+    def test_the_record_names_the_close_and_the_wait(self):
+        out, _, _ = self._drive([23015, 400])
+        self.assertEqual(out["close_daytime"], 23015)
+        self.assertTrue(out["waited"])
+        self.assertEqual(out["tail_samples"][0], 23015)

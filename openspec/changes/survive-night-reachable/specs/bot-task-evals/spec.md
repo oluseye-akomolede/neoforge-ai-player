@@ -680,3 +680,79 @@ discarded or held.
 - AND that line names no goal ids, because that check resolves none
 - AND a held result that is discarded for a goal-id mismatch is reported as it
   is today
+
+### Requirement: A survival trial keeps watching after the bot stops at sunrise
+
+`survive_night_ok` grades on the harness's clock, where dawn is daytime in
+`[0, DAWN_TICK)`. A bot that ends its plan when the game's own `is_night` first
+reads false has stopped for a reasonable reason, but it has stopped BEFORE the
+wrap: the clock is then still climbing through the last of the night, not yet in
+the morning window. A trial that grades at that instant measures a sunrise
+against a dawn predicate and fails a bot that did nothing wrong.
+
+When a `survive_night` trial's plan closes while the clock is not yet in the
+morning window, the harness MUST keep watching the world until one of these
+ends the tail:
+
+- the clock enters `[0, DAWN_TICK)` — the tail ends a success and grading
+  proceeds;
+- the bot dies — the tail ends a failure, because the order is to survive;
+- the EXISTING `survive_night` deadline expires — the tail ends and the trial is
+  graded with `survive_night_ok` unchanged, which fails it.
+
+The tail MUST NOT send the bot new orders, and it MUST NOT relax or raise any
+existing bound. `survive_night_ok`, `DAWN_TICK`, `DUSK_TICK` and the trial
+deadlines are unchanged; what changes is only WHEN the end readings are taken.
+
+The tail MUST sample the clock every few seconds — well under the `DAWN_TICK`
+window's duration at the fastest tick rate the harness accepts — so that
+entering `[0, DAWN_TICK)` cannot be missed in practice, and it MUST record each
+sample's daytime so the wait is visible in the log rather than inferred.
+
+If every sample steps over `[0, DAWN_TICK)` without one landing inside it, the
+harness missed the window: that MUST be reported as a harness error, never as a
+bot failure, because no reading establishes that the bot failed to survive. This
+is the same rule as an unreadable world reading — a missing measurement is not a
+measurement of failure.
+
+The trial record MUST name the daytime at which the bot's plan closed and that
+the harness waited past it, so a report can say the bot stopped at sunrise and
+the harness carried the trial to dawn.
+
+#### Scenario: A plan that closes at sunrise is carried to dawn (r15s1 shape)
+- GIVEN a `survive_night` trial whose bot closes its plan at daytime 23015,
+  before the wrap
+- WHEN the harness reads the end mark
+- THEN the harness does not grade at 23015
+- AND it keeps watching until the clock enters `[0, DAWN_TICK)` or the existing
+  deadline expires
+- AND a bot that stays alive through that tail is graded by `survive_night_ok`
+  on a daytime inside `[0, DAWN_TICK)`
+
+#### Scenario: A death in the tail fails the trial
+- GIVEN a bot whose plan closed before the morning window
+- WHEN the bot dies while the harness is still watching
+- THEN the trial fails, naming the death
+- AND the tail does not continue past the death to look for a dawn the bot did
+  not see
+
+#### Scenario: The deadline still bounds the tail
+- GIVEN a tail that is still not in the morning window
+- WHEN the existing `survive_night` deadline arrives
+- THEN the tail ends
+- AND the trial is graded with `survive_night_ok` as today, which fails it
+- AND no deadline was raised and no grading rule was loosened to reach dawn
+
+#### Scenario: A tail that steps over the morning window is a harness error
+- GIVEN a tail whose samples all land outside `[0, DAWN_TICK)`
+- WHEN the clock has passed the morning window without a sample inside it
+- THEN the trial is reported as a harness error
+- AND it is not reported as a bot failure
+- AND each tail sample's daytime is in the log, so the miss can be seen
+
+#### Scenario: The record shows the bot stopped at sunrise
+- GIVEN a plan that closed before the morning window and a tail that ran
+- WHEN the trial is written
+- THEN the record names the daytime at which the plan closed
+- AND it records that the harness waited past it
+- AND the logged samples show the clock crossing into `[0, DAWN_TICK)`

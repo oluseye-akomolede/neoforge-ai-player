@@ -1340,7 +1340,52 @@ class DeclineEndsTheTrialTest(unittest.TestCase):
         self.assertFalse(rt.passed)
 
 
+class _TailClock:
+    """A dawn-tail clock that is always past its deadline.
+
+    These tests are not about the tail's duration: they exercise grading and
+    reporting. Returning a time past `tail_until` on the first check makes the
+    tail take its "deadline expired, grade as today" branch immediately, so
+    they neither sleep in real time nor depend on how fast the fake RCON clock
+    walks to dawn.
+    """
+
+    def __call__(self):
+        return float("inf")
+
+
 _FAKE_CLOCK = {"t": "1000"}
+
+
+class _FakeTime:
+    """A clock the dawn tail can be driven by, instead of the wall clock.
+
+    The tail (`read_night_readings`) polls every `TAIL_POLL_S` until dawn or
+    the deadline. In a unit test the real `time.sleep` would march the wall
+    clock for the whole night window, so `sleep` does nothing and only the
+    explicit `advance` moves time. Tests that do not want a tail start it with
+    a deadline already in the past, which is the same "deadline expired" path
+    production takes when the existing survive_night budget runs out.
+    """
+
+    def __init__(self, start=1000.0):
+        self.now = start
+
+    def time(self):
+        return self.now
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        # Advance instead of waiting: the tail must see time move or its
+        # deadline never expires and the loop never ends. This keeps the
+        # several-second night window instantaneous.
+        self.now += seconds
+        return None
+
+    def advance(self, seconds):
+        self.now += seconds
 
 
 def _fake_rcon(world, commands):
@@ -1367,7 +1412,7 @@ def _fake_rcon(world, commands):
             # every test would pay the probe's full grace window.
             cur = int(_FAKE_CLOCK["t"])
             _FAKE_CLOCK["t"] = str((cur + 4) % 24000)
-            out.append(_FAKE_CLOCK["t"])
+            out.append(_FAKE_CLOCK["t"])  # advances toward dawn, then wraps
         else:
             out.append("1000")
     return out
@@ -1442,7 +1487,8 @@ class DeclineInReportTest(unittest.TestCase):
                                          model=None)
             R._run_against_world(world, next(t for t in TS.TASKS
                                              if t.name == task_name),
-                                 args, report, lambda n: {}, "x")
+                                 args, report, lambda n: {}, "x",
+                                 tail_clock=_TailClock(), tail_sleep=lambda s: None)
         return report
 
     def test_a_clarify_is_a_fail_with_its_cause_and_question(self):
