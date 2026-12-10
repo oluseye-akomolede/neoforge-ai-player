@@ -115,5 +115,24 @@ stream before a real trial is read, not because anything consumes it.
 - The builder withdrew the earlier "30-red baseline" claim and replaced it with
   "1 error, 0 failures at both ca5bd36 and tip", attributing the old figure to two
   concurrently-running suites colliding on a shared `__scout_driver__.mjs`. I did
-  not independently reproduce that diagnosis; I ran the full suite at the tip
-  (result recorded with this review) but not a serial baseline at the parent.
+  not independently reproduce that diagnosis.
+
+## Correction: my first full-suite figure was my own instrument, not the code
+
+My first full run used `(ulimit -v 4194304; python3 -m unittest discover ...)` and
+reported `Ran 1381 ... FAILED (failures=29, errors=1)` with 29 failures in
+`test_scout_script`. Those 29 were not the rev. `test_scout_script` shells out to
+`node`, the cap is inherited by the child, and under a 4 GB virtual-memory cap
+Node cannot allocate its WebAssembly linear memory:
+
+```
+RangeError: WebAssembly.Memory(): could not allocate memory
+    at loadModule (agent-script-runner/src/engine.js:158:19)
+```
+
+This is the Node exception in this repo's CLAUDE.md: bound Node by heap
+(`NODE_OPTIONS=--max-old-space-size=...`), never by `ulimit -v`. Re-run without
+the cap, `test_scout_script` is `Ran 27 ... OK`, rc=0. The real full-suite figure
+for the tip is recorded in the row note; the 29-failure number above is withdrawn
+and should not be quoted. The single `dashboard` error (`uvicorn` absent) is
+environmental and independent of the cap.
