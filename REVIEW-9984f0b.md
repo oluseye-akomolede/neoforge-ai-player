@@ -101,9 +101,22 @@ giving 201 that I can justify for this change, so 201 should not be quoted furth
   environmental, present at the parent too, and not a failure. **0 test failures.**
   This matches the builder's own figure of 1392 exactly.
 
-  I also measured the parent (76f1c44) with the same command in its own worktree
-  for the like-for-like comparison; that row is reported in the follow-up note on
-  the row rather than here if it differs from 1385.
+  Parent comparison, measured with the same command in the parent's own worktree
+  (`76f1c44`, rev printed by the run itself so the number is attributable):
+
+      Ran 1385 tests in 62.072s — FAILED (errors=1, skipped=1), RC=1
+      ERROR: dashboard (unittest.loader._FailedTest.dashboard)
+
+  Like for like:
+
+    tree            rev        tests  errors              failures
+    parent          76f1c44    1385   1 (dashboard/uvicorn)   0
+    rev             9984f0b    1392   1 (dashboard/uvicorn)   0
+
+  +7 tests, the seven the rev adds; no new error class, no failures, and the
+  single error is the same environmental dashboard import at both revs. That is
+  the whole of the difference, and it is a pure addition, consistent with the
+  spec delta itself carrying 0 deletions against the parent.
 
   Root cause of my wrong number, recorded so it is not repeated: my review branch
   `reviewer-bot-task-evals-11-30` diverges from the builder's line at merge-base
