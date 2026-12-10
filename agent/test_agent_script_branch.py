@@ -3632,11 +3632,15 @@ class AnIdleOnlyTickThatReportsAWaitIsAReportedWaitTest(unittest.TestCase):
     def test_an_idle_that_reports_a_wait_never_accrues(self):
         """KILLS: making an idle+wait tick accrue toward SCRIPT_IDLE_MAX.
 
-        The pass must RETURN before the idle counter is consulted, exactly as
-        the silent reported-wait branch does. Accruing was r12s1's bug kept
-        alive: it yielded script 1 five ticks after it started waiting for
-        night. Run past the bound on purpose -- no count of waiting passes may
-        reach it.
+        The pass must reset the idle run, exactly as the silent reported-wait
+        branch does, so no count of waiting passes can reach the bound. Run
+        past the bound on purpose -- no count of waiting passes may reach it.
+
+        What this pins is the RESET, not the return: with the reset intact the
+        counter is 0 whether or not the pass returns early, because the
+        fall-through path also zeroes it. r12s1 does not exhibit this shape --
+        its script dispatched a single IDLE and was yielded by the spin bound --
+        so this is a reachable-by-construction defect, not a measured one.
         """
         self.a._script_tick = self._idle_script()
         self._ticks(self.agent_mod.SCRIPT_IDLE_MAX + 2)
@@ -3651,6 +3655,32 @@ class AnIdleOnlyTickThatReportsAWaitIsAReportedWaitTest(unittest.TestCase):
             self.a._script_idle_run, 0,
             "the idle run accrued across idle+wait ticks; such a pass must "
             "reset and return, so no count can reach the bound")
+
+    def test_an_idle_wait_pass_does_not_hold_the_result_as_work(self):
+        """KILLS: deleting the early return from the idle+wait exemption.
+
+        The return is not what exempts -- the reset is, and the fall-through
+        path resets too. What the return actually skips is the DISPATCH LOOP,
+        which sends each action through `_l3_orchestrator_dispatch`. A waiting
+        pass that fell through would dispatch its IDLE as work every tick,
+        which is the shape r10s1 measured: the script's stand-still order sent
+        to the mod as a directive.
+
+        So this pins the return by the thing only it does -- no dispatch -- and
+        not by a bound it does not carry.
+        """
+        self.a._script_tick = self._idle_script()
+        if not hasattr(self.a, "_l3_orchestrator_dispatch"):
+            self.skipTest("this BotRunner has no _l3_orchestrator_dispatch")
+        with mock.patch.object(
+                self.a, "_l3_orchestrator_dispatch") as dispatched:
+            with mock.patch("builtins.print"):
+                self.a._run_script_tick()
+        self.assertEqual(
+            dispatched.call_count, 0,
+            "an IDLE-only pass that reports a wait fell through to the "
+            "dispatch loop: its stand-still IDLE was dispatched as work, so "
+            "the early return was lost")
 
     def test_an_idle_that_reports_a_verdict_is_not_a_wait(self):
         """The exemption must not swallow a finished or failed script. Only an

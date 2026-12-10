@@ -4461,31 +4461,36 @@ Respond with ONLY a JSON array. Example:
             # A tick whose ONLY actions are not-awaited script IDLEs is the
             # bot standing still -- it dispatched nothing the mod acts on. If
             # that tick also REPORTS a wait, it is a reported wait exactly as
-            # the silent case above, and treating it as work is what r12s1
-            # measured: script ed6f5db3 issued `api.do("IDLE")` every daytime
-            # tick while returning `{done:false, reason:"Waiting for night to
-            # fall"}`, and idle-yielded at 5 ticks despite saying, every tick,
-            # that it was waiting. The exemption above is inside `if not
+            # the silent case above, and the exemption above is inside `if not
             # actions:`, so a script that waits AND idles never reached it.
+            # Such a pass would accrue toward SCRIPT_IDLE_MAX and be yielded
+            # after five waiting ticks -- ending a script that is correctly
+            # waiting for night long before dawn. (r12s1 does NOT exhibit this:
+            # its script dispatched a single IDLE and was yielded by the SPIN
+            # bound at :178. The shape is reachable whenever a waiting script
+            # idles on consecutive ticks, which no trial has yet recorded.)
             _only_unawaited_idle = all(
                 isinstance(a, dict) and _is_idle_kind(a) for a in actions)
             if _only_unawaited_idle and _reported_a_wait(
                     getattr(st, "last_result", None)):
                 # The wait IS the goal. This is the silent reported-wait
-                # branch's shape -- reset the idle run, count once, return --
-                # and the RETURN is load-bearing: reset-then-count on the next
-                # line would otherwise leave `_script_idle_run` at 1 forever,
-                # which reads like a broken bound but is in fact the exemption.
-                # The silent branch at :4411 is the same three statements and
-                # has no reachable bound for the same reason.
+                # branch's shape -- reset the idle run, count once, return.
+                # The RESET carries the exemption: reset-then-count leaves
+                # `_script_idle_run` at 1, never at the bound, so no count of
+                # such passes can trip it. The return is NOT what exempts; the
+                # fall-through path below also sets `_script_idle_run = 0`, so
+                # deleting this return alone leaves the counter at 0 as well.
+                # The return only skips the rest of the dispatch body (the
+                # per-action trace and _hold_script_result), which an IDLE-only
+                # waiting pass has nothing to do.
+                # The silent branch at :4411 has the same three statements and
+                # the same reason for lacking a reachable bound.
                 #
-                # Accruing here instead was r12s1's bug kept alive: script
-                # ed6f5db3 dispatched `api.do("IDLE")` every daytime tick while
-                # returning `{done:false, reason:"Waiting for night to fall"}`,
-                # and a five-tick bound yielded it long before dawn. A reported
+                # Accruing here would keep SCRIPT_IDLE_MAX reachable for a
+                # script that reports, every tick, that it is waiting: five
+                # waiting ticks would yield it long before dawn. A reported
                 # wait is bounded by the goal's per-task deadline, not by
-                # SCRIPT_IDLE_MAX: a script correctly waiting for night must
-                # survive the whole night.
+                # SCRIPT_IDLE_MAX.
                 self._script_idle_run = 0
                 self._script_active_run = 0
                 self._note_script_idle()

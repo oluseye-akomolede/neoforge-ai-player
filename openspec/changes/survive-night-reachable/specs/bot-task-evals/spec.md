@@ -488,8 +488,8 @@ exempt from `SCRIPT_IDLE_MAX` as well: the run is reset and the bound is not
 reached, exactly as in the silent reported-wait branch. Such a tick MUST NOT
 accrue toward `SCRIPT_IDLE_MAX`, and MUST NOT yield the goal for idling. The
 wait's bound is the goal's per-task deadline, not five ticks; a five-tick bound
-would end a script that is correctly waiting for night long before dawn, which
-is the r12s1 failure. The r11s1 trial above reached its yield without the script
+would end a script that is correctly waiting for night long before dawn. The
+r11s1 trial above reached its yield without the script
 ever having been recorded as waiting; with this exemption neither bound — spin
 or idle — ends a reported wait, so what the two trials now differ in is what the
 script reported and whether the log shows it, not whether a yield happened.
@@ -579,20 +579,19 @@ added or raised, and grading is unchanged.
   and reports `done: false` with a reason
 - WHEN that repeats for fewer than `SCRIPT_IDLE_MAX` consecutive passes
 - THEN the script is still bound to the goal
-- AND the idle run is reset on each such pass and the pass returns immediately,
-  exactly as the silent reported-wait case does, so the idle bound is never
-  reached while the script keeps reporting that it is waiting
+- AND the idle run is reset on each such pass, exactly as the silent
+  reported-wait case does, so the idle bound is never reached while the script
+  keeps reporting that it is waiting
 - AND a test asserting this reddens if such a pass accrues toward the idle bound
-  instead of returning, which is what made r12s1 yield script 1 after five ticks
-  while it was reporting `Waiting for night` every one of them
+  instead of resetting it
 
 #### Scenario: A reported wait on an IDLE-only pass does not accrue at any count
 - GIVEN a bound script whose daytime tick dispatches only the not-awaited `IDLE`
   and reports `done: false` with a reason
 - WHEN the same such pass occurs `SCRIPT_IDLE_MAX + 2` times in a row
 - THEN the script is still bound to the goal and no idle yield is recorded
-- AND the pass returns before the idle counter is consulted, so no count of such
-  passes can reach the bound
+- AND the idle run is reset on every such pass, so no count of such passes can
+  reach the bound
 
 #### Scenario: A wait reported alongside a non-awaited IDLE is not bounded by the idle bound
 - GIVEN a bound script whose tick dispatches only the not-awaited `IDLE` and
