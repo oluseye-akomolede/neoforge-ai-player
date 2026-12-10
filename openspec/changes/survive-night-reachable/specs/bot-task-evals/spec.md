@@ -482,9 +482,17 @@ orchestrator re-planned with zero subtasks, and the trial timed out at 865.2 s.
 What must differ from r11s1 is not the absence of a yield but what the script
 reported when it idled, and what the log now shows: an `IDLE` a script issues
 while reporting `done: false` is a wait, and the tick is then exempt from the
-spin counter. The yield at `SCRIPT_IDLE_MAX` documented below is intended
-behaviour and stays; the r11s1 failure was reaching it without the script ever
-having reported that it was waiting, which left nothing in the log to say so.
+spin counter. A tick whose only actions are `IDLE` directives that were sent and
+not awaited, and whose script reports `done: false`, is a reported wait and is
+exempt from `SCRIPT_IDLE_MAX` as well: the run is reset and the bound is not
+reached, exactly as in the silent reported-wait branch. Such a tick MUST NOT
+accrue toward `SCRIPT_IDLE_MAX`, and MUST NOT yield the goal for idling. The
+wait's bound is the goal's per-task deadline, not five ticks; a five-tick bound
+would end a script that is correctly waiting for night long before dawn, which
+is the r12s1 failure. The r11s1 trial above reached its yield without the script
+ever having been recorded as waiting; with this exemption neither bound — spin
+or idle — ends a reported wait, so what the two trials now differ in is what the
+script reported and whether the log shows it, not whether a yield happened.
 
 The bound stays the goal's existing per-task deadline.
 
@@ -571,21 +579,32 @@ added or raised, and grading is unchanged.
   and reports `done: false` with a reason
 - WHEN that repeats for fewer than `SCRIPT_IDLE_MAX` consecutive passes
 - THEN the script is still bound to the goal
-- AND the idle run ACCRUES across such passes rather than being reset on each
-  one, so the bound below can be reached
-- AND a test asserting this reddens if a reported wait is only honoured when the
-  tick dispatched no actions at all
+- AND the idle run is reset on each such pass and the pass returns immediately,
+  exactly as the silent reported-wait case does, so the idle bound is never
+  reached while the script keeps reporting that it is waiting
+- AND a test asserting this reddens if such a pass accrues toward the idle bound
+  instead of returning, which is what made r12s1 yield script 1 after five ticks
+  while it was reporting `Waiting for night` every one of them
 
-#### Scenario: A wait reported alongside a non-awaited IDLE is still bounded
+#### Scenario: A reported wait on an IDLE-only pass does not accrue at any count
+- GIVEN a bound script whose daytime tick dispatches only the not-awaited `IDLE`
+  and reports `done: false` with a reason
+- WHEN the same such pass occurs `SCRIPT_IDLE_MAX + 2` times in a row
+- THEN the script is still bound to the goal and no idle yield is recorded
+- AND the pass returns before the idle counter is consulted, so no count of such
+  passes can reach the bound
+
+#### Scenario: A wait reported alongside a non-awaited IDLE is not bounded by the idle bound
 - GIVEN a bound script whose tick dispatches only the not-awaited `IDLE` and
   reports `done: false`, forever
-- WHEN it reaches `SCRIPT_IDLE_MAX` consecutive such passes
-- THEN the goal is yielded to the planner so the wait cannot outlive the bound
-- AND the idle run is zeroed before the yield, so the next period counts from
-  zero and one further period yields once more rather than every pass after the
-  bound
-- AND a test asserting this reddens if the idle run is reset on the same pass it
-  is counted, which leaves the counter unable to exceed one
+- WHEN it passes `SCRIPT_IDLE_MAX` consecutive such passes
+- THEN the script is still bound to the goal and has not been yielded for idleness
+- AND its wait is bounded by the goal's per-task deadline, not by
+  `SCRIPT_IDLE_MAX`, so an IDLE reported alongside a wait cannot be discarded
+  for idleness before the condition it waits for can arrive
+- AND a test asserting this reddens if the idle run accrues across such passes
+- AND the silent reported-wait branch is unchanged by this requirement: its own
+  reset-and-return is the exemption, not a defect
 
 ### Requirement: A script tick records the world clock it was decided on
 

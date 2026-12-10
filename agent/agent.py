@@ -4471,27 +4471,24 @@ Respond with ONLY a JSON array. Example:
                 isinstance(a, dict) and _is_idle_kind(a) for a in actions)
             if _only_unawaited_idle and _reported_a_wait(
                     getattr(st, "last_result", None)):
-                # An ACTIVE-run reset only: the wait is the goal and must not
-                # accrue to the ACTIVE directive bound. The IDLE run is NOT
-                # reset -- resetting it here and then counting on the next
-                # line would make the two cancel, so `_script_idle_run` could
-                # only ever reach 1 and the bound below could never fire. That
-                # is why the silent reported-wait branch at :4411 (reset, note,
-                # return) has NO bound at all despite its own comment; this
-                # branch is the one the lead's ruling requires to keep one.
+                # The wait IS the goal. This is the silent reported-wait
+                # branch's shape -- reset the idle run, count once, return --
+                # and the RETURN is load-bearing: reset-then-count on the next
+                # line would otherwise leave `_script_idle_run` at 1 forever,
+                # which reads like a broken bound but is in fact the exemption.
+                # The silent branch at :4411 is the same three statements and
+                # has no reachable bound for the same reason.
+                #
+                # Accruing here instead was r12s1's bug kept alive: script
+                # ed6f5db3 dispatched `api.do("IDLE")` every daytime tick while
+                # returning `{done:false, reason:"Waiting for night to fall"}`,
+                # and a five-tick bound yielded it long before dawn. A reported
+                # wait is bounded by the goal's per-task deadline, not by
+                # SCRIPT_IDLE_MAX: a script correctly waiting for night must
+                # survive the whole night.
+                self._script_idle_run = 0
                 self._script_active_run = 0
                 self._note_script_idle()
-                if self._has_active_goal() and self._note_script_idle_tick():
-                    # Reset the run BEFORE yielding, exactly as the ACTIVE
-                    # bound above does: the yield hands the goal to the
-                    # planner, and re-yielding on every later tick would spawn
-                    # a re-plan per tick for as long as the script kept
-                    # waiting -- the same respin this bound exists to end.
-                    self._script_idle_run = 0
-                    self._yield_script_to_planner(
-                        f"idle: dispatched nothing but an IDLE for "
-                        f"{SCRIPT_IDLE_MAX} consecutive ticks while its goal "
-                        "was unfinished")
                 return False
             # Dispatching anything resets the idle run: the bound is consecutive
             # idle ticks, and a script that acts at all is not the hung wait it

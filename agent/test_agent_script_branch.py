@@ -3567,8 +3567,10 @@ class AnIdleOnlyTickThatReportsAWaitIsAReportedWaitTest(unittest.TestCase):
     idle-yielded at SCRIPT_IDLE_MAX and lost the goal before dawn.
 
     The scenarios pinning this are under the spec requirement "An IDLE order in
-    flight does not take the pass from its script". The bound still applies, so
-    an endless wait cannot hold the goal forever.
+    flight does not take the pass from its script". Such a tick is the silent
+    reported-wait branch's shape -- reset the idle run, count once, return --
+    so it never accrues and never reaches SCRIPT_IDLE_MAX. Its bound is the
+    goal's per-task deadline, not five ticks.
     """
 
     def setUp(self):
@@ -3627,27 +3629,28 @@ class AnIdleOnlyTickThatReportsAWaitIsAReportedWaitTest(unittest.TestCase):
             for _ in range(n):
                 self.a._run_script_tick()
 
-    def test_an_idle_that_reports_a_wait_does_not_yield_before_the_bound(self):
-        """KILLS: treating an idle+wait tick as work.
+    def test_an_idle_that_reports_a_wait_never_accrues(self):
+        """KILLS: making an idle+wait tick accrue toward SCRIPT_IDLE_MAX.
 
-        Under SCRIPT_IDLE_MAX ticks WITHOUT setting `_script_idle_run` from the
-        test, so the assertion is about the production counter, not the
-        fixture's. Every tick here is below the bound, so none may yield.
+        The pass must RETURN before the idle counter is consulted, exactly as
+        the silent reported-wait branch does. Accruing was r12s1's bug kept
+        alive: it yielded script 1 five ticks after it started waiting for
+        night. Run past the bound on purpose -- no count of waiting passes may
+        reach it.
         """
         self.a._script_tick = self._idle_script()
-        self._ticks(self.agent_mod.SCRIPT_IDLE_MAX - 1)
+        self._ticks(self.agent_mod.SCRIPT_IDLE_MAX + 2)
         self.assertEqual(self.yields, [],
-                         "a script that idled AND reported a wait for "
-                         f"{self.agent_mod.SCRIPT_IDLE_MAX - 1} ticks, all "
-                         f"below the bound, was yielded: {self.yields}")
-        # The run must have ACCUMULATED, not been reset each tick. This is the
-        # defect the first draft of this change shipped: reset-then-count on
-        # consecutive lines cancels, so the counter could only ever reach 1
-        # and the bound below could never fire.
-        self.assertEqual(self.a._script_idle_run,
-                         self.agent_mod.SCRIPT_IDLE_MAX - 1,
-                         "the idle run did not accumulate across idle+wait "
-                         "ticks, so the bound can never fire")
+                         "a script that idled AND reported a wait was yielded "
+                         f"for idleness at {self.agent_mod.SCRIPT_IDLE_MAX}+ "
+                         f"ticks: {self.yields}")
+        # Reset-and-return: the production counter never accumulates, because
+        # the pass returns before counting. This is the exemption, not a broken
+        # bound -- the silent branch at agent.py:4411 behaves identically.
+        self.assertEqual(
+            self.a._script_idle_run, 0,
+            "the idle run accrued across idle+wait ticks; such a pass must "
+            "reset and return, so no count can reach the bound")
 
     def test_an_idle_that_reports_a_verdict_is_not_a_wait(self):
         """The exemption must not swallow a finished or failed script. Only an
@@ -3676,25 +3679,19 @@ class AnIdleOnlyTickThatReportsAWaitIsAReportedWaitTest(unittest.TestCase):
                     "not classify it as one; the idle run accrued to "
                     f"{self.a._script_idle_run}")
 
-    def test_an_unbounded_wait_still_yields_eventually(self):
-        """A reported wait is not immortal: at SCRIPT_IDLE_MAX the goal is
-        yielded so the planner can re-plan rather than respin forever.
+    def test_a_long_wait_is_not_bounded_by_the_idle_bound(self):
+        """A reported wait outlives SCRIPT_IDLE_MAX by design.
 
-        And it yields ONCE per bound period, not on every tick from the bound
-        on -- a re-plan per waiting tick is the respin the bound exists to end.
+        The wait's bound is the goal's per-task deadline. A five-tick bound
+        ends a script that is correctly waiting for night, which is exactly
+        what r12s1 measured.
         """
         self.a._script_tick = self._idle_script()
-        self._ticks(self.agent_mod.SCRIPT_IDLE_MAX)
-        self.assertEqual(len(self.yields), 1,
-                         "exactly one yield is due at the bound; got "
-                         f"{self.yields}")
-        # Six more waiting ticks = one more full period = exactly one more
-        # yield. Three ticks past it must not add any.
-        self._ticks(self.agent_mod.SCRIPT_IDLE_MAX + 1)
-        self.assertEqual(len(self.yields), 2,
-                         "the bound did not restart after the yield, so the "
-                         f"planner is re-spun every tick: {len(self.yields)} "
-                         "yields")
+        self._ticks(self.agent_mod.SCRIPT_IDLE_MAX * 3)
+        self.assertEqual(
+            self.yields, [],
+            f"a script waiting for night was yielded for idleness after "
+            f"{self.agent_mod.SCRIPT_IDLE_MAX * 3} ticks: {self.yields}")
 
 
 class TheScriptResultIsLoggedPerTickTest(unittest.TestCase):
