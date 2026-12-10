@@ -180,7 +180,7 @@ spec:
         initialDelaySeconds: 90
         periodSeconds: 30
     - name: agent
-      image: harbor.arcadia-ecs.local/aiplayermod/agent@sha256:a9191b79aec7bb949c6258c4d39f5fbaa3bf55ce4156d0e2ea8d949f04a6abbf
+      image: harbor.arcadia-ecs.local/aiplayermod/agent@sha256:db8d9782105be9026ec253eae0a2b66f3ebf39b5fe18d3fcbcc03a188a693bdc
       imagePullPolicy: IfNotPresent
       env:
         - name: MOD_API_URL
