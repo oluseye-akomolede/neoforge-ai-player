@@ -303,6 +303,30 @@ class TestThePlanPromptStatesWhenToScript(unittest.TestCase):
         self.assertIn("plan it", prompt)
         self.assertIn("finite", prompt)
 
+    def test_the_prompt_asks_for_the_reading_in_its_own_field(self):
+        """KILLS: losing the default_reading instruction from the prompt.
+
+        The promotion seam is inert without it: the orchestrator reads
+        e.default_reading, and if the prompt stops telling the model to fill
+        that field, promotion still passes every other test and never fires in
+        production -- a silent failure that reads exactly like the r17 symptom
+        the feature exists to cure (the model names a reading in prose and the
+        bot asks anyway).
+
+        Pins the INSTRUCTION, not the seam (test_promote_default_reading covers
+        the seam). Two things must survive any reword: the field is offered in
+        the output schema, and a clarify that can name a reading is told to put
+        it in that field rather than only in its reason string."""
+        import l3_planner
+        prompt = " ".join(l3_planner._PLAN_SYSTEM_PROMPT.lower().split())
+        self.assertIn("default_reading", prompt,
+                      "the prompt no longer offers default_reading in the "
+                      "clarify schema; the promotion seam would ship inert")
+        self.assertIn("rather than only in your", prompt,
+                      "the prompt no longer tells the model to put the reading "
+                      "in the field rather than only in the reason text, so a "
+                      "named default stays a question")
+
     def test_the_place_clause_is_not_gated_on_a_bounded_action(self):
         """KILLS: ecf8422's wording, which made the place reading answerable
         only 'when the action it carries is bounded'. That gate contradicts the
