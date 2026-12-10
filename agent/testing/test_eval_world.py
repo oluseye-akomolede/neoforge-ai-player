@@ -28,6 +28,8 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import yaml  # noqa: E402
+
+import world_checks as WC  # noqa: E402
 import eval_world as EW  # noqa: E402
 import world as W  # noqa: E402
 
@@ -2109,6 +2111,28 @@ class DawnTailTest(unittest.TestCase):
         self.assertTrue(out["waited"],
                         "a close at or past dusk is exactly what the tail is for")
         self.assertTrue(EW._in_morning_window(out["end_daytime"]))
+
+    def test_the_dusk_boundary_itself_gets_the_tail_and_is_inclusive(self):
+        # THE BOUNDARY, not a proxy for it. The test above closes at 23015,
+        # which is nowhere near dusk, so changing the guard's >= to > survived
+        # every test in this class (reviewer, 49c614c). Dusk is precisely where
+        # a survive_night close becomes plausible -- the mod's isNightOf turns
+        # true at 13000 (BotPlayer.isNightOf; WorldTimeTest.dawnIsNotNight pins
+        # 23000 as NOT night). A close exactly AT DUSK is night, so it must get
+        # the tail; one tick earlier is still day, so it must not.
+        at_dusk, _, _ = self._drive([WC.DUSK_TICK, 23000, 400])
+        self.assertTrue(
+            at_dusk["waited"],
+            f"a close exactly at dusk ({WC.DUSK_TICK}) is night and must "
+            f"get the tail; the guard is inclusive")
+        self.assertTrue(EW._in_morning_window(at_dusk["end_daytime"]))
+
+        before_dusk, _, _ = self._drive([WC.DUSK_TICK - 1, 23000, 400])
+        self.assertFalse(
+            before_dusk["waited"],
+            f"one tick before dusk ({WC.DUSK_TICK - 1}) is still day, so "
+            f"the next dawn is another night's and no tail may be entered")
+        self.assertEqual(before_dusk["end_daytime"], WC.DUSK_TICK - 1)
 
     def test_a_death_in_the_tail_ends_it(self):
         out, _, _ = self._drive([23015, 23100, 23200], health=0.0,

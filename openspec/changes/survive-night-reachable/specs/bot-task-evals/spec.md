@@ -758,11 +758,23 @@ the harness carried the trial to dawn.
 - AND the logged samples show the clock crossing into `[0, DAWN_TICK)`
 
 #### Scenario: A close already past the wrap is graded at once
-- GIVEN a plan that closes after the clock has already wrapped into a new day
-- WHEN the trial is graded
+- GIVEN a plan that closes at a daytime at or after `DUSK_TICK`, where the next wrap is this night's dawn
+- WHEN the close is already on the far side of the wrap when the tail would start
 - THEN the result is read from the close, without waiting for the next dawn
 - AND no tail is entered, because the dawn being waited for is the wrong one
 - AND the record does not report a wait that was never made
+
+#### Scenario: A close before dusk does not enter the tail
+- GIVEN a plan that closes at a daytime before `DUSK_TICK`, in the middle of the day
+- WHEN the trial is graded
+- THEN no tail is entered, because the next morning window is a full day
+away and belongs to a night the goal was never about
+- AND the result is read from the close itself
+- NOTE: the boundary is `DUSK_TICK` and it is inclusive. A close at exactly
+`DUSK_TICK` is night and MUST enter the tail; a close one tick earlier is day
+and MUST NOT. This is pinned by a test driven either side of the boundary,
+because a guard whose boundary is never exercised can be shifted by one tick
+without any test reddening.
 
 ### Requirement: A survival trial keeps the source it graded
 
