@@ -1459,6 +1459,90 @@ class ScriptObservabilityTest(unittest.TestCase):
                          " ".join(str(c) for c in p.call_args_list),
                          "a fallback tick reprinted the previous tick's log line")
 
+    def test_the_bound_source_is_kept_under_its_own_digest(self):
+        # (f): the trial must keep the text it graded, named by the digest the
+        # bind line prints. r16s3's script was planner-authored, so the pod
+        # held no copy and its log dump was clipped -- the trial could not be
+        # explained afterwards. The file's own sha256 must agree with its
+        # name, so the artefact does not rest on trusting the log.
+        import hashlib
+        source = "// scout body\nconst s = api.recall() || {};\n"
+        d = tempfile.mkdtemp()
+        keep = tempfile.mkdtemp()
+        try:
+            path = os.path.join(d, "scout.js")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(source)
+            self.a._bound_script_path = lambda: path
+            self.a._script_loaded = False
+            self.a._script_tick = None
+            expect = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
+            with mock.patch.dict(os.environ, {"AIBOT_SCRIPTS_DIR": keep}):
+                self.a._get_script_tick()
+            written = os.path.join(keep, f"{expect}.js")
+            self.assertTrue(os.path.exists(written),
+                            f"the bound source must be kept at {written}")
+            with open(written, encoding="utf-8") as f:
+                body = f.read()
+            self.assertEqual(body, source,
+                             "the kept file must be the source verbatim")
+            self.assertEqual(
+                hashlib.sha256(body.encode("utf-8")).hexdigest()[:16], expect,
+                "the file's content must hash to the digest in its name")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+            shutil.rmtree(keep, ignore_errors=True)
+
+    def test_a_planner_authored_source_is_kept_with_no_path(self):
+        # The r16s3 case exactly: no file on the pod, the text exists only in
+        # memory. If only file-backed scripts were kept, this is the one that
+        # would vanish.
+        import hashlib
+        source = "// planner-authored, never on disk\n"
+        keep = tempfile.mkdtemp()
+        try:
+            self.a._bound_script_path = lambda: ""
+            self.a._script_loaded = False
+            self.a._script_tick = None
+            self.a._planner_script = source
+            expect = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
+            with mock.patch.dict(os.environ, {"AIBOT_SCRIPTS_DIR": keep}):
+                st = self.a._get_script_tick()
+            self.assertIsNotNone(st, "a planner script must still bind")
+            written = os.path.join(keep, f"{expect}.js")
+            self.assertTrue(os.path.exists(written),
+                            "a planner-authored script must be kept like any "
+                            "other: it has no other copy anywhere")
+            with open(written, encoding="utf-8") as f:
+                self.assertEqual(f.read(), source)
+        finally:
+            shutil.rmtree(keep, ignore_errors=True)
+
+    def test_a_kept_source_that_cannot_be_written_does_not_fail_the_trial(self):
+        # A diagnostic must never be able to fail a trial. Point the dir at a
+        # path that cannot be created and check the bind still succeeds and
+        # SAYS it did not keep it, rather than going quiet.
+        with mock.patch.dict(os.environ,
+                             {"AIBOT_SCRIPTS_DIR": "/proc/nope/never"}):
+            rec = self.agent_mod._keep_script_source("x")
+        self.assertFalse(rec["kept"])
+        self.assertIn("could not write", rec["why"],
+                      f"an unwritable dir must be reported, got {rec!r}")
+        self.assertEqual(rec["digest"], self.agent_mod._script_digest("x"),
+                         "the digest must be reported even when nothing was "
+                         "written, so the record can still name the script")
+
+    def test_an_unset_scripts_dir_is_distinct_from_an_empty_script(self):
+        # "no copy was kept" and "the copy was empty" are different facts.
+        empty = self.agent_mod._script_digest("")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AIBOT_SCRIPTS_DIR", None)
+            rec = self.agent_mod._keep_script_source("")
+        self.assertFalse(rec["kept"])
+        self.assertEqual(rec["digest"], empty)
+        self.assertIn("unset", rec["why"],
+                      "an unset dir must say so, not read as a kept empty file")
+
     def test_a_successful_bind_is_announced_once_with_the_source_digest(self):
         import hashlib
         source = "// scout body\n"

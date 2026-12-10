@@ -756,3 +756,47 @@ the harness carried the trial to dawn.
 - THEN the record names the daytime at which the plan closed
 - AND it records that the harness waited past it
 - AND the logged samples show the clock crossing into `[0, DAWN_TICK)`
+
+#### Scenario: A close already past the wrap is graded at once
+- GIVEN a plan that closes after the clock has already wrapped into a new day
+- WHEN the trial is graded
+- THEN the result is read from the close, without waiting for the next dawn
+- AND no tail is entered, because the dawn being waited for is the wrong one
+- AND the record does not report a wait that was never made
+
+### Requirement: A survival trial keeps the source it graded
+
+The trial directory MUST keep the full text of every script bound during the
+trial as its own file, named by the script's revision digest, so that a trial
+can be explained after the pod is gone. The text MUST be taken from the point
+where the agent binds the script, not reconstructed from the agent's log,
+because the log's source dump is deliberately clipped and a planner-authored
+script has no file on the pod at all. Writing the file MUST NOT change the
+script's behaviour, its memory or its revision, and a failure to write it MUST
+NOT fail the trial.
+This exists because r16s3 could not be diagnosed from its artefacts: the
+bound script was planner-authored, the agent's own log recorded
+`bound (planner, in memory)` with nothing to read, and the dump was a clipped
+fragment whose surviving branches did not include the one that ran. The
+question "where is `waiting for night` set" had no answer in any file the trial
+kept, so the failure could only be guessed at.
+
+#### Scenario: A bound script's text is kept under its digest
+- GIVEN a script bound during a trial
+- WHEN the trial is written
+- THEN the trial directory holds the script's full text in a file named by its digest
+- AND the digest is the same value the bind line prints
+- AND the file's content hashes to the digest in its name
+
+#### Scenario: A planner-authored script is kept too
+- GIVEN a script handed to the agent as text rather than read from a file
+- WHEN that script is bound
+- THEN its text is kept as its own file like any other
+- AND the absence of a source path does not leave the trial with no copy
+
+#### Scenario: A script that cannot be written does not fail the trial
+- GIVEN a trial whose script text cannot be written out
+- WHEN the trial completes
+- THEN the trial's verdict is unaffected
+- AND the record shows that the script text was not kept, distinctly from
+  a script that was kept and was empty

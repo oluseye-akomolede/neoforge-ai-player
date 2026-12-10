@@ -81,6 +81,7 @@ _DUSK_READBACK_TOLERANCE_TICKS = 200
 # PLAN_DIRS: per-trial, pod-local, and wiped by `reset_plan_memory`.
 PLANS_DIR = "/tmp/eval-plans"
 TRAJECTORY_DIR = "/tmp/eval-trajectories"
+SCRIPTS_DIR = "/tmp/eval-scripts"
 
 # The seed's env name is MEASURED, not assumed: the running test-server image's
 # own /image/property-definitions.json maps `"level-seed": {"env": "SEED"}`, and
@@ -284,6 +285,88 @@ def capture_pod_logs(world, run_name: str, containers=("agent", "mc-server")) ->
         entry["truncated"] = entry["lines"] >= LOG_TAIL_LINES
         got[container] = entry
     return got
+
+
+def capture_script_sources(world, run_name: str) -> dict:
+    """Copy the agent's kept script sources into TRIAL_LOG_DIR/<run_name>/scripts/.
+
+    The agent writes each bound script's full text to `$AIBOT_SCRIPTS_DIR`
+    named by its digest (`agent.py:_keep_script_source`); this pulls them out
+    before the pod is destroyed, because that directory is pod-local and a
+    planner-authored script has no other copy anywhere.
+
+    Returns {digest: {...}} describing EXACTLY what was written, in the same
+    spirit as `capture_pod_logs`: "no scripts bound" and "the directory could
+    not be read" are different facts and must not both read as an empty map.
+    """
+    out_dir = TRIAL_LOG_DIR / run_name / "scripts"
+    # `sh -c` with the dir interpolated: busybox `find`/`cat`/`sh` are what
+    # the agent image has (no curl, no wget), same as round_trip's read-back.
+    # The byte length is emitted with the name so the reader can take the body
+    # EXACTLY, without guessing at a trailing newline: a line-split+join
+    # cannot tell "ends with \n" from "does not", and `wc -c` can.
+    script = (
+        f"if [ ! -d {SCRIPTS_DIR} ]; then echo NO_DIR; exit 0; fi; "
+        f"for f in $(find {SCRIPTS_DIR} -maxdepth 1 -type f | sort); do "
+        f'echo "@@FILE $(basename "$f") $(wc -c < "$f")"; '
+        f'cat "$f"; echo "@@END"; done')
+    proc = _kubectl("exec", "-n", world.namespace, world.pod_name, "-c", "agent",
+                    "--", "sh", "-c", script, timeout=60)
+    if proc.returncode != 0:
+        # No "scripts" key: a caller doing `result.get("scripts")` would
+        # otherwise see {} and could not tell "the pod had none" from
+        # "I could not read the pod".
+        return {"ok": False, "rc": proc.returncode,
+                "reason": (proc.stderr or "").strip()[:300]}
+    text = proc.stdout or ""
+    if text.strip() == "NO_DIR":
+        # The directory never appeared: the agent was never given the env var,
+        # or no script was ever bound. Both are recorded, neither is hidden.
+        return {"ok": True, "dir": SCRIPTS_DIR, "scripts": {},
+                "why": "no scripts directory on the pod"}
+    scripts: dict = {}
+    # Work in BYTES: the shell declared a byte count, and a multi-byte
+    # character would make a character offset disagree with it.
+    blob = text.encode()
+    marker, end_marker = b"@@FILE ", b"@@END"
+    pos = 0
+    while True:
+        hdr = blob.find(marker, pos)
+        if hdr < 0:
+            break
+        nl = blob.find(b"\n", hdr)
+        if nl < 0:
+            break
+        try:
+            parts = blob[hdr + len(marker):nl].rstrip(b"\r").decode().split(" ")
+        except UnicodeDecodeError:
+            return {"ok": False, "rc": 0,
+                    "reason": f"non-utf8 record header at byte {hdr}"}
+        if len(parts) != 2 or not parts[1].isdigit():
+            # A malformed header means the read cannot be trusted; say so
+            # rather than writing a file with a guessed body.
+            return {"ok": False, "rc": 0,
+                    "reason": f"unparseable record header: {parts!r}"}
+        name, declared = parts[0], int(parts[1])
+        start = nl + 1
+        body_bytes = blob[start:start + declared]
+        if len(body_bytes) != declared:
+            return {"ok": False, "rc": 0,
+                    "reason": (f"{name}: declared {declared} bytes, read "
+                               f"{len(body_bytes)} (truncated output?)")}
+        if not blob[start + declared:].startswith(end_marker):
+            return {"ok": False, "rc": 0,
+                    "reason": f"{name}: missing @@END after {declared} bytes"}
+        pos = start + declared + len(end_marker)
+        digest = name[:-3] if name.endswith(".js") else name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / name
+        path.write_bytes(body_bytes)
+        scripts[digest] = {"path": str(path),
+                           "bytes": len(body_bytes),
+                           "sha256_16": hashlib.sha256(
+                               body_bytes).hexdigest()[:16]}
+    return {"ok": True, "dir": SCRIPTS_DIR, "scripts": scripts}
 
 
 def _parse_rfc3339(stamp: str) -> float | None:
@@ -503,6 +586,7 @@ def patch_pod(pod: dict, world: EvalWorld) -> dict:
         "USE_L3_PLAN_LAYER": "true",
         "AIBOT_PLANS_DIR": PLANS_DIR,
         "AIBOT_TRAJECTORY_DIR": TRAJECTORY_DIR,
+        "AIBOT_SCRIPTS_DIR": SCRIPTS_DIR,
         "L4_ENABLED": "false",
     }, append=True)
 
@@ -2234,7 +2318,8 @@ def read_night_readings(world: EvalWorld, bot_name: str,
     samples = [end_daytime]
     waited = False
     tail_sample_count = 0
-    if tail_until is not None and not _in_morning_window(close_daytime):
+    if (tail_until is not None and not _in_morning_window(close_daytime)
+            and _is_past_wrap(close_daytime)):
         waited = True
         # Size the deadline to the stretch of night still ahead, so a close
         # that times out at the close wait does not leave a tail that cannot
@@ -2309,6 +2394,23 @@ def _in_morning_window(daytime: int) -> bool:
     """Is `daytime` inside the dawn window survive_night_ok accepts?"""
     import world_checks as WC
     return 0 <= daytime < WC.DAWN_TICK
+
+
+def _is_past_wrap(daytime: int) -> bool:
+    """Is this close already on the far side of the last 24000 wrap?
+
+    The tail exists to carry a close that happens DURING the night over the
+    coming dawn. A close at daytime 6068 is in the middle of the day: the next
+    morning window is a full day away, and the night it would be waiting
+    through is not the night the goal was about. Waiting for it would let a
+    bot that never survived anything be graded on the FOLLOWING day's dawn
+    (r16s3 closed at 6068 and was watched to 17098).
+
+    So the tail only runs for a close at or after dusk, where the next wrap
+    is the dawn that ends this night.
+    """
+    import world_checks as WC
+    return daytime >= WC.DUSK_TICK
 
 
 def _stepped_over_morning_window(samples: list[int]) -> bool:

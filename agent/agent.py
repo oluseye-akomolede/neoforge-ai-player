@@ -262,6 +262,41 @@ def _script_digest(source: str) -> str:
     return hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
 
 
+def _keep_script_source(source: str) -> dict:
+    """Write a bound script's full text to `$AIBOT_SCRIPTS_DIR/<digest>.js`.
+
+    The trial keeps this file, so a trial can be explained after the pod is
+    gone. It matters most for a PLANNER-AUTHORED script: that text exists only
+    in memory, has no path on the pod, and the log's dump of it is clipped by
+    design (`_script_excerpt`), so before this a bound planner script left
+    nothing behind that could be read back. r16s3 is the case that found this:
+    its script could not be named, and the one line that set the branch it
+    hung in was above the clip.
+
+    Never raises. A trial must not fail because a diagnostic file could not be
+    written, so every failure is RETURNED as a record the caller logs. The
+    return value distinguishes "wrote it" from "did not write it" and, for a
+    script that was empty, says so rather than reporting an absent file --
+    those are different facts and the record must not merge them.
+    """
+    import os
+    digest = _script_digest(source)
+    root = os.getenv("AIBOT_SCRIPTS_DIR", "").strip()
+    if not root:
+        return {"kept": False, "digest": digest,
+                "why": "AIBOT_SCRIPTS_DIR is unset, so there is nowhere to keep it"}
+    try:
+        os.makedirs(root, exist_ok=True)
+        path = os.path.join(root, f"{digest}.js")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(source or "")
+        return {"kept": True, "digest": digest, "path": path,
+                "bytes": len((source or "").encode("utf-8"))}
+    except OSError as e:
+        return {"kept": False, "digest": digest,
+                "why": f"could not write it: {e}"}
+
+
 def _script_excerpt(source: str, cap: int = SCRIPT_LOG_CAP) -> str:
     """The source, clipped to `cap` BYTES on a character boundary, with a
     marker naming how much was dropped."""
@@ -5108,6 +5143,18 @@ Respond with ONLY a JSON array. Example:
         # matched to the file's own sha256 prefix without trusting this line.
         digest = _script_digest(source)
         print(f"[{self.name}/script] bound {path} ({digest})")
+        # Keep the text itself, next to the line that names its digest, so the
+        # trial can be explained after the pod is gone. Logged here rather
+        # than left silent: "kept" and "not kept" must be distinguishable in
+        # the record, and a keeper that quietly did nothing is the failure
+        # mode this whole line exists to make visible.
+        kept = _keep_script_source(source)
+        if kept.get("kept"):
+            print(f"[{self.name}/script] kept source {kept['digest']} "
+                  f"({kept['bytes']} bytes) at {kept['path']}")
+        else:
+            print(f"[{self.name}/script] source NOT kept ({kept['digest']}): "
+                  f"{kept['why']}")
         return self._script_tick
 
     def _loop(self):

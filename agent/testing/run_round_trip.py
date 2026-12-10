@@ -449,6 +449,14 @@ def main(argv=None) -> int:
             report["pod_logs"] = EW.capture_pod_logs(world, name)
         except Exception as exc:  # log capture must never block teardown
             report["pod_logs"] = {"error": f"capture raised: {exc}"}
+        # The SCRIPTS the trial actually bound, pulled out while the pod still
+        # exists. A planner-authored script lives only in the agent's memory
+        # and its log dump is clipped, so without this the trial cannot be
+        # explained afterwards (r16s3). Same must-not-block-teardown rule.
+        try:
+            report["script_sources"] = EW.capture_script_sources(world, name)
+        except Exception as exc:
+            report["script_sources"] = {"error": f"capture raised: {exc}"}
         # The ARM is folded in HERE, before the save, because it is derived
         # from the same pod log that was just captured (lead ruling 12-03:
         # take it from what SERVED the calls, never from the env or the

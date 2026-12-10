@@ -16,6 +16,7 @@ KILLS:
     KubectlBindsStdinTest
 """
 import json
+import hashlib
 import os
 import pathlib
 import subprocess
@@ -622,6 +623,91 @@ class CapturePodLogsTest(unittest.TestCase):
         EW._kubectl = self._fake({"agent": (0, many, ""), "mc-server": (0, "x\n", "")})
         got = EW.capture_pod_logs(self._W(), "run4")
         self.assertTrue(got["agent"]["truncated"])
+
+
+class ScriptSourcesTest(unittest.TestCase):
+    """The bound scripts must be on disk before teardown, named by digest.
+
+    (f). r16s3's script was planner-authored: the pod held no copy, its log
+    dump was clipped, and the trial could not be explained afterwards. The
+    capture must land the text locally, and must not let "no scripts" and
+    "could not read" both read as an empty map.
+
+    KILLS:
+      * dropping the per-file delimiters (one concatenated blob, no names) ->
+        test_each_script_lands_in_its_own_file_named_by_digest
+      * reporting an unreadable dir as a clean empty capture ->
+        test_a_failed_exec_is_reported_not_read_as_empty
+      * treating an absent dir as an error -> test_no_dir_is_not_an_error
+    """
+
+    def setUp(self):
+        self.orig = EW._kubectl
+        self.orig_dir = EW.TRIAL_LOG_DIR
+        self.tmp = pathlib.Path(self._tmpdir())
+        EW.TRIAL_LOG_DIR = self.tmp
+        self.calls = []
+
+    def tearDown(self):
+        EW._kubectl = self.orig
+        EW.TRIAL_LOG_DIR = self.orig_dir
+
+    def _tmpdir(self):
+        import tempfile
+        d = tempfile.mkdtemp(prefix="evalscripts-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        return d
+
+    def _fake(self, rc=0, out="", err=""):
+        def run(*args, **kw):
+            self.calls.append(list(args))
+            class P:
+                returncode = rc
+                stdout = out
+                stderr = err
+            return P()
+        return run
+
+    class _W:
+        namespace = "minecraft-test"
+        pod_name = "eval-o2-x"
+
+    def test_each_script_lands_in_its_own_file_named_by_digest(self):
+        body_a = "const a = 1;\n"
+        body_b = "const b = 2;\n"
+        da = hashlib.sha256(body_a.encode()).hexdigest()[:16]
+        db = hashlib.sha256(body_b.encode()).hexdigest()[:16]
+        # Model the real shell exactly (verified with od -c): the header
+        # carries the byte count, then the raw body, then "@@END\n".
+        out = (f"@@FILE {da}.js {len(body_a.encode())}\n{body_a}@@END\n"
+               f"@@FILE {db}.js {len(body_b.encode())}\n{body_b}@@END\n")
+        EW._kubectl = self._fake(0, out, "")
+        got = EW.capture_script_sources(self._W(), "run1")
+        self.assertTrue(got["ok"])
+        self.assertEqual(set(got["scripts"]), {da, db})
+        for digest, text in ((da, body_a), (db, body_b)):
+            p = pathlib.Path(got["scripts"][digest]["path"])
+            self.assertTrue(p.exists(), f"{digest} must be on disk")
+            self.assertEqual(p.read_text(), text,
+                             "the captured text must be verbatim")
+            self.assertEqual(got["scripts"][digest]["sha256_16"], digest,
+                             "the file's content must hash to its own name")
+
+    def test_a_failed_exec_is_reported_not_read_as_empty(self):
+        # "could not read the pod" and "there were no scripts" are different
+        # facts; an empty map for both is the failure this pins.
+        EW._kubectl = self._fake(1, "", "exec: container not ready")
+        got = EW.capture_script_sources(self._W(), "run2")
+        self.assertFalse(got["ok"])
+        self.assertIn("not ready", got["reason"])
+        self.assertNotIn("scripts", got, "a failure must not carry an empty map")
+
+    def test_no_dir_is_not_an_error(self):
+        EW._kubectl = self._fake(0, "NO_DIR\n", "")
+        got = EW.capture_script_sources(self._W(), "run3")
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["scripts"], {})
+        self.assertIn("no scripts directory", got["why"])
 
 
 class AssertDbReachableTest(unittest.TestCase):
@@ -1992,6 +2078,37 @@ class DawnTailTest(unittest.TestCase):
             EW._in_morning_window(out["end_daytime"]),
             "a deadline-expired tail keeps the un-windowed daytime so "
             "survive_night_ok fails it, exactly as today")
+
+    def test_a_close_past_the_wrap_is_graded_at_once_not_at_the_next_dawn(self):
+        # THE r16s3 SHAPE. The bot closed at daytime 6068 -- the middle of the
+        # DAY, before that night had even begun. Waiting for the next morning
+        # window means waiting a whole day, through a night the goal was never
+        # about, and grading on the FOLLOWING dawn: a bot that never survived
+        # anything could pass. Measured on r16s3: closed 6068, watched to 17098.
+        #
+        # So no tail is entered at all. The close is the grade.
+        out, reads, printed = self._drive([6068, 14000, 400],
+                                         deadline_after=10)
+        self.assertFalse(
+            out["waited"],
+            "a close at midday must not enter a tail: the next dawn is a "
+            "different day's, and grading on it lets a bot pass on a night "
+            "it never spent")
+        self.assertEqual(out["end_daytime"], 6068,
+                         "the grade is the close itself, not a later sample")
+        self.assertEqual(len(reads), 1,
+                         f"no tail sample may be taken, got {reads}")
+        self.assertEqual(out["tail_sample_count"], 0)
+
+    def test_a_close_at_or_past_dusk_still_gets_the_tail(self):
+        # The guard must not overshoot: a close AFTER dusk is this night
+        # heading into the dawn the tail exists to watch. Without this, a
+        # "never wait" guard would pass the r16s3 test and silently disable
+        # the whole tail for everyone.
+        out, _, _ = self._drive([23015, 23255, 400])
+        self.assertTrue(out["waited"],
+                        "a close at or past dusk is exactly what the tail is for")
+        self.assertTrue(EW._in_morning_window(out["end_daytime"]))
 
     def test_a_death_in_the_tail_ends_it(self):
         out, _, _ = self._drive([23015, 23100, 23200], health=0.0,
