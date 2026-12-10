@@ -3656,22 +3656,21 @@ class AnIdleOnlyTickThatReportsAWaitIsAReportedWaitTest(unittest.TestCase):
             "the idle run accrued across idle+wait ticks; such a pass must "
             "reset and return, so no count can reach the bound")
 
-    def test_an_idle_wait_pass_does_not_hold_the_result_as_work(self):
+    def test_an_idle_wait_pass_does_not_dispatch_its_idle(self):
         """KILLS: deleting the early return from the idle+wait exemption.
 
         The return is not what exempts -- the reset is, and the fall-through
         path resets too. What the return actually skips is the DISPATCH LOOP,
         which sends each action through `_l3_orchestrator_dispatch`. A waiting
-        pass that fell through would dispatch its IDLE as work every tick,
-        which is the shape r10s1 measured: the script's stand-still order sent
-        to the mod as a directive.
+        pass that fell through would dispatch its IDLE as work every tick.
 
-        So this pins the return by the thing only it does -- no dispatch -- and
-        not by a bound it does not carry.
+        That is the shape r10s1 measured only in part, and this test does not
+        claim more than the mutant proves: r10s1's stand-still order did reach
+        the mod as a directive, but nothing recorded a WAITING pass reaching
+        the dispatch loop. What the mutant proves is what this asserts -- the
+        fall-through path calls dispatch and the return does not.
         """
         self.a._script_tick = self._idle_script()
-        if not hasattr(self.a, "_l3_orchestrator_dispatch"):
-            self.skipTest("this BotRunner has no _l3_orchestrator_dispatch")
         with mock.patch.object(
                 self.a, "_l3_orchestrator_dispatch") as dispatched:
             with mock.patch("builtins.print"):

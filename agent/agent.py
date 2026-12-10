@@ -4480,9 +4480,9 @@ Respond with ONLY a JSON array. Example:
                 # such passes can trip it. The return is NOT what exempts; the
                 # fall-through path below also sets `_script_idle_run = 0`, so
                 # deleting this return alone leaves the counter at 0 as well.
-                # The return only skips the rest of the dispatch body (the
-                # per-action trace and _hold_script_result), which an IDLE-only
-                # waiting pass has nothing to do.
+                # The return skips the rest of the dispatch body: the
+                # per-action trace and the dispatch loop, which would send
+                # this pass's IDLE to the mod as work.
                 # The silent branch at :4411 has the same three statements and
                 # the same reason for lacking a reachable bound.
                 #
