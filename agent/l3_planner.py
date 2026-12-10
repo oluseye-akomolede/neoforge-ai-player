@@ -571,9 +571,18 @@ A script is plain JavaScript for one tick, run every tick. Its API is exactly:
 - api.do(action)      — queue one game action this tick
 - api.say(text)       — speak in chat (rate limited)
 - api.send(target, t) — send a chat message to another bot
-- api.recall()        — the memory blob this tick started with (or null)
+- api.recall()        — the STRING this tick started with, or null. It is a
+                        string, never a decoded object: parse it before reading
+                        any field. recall() returns exactly what you passed to
+                        api.remember(), so a stored object comes back as JSON
+                        text and state.phase on that text is undefined.
 - api.remember(v)     — persist a STRING across ticks; read it back next tick
                         via api.recall(). One blob, 16 KiB, last write wins.
+                        Round-trip pattern, parse on the way in and stringify on
+                        the way out:
+                          const mem = JSON.parse(api.recall() || 'null') || {defaults};
+                          ...work with mem...
+                          api.remember(JSON.stringify(mem));
 - api.log(level, t)   — write a line to the agent log ("info"/"warn"/...)
 The world state is a read-only global named `snapshot`, NOT an api method.
 This is exactly what it carries:

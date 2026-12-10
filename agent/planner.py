@@ -59,7 +59,17 @@ through these calls:
 - `api.send(otherBot, msg)` — message another bot.
 - `api.remember(blob)` — store a string (≤16 KB) that the NEXT tick's
   `api.recall()` returns. This is the only state that persists between ticks.
-- `api.recall()` — the string this tick started with, or `null`.
+- `api.recall()` — the STRING this tick started with, or `null`. It is a string,
+  never a decoded object: `api.recall()` returns exactly what `api.remember`
+  stored, so an object you stringified comes back as JSON text, and reading
+  `state.phase` off that text gives `undefined`. Parse before reading fields.
+
+  Round-trip pattern — parse on the way in, stringify on the way out:
+  ```js
+  const mem = JSON.parse(api.recall() || 'null') || { /* your defaults */ };
+  // ...work with mem as an object...
+  api.remember(JSON.stringify(mem));
+  ```
 - `api.log(level, text)` — write one diagnostic line (≤1 KB).
 - `api.result(value)` — report a value to the planner. Returns `{ok: true}`
   or a rejection. The value reaches the planner when the script ENDS: on

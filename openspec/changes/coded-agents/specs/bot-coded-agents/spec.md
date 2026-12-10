@@ -1456,6 +1456,54 @@ and MUST build the tick object the way production builds it.
 > the blob across a tick that returned nothing, not as making script memory
 > read-only.
 
+### Requirement: Both planner API docs MUST state that recall returns a string
+
+`api.recall()` SHALL return the string that `api.remember` stored, or null. It
+MUST NOT be documented as returning an object, and no wording may imply that the
+stored value comes back decoded. Both planner prompts — the one at
+`l3_planner.py` and the one at `planner.py` — MUST show the round-trip: parse
+what recall returns, fall back to the defaults, and stringify on the way back in.
+The wording MUST stay generic: it describes the memory API, not any particular
+task.
+
+#### Scenario: A storing script parses before it reads a field
+- **WHEN** a script stores an object with `JSON.stringify` through
+  `api.remember` and the next tick reads it back through `api.recall()`
+- **THEN** the documented pattern parses the returned string with `JSON.parse`
+  before any field is read, so the script reaches its own stored field rather
+  than reading a property off a string
+
+#### Scenario: A first tick with no memory falls back to defaults
+- **WHEN** `api.recall()` returns null because the bot has not stored anything
+- **THEN** the documented pattern yields the script's own initial state, so the
+  first tick behaves as the script's defaults describe and not as an error
+
+#### Scenario: The stored shape is unchanged by the documentation
+- **WHEN** the round-trip pattern is followed
+- **THEN** the value written back with `api.remember` is a string, so the
+  return type of `api.recall()` is unchanged and a consumer that parses the
+  string keeps working
+
+> **Why this requirement exists.** r14s1 (test image `bfc94cf1`, 2026-12-10)
+> failed at `unknown phase: undefined` for 385 consecutive ticks. The script was
+> `const state = api.recall() || {phase: 'waiting_for_night', ...}` and
+> `saveState = api.remember(JSON.stringify(s))`. Memory round-tripped perfectly;
+> `api.recall()` returned the stored JSON *string*, so `state.phase` was the
+> property of a string and read `undefined`. The script had a fall-through that
+> printed exactly that, which is how the log named its own failure.
+>
+> **The docs said "string" and that was not enough.** `planner.py:62` read "the
+> string this tick started with" and `l3_planner.py:574` called it "the memory
+> blob this tick started with", which reads like an object. Neither showed the
+> parse, so a planner could write object-access over a string without
+> contradicting anything it had been told. `scout.js:127` gets this right, which
+> is why the bug needed a fresh script to surface and why the fix belongs in the
+> prompt rather than in the return type.
+>
+> **Do not "fix" this by returning an object.** That would break every script
+> that already parses, `scout.js` among them, and it would hide the same
+> mistake for the next author who assumes the opposite convention.
+
 ### Requirement: A Script That Reports It Is Still Working Keeps Its Binding
 
 A script reports progress by passing an object to `api.result(...)`. The

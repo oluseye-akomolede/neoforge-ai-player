@@ -1877,6 +1877,54 @@ class TestThePromptsNameTheApiTheSandboxBinds(unittest.TestCase):
                 "Do NOT call api.get_snapshot()", ""))
             self.assertIn("snapshot", p)
 
+    def test_both_prompts_show_the_memory_round_trip(self):
+        """api.recall() returns the STRING api.remember stored, so a field read
+        off it directly is `undefined`.
+
+        r14s1 (image bfc94cf1, 2026-12-10) failed for 385 consecutive ticks at
+        `unknown phase: undefined`: the script did
+        `const state = api.recall() || {phase: ...}` and read `state.phase`.
+        recall() had returned the JSON text, so `.phase` was a string property.
+        Memory round-tripped perfectly; the prompt never showed the parse.
+
+        KILLS: a prompt that says "string" but shows no JSON.parse -- which is
+        exactly what both prompts said before this change, and what allowed a
+        planner to write object access over a string without contradiction."""
+        # The API block lives in SCRIPT_SURFACE, which the L3 prompt splices in
+        # as {script_surface}. Assert on the surface itself here; the rendered
+        # case is the next test.
+        for name, p in (("planner SCRIPT_SURFACE", l3_planner._SCRIPT_SURFACE),
+                        ("_PLAN_SCRIPT_SECTION", l3_planner._PLAN_SCRIPT_SECTION)):
+            self.assertIn("JSON.parse", p, f"{name} shows no parse of recall()")
+            self.assertIn("api.remember(JSON.stringify(", p,
+                          f"{name} shows no stringify on the way back in")
+            # The stored value must still be written as a string, so the return
+            # type of recall() is unchanged for consumers that already parse.
+            self.assertNotIn("api.remember(mem)", p,
+                             f"{name} stores a raw object instead of a string")
+
+    def test_the_rendered_l3_prompt_carries_the_round_trip(self):
+        """Through the real renderer, not the raw template: SCRIPT_SURFACE is
+        spliced in as a value, so a test on the constant alone would not prove
+        the model receives it (the doubled-brace lesson, 2026-11-21).
+
+        Script mode defaults OFF, so the surface is correctly withheld unless a
+        bot is named AND a runner is configured; both are set here."""
+        with mock.patch.dict(os.environ, {"SCRIPT_BOTS": "Scout",
+                                          "SCRIPT_RUNNER_URL": "http://runner"}):
+            rendered = l3_planner.render_script_system_prompt("Scout", "scout")
+        self.assertIn("JSON.parse", rendered)
+        self.assertIn("api.remember(JSON.stringify(", rendered)
+
+    def test_the_surface_is_withheld_when_script_mode_is_off(self):
+        """The gate must still win: a bot not offered scripts is not told how
+        to use them. KILLS: splicing the surface in unconditionally to make the
+        round-trip test above pass."""
+        with mock.patch.dict(os.environ, {"SCRIPT_BOTS": "",
+                                          "SCRIPT_RUNNER_URL": ""}):
+            rendered = l3_planner.render_script_system_prompt("Scout", "scout")
+        self.assertNotIn("JSON.parse", rendered)
+
     def test_both_prompts_still_format(self):
         """Both are str.format templates; a stray brace is a KeyError at
         format time, which is how this change first broke 18 tests.
