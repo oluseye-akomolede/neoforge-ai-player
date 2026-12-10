@@ -683,6 +683,103 @@ class AllRefusedYieldsTest(unittest.TestCase):
                       "the tick did not take the hand-written path at all")
 
 
+class IdleInFlightDoesNotTakeThePassTest(unittest.TestCase):
+    """Task 4c: an ACTIVE IDLE is waiting, not work in flight.
+
+    r9s1 (image c11a9e3) bound its script, dispatched one IDLE, and was then
+    never evaluated again: the IDLE made `actions` non-empty so the
+    reported-wait branch was skipped, and the ACTIVE IDLE then claimed the
+    active-directive branch with the 9000-tick default bound. These tests pin
+    the decision by directive TYPE, not merely by "something is in flight".
+    """
+
+    def setUp(self):
+        agent_mod = _agent_module()
+        self.agent_mod = agent_mod
+        self.a = agent_mod.BotRunner.__new__(agent_mod.BotRunner)
+        self.a._lock = threading.Lock()
+        self.a.name = "Scout"
+        self.a.profile = {}
+        self.a._script_tick = None
+        self.a._script_say_guard = agent_mod.ScriptSayGuard()
+        self.a._script_loaded = True
+        self.a._l3_orchestrator_dispatch = mock.Mock(return_value="IGNORED")
+        self.a._run_directive = mock.Mock(return_value={"success": True})
+        self.a._planner_script = "while (true) { api.idle(); }"
+        self.a._plan_steps = ["survive the night"]
+        self.a._plan_step_idx = 0
+        self.a._plan_instruction = "survive the night"
+        self.a._script_hold = None
+        self.a._active_goal_id = "g-1"
+        self.a._active_goal_text = "survive the night"
+        self.a._replan_goal_id = ""
+        self.a._replan_attempts = 0
+        self.a._run_orchestrator = mock.Mock()
+
+    @staticmethod
+    def _task(status, directive_type="GOTO"):
+        return {"directive": {"id": 7, "type": directive_type, "status": status}}
+
+    def _with_tick(self, tick_result, last_task=None):
+        class Stub:
+            def tick(_self):
+                return tick_result
+        self.a._script_tick = Stub()
+        self.a._script_tick.last_task = last_task
+
+    def test_an_active_idle_is_not_a_directive_in_progress(self):
+        # The predicate itself, in both directions. This is the gate every
+        # later assertion leans on, so it is asserted directly rather than
+        # only through a downstream effect.
+        st = self.a._script_tick = type("S", (), {})()
+        st.last_task = self._task("ACTIVE", "IDLE")
+        self.assertFalse(self.a._directive_in_progress(st),
+                         "an ACTIVE IDLE is waiting, not work in flight")
+        st.last_task = self._task("ACTIVE", "GOTO")
+        self.assertTrue(self.a._directive_in_progress(st),
+                        "real work in flight still owns the pass")
+        st.last_task = self._task("COMPLETED", "GOTO")
+        self.assertFalse(self.a._directive_in_progress(st))
+
+    def test_the_r9s1_shape_does_not_hold_the_goal_for_9000_ticks(self):
+        # r9s1: done:false reported in the same tick as an IDLE dispatch, then
+        # no further script call until the trial timed out. With IDLE no longer
+        # counted as work, the ACTIVE run cannot accrue while only an IDLE
+        # stands, so the goal is not yielded under the 9000 default.
+        bound = self.agent_mod.SCRIPT_DIRECTIVE_MAX_TICKS
+        self.a._script_active_run = bound - 1
+        self._with_tick((True, [], [], "ok"),
+                        last_task=self._task("ACTIVE", "IDLE"))
+        self.a._run_script_tick()
+        self.assertEqual(
+            self.a._script_active_run, 0,
+            "an IDLE in flight must not accrue the active-directive run")
+        self.assertEqual(self.a._run_orchestrator.call_count, 0,
+                         "the goal must not be yielded while only an IDLE stands")
+
+    def test_a_real_work_directive_still_blocks_the_script(self):
+        # The requirement's other half: only IDLE changed. A GOTO in flight
+        # still keeps the pass and still accrues its own bound.
+        bound = self.agent_mod.SCRIPT_DIRECTIVE_MAX_TICKS
+        self.a._script_active_run = 4000
+        self._with_tick((True, [], [], "ok"),
+                        last_task=self._task("ACTIVE", "GOTO"))
+        self.a._run_script_tick()
+        self.assertEqual(
+            self.a._script_active_run, 4001,
+            "a real work directive still owns the pass and its own bound")
+
+    def test_a_repeated_idle_is_bounded_by_the_goal_deadline_not_a_new_timer(self):
+        # No IDLE-specific timer was invented: IDLE stays absent from the
+        # per-type table, so nothing here has a shorter bound than before.
+        self.assertNotIn(
+            "IDLE", self.agent_mod.SCRIPT_DIRECTIVE_MAX_BY_TYPE,
+            "no IDLE-specific bound may be added to reach the deadline")
+        self.assertEqual(
+            self.agent_mod._directive_max_ticks("IDLE"),
+            self.agent_mod.SCRIPT_DIRECTIVE_MAX_TICKS)
+
+
 class BindingsTest(unittest.TestCase):
     """The bot-to-script map, tested against a real file on disk.
 

@@ -184,6 +184,13 @@ SCRIPT_IDLE_MAX = 5
 # legitimate run, and anything unlisted gets the largest. A type missing from the
 # table is therefore bounded LOOSELY, never not at all.
 SCRIPT_DIRECTIVE_MAX_TICKS = 9000
+# The one directive type that is not work in flight. IDLE means the bot is doing
+# nothing and waiting, so it must not take a tick from the script that describes
+# the same wait more precisely (spec: "An IDLE order in flight does not take the
+# pass from its script"). It is deliberately absent from the table below too: it
+# has no completion condition of its own, so it is bounded only by the goal's
+# per-task deadline, never by a shorter timer invented for it.
+_IDLE_TYPE = "IDLE"
 SCRIPT_DIRECTIVE_MAX_BY_TYPE = {
     # no self-bound, meant to run while the target is present
     "FOLLOW": 3000,
@@ -4721,7 +4728,7 @@ Respond with ONLY a JSON array. Example:
         return bool(goal_id or (goal_text or "").strip())
 
     def _directive_in_progress(self, st) -> bool:
-        """True if the bot is running a directive RIGHT NOW.
+        """True if the bot is running a directive that is REAL WORK right now.
 
         A tick that dispatches nothing while a 30-block GOTO is walking is the
         NORMAL shape for a script polling for completion, not idleness: counting
@@ -4731,10 +4738,16 @@ Respond with ONLY a JSON array. Example:
         and a terminal value once it stops (Directive.java:22/:50-57). Only
         ACTIVE is in progress: a COMPLETED directive is a result to read, not
         work in flight.
+
+        An ACTIVE `IDLE` is NOT work in flight. IDLE means the bot is doing
+        nothing and waiting, which is precisely the state a script's own
+        `{done: false}` describes; treating it as work made the script's report
+        unreadable for as long as the IDLE stood (r9s1: one IDLE, then 9000
+        default-bound ticks, no further script call). It has no completion
+        condition of its own to wait for, so it cannot own the pass. Every other
+        type still does.
         """
-        task = getattr(st, "last_task", None) or {}
-        directive = task.get("directive") or {}
-        return directive.get("status") == "ACTIVE"
+        return self._directive_type_in_progress(st) not in (None, _IDLE_TYPE)
 
     def _directive_type_in_progress(self, st):
         """The directive type the bot is running, or None when nothing is.
