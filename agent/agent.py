@@ -1733,6 +1733,13 @@ class BotRunner:
             result = prog.get("result") or {}
             self._record_finding(result)
             suffix = f" result={result}" if result else ""
+            if res.get("idle"):
+                # Sent but never awaited: report a word that is neither COMPLETED
+                # nor FAILED, so a caller can tell "the bot went idle" from "work
+                # finished". Exactly one result line per dispatch.
+                out = f"SENT {params['type']} idle (not awaited)"
+                telemetry.push(self.name, "directive", out)
+                return out
             out = f"COMPLETED {params['type']} {counters}{suffix}"
             telemetry.push(self.name, "directive", out)
             return out
@@ -3365,7 +3372,10 @@ class BotRunner:
             # accepted and let the caller carry on. A later work directive
             # replaces the idle and is polled normally.
             if str(dtype or "").upper() == _IDLE_TYPE:
-                telemetry.push(self.name, "directive", f"COMPLETED {dtype} idle-sent")
+                # SENT, not COMPLETED: nothing was awaited and nothing is claimed
+                # to have finished. The dispatch layer adds the single result
+                # line for this dispatch (see `_l3_orchestrator_dispatch_impl`),
+                # so no telemetry is pushed here.
                 return {"success": True, "reason": "idle_sent", "idle": True,
                         "progress": {"counters": {}}}
 

@@ -449,7 +449,10 @@ killed the pod mid-wait before the deadline could fire.
 
 The fix: a script-dispatched `IDLE` is still sent to the mod, so the bot
 genuinely stands idle, but it is not waited on. The dispatch of an `IDLE`
-completes as soon as the directive is accepted, and the tick continues. An
+completes as soon as the directive is accepted, and the tick continues. That
+dispatch logs a single result line beginning `SENT`, never `COMPLETED`: an idle
+that was sent and not awaited has not finished, and reporting `COMPLETED` for it
+would claim work that never happened. An
 `IDLE` is not re-sent while one is already active; a later non-`IDLE` directive
 replaces it and is polled normally, exactly as any other work directive.
 
@@ -466,9 +469,13 @@ added or raised, and grading is unchanged.
 - WHEN that tick finishes
 - THEN the `IDLE` has been sent to the mod
 - AND the tick has returned rather than waiting for the idle to complete
-- AND a test asserting the r10s1 log shape (one `IDLE` dispatch line, then no
-  `COMPLETED` or `FAILED` dispatch result until the trial deadline) reddens if the
-  `IDLE` is routed back through the directive poll
+- AND the dispatch reports exactly one result line, whose leading word is
+  `SENT` — neither `COMPLETED` nor `FAILED`, because nothing was awaited and
+  nothing is claimed to have finished
+- AND a test asserting that shape (one `IDLE` dispatch line, one result line
+  beginning `SENT`, and no `COMPLETED` or `FAILED` result for the `IDLE`)
+  reddens both if the `IDLE` is routed back through the directive poll and if
+  the result word is restored to `COMPLETED`
 
 #### Scenario: An IDLE is not re-sent while one is active
 - GIVEN a bound script that dispatches an `IDLE` on consecutive passes

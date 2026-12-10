@@ -3175,6 +3175,36 @@ class ScriptIdleIsSentButNotPolledTest(unittest.TestCase):
         poll.assert_not_called()
         self.assertTrue(res.get("success"))
 
+    def test_an_idle_dispatch_emits_one_line_that_is_not_completed(self):
+        """The spec forbids a COMPLETED result for an IDLE before the deadline.
+
+        Driving the real dispatch layer, not `_run_directive` alone: the second
+        result line and its wording are added there, so a test that stopped at
+        `_run_directive` could not see the double push or the COMPLETED word.
+        """
+        lines = []
+        with mock.patch.object(self.agent_mod, "api", create=True), \
+             mock.patch.object(self.agent_mod.api, "set_directive",
+                               side_effect=lambda bot, dt, **kw: (
+                                   self.sent.append(dt) or {"status": "accepted",
+                                                            "directive": {"id": 1}})), \
+             mock.patch.object(self.agent_mod.api, "system_chat"), \
+             mock.patch.object(self.a, "_poll_directive") as poll, \
+             mock.patch("telemetry.push",
+                        side_effect=lambda *a, **k: lines.append(a[-1])), \
+             mock.patch("builtins.print"):
+            out = self.agent_mod.BotRunner._l3_orchestrator_dispatch_impl(
+                self.a, {"kind": "IDLE"})
+            poll.assert_not_called()
+        directive_lines = [ln for ln in lines if "IDLE" in str(ln)]
+        self.assertEqual(len(directive_lines), 1,
+                         f"one dispatch must log one result line, got {lines!r}")
+        self.assertNotIn("COMPLETED", str(out),
+                         "an IDLE is sent, not awaited; COMPLETED claims work "
+                         "finished and contradicts the r10s1 scenario")
+        self.assertNotIn("FAILED", str(out))
+        self.assertIn("SENT", str(out))
+
     def test_the_idle_tick_returns_instead_of_blocking(self):
         """The r10s1 signature: the dispatch must return."""
         with mock.patch.object(self.agent_mod.api, "set_directive",
