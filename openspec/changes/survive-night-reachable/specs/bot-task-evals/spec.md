@@ -196,12 +196,14 @@ step list was never the thing that ran.
 - AND the log does not read `plan written with 0 subtasks` followed by a
   complete close
 
-#### Scenario: A script plan that was bound may complete
+#### Scenario: A bound script is not assumed to be finished work
 - GIVEN the plan call returns `wants_script: true` and `subtasks: []`
 - AND the script call returns a bindable program that is accepted
 - WHEN L2 handles the plan
-- THEN the script drives the goal and the plan may close `complete`
-- AND this is the only zero-subtask shape that may
+- THEN L2 does not close the plan `complete` on the acceptance alone
+- AND the goal's outcome is decided by the script's own verdict, not by the
+  bind (see "A bound script keeps running until it reports done")
+- AND the plan may close `complete` only once that verdict is `done: true`
 
 #### Scenario: A step-list plan is unaffected
 - GIVEN a plan call whose reply carries one or more subtasks and no script
@@ -308,3 +310,88 @@ no runner does today.
 - WHEN L2 handles the second plan
 - THEN the plan fails with a reason that names the refused script
 - AND it is not closed `complete`
+
+### Requirement: A bound script keeps running until it reports done
+
+Binding a script must start it, not discharge the goal. A goal whose script has
+reported `done: false` — the script is working and has not finished — MUST stay
+open, and the bot MUST keep evaluating that script on every tick loop pass until
+it reports `done: true` or the goal reaches its deadline.
+
+The r8s1 trial (`survive_night` on image `a31305c`, `/tmp/eval-trial-logs/
+r8s1-survive_night/agent.log`) shows the failure this requirement prevents. The
+script bound at `:201`, delivered its `say` lines and dispatched one `IDLE` at
+`:203-204` — and then was never called again. The log's remaining lines
+(`:206-213`) are eight L1 `Standing by` passes before the run closed at 93.5 s
+with the plan `handed_over`, `0/0` subtasks and no dawn (`end daytime 14750`
+against a `13025` dusk). The script's logic was correct for the world it saw
+(its live chat says `Night has fallen. Seeking shelter... No clear shelter
+found. Staying put and avoiding mobs.`, and the trial recorded `deaths 0`,
+`end_health 20.0`); it was simply not asked a second question during a 775 s
+night.
+
+`_run_script_tick` returning `False` for a tick that dispatched no actions and
+reported a wait (`agent/agent.py:4275-4295`) is correct and stays as it is: the
+tick genuinely did not handle the pass, so L1 must be free to run. The defect is
+that `False` is also the last thing that ever happens to a bound script under a
+goal. The result slot already carries the intended contract — a `done: false`
+result is delivered nowhere and the binding is kept
+(`agent/agent.py:4002-4017`) — but a contract that depends on a later call only
+holds if a later call happens.
+
+So the loop MUST re-enter the script for every pass while the goal is
+unfinished, regardless of what the previous pass returned. A held script (a goal
+owning the script, `_script_hold`) MUST NOT be re-entered: the hold's own
+requirement governs, and the hold and a bound planner script are mutually
+exclusive by construction because the bind releases the hold.
+
+The goal MUST NOT be finalized as if it were complete at the bind. Closing it
+`complete` is forbidden for the same reason it is forbidden for a zero-subtask
+plan; closing it `handed_over` while nothing holds it open is the r8s1 shape and
+is also forbidden while the script has reported `done: false`. It closes once,
+on the script's `done: true` verdict, or as a failure when the goal's deadline
+arrives first.
+
+No timeout is added or raised by this requirement. The per-task deadline that
+already sizes the night (see "The survival deadline is sized at creation from a
+tps floor, and provable") is the bound, and grading is unchanged: a trial still
+passes only by reaching dawn alive.
+
+#### Scenario: A script that reports done: false is asked again next tick
+- GIVEN a bound script under an unfinished goal
+- AND its last result was `done: false`
+- WHEN the tick loop runs another pass
+- THEN the script is evaluated again on that pass
+- AND the goal is still open
+- AND the `done: false` result did not close it
+
+#### Scenario: A script is evaluated once and then the goal is closed (r8s1 shape) MUST FAIL
+- GIVEN a bound script that has dispatched its first actions and reported
+  `done: false`
+- WHEN the next tick loop passes run
+- THEN it is not the case that the script is never evaluated again
+- AND it is not the case that the plan closes `handed_over` with the goal
+  neither finished nor bounded
+- AND a test asserting the r8s1 log shape (one tick, then a close) reddens on
+  today's code
+
+#### Scenario: The night is spent, not one tick of it
+- GIVEN `survive_night` starting at dusk with a bound script that holds until
+  `is_night` is false
+- WHEN the night runs its full length at the measured tick rate
+- THEN the script is evaluated on each pass through that night
+- AND the goal closes on the script's `done: true`, not before
+- AND a trial that died while its script was waiting is not reported as passed
+
+#### Scenario: A goal-owned script is not driven twice
+- GIVEN a goal holds the script (`_script_hold` names it)
+- WHEN a tick loop pass runs
+- THEN the held script is not dispatched
+- AND this requirement does not create a second driver for that goal
+
+#### Scenario: A script that never reports done ends on the existing deadline
+- GIVEN a bound script that reports `done: false` forever
+- AND the goal's per-task deadline arrives
+- WHEN the goal is finalized
+- THEN it closes as a failure, naming that the script never reported done
+- AND no new timeout was introduced or existing one raised to reach that end
