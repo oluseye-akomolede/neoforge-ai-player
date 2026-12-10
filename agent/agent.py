@@ -39,6 +39,7 @@ import skill_author
 # wired into the think loop yet.
 try:
     import plan_store as _plan_store
+    import trajectory_log as _trajectory_log
     from plan_schema import Plan as _Plan, Subtask as _Subtask
     _PLAN_PERSIST_OK = True
 except Exception as _plan_import_err:
@@ -1392,6 +1393,16 @@ class BotRunner:
         # The goal is terminal, so nothing of it may outlive the close: the
         # script binding goes and the remembered goal id is dropped, so a
         # later result is not compared against a goal that no longer exists.
+        #
+        # Record the plan close BEFORE unbinding/clearing: this is the ONLY
+        # place a script goal reaches "complete" (plan_orchestrator.py no
+        # longer closes at the bind -- a bind is not completion). Without
+        # this record, round_trip.py:91/:290 grade a SUCCEEDING script trial
+        # as "no plan_close observed", and output_evals/extract.py:310 drops
+        # it to no_label. "complete" is the existing vocabulary
+        # (plan_close_status matches complete/failed/cancelled), so no new
+        # status word is invented.
+        self._record_script_goal_complete(goal_id)
         self._unbind_planner_script()
         self._plan_steps = []
         self._plan_step_idx = 0
@@ -1400,6 +1411,38 @@ class BotRunner:
         self._active_goal_text = ""
         # The slot is already empty: record_call() in the caller consumed the
         # result before we got here.
+
+    def _record_script_goal_complete(self, goal_id):
+        """Write, archive and log the plan as "complete" for a script goal.
+
+        The script reported done:true, so the goal's plan really did finish;
+        this is how a script-driven goal reaches the same record a step-list
+        goal produces. Called from `_close_result_goal` before the state is
+        cleared. Never raises: a recording problem must not stop the goal
+        closing or the player being told.
+        """
+        if not _PLAN_PERSIST_OK:
+            return
+        try:
+            plan = _plan_store.read(self.name)
+            if plan is None:
+                return
+            was = plan.status
+            plan.status = "complete"
+            _plan_store.write(plan)
+            _plan_store.archive(plan)
+            _trajectory_log.log_plan_close(
+                bot=self.name, plan_ref=plan.created_at, status=plan.status,
+                task=plan.task,
+                subtasks_total=len(plan.subtasks),
+                subtasks_complete=sum(1 for s in plan.subtasks
+                                      if s.status == "complete"),
+            )
+            print(f"[{self.name}/result] plan {plan.created_at} closed "
+                  f"complete (was {was!r}) by the script's done:true")
+        except Exception as e:
+            print(f"[{self.name}/result] could not record the plan close for "
+                  f"goal {goal_id!r}: {e}")
 
     def _plan_with_result(self, value, trigger, goal_id):
         """The call the result triggers (task 3.5): one call, result in prompt.

@@ -80,8 +80,8 @@ class RoundTrip:
           * the plan is THIS order's plan, not another bot's or a stale one
             (plan_matched),
           * the plan closed COMPLETE — `plan.status` may also be failed,
-            cancelled, handed_over or still executing, and a close carrying
-            any of those is not a bot that did the task,
+            cancelled or still executing, and a close carrying any of
+            those is not a bot that did the task,
           * criteria_eval judged it satisfied,
           * it settled by the strategy the task was built for. A world_state
             task settled by result_text did not verify the world.

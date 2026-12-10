@@ -2876,3 +2876,116 @@ class BoundScriptKeepsRunningTest(unittest.TestCase):
         with mock.patch("builtins.print"):
             self.a._run_script_tick()
         self.assertEqual(len(calls), 0, "a stopped script was ticked")
+
+
+class ScriptGoalCloseRecordsCompleteTest(unittest.TestCase):
+    """4b.2: a script goal closing on done:true leaves a REAL plan_close
+    carrying status "complete", archived, exactly like a step-list goal.
+
+    Spec: survive-night-reachable, "A bound script keeps running until it
+    reports done" + "Plan archived on completion". Two consumers grade on
+    these bytes: round_trip.py:91/:290 (a missing close reads as "no
+    plan_close observed" and a SUCCEEDING trial grades as failure) and
+    output_evals/extract.py:310 (no_label, the call drops out of the rate).
+    """
+
+    def setUp(self):
+        agent_mod = _agent_module()
+        self.agent_mod = agent_mod
+        self.tmp = tempfile.mkdtemp(prefix="botplans-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self._saved = {k: os.environ.get(k) for k in
+                       ("AIBOT_PLANS_DIR", "AIBOT_TRAJECTORY_DIR")}
+        os.environ["AIBOT_PLANS_DIR"] = os.path.join(self.tmp, "plans")
+        os.environ["AIBOT_TRAJECTORY_DIR"] = os.path.join(self.tmp, "traj")
+        self._reload_store_modules()
+        self.addCleanup(self._restore_env)
+
+        self.a = agent_mod.BotRunner.__new__(agent_mod.BotRunner)
+        self.a.name = "Scout"
+        self.a._lock = threading.Lock()
+        self.a._current_task_id = None
+        self.a._plan_steps = []
+        self.a._plan_step_idx = 0
+        self.a._plan_instruction = ""
+        self.a._active_goal_id = "goal-9"
+        self.a._active_goal_text = "survive the night"
+        self.a._script_hold = None
+        self.a._script_tick = None
+        self.a._planner_script = "while(true){}"
+
+    def _reload_store_modules(self):
+        import importlib
+        for mod in ("plan_store", "trajectory_log"):
+            if mod in sys.modules:
+                importlib.reload(sys.modules[mod])
+
+    def _restore_env(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._reload_store_modules()
+
+    def _write_executing_plan(self):
+        plan_store = sys.modules["plan_store"]
+        Plan = self.agent_mod._Plan
+        plan = Plan(task="survive the night", bot="Scout",
+                    created_at="2026-12-10T00:00:00", status="executing",
+                    subtasks=[], current_subtask_id=0)
+        plan.meta["handed_to_script"] = True
+        plan_store.write(plan)
+        return plan
+
+    def test_done_true_writes_a_complete_plan_close(self):
+        """KILLS: deleting the recording call (the reviewer's blocker)."""
+        plan_store = sys.modules["plan_store"]
+        trajectory_log = sys.modules["trajectory_log"]
+        plan = self._write_executing_plan()
+        with mock.patch("builtins.print"):
+            self.a._close_result_goal(
+                "goal-9", {"done": True, "text": "survived the night"})
+
+        records = [json.loads(ln) for ln in
+                   (trajectory_log._path()).read_text().splitlines() if ln.strip()]
+        closes = [r for r in records if r.get("type") == "plan_close"]
+        self.assertEqual(len(closes), 1,
+                         f"a script goal closed with no plan_close: {records!r}")
+        self.assertEqual(closes[0]["status"], "complete",
+                         f"the close must be 'complete', not "
+                         f"{closes[0]['status']!r}: round_trip.py:91 and "
+                         "extract.py:310 both grade on the word")
+        self.assertEqual(closes[0]["plan_ref"], plan.created_at)
+        self.assertEqual(closes[0]["task"], "survive the night")
+
+    def test_the_plan_is_archived_not_left_current(self):
+        """The spec's "Plan archived on completion": _current.json must not
+        survive as the live plan of a finished goal."""
+        plan_store = sys.modules["plan_store"]
+        self._write_executing_plan()
+        with mock.patch("builtins.print"):
+            self.a._close_result_goal("goal-9", {"done": True, "text": "ok"})
+        self.assertIsNone(plan_store.read("Scout"),
+                          "the finished plan is still the bot's current plan")
+        archived = list(plan_store.ARCHIVE.glob("Scout*"))
+        self.assertTrue(archived, f"no archived copy in {plan_store.ARCHIVE}")
+
+    def test_the_goal_state_is_still_cleared(self):
+        """Recording must not displace the close's own cleanup."""
+        self._write_executing_plan()
+        with mock.patch("builtins.print"):
+            self.a._close_result_goal("goal-9", {"done": True, "text": "ok"})
+        self.assertEqual(self.a._active_goal_id, "")
+        self.assertIsNone(self.a._planner_script)
+
+    def test_a_recording_failure_still_closes_the_goal(self):
+        """A broken recorder must not leave the goal forever open."""
+        self._write_executing_plan()
+        plan_store = sys.modules["plan_store"]
+        with mock.patch.object(plan_store, "write",
+                               side_effect=OSError("disk gone")):
+            with mock.patch("builtins.print"):
+                self.a._close_result_goal("goal-9", {"done": True, "text": "ok"})
+        self.assertEqual(self.a._active_goal_id, "",
+                         "a recording error left the goal open")

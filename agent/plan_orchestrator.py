@@ -382,8 +382,12 @@ def execute_task(
                 # goal gone and the script unbound (agent.py:1395) before its
                 # wait could end. The plan stays "executing" -- deliberately
                 # not a terminal status -- so the goal outlives the bind and
-                # the script is re-ticked on every pass until it reports done
-                # or the goal's deadline arrives.
+                # the script is re-ticked on every pass until it reports
+                # done:true (the only close) or the runner gives up on the
+                # task (run_round_trip's task_timeout_s). Nothing in THIS
+                # process bounds a plan left executing; a bot that dies
+                # post-bind leaves the plan executing on disk until the
+                # runner stops the pod.
                 plan.status = "executing"
                 plan.meta["handed_to_script"] = True
                 telemetry.push(bot_name, "script",
