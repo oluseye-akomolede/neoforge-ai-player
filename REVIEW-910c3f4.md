@@ -68,10 +68,14 @@ Affected suites at the rev, bounded: `test_agent_script_branch` +
    four green. Worth a test that asserts the read happens before the unbind.
 
 2. **The builder's full-suite sentence ("1369 tests, same 30 pre-existing
-   failures as parent") I did not independently confirm** in this review — the
-   affected suites are green, which is what this change can be judged on. I
-   ran the full agent suite separately; if it disagrees with that number the
-   builder should say so.
+   failures as parent") — confirmed after the review was written.** My own
+   bounded `unittest discover` at the rev: `Ran 1369 tests`,
+   `FAILED (failures=29, errors=1)` = 30 red, the same figure. None of the 30
+   names the script-close path (`close`, `script_goal`, `record.*complete`,
+   `done_true` all miss). The log also carries `RangeError:
+   WebAssembly.Memory()` lines from the Node under the 4 GB virtual-memory
+   cap — that is the known Node exception, not a test failure; do not read
+   those as reds.
 
 ## Bookkeeping — accepted
 
