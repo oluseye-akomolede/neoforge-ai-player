@@ -215,7 +215,10 @@ A plan is only as good as the runner that executes it. When `script_mode(bot_nam
 reports `offered=True` (`agent/planner.py:271` — the bot is named in `SCRIPT_BOTS`
 and a `SCRIPT_RUNNER_URL` is set), the runner MUST also carry the token the runner
 requires, or the script call fails at execution with
-`no runner token configured (RUNNER_TOKEN unset)` (`agent/script_tick.py:881`).
+`no runner token configured (RUNNER_TOKEN unset)`. The decision is the branch at
+`agent/script_tick.py:1319-1320` (`if SCRIPT_RUNNER_URL and not runner_token():
+return False, ...`); `:881` is only the wording function `no_token_detail()`, so
+cite the branch when pointing at where the call is refused.
 
 That failure is silent to the planner: the model, seeing `offered=True`, plans a
 `wants_script: true` reply; the runner then refuses the bind, the plan has zero
