@@ -871,6 +871,32 @@ def result_verdict(text):
     return done
 
 
+def _result_done(text):
+    """The script's own `done` flag, for the per-tick result log.
+
+    Deliberately the SAME classifier the result slot uses (`result_verdict`),
+    so the log cannot disagree with what the consumer acts on. None means the
+    script did not say -- not that it said false.
+    """
+    return result_verdict(text)
+
+
+def _result_reason(text):
+    """The `reason` field of a reported result, or None.
+
+    Read for the log only: the `reason` is the human-readable half of a
+    `{done, reason}` report, and r12s1's "waiting for night" was the whole
+    signal that the script had not reached dawn.
+    """
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return parsed.get("reason")
+
+
 def no_runner_detail():
     """One wording, used by both the constructor check and the tick."""
     return "no SCRIPT_RUNNER_URL configured"
@@ -1412,6 +1438,7 @@ class ScriptTick:
         # an over-size string reaching the planner. Re-cutting in-range text
         # is a no-op.
         self._hold_result(result)
+        self._log_script_result()
 
         # Two shapes meet here: the runner's and the binder's. Translate first,
         # then bind, keeping the runner's seq beside each bound action so the
@@ -1481,6 +1508,35 @@ class ScriptTick:
             self.last_result = {"text": text,
                                 "truncated": bool(reported.get("truncated")) or cut,
                                 "ok": result_verdict(text)}
+
+    def _log_script_result(self):
+        """Print what the script returned, once per tick that returned.
+
+        Read-only, and deliberately outside the dumped script source: r12s1
+        ticked past dawn with `is_night=False` for 165 passes and left no
+        trace of what the script returned, so "returned done:false",
+        "returned nothing" and "returned a result that was discarded before
+        it was held" were all indistinguishable. This line separates them.
+
+        `repr` for the reason, not cosmetic: it keeps an absent reason
+        (`None`) distinct from an empty string. A tick that returned nothing
+        is reported as such, so the absence is visible rather than reading as
+        a `done:false`.
+
+        Called AFTER `_hold_result`, so it reports the result that was
+        actually held rather than the one that was meant to be.
+        """
+        held = self.last_result
+        if held is None:
+            print(f"[{getattr(self, '_bot', '?')}/script] result: none "
+                  "(the script returned no result this tick)")
+            return
+        text = held.get("text")
+        # The goal id is NOT logged here: ScriptTick does not own the goal.
+        # The agent's consumer logs it, where it is actually resolved.
+        print(f"[{getattr(self, '_bot', '?')}/script] result: "
+              f"done={_result_done(text)!r} ok={held.get('ok')!r} "
+              f"reason={_result_reason(text)!r}")
 
     def _log_world_clock(self, envelope):
         """Print the world clock this tick was decided on, once per tick.

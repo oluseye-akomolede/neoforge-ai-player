@@ -563,12 +563,22 @@ added or raised, and grading is unchanged.
 #### Scenario: A wait that is reported alongside a non-awaited IDLE is still a wait
 - GIVEN a bound script whose daytime tick dispatches only the not-awaited `IDLE`
   and reports `done: false` with a reason
-- WHEN that repeats past `SCRIPT_IDLE_MAX` consecutive passes
+- WHEN that repeats for fewer than `SCRIPT_IDLE_MAX` consecutive passes
 - THEN the script is still bound to the goal
-- AND the idle run is reset on each such pass because the script reported a wait,
-  exactly as it already is for a script that dispatches nothing
+- AND the idle run ACCRUES across such passes rather than being reset on each
+  one, so the bound below can be reached
 - AND a test asserting this reddens if a reported wait is only honoured when the
   tick dispatched no actions at all
+
+#### Scenario: A wait reported alongside a non-awaited IDLE is still bounded
+- GIVEN a bound script whose tick dispatches only the not-awaited `IDLE` and
+  reports `done: false`, forever
+- WHEN it reaches `SCRIPT_IDLE_MAX` consecutive such passes
+- THEN the goal is yielded to the planner so the wait cannot outlive the bound
+- AND the idle run restarts from zero, so one further period yields once more
+  rather than every pass after the bound
+- AND a test asserting this reddens if the idle run is reset on the same pass it
+  is counted, which leaves the counter unable to exceed one
 
 ### Requirement: A script tick records the world clock it was decided on
 

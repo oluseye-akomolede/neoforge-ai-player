@@ -3440,16 +3440,31 @@ class UnawaitedIdleDoesNotCountAsSpinTest(unittest.TestCase):
 
         return Stub()
 
-    def test_five_idle_ticks_do_not_yield_the_script(self):
-        """KILLS: counting an unawaited IDLE toward the spin bound. Five is
-        exactly SCRIPT_REPEAT_MAX, so the old behaviour yielded on tick 5."""
+    def test_five_idle_ticks_do_not_count_as_spin(self):
+        """KILLS: counting an unawaited IDLE toward the SPIN bound. Five is
+        exactly SCRIPT_REPEAT_MAX, so the old behaviour spun on tick 5.
+
+        Narrowed when the idle+wait requirement landed. This fixture's stub
+        reports `{done:false, reason:"waiting for night"}` -- the r12s1 shape --
+        so under "A tick that only idles and reports a wait is a reported wait"
+        it ALSO trips the IDLE bound at SCRIPT_IDLE_MAX and yields. That is the
+        other requirement working, not this one regressing. Asserting
+        `yields == []` conflated the two bounds; this test guards the SPIN
+        bound, so it asserts that bound specifically.
+        """
         self.a._script_tick = self._idle_script()
         with mock.patch("builtins.print"):
             for _ in range(6):
                 self.a._run_script_tick()
-        self.assertEqual(self.yields, [],
-                         "a script that correctly stood idle for six ticks "
-                         f"was yielded: {self.yields}")
+        self.assertFalse(
+            any("spin" in r for r in self.yields),
+            "an unawaited IDLE was counted toward the SPIN bound -- the "
+            f"r11s1 regression: {self.yields}")
+        # The idle bound firing is a different requirement, and it must say so
+        # in its own words so the two are never read as one.
+        for r in self.yields:
+            self.assertIn("idle:", r,
+                          f"unexpected yield outside the idle bound: {r!r}")
         self.assertTrue((getattr(self.a, "_planner_script", "") or "").strip(),
                         "the idle script was unbound")
 
@@ -3540,3 +3555,275 @@ class ScriptWorldClockIsLoggedTest(unittest.TestCase):
         except Exception:
             pass  # later stages need a runner; the call site is what we check
         logged.assert_called_once()
+
+
+class AnIdleOnlyTickThatReportsAWaitIsAReportedWaitTest(unittest.TestCase):
+    """r12s1 shape: the script waits AND idles, so the exemption never fired.
+
+    Script ed6f5db3 issued `api.do("IDLE")` on every daytime tick while
+    returning `{done:false, reason:"Waiting for night to fall"}`. The
+    reported-wait exemption sits inside `if not actions:` (agent.py:4353), and
+    an IDLE makes `actions` non-empty, so a script that waited correctly still
+    idle-yielded at SCRIPT_IDLE_MAX and lost the goal before dawn.
+
+    The spec requirement is "A tick that only idles and reports a wait is a
+    reported wait". The bound still applies, so an endless wait cannot hold
+    the goal forever.
+    """
+
+    def setUp(self):
+        agent_mod = _agent_module()
+        self.agent_mod = agent_mod
+        self.a = agent_mod.BotRunner.__new__(agent_mod.BotRunner)
+        self.a._lock = threading.Lock()
+        self.a.name = "Scout"
+        self.a.profile = {}
+        self.a._script_say_guard = agent_mod.ScriptSayGuard()
+        self.a._script_loaded = True
+        self.a._script_halted_for_stop = False
+        self.a._script_hold = None
+        self.a._script_idle_run = 0
+        self.a._script_active_run = 0
+        self.a._planner_script = "while(true){}"
+        self.a._active_goal_id = "goal-1"
+        self.a._result_slot = self.agent_mod.ResultSlot()
+        self.a._l3_orchestrator_dispatch = mock.Mock(
+            return_value="SENT IDLE idle (not awaited)")
+        self.a._plan_steps = []
+        self.a._plan_instruction = "survive one night"
+        self.yields = []
+        self.a._yield_script_to_planner = lambda reason: self.yields.append(reason)
+
+    def _idle_script(self, text='{"done": false, "reason": "Waiting for night to fall"}'):
+        """A tick whose ONLY action is a script IDLE, carrying `text` as the
+        script's reported result.
+
+        The action dict is produced by the REAL translate+bind path
+        (`{"seq","call","directive","args"}` -> `{"kind":"IDLE"}`) rather than
+        hand-written, and asserted here: a fixture that names its own shape can
+        pass while the producer emits a different one.
+        """
+        from script_tick import translate_runner_actions
+        from action_binding import bind_actions
+        pairs, refs, _ = translate_runner_actions(
+            [{"seq": 1, "call": "do", "directive": "IDLE", "args": {}}])
+        bound, bind_refs = bind_actions([b for b, _ in pairs])
+        self.assertEqual(refs, [], "fixture: the IDLE record was refused")
+        self.assertEqual(bind_refs, [], "fixture: the IDLE did not bind")
+        self.assertEqual(bound, [{"kind": "IDLE"}], "fixture: not an IDLE")
+
+        class Stub:
+            last_result = {"text": text, "truncated": False}
+            last_deliveries = []
+            last_action_seqs = [1]
+
+            def tick(_self):
+                return (True, list(bound), [], "ok")
+
+        return Stub()
+
+    def _ticks(self, n):
+        with mock.patch("builtins.print"):
+            for _ in range(n):
+                self.a._run_script_tick()
+
+    def test_an_idle_that_reports_a_wait_does_not_yield_before_the_bound(self):
+        """KILLS: treating an idle+wait tick as work.
+
+        Under SCRIPT_IDLE_MAX ticks WITHOUT setting `_script_idle_run` from the
+        test, so the assertion is about the production counter, not the
+        fixture's. Every tick here is below the bound, so none may yield.
+        """
+        self.a._script_tick = self._idle_script()
+        self._ticks(self.agent_mod.SCRIPT_IDLE_MAX - 1)
+        self.assertEqual(self.yields, [],
+                         "a script that idled AND reported a wait for "
+                         f"{self.agent_mod.SCRIPT_IDLE_MAX - 1} ticks, all "
+                         f"below the bound, was yielded: {self.yields}")
+        # The run must have ACCUMULATED, not been reset each tick. This is the
+        # defect the first draft of this change shipped: reset-then-count on
+        # consecutive lines cancels, so the counter could only ever reach 1
+        # and the bound below could never fire.
+        self.assertEqual(self.a._script_idle_run,
+                         self.agent_mod.SCRIPT_IDLE_MAX - 1,
+                         "the idle run did not accumulate across idle+wait "
+                         "ticks, so the bound can never fire")
+
+    def test_an_idle_that_reports_a_verdict_is_not_a_wait(self):
+        """The exemption must not swallow a finished or failed script. Only an
+        explicit `done:false` is a reported wait (`result_verdict`); `done:true`
+        is a met goal and plain text carries no verdict at all.
+
+        Observed through ACCUMULATION, which is exactly what the exemption
+        changes. Such a tick falls through to the dispatch path, and that path
+        already resets the idle run ("Dispatching anything resets the idle
+        run"), so it never accrues and never yields -- a pre-existing rule this
+        requirement does not touch and must not claim. Asserting a yield here
+        would be asserting the bound on a path that never had one. What must
+        hold is the NEGATIVE of the exemption: the counter stays down, so the
+        tick is treated as work rather than as a wait.
+        """
+        for text in ('{"done": true, "reason": "Survived the night"}',
+                     "no verdict here"):
+            with self.subTest(text=text):
+                self.yields = []
+                self.a._script_idle_run = 0
+                self.a._script_tick = self._idle_script(text=text)
+                self._ticks(self.agent_mod.SCRIPT_IDLE_MAX + 1)
+                self.assertEqual(
+                    self.a._script_idle_run, 0,
+                    f"{text!r} is not a reported wait, so the exemption must "
+                    "not classify it as one; the idle run accrued to "
+                    f"{self.a._script_idle_run}")
+
+    def test_an_unbounded_wait_still_yields_eventually(self):
+        """A reported wait is not immortal: at SCRIPT_IDLE_MAX the goal is
+        yielded so the planner can re-plan rather than respin forever.
+
+        And it yields ONCE per bound period, not on every tick from the bound
+        on -- a re-plan per waiting tick is the respin the bound exists to end.
+        """
+        self.a._script_tick = self._idle_script()
+        self._ticks(self.agent_mod.SCRIPT_IDLE_MAX)
+        self.assertEqual(len(self.yields), 1,
+                         "exactly one yield is due at the bound; got "
+                         f"{self.yields}")
+        # Six more waiting ticks = one more full period = exactly one more
+        # yield. Three ticks past it must not add any.
+        self._ticks(self.agent_mod.SCRIPT_IDLE_MAX + 1)
+        self.assertEqual(len(self.yields), 2,
+                         "the bound did not restart after the yield, so the "
+                         f"planner is re-spun every tick: {len(self.yields)} "
+                         "yields")
+
+
+class TheScriptResultIsLoggedPerTickTest(unittest.TestCase):
+    """Requirement: a script tick logs the result it produced (r12s1).
+
+    r12s1 could not be diagnosed offline because the script's own result was
+    never logged: the trial printed clock lines and nothing else, so "reported
+    done:false" and "reported nothing" were indistinguishable. Read-only.
+    """
+
+    def test_the_script_tick_logs_done_reason(self):
+        """Driven through the REAL tick, not by calling the logger.
+
+        Calling `_log_script_result()` directly passes with the call site
+        deleted -- verified: removing `self._log_script_result()` from `tick()`
+        left the direct-call version green. The requirement is that a tick
+        LOGS its result, so the tick is what has to run.
+        """
+        script_tick = importlib.import_module("script_tick")
+        wire = {"contract_version": 1, "status": "ok", "script_revision": "r",
+                "actions": [], "cpu_ms": 1, "wall_ms": 2, "host_calls": 0,
+                "heap_peak_bytes": 0, "memory_out": None, "logs": [],
+                "logs_dropped": 0, "cold": False,
+                "result": {"text": '{"done": true, "reason": "survived the night"}',
+                           "truncated": False}}
+        st = script_tick.ScriptTick(_Any(), "Scout", "api.log('hi')",
+                                    post=lambda path, data=None, **kw: wire)
+        lines = []
+        with mock.patch("builtins.print",
+                        side_effect=lambda *a, **k: lines.append(" ".join(map(str, a)))):
+            st.tick()
+        text = "\n".join(lines)
+        self.assertIn("result:", text,
+                      "a tick that produced a result did not log it")
+        self.assertIn("done=True", text, f"the result line did not report done: {text}")
+        self.assertIn("survived the night", text,
+                      f"the result line did not report the reason: {text}")
+
+    def test_a_missing_result_is_visibly_missing(self):
+        """An absent result must not read as a verdict.
+
+        r12s1's whole question was whether the script returned `done:false` at
+        dawn or returned nothing. Those must differ on the log, so the absence
+        gets its own word ("none") rather than a `done=` field populated with
+        a null that a reader would parse as "not done".
+        """
+        script_tick = importlib.import_module("script_tick")
+        tick = script_tick.ScriptTick.__new__(script_tick.ScriptTick)
+        tick._bot = "Scout"
+        tick.last_result = None
+        lines = []
+        with mock.patch("builtins.print",
+                        side_effect=lambda *a, **k: lines.append(" ".join(map(str, a)))):
+            tick._log_script_result()
+        text = "\n".join(lines)
+        self.assertIn("result: none", text,
+                      "an absent result was not visibly absent")
+        self.assertNotIn("done=false", text,
+                         "an absent result must not read as a done:false "
+                         f"verdict: {text!r}")
+
+
+class TheResultConsumerIsNotSilentTest(unittest.TestCase):
+    """Requirement: every return in the result-consumer path is observable.
+
+    r12s1 logged ZERO `[Evaluator/result]` lines for a whole trial, so "nothing
+    was ever held" could not be told from "held and consumed". The
+    goal-changed line already existed; the early returns did not.
+    """
+
+    def setUp(self):
+        agent_mod = _agent_module()
+        self.agent_mod = agent_mod
+        self.a = agent_mod.BotRunner.__new__(agent_mod.BotRunner)
+        self.a.name = "Scout"
+        self.a._result_slot = agent_mod.ResultSlot()
+        self.a._plan_steps = []
+
+    def _lines(self, fn):
+        out = []
+        with mock.patch("builtins.print",
+                        side_effect=lambda *a, **k: out.append(" ".join(map(str, a)))):
+            fn()
+        return "\n".join(out)
+
+    def test_an_empty_slot_says_so(self):
+        text = self._lines(self.a._maybe_plan_on_result)
+        self.assertIn("/result]", text,
+                      f"an empty result slot returned silently: {text!r}")
+
+    def test_a_held_result_says_so(self):
+        self.a._result_slot.store("goal-1", {"text": "x"}, "continue")
+        self.a._plan_steps = [{"step": 1}]
+        text = self._lines(self.a._maybe_plan_on_result)
+        self.assertIn("/result]", text,
+                      f"a result held for a running planner returned silently: {text!r}")
+
+    def test_a_consumed_result_names_the_goal_it_was_matched_to(self):
+        """The requirement logs `done, reason, AND the goal id it is held
+        under`. The done path and the delivery line each name a goal, but a
+        result that is consumed and then refused by the caps -- or whose
+        trigger is not `done` -- used to pass through naming none, so "held
+        under a stale goal id" and "held under the right one" read the same.
+        r12s1 asked that question of a dawn result and the log could not
+        answer it.
+        """
+        self.a._active_goal_id = "goal-7"
+        self.a._result_slot.store("goal-7", {"text": '{"done": false}'},
+                                  "continue")
+        # Assert at the point the line is printed rather than after a full
+        # dispatch: this fixture models the consumer up to the decision, and
+        # `_plan_with_result` needs a bound planner it does not have. Stopping
+        # here keeps the test on the line it pins instead of testing the
+        # dispatch machinery as a side effect.
+        out = []
+        with mock.patch("builtins.print",
+                        side_effect=lambda *a, **k: out.append(" ".join(map(str, a)))):
+            with mock.patch.object(self.a, "_plan_with_result"):
+                self.a._maybe_plan_on_result()
+        text = "\n".join(out)
+        # Pin the `consumed` line BY NAME. The `delivering` line further down
+        # also carries the goal id and predates this requirement, so a bare
+        # "goal-7 appears somewhere" assertion passes with the new line
+        # deleted -- mutant-tested: it survived. The consumed line is the one
+        # that fires on EVERY held result, including the ones the caps then
+        # refuse and the ones whose trigger is not `done`, which is exactly
+        # the silence that made r12s1's missing dawn result unanswerable.
+        consumed = [l for l in out if "consumed" in l]
+        self.assertEqual(len(consumed), 1,
+                         f"the consumed-result line did not print once: {text!r}")
+        self.assertIn("goal-7", consumed[0],
+                      f"the consumed-result line did not name its goal: {text!r}")

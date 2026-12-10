@@ -1328,9 +1328,14 @@ class BotRunner:
         """
         slot = self._result_slot
         if not slot.has_pending():
+            # Silent until 2026-12-10: r12s1 logged 0 result-consumer lines
+            # for a whole trial, so "nothing was ever held" and "held and
+            # consumed" were indistinguishable. Read-only.
+            print(f"[{self.name}/result] idle: slot empty")
             return
         if self._plan_steps:
             # Already planning a goal: queue into the one slot, do not call.
+            print(f"[{self.name}/result] held: planner already running")
             return
         goal_id = self._current_result_goal_id()
         pending_goal, value, trigger = slot.peek()
@@ -1342,6 +1347,15 @@ class BotRunner:
             print(f"[{self.name}/result] dropped: goal changed")
             slot.clear()
             return
+        # One line per consumed result naming the goal it was matched to. The
+        # `done` path below and the delivery line at the end each name a goal,
+        # but a result that reaches here and is then refused by the caps, or
+        # whose trigger is not `done`, used to pass through without saying
+        # WHICH goal it belonged to -- so "held under a stale goal id" and
+        # "held under the right one" read the same. r12s1 asked exactly that
+        # question of a dawn result and the log could not answer it.
+        print(f"[{self.name}/result] consumed {trigger} result for goal "
+              f"{goal_id!r}")
         if trigger == "done":
             # A done result CLOSES its goal. Handing it to the orchestrator
             # made the planner decompose the text "Script result (done): ..."
@@ -1361,6 +1375,7 @@ class BotRunner:
             # No rate cap or cooldown remains (owner A2); the only refusal left
             # here is a result whose goal is gone, handled above, so this is a
             # belt-and-braces branch rather than a live path.
+            print(f"[{self.name}/result] refused by caps: {reason}")
             return
         goal_id_used, value, trigger = slot.peek()
         slot.record_call()
@@ -4443,6 +4458,41 @@ Respond with ONLY a JSON array. Example:
             # raising, so it is also the honest place to learn whether anything
             # actually ran.
             print(f"[{self.name}/script] {len(actions)} action(s) this tick")
+            # A tick whose ONLY actions are not-awaited script IDLEs is the
+            # bot standing still -- it dispatched nothing the mod acts on. If
+            # that tick also REPORTS a wait, it is a reported wait exactly as
+            # the silent case above, and treating it as work is what r12s1
+            # measured: script ed6f5db3 issued `api.do("IDLE")` every daytime
+            # tick while returning `{done:false, reason:"Waiting for night to
+            # fall"}`, and idle-yielded at 5 ticks despite saying, every tick,
+            # that it was waiting. The exemption above is inside `if not
+            # actions:`, so a script that waits AND idles never reached it.
+            _only_unawaited_idle = all(
+                isinstance(a, dict) and _is_idle_kind(a) for a in actions)
+            if _only_unawaited_idle and _reported_a_wait(
+                    getattr(st, "last_result", None)):
+                # An ACTIVE-run reset only: the wait is the goal and must not
+                # accrue to the ACTIVE directive bound. The IDLE run is NOT
+                # reset -- resetting it here and then counting on the next
+                # line would make the two cancel, so `_script_idle_run` could
+                # only ever reach 1 and the bound below could never fire. That
+                # is why the silent reported-wait branch at :4411 (reset, note,
+                # return) has NO bound at all despite its own comment; this
+                # branch is the one the lead's ruling requires to keep one.
+                self._script_active_run = 0
+                self._note_script_idle()
+                if self._has_active_goal() and self._note_script_idle_tick():
+                    # Reset the run BEFORE yielding, exactly as the ACTIVE
+                    # bound above does: the yield hands the goal to the
+                    # planner, and re-yielding on every later tick would spawn
+                    # a re-plan per tick for as long as the script kept
+                    # waiting -- the same respin this bound exists to end.
+                    self._script_idle_run = 0
+                    self._yield_script_to_planner(
+                        f"idle: dispatched nothing but an IDLE for "
+                        f"{SCRIPT_IDLE_MAX} consecutive ticks while its goal "
+                        "was unfinished")
+                return False
             # Dispatching anything resets the idle run: the bound is consecutive
             # idle ticks, and a script that acts at all is not the hung wait it
             # exists to catch.
