@@ -208,3 +208,99 @@ step list was never the thing that ran.
 - WHEN L2 handles the plan
 - THEN it runs those steps exactly as it does today
 - AND the zero-subtask rule does not apply
+
+### Requirement: A bot offered script mode must be able to run the script it is offered
+
+A plan is only as good as the runner that executes it. When `script_mode(bot_name)`
+reports `offered=True` (`agent/planner.py:271` — the bot is named in `SCRIPT_BOTS`
+and a `SCRIPT_RUNNER_URL` is set), the runner MUST also carry the token the runner
+requires, or the script call fails at execution with
+`no runner token configured (RUNNER_TOKEN unset)` (`agent/script_tick.py:881`).
+
+That failure is silent to the planner: the model, seeing `offered=True`, plans a
+`wants_script: true` reply; the runner then refuses the bind, the plan has zero
+subtasks, and the trial fails `bad_plan` — not because the bot cannot survive the
+night, but because the harness offered a surface it could not execute. In the r7
+run this fired in all five trials: `RUNNER_TOKEN unset` 5 of 5
+(`/tmp/eval-trial-logs/r7s*/agent.log`) and `script bind refused` 5 of 5.
+
+The eval deployment MUST satisfy ONE of these, and the choice MUST be recorded so
+a reader can tell which one was taken:
+
+1. **Provide the token to the eval pod.** The token already exists as the K8s
+   secret `agent-script-runner-token` key `minecraft` (referenced in the production
+   deployment at `deploy/agent-deployment.prod-step4.yaml:76`). Bind the same
+   secret into the eval pod's `RUNNER_TOKEN` env by `secretKeyRef`. NO value is
+   copied into any file, patch, or report: the binding is a reference, and the
+   secret stays the single source of truth. This is the recommended path — it
+   keeps the script surface the plan was measured with and removes the mismatch.
+
+2. **Turn script mode off for the eval pod.** Leave `RUNNER_TOKEN` unset AND make
+   `script_mode` return `offered=False` for the eval bot (unset `SCRIPT_BOTS`, or
+   do not name the eval bot in it). Then the plan prompt never offers a script
+   (`agent/l3_planner.py:863` passes `offered` into `render_plan_prompt`, whose
+   script section is empty when `offered` is false), so the model plans steps and
+   never reaches the runner refusal.
+
+Option 1 is recommended because the eval's purpose is to measure the shipped
+surface, and the shipped bots run with scripts. Option 2 measures a different
+product than production ships. Whichever is chosen, the invariant that matters is
+the next requirement: a script the runner refuses must never be the reason a plan
+fails.
+
+The deployment MUST also be self-checking: when `script_mode` would report
+`offered=True`, the runner's token MUST be present, so the offer and the ability
+to honour it are decided together rather than a week apart. A single startup
+assertion — `offered implies token present` — reddens the pod at boot instead of
+turning into five `bad_plan` trials.
+
+#### Scenario: Offered script mode with no token is refused at startup, not silently
+- GIVEN `script_mode(bot)` would return `offered=True`
+- AND `RUNNER_TOKEN` is empty
+- WHEN the bot starts
+- THEN the mismatch is reported at startup, naming that script mode is offered
+  but the runner token is unset
+- AND it is not deferred to a `script bind refused` at the first script plan
+
+#### Scenario: The eval pod carries the runner token by secret reference
+- GIVEN the eval deployment uses option 1
+- WHEN the pod spec is read
+- THEN `RUNNER_TOKEN` is bound by `secretKeyRef` to
+  `agent-script-runner-token`/`minecraft`
+- AND no token value appears in the pod spec, the repo, or any trial report
+
+### Requirement: A refused script falls back to a step plan instead of failing
+
+When a plan asks for a script (`wants_script: true`) and the runner refuses the
+bind — because the token is absent, the program is not bindable, or the surface is
+off — the plan MUST NOT fail outright. The zero-subtask requirement above says a
+plan with no work never closes `complete`; it does not say the plan must fail. The
+plan layer MUST first give the goal a second, script-free chance.
+
+The fallback, in order: re-ask the plan call with the script surface withheld
+(`offered=False`), so the model produces a step plan for the same goal; run that
+step plan exactly as any other. Only if that second plan ALSO yields no work does
+the plan fail, with a reason naming the refused script. This keeps the honest-fail
+rule — a plan with genuinely nothing to do still fails — while not discarding a
+goal the bot can achieve with steps just because one transport was unavailable.
+
+This is the smallest change that turns the r7 `bad_plan` failures into trials the
+bot actually attempts: the first plan is already a valid plan of the goal; the
+fallback simply re-derives it through the surface that is available. It moves
+`survive_night` from "failed because the harness offered a script it could not run"
+to "attempted on the step surface", which is what a player-side production bot with
+no runner does today.
+
+#### Scenario: A script refused by the runner is re-planned without a script
+- GIVEN the plan call returns `wants_script: true`
+- AND the script call is refused (no token, or not bindable)
+- WHEN L2 handles the plan
+- THEN it re-asks the plan with the script surface withheld
+- AND it runs the resulting step plan if it has steps
+- AND it does not exit the trial on the first refusal
+
+#### Scenario: A fallback with no work still fails honestly
+- GIVEN a script plan is refused and the script-free re-plan also yields no steps
+- WHEN L2 handles the second plan
+- THEN the plan fails with a reason that names the refused script
+- AND it is not closed `complete`

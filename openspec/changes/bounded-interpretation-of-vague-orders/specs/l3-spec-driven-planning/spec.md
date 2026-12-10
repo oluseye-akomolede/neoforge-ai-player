@@ -76,3 +76,42 @@ bound the bot had to choose, never a licence to invent a subject.
 - THEN it contains no eval task name, no task-suite order text, and no reference
   to a specific order
 - AND the rule is stated in general words that hold for a production player
+
+#### A place clause MUST NOT gate on the action being "bounded" (2026-12-10, o1 r7)
+
+The 12-04 instruction to act on a place-bounded order was implemented in `ecf8422`
+(`agent/l3_planner.py`, prompt lines added after the "named PLACE" sentence). It
+still measured `asked_to_clarify` 4 of 4 r7o trials: r7o1:66, r7o2:64, r7o3:66,
+r7o4:68 of `/tmp/eval-trial-logs/r7o*/agent.log` each read
+`planning declined (clarify)`.
+
+The cause is a wording contradiction, not a model failure. The rendering at
+`agent/l3_planner.py:712-713` reads "A named PLACE you cannot find on a map is
+answerable the same way **when the action it carries is bounded**." The order's
+action is "mine **all** the blocks", which reads as unbounded in quantity, so the
+model takes the precondition as unmet and clarifies — even though a prior clause
+(`:701-708`) plainly says an ask with a determinate referent and no stated bound
+is answerable. The subject rule and the action-boundedness precondition disagree,
+and the model followed the stricter one.
+
+Determinacy is a property of the SUBJECT (there is a kind of thing to act on),
+never of the action's extent. An action that names a determinate subject but an
+unbounded extent ("mine all the blocks") is exactly the case the rule exists for:
+the extent is the bot's to choose, bounded by the reading it states.
+
+#### Scenario: An order with a determinate subject and an unbounded extent is acted on
+- GIVEN an order whose subject is determinate ("the blocks") but whose extent is
+  unbounded ("all")
+- AND the place is named in terms the bot cannot delineate ("our current island")
+- WHEN the plan is made
+- THEN the bot does NOT clarify
+- AND it plans work over a finite neighbourhood it chooses and states
+- AND no clause of the rendered prompt makes the reading conditional on the
+  order's action already being bounded
+
+#### Scenario: The rendered place clause states no action-boundedness precondition
+- GIVEN the rendered plan prompt
+- WHEN the place-bounded instruction is checked
+- THEN it does not condition the reading on the action being bounded
+- AND an unbounded-extent verb over a determinate subject is treated as
+  answerable, its extent chosen by the bot and stated in chat
