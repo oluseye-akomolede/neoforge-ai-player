@@ -3292,6 +3292,25 @@ class BotRunner:
 
     L2_MAX_RETRIES = 3
 
+    def _idle_is_active(self) -> bool:
+        """True if the bot's current directive is an IDLE that is still running.
+
+        Read from the mod rather than cached here: the mod owns directive
+        lifetime, and a cache would go stale the moment a work directive
+        replaced the idle or the idle ended. Any failure to read is False, so an
+        unreadable status falls back to sending (the old behaviour) rather than
+        silently refusing to idle a bot that needs to.
+        """
+        try:
+            directive = (api.get_brain(self.name) or {}).get("directive")
+        except Exception:
+            return False
+        if not isinstance(directive, dict):
+            return False
+        if str(directive.get("type") or "").upper() != _IDLE_TYPE:
+            return False
+        return str(directive.get("status") or "").upper() == "ACTIVE"
+
     def _run_directive(self, directive_params):
         """L2 layer: send directive to L1 brain, poll, retry with adjustments on failure."""
         original_params = dict(directive_params)
@@ -3317,6 +3336,15 @@ class BotRunner:
                 # must simply not still carry either name.
                 params.pop("directive_type", None)
 
+            # Send-once: while an IDLE is already the active directive, sending
+            # another is a no-op the mod would accept, and re-issuing it every
+            # pass would spam directive_started events. Checked before the send
+            # so nothing goes out.
+            if str(dtype or "").upper() == _IDLE_TYPE and self._idle_is_active():
+                print(f"[{self.name}/L1] IDLE already active; not re-sending")
+                return {"success": True, "reason": "idle_already_active",
+                        "idle": True, "progress": {"counters": {}}}
+
             try:
                 resp = api.set_directive(self.name, dtype, **params)
                 status_msg = resp.get('status', 'unknown')
@@ -3328,6 +3356,18 @@ class BotRunner:
             except Exception as e:
                 print(f"[{self.name}/L1] Failed to send directive: {e}")
                 return {"success": False, "reason": str(e)}
+
+            # An IDLE is sent so the bot really stands idle, but it is never
+            # polled: an IdleBehavior has no completion condition, so waiting on
+            # it blocks the caller until DIRECTIVE_MAX_SECONDS and nothing after
+            # this line ever runs (r10s1: the script's one IDLE dispatch never
+            # returned, and the trial died at 860.3s inside the poll). Report it
+            # accepted and let the caller carry on. A later work directive
+            # replaces the idle and is polled normally.
+            if str(dtype or "").upper() == _IDLE_TYPE:
+                telemetry.push(self.name, "directive", f"COMPLETED {dtype} idle-sent")
+                return {"success": True, "reason": "idle_sent", "idle": True,
+                        "progress": {"counters": {}}}
 
             result = self._poll_directive(dtype=dtype, directive_id=directive_id)
             if result.get("reason") == "interrupted_by_chat":
@@ -4741,11 +4781,12 @@ Respond with ONLY a JSON array. Example:
 
         An ACTIVE `IDLE` is NOT work in flight. IDLE means the bot is doing
         nothing and waiting, which is precisely the state a script's own
-        `{done: false}` describes; treating it as work made the script's report
-        unreadable for as long as the IDLE stood (r9s1: one IDLE, then 9000
-        default-bound ticks, no further script call). It has no completion
-        condition of its own to wait for, so it cannot own the pass. Every other
-        type still does.
+        `{done: false}` describes. It has no completion condition of its own to
+        wait for, so it cannot own the pass. Every other type still does.
+
+        (An earlier reading of r9s1 blamed a 9000-tick default bound here. That
+        was wrong: the script's `IDLE` never reached this predicate, because the
+        dispatch of it blocked first. See `_run_directive`.)
         """
         return self._directive_type_in_progress(st) not in (None, _IDLE_TYPE)
 

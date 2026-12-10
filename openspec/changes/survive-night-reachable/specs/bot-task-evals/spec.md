@@ -333,10 +333,10 @@ found. Staying put and avoiding mobs.`, and the trial recorded `deaths 0`,
 night.
 
 `_run_script_tick` returning `False` for a tick that dispatched no actions and
-reported a wait (`agent/agent.py:4275-4295`) is correct and stays as it is: the
+reported a wait (`agent/agent.py:4312-4335`) is correct and stays as it is: the
 tick genuinely did not handle the pass, so L1 must be free to run. The result
 slot carries the intended contract — a `done: false` result is delivered nowhere
-and the binding is kept (`agent/agent.py:4002-4017`) — so the contract holds only
+and the binding is kept (`agent/agent.py:4064-4116`) — so the contract holds only
 while a later tick reaches it.
 
 So the loop MUST re-enter the script for every pass while the goal is
@@ -404,37 +404,56 @@ passes only by reaching dawn alive.
 
 ### Requirement: An IDLE order in flight does not take the pass from its script
 
-An `IDLE` directive means the bot is doing nothing and waiting. While the only
-directive in flight for a bound script's goal is an `IDLE`, the script MUST still
-be evaluated on every tick loop pass, so that its own reported result — not the
-idle directive's lack of one — decides what happens next. A directive that is
-real work still owns the pass and still keeps the script from running, exactly as
-it does today. This requirement changes only the `IDLE` case.
+An `IDLE` directive means the bot is doing nothing and waiting. A bound script
+that asks to idle MUST NOT have its tick pass held for that idle to finish: the
+`IDLE` is sent, so the bot really does stand idle, but the script's pass
+completes and its own reported result — not the idle directive's lack of one —
+decides what happens next. A directive that is real work is still waited on and
+still keeps the script from running, exactly as it does today. This requirement
+changes only the `IDLE` case.
 
-The r9s1 trial (`survive_night` on image `c11a9e3`, `/tmp/eval-trial-logs/
-r9s1-survive_night/agent.log`) shows the failure this requirement prevents. The
-script bound at `:148`, delivered its `say` lines (`:149`), dispatched one `IDLE`
-(`:150-151`) — and was never called again. `:146` records that in the very same
-tick the script had already reported `{done: false, reason: 'night still active;
-holding position'}`. The next 400 lines are L1 `Standing by` passes to an 845.5 s
-trial timeout.
+The r9s1 and r10s1 trials (`survive_night` on images `c11a9e3` and `d2a94f5`,
+`/tmp/eval-trial-logs/r9s1-survive_night/agent.log` and
+`r10s1-survive_night/agent.log`) show the failure this requirement prevents. The
+script bound, delivered its `say` lines, dispatched one `IDLE` — and was never
+called again. In r9s1 the same tick had already reported `{done: false, reason:
+'night still active; holding position'}` (`:146`); the following 400 lines are L1
+`Standing by` passes to an 845.5 s trial timeout. r10s1 shows the identical shape
+at 860.3 s.
 
-The mechanism is an ordering defect, not a missing call. The loop does re-enter
-the script (`agent/agent.py:4937`), but in `_run_script_tick` the reported-wait
-branch is only consulted when the tick dispatched no actions
-(`agent/agent.py:4313`). The `IDLE` dispatch made `actions` non-empty, so that
-branch was skipped; the `IDLE` then went out as a directive the mod marks
-`ACTIVE` (`agent/agent.py:4723`), and on the following pass the
-`_directive_in_progress` branch (`agent/agent.py:4278`) claimed the run instead.
-Because `IDLE` is deliberately not in `SCRIPT_DIRECTIVE_MAX_BY_TYPE`
-(`agent/agent.py:187-192`) it inherits the largest bound, 9000 ticks
-(`agent/agent.py:186`), so the goal is held under it long past the trial's own
-deadline and the script's report is never read.
+The mechanism is a blocking wait, not a missing call. The loop does re-enter the
+script, but the tick that dispatches `IDLE` never returns. `_run_script_tick`
+dispatches each action through `_l3_orchestrator_dispatch`
+(`agent/agent.py:4434`), which calls `_run_directive` (`:3314`, which sends the
+directive then polls it at `:3372`). `_poll_directive` waits for the directive to
+reach a terminal state, and an `IDLE` directive never does: by design it is
+"stand by" and stays running (`agent/plan_orchestrator.py:765`). So the first
+pass blocks inside the poll until `DIRECTIVE_MAX_SECONDS`
+(`agent/agent.py:2915`), and no later pass ever runs.
 
-The fix is therefore to decide whether a directive in flight is real work,
-rather than whether any directive is in flight. An `IDLE` in flight is treated
-as no work: the script is evaluated on that pass and its reported result is
-consulted. Any other directive type in flight keeps the pass.
+The earlier reading of this failure — that an `ACTIVE` `IDLE` directive held the
+goal under a 9000-tick bound — does not fit the evidence and is superseded. If
+the script were re-evaluated each pass it would dispatch an `IDLE` each pass and
+log one dispatch line each pass; the r10s1 trial shows exactly one dispatch line
+and then only the poll loop's own status reporting.
+
+The r10s1 trial (`survive_night` on image `d2a94f5`, digest `142ad9c5`,
+`/tmp/eval-trial-logs/r10s1-survive_night/agent.log`) shows this. `:168` is the
+script's single dispatch line for `IDLE`; `:169` is `_run_directive`'s
+"Directive sent: IDLE ... accepted (id=1)"; `:170` onward are `L1 Standing by`
+lines produced by the poll loop reporting the still-running directive. The log
+contains no `COMPLETED` or `FAILED` dispatch result at all, which is the
+signature of a dispatch that never returned. The trial ended at
+`elapsed_s = 860.3`, just under the 900 s directive deadline, so the harness
+killed the pod mid-wait before the deadline could fire.
+
+The fix: a script-dispatched `IDLE` is still sent to the mod, so the bot
+genuinely stands idle, but it is not waited on. The dispatch of an `IDLE`
+completes as soon as the directive is accepted, and the tick continues. An
+`IDLE` is not re-sent while one is already active; a later non-`IDLE` directive
+replaces it and is polled normally, exactly as any other work directive.
+
+The bound stays the goal's existing per-task deadline.
 
 The bounds in `SCRIPT_DIRECTIVE_MAX_BY_TYPE` and `SCRIPT_DIRECTIVE_MAX_TICKS`
 MUST NOT be changed by this requirement: an `IDLE` that never finishes is not
@@ -442,14 +461,28 @@ made acceptable by a shorter timer for it, and a repeated `IDLE` is bounded by
 the goal's existing per-task deadline rather than by a new one. No timeout is
 added or raised, and grading is unchanged.
 
-#### Scenario: A script is evaluated while only an IDLE is in flight (r9s1 shape)
-- GIVEN a bound script under an unfinished goal
-- AND its last tick dispatched an `IDLE` and reported `done: false`
-- WHEN the next tick loop pass runs
-- THEN the script is evaluated on that pass
-- AND its reported result is consulted
-- AND a test asserting the r9s1 log shape (one `IDLE`, then no further script
-  call until the deadline) reddens on today's code
+#### Scenario: A script is not held waiting for its IDLE (r10s1 shape)
+- GIVEN a bound script whose tick dispatches an `IDLE` and reports `done: false`
+- WHEN that tick finishes
+- THEN the `IDLE` has been sent to the mod
+- AND the tick has returned rather than waiting for the idle to complete
+- AND a test asserting the r10s1 log shape (one `IDLE` dispatch line, then no
+  `COMPLETED` or `FAILED` dispatch result until the trial deadline) reddens if the
+  `IDLE` is routed back through the directive poll
+
+#### Scenario: An IDLE is not re-sent while one is active
+- GIVEN a bound script that dispatches an `IDLE` on consecutive passes
+- WHEN a later pass again asks to idle
+- THEN no second `IDLE` directive is sent while the first is still active
+- AND the script's pass completes as in the previous scenario
+
+#### Scenario: A later work directive replaces the idle and is polled
+- GIVEN a bound script that dispatched an `IDLE`
+- AND the bot is currently idle
+- WHEN a later pass dispatches a directive that is real work
+- THEN that directive replaces the idle
+- AND it is polled for completion exactly as any other work directive
+- AND an `IDLE` is not sent again until the work directive settles
 
 #### Scenario: A real work directive still blocks the script
 - GIVEN a bound script under an unfinished goal
@@ -464,8 +497,8 @@ added or raised, and grading is unchanged.
 - THEN the goal closes `complete`
 - AND a `plan_close` with status `complete` is recorded and the plan archived
 
-#### Scenario: A script that keeps dispatching IDLE is still bounded
-- GIVEN a bound script that dispatches an `IDLE` and reports `done: false` forever
+#### Scenario: A script that never reports done is still bounded
+- GIVEN a bound script that asks to idle and reports `done: false` forever
 - AND the goal's per-task deadline arrives
 - WHEN the goal is finalized
 - THEN it closes as a failure, naming that the script never reported done

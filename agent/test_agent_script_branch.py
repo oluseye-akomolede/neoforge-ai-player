@@ -687,10 +687,11 @@ class IdleInFlightDoesNotTakeThePassTest(unittest.TestCase):
     """Task 4c: an ACTIVE IDLE is waiting, not work in flight.
 
     r9s1 (image c11a9e3) bound its script, dispatched one IDLE, and was then
-    never evaluated again: the IDLE made `actions` non-empty so the
-    reported-wait branch was skipped, and the ACTIVE IDLE then claimed the
-    active-directive branch with the 9000-tick default bound. These tests pin
-    the decision by directive TYPE, not merely by "something is in flight".
+    never evaluated again. The mechanism turned out to be the dispatch blocking
+    on a directive that never completes (the r10s1 finding), not the 9000-tick
+    default this class originally named; the predicate these tests pin is still
+    right, and still needed: an IDLE that has been sent and is ACTIVE must not
+    own the pass.
     """
 
     def setUp(self):
@@ -3123,3 +3124,115 @@ class ScriptGoalCloseRecordsCompleteTest(unittest.TestCase):
                 self.a._close_result_goal("goal-9", {"done": True, "text": "ok"})
         self.assertEqual(self.a._active_goal_id, "",
                          "a recording error left the goal open")
+
+
+class ScriptIdleIsSentButNotPolledTest(unittest.TestCase):
+    """Task 4c (corrected): a script's IDLE is sent, never waited on.
+
+    r10s1 (image d2a94f5, digest 142ad9c5) showed the real mechanism. The
+    script's one IDLE dispatch at agent.log:168 was followed by L1's
+    "Directive sent ... accepted" at :169 and then only "Standing by" lines to a
+    860.3s trial death -- and no COMPLETED/FAILED dispatch result anywhere, which
+    is the signature of a dispatch that never returned. `_run_directive` polls
+    every directive to a terminal state and an IdleBehavior has none
+    (plan_orchestrator.py:764: an IDLE directive "is 'stand by' and never
+    finishes"), so the poll ran until DIRECTIVE_MAX_SECONDS.
+
+    These tests pin both halves of the ruling: the IDLE still goes to the mod,
+    and no poll happens.
+    """
+
+    def setUp(self):
+        agent_mod = _agent_module()
+        self.agent_mod = agent_mod
+        self.a = agent_mod.BotRunner.__new__(agent_mod.BotRunner)
+        self.a._lock = threading.Lock()
+        self.a.name = "Scout"
+        self.a.profile = {}
+        self.a._stop_event = threading.Event()
+        self.a._directive_missing_count = 0
+        self.a.semantic_mem = None
+        self.a._run_directive = agent_mod.BotRunner._run_directive.__get__(self.a)
+        self.sent = []
+
+    def _run(self, dtype):
+        with mock.patch.object(self.agent_mod, "api", create=True), \
+             mock.patch.object(self.agent_mod.api, "set_directive",
+                               side_effect=lambda bot, dt, **kw: (
+                                   self.sent.append(dt) or {"status": "accepted",
+                                                            "directive": {"id": 1}})), \
+             mock.patch.object(self.agent_mod.api, "system_chat"), \
+             mock.patch.object(self.a, "_poll_directive") as poll, \
+             mock.patch("builtins.print"):
+            res = self.a._run_directive({"type": dtype})
+        return res, poll
+
+    def test_an_idle_is_sent_and_not_polled(self):
+        res, poll = self._run("IDLE")
+        self.assertEqual(self.sent, ["IDLE"],
+                         "the script's IDLE never reached the mod; the bot would "
+                         "not actually stand idle")
+        poll.assert_not_called()
+        self.assertTrue(res.get("success"))
+
+    def test_the_idle_tick_returns_instead_of_blocking(self):
+        """The r10s1 signature: the dispatch must return."""
+        with mock.patch.object(self.agent_mod.api, "set_directive",
+                               return_value={"status": "accepted",
+                                             "directive": {"id": 1}}), \
+             mock.patch.object(self.agent_mod.api, "system_chat"), \
+             mock.patch.object(self.a, "_poll_directive") as poll, \
+             mock.patch("builtins.print"):
+            out = self.a._l3_orchestrator_dispatch({"kind": "IDLE"})
+        poll.assert_not_called()
+        self.assertIsInstance(out, str)
+        self.assertFalse(out.startswith("FAILED"),
+                         f"the idle dispatch reported failure: {out}")
+
+    def test_a_work_directive_is_still_polled(self):
+        """Only IDLE skips the poll; real work keeps waiting for completion."""
+        res, poll = self._run("GOTO")
+        self.assertEqual(self.sent, ["GOTO"])
+        poll.assert_called_once()
+
+    def test_an_active_idle_is_not_re_sent(self):
+        with mock.patch.object(self.a, "_idle_is_active", return_value=True), \
+             mock.patch.object(self.agent_mod.api, "set_directive") as send, \
+             mock.patch.object(self.agent_mod.api, "system_chat"), \
+             mock.patch("builtins.print"):
+            res = self.a._run_directive({"type": "IDLE"})
+        send.assert_not_called()
+        self.assertTrue(res.get("success"))
+
+    def test_an_active_idle_does_not_suppress_work(self):
+        """A work directive replaces the idle and is sent+polled normally."""
+        with mock.patch.object(self.a, "_idle_is_active", return_value=True), \
+             mock.patch.object(self.agent_mod.api, "set_directive",
+                               return_value={"status": "accepted",
+                                             "directive": {"id": 2}}) as send, \
+             mock.patch.object(self.agent_mod.api, "system_chat"), \
+             mock.patch.object(self.a, "_poll_directive",
+                               return_value={"success": True}) as poll, \
+             mock.patch("builtins.print"):
+            self.a._run_directive({"type": "GOTO"})
+        send.assert_called_once()
+        poll.assert_called_once()
+
+    def test_an_unreadable_status_falls_back_to_sending(self):
+        """Guard the callee: a failed read must not silently refuse to idle.
+
+        `_idle_is_active` reads the mod; if that read raises, the caller must
+        still send. Exercised through the real `_idle_is_active`, not a mock of
+        it, so the guard in the callee is what is under test.
+        """
+        with mock.patch.object(self.agent_mod, "api", create=True), \
+             mock.patch.object(self.agent_mod.api, "get_brain",
+                               side_effect=RuntimeError("mod down")), \
+             mock.patch.object(self.agent_mod.api, "set_directive",
+                               return_value={"status": "accepted",
+                                             "directive": {"id": 1}}) as send, \
+             mock.patch.object(self.agent_mod.api, "system_chat"), \
+             mock.patch("builtins.print"):
+            res = self.a._run_directive({"type": "IDLE"})
+        send.assert_called_once()
+        self.assertTrue(res.get("success"))
