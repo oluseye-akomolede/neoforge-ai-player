@@ -184,8 +184,10 @@ otherwise fail the plan with a reason. It MUST NOT log `plan written with 0
 subtasks` and then close the plan `complete`.
 
 A zero-subtask plan MAY still close `complete` in one case and only this one: a
-script was produced and was bound, in which case the script is the work and the
-step list was never the thing that ran.
+script was produced, was bound, and has since reported `done: true`. The bind is
+necessary and not sufficient. A bound script that has not reported `done: true`
+is still the work and the step list is still not the thing that ran, but the plan
+MUST NOT close until that script reports done or the task's deadline arrives.
 
 #### Scenario: A script plan that produced no script fails honestly
 - GIVEN the plan call returns `wants_script: true` and `subtasks: []`
