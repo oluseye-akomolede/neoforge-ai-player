@@ -1,5 +1,6 @@
 package com.sigmastrain.aiplayermod.brain.behavior;
 
+import com.sigmastrain.aiplayermod.brain.ContainerRegistry;
 import net.minecraft.core.BlockPos;
 import org.junit.jupiter.api.Test;
 
@@ -80,6 +81,42 @@ class ContainerStoreTargetTest {
         assertTrue(behavior.hasFailedForTest(), "a failure must be recorded");
         assertEquals(null, behavior.currentTargetForTest(),
                 "the bot must not be committed to any chest when the named position holds none");
+    }
+
+    /**
+     * The spec scenario's GIVEN clause in full: "AND another registered container
+     * exists in the dimension". Without a rival chest in the registry the test
+     * above cannot distinguish "commits to nothing" from "there was nothing to
+     * commit to" -- and the trap the scenario names is exactly the rival: a
+     * fall-through would find it and store there.
+     *
+     * <p>Mutant: let {@code planLocated} fall through to the registry and this
+     * reddens on the rival's id, not merely on a boolean.
+     */
+    @Test
+    void a_rival_chest_in_the_dimension_is_not_used_as_a_fallback() {
+        ContainerRegistry registry = ContainerRegistry.get();
+        registry.clear();
+        BlockPos rival = new BlockPos(20, 64, -30);
+        int rivalId = registry.register(rival, "minecraft:overworld", "someone-else");
+
+        try {
+            ContainerStoreBehavior behavior = new ContainerStoreBehavior();
+            BlockPos named = new BlockPos(12, 64, -7);
+
+            boolean handled = behavior.planLocated(false, named, "minecraft:overworld", "bot");
+
+            assertFalse(handled, "the named position holds no container, so nothing must be committed");
+            assertEquals(null, behavior.currentTargetForTest(),
+                    "the bot must not be committed to ANY chest, and in particular not to rival #" + rivalId
+                            + " at " + rival);
+            assertTrue(behavior.hasFailedForTest(), "a failure naming the position must be recorded");
+            assertTrue(registry.getByDimension("minecraft:overworld").stream()
+                            .anyMatch(e -> e.id() == rivalId),
+                    "the rival chest must still be registered, so its absence above is not an empty registry");
+        } finally {
+            registry.clear();
+        }
     }
 
     /**
