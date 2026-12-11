@@ -5,9 +5,9 @@
 - [x] 1.2 `openspec validate container-store-targets-placed-chest --strict` passes.
 
 ## 2. Planner carries the coordinates
-- [ ] 2.1 Document `x`/`y`/`z` as optional on `CONTAINER_STORE` in the directive vocabulary (`l3_planner.py`), beside `target` and `count`.
-- [ ] 2.2 Planner prompt rule: when a step stores into a chest the plan itself placed or named, the directive MUST carry that chest's coordinates.
-- [ ] 2.3 The L1 regex-synthesized store (`agent.py:3091`) keeps its coordinate-free shape; a test asserts it still emits none.
+- [x] 2.1 Document `x`/`y`/`z` as optional on `CONTAINER_STORE` in the directive vocabulary (`l3_planner.py`), beside `target` and `count`.
+- [x] 2.2 Planner prompt rule: when a step stores into a chest the plan itself placed or named, the directive MUST carry that chest's coordinates.
+- [x] 2.3 The L1 regex-synthesized store (`agent.py:3091`) keeps its coordinate-free shape; a test asserts it still emits none.
 
 ## 3. The behaviour honours or refuses a named position
 - [ ] 3.1 `ContainerStoreBehavior.java:88`: when the directive has a location and that position holds no storage block, fail with a reason naming the position instead of `progress.logEvent("No container at specified coords, searching registry")` and falling through to the registry.

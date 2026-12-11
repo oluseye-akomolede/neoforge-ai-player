@@ -1263,6 +1263,16 @@ RAW DIRECTIVE REFERENCE (fallback — use ONLY when NO skill above covers the su
                      reason to leave it.
   SEND_ITEM        — {{ "kind":"SEND_ITEM", "target":"<player>", "extra":{{"item":"minecraft:diamond","count":4}} }}
   CONTAINER_STORE  — {{ "kind":"CONTAINER_STORE", "target":"minecraft:iron_ingot", "count":64 }}
+                     When an EARLIER subtask in this plan placed a chest you are
+                     storing into, carry that chest's position as flat siblings:
+                     {{ "kind":"CONTAINER_STORE", "target":"minecraft:iron_ingot", "count":64, "x":<int>, "y":<int>, "z":<int> }}
+                     The coordinates name the container to store into, so the
+                     items go in the chest the plan placed rather than the
+                     nearest registered container. Give ALL THREE or NONE: a
+                     partial set is read as no coordinates. Give NONE when the
+                     order genuinely means "whatever container is available" /
+                     "the nearest chest" — then the registry search serves it.
+                     Do NOT invent coordinates for a chest you did not place.
   CONTAINER_WITHDRAW — {{ "kind":"CONTAINER_WITHDRAW", "target":"minecraft:iron_ingot", "count":64 }}
   CONTAINER_PLACE  — {{ "kind":"CONTAINER_PLACE", "target":"minecraft:chest", "x":<int>, "y":<int>, "z":<int> }}
                      Places a CHEST beside the bot for storage. It places ONLY a

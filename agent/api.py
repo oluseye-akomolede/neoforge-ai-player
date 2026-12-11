@@ -460,6 +460,15 @@ def set_directive(bot, directive_type, target=None, count=None, radius=None, x=N
         data["x"] = x
         data["y"] = y
         data["z"] = z
+    elif x is not None or y is not None or z is not None:
+        # Coordinates are all-or-none (spec: "A partial coordinate set is not
+        # half-used"). The partial set is never half-used, but dropping it in
+        # silence would read exactly like a directive that legitimately carried
+        # no coordinates — the caller could not tell the two apart. Name the
+        # components that were present so a partial set is visible.
+        present = [n for n, v in (("x", x), ("y", y), ("z", z)) if v is not None]
+        print(f"[api] set_directive {directive_type}: partial coordinates "
+              f"{present} supplied; treated as no coordinates")
     if extra:
         data["extra"] = extra
     return _post(f"/bot/{bot}/directive", data)

@@ -7,6 +7,10 @@ Before dispatching a Phase 2 directive, L2 MUST normalize it (translation
 only — no judgment):
 - Uppercase `kind` and resolve known aliases: `EQUIP` → `EQUIP_ALL`
   (there is no per-item equip directive; the mod exposes bulk equip only)
+- Pass a `CONTAINER_STORE`'s `x`, `y`, `z` through unchanged. Normalization
+  translates spelling and judges nothing: whether a store should carry
+  coordinates is plan content, specified under "A store step targets the chest
+  the plan placed".
 - Canonicalize COMBAT targets through the mob-synonym table (e.g.
   `minecraft:pig_zombie` / `zombie_pigman` → `minecraft:zombified_piglin`,
   `wither_boss` → `wither`, `snowman` → `snow_golem`,
@@ -64,6 +68,15 @@ This belongs here, and not under "Directive Normalization", because that
 requirement normalizes a directive's spelling and does not judge what a
 directive should contain. This requirement constrains plan content.
 
+The coordinates are flat siblings of `target` and `count` (`x`, `y`, `z`), the
+same shape a `BUILD` directive already carries, not a nested position object.
+
+Coordinates are all-or-none. A directive carrying some but not all of `x`, `y`,
+`z` MUST be treated as carrying no coordinates at all — it follows the
+coordinate-less path below and is logged as such. A partial set is never
+half-used: a plan must not store into a container identified by two of three
+coordinates.
+
 When the plan has no chest position to carry — because the earlier place step
 did not establish one, or the order named no chest — the planner MUST NOT emit a
 coordinate-less store while still claiming to use the placed chest. A
@@ -85,4 +98,12 @@ then serves it.
 - WHEN L3 emits a `CONTAINER_STORE` for a later step with no `x`, `y`, `z`
 - THEN the plan is rejected as inconsistent with the chest it established
 - AND it does not fall through to the registry search and deposit elsewhere
+
+#### Scenario: A partial coordinate set is not half-used (2026-12-11, r20 ruling)
+- GIVEN L3 emits a `CONTAINER_STORE` carrying some but not all of `x`, `y`, `z`
+- WHEN the directive is prepared for dispatch
+- THEN it is treated as carrying no coordinates
+- AND it follows the coordinate-less path, with a log line recording the partial
+  set and which components were present
+- AND no container is targeted using only the components that were supplied
 
