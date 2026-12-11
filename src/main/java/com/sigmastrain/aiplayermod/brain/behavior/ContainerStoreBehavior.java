@@ -87,16 +87,9 @@ public class ContainerStoreBehavior implements Behavior {
 
         if (directive.hasLocation()) {
             BlockPos targetPos = new BlockPos((int) directive.getX(), (int) directive.getY(), (int) directive.getZ());
-            if (isStorageBlock(player.serverLevel(), targetPos)) {
-                currentTarget = ContainerRegistry.get().getByPos(targetPos);
-                if (currentTarget == null) {
-                    int id = ContainerRegistry.get().register(targetPos, dimension, player.getName().getString());
-                    currentTarget = ContainerRegistry.get().get(id);
-                }
-                phase = Phase.PATHING;
-                return;
-            }
-            progress.logEvent("No container at specified coords, searching registry");
+            planLocated(isStorageBlock(player.serverLevel(), targetPos), targetPos, dimension,
+                    player.getName().getString());
+            return;
         }
 
         candidates = ContainerRegistry.get().getByDimension(dimension);
@@ -322,6 +315,74 @@ public class ContainerStoreBehavior implements Behavior {
         if (handler != null) return true;
         BlockEntity be = level.getBlockEntity(pos);
         return be instanceof Container;
+    }
+
+    /**
+     * The failure text for a named position that holds no container. Exposed so a
+     * test can pin that the reason names the position asked for (and therefore
+     * that the caller did not silently fall back to a different chest).
+     *
+     * <p>Mutant: return a coordinate-free reason, or make the caller fall through
+     * to the registry instead, and {@code ContainerStoreTargetTest} reddens.
+     */
+    static String noContainerAtReason(BlockPos pos) {
+        return "No container at " + pos.getX() + ", " + pos.getY() + ", " + pos.getZ();
+    }
+
+    /** What a store does once it has looked at a named position. */
+    enum LocatedOutcome { USE_IT, FAIL_NO_CONTAINER }
+
+    /**
+     * The whole decision for a directive that carries coordinates. Kept as a
+     * pure function so a test can prove the failure branch STOPS rather than
+     * falling through to the registry search: the live defect was setting a
+     * failure reason and then continuing anyway.
+     *
+     * <p>Mutant: return {@code USE_IT} when there is no container, and
+     * {@code ContainerStoreTargetTest} reddens.
+     */
+    static LocatedOutcome decideLocated(boolean isStorageBlock) {
+        return isStorageBlock ? LocatedOutcome.USE_IT : LocatedOutcome.FAIL_NO_CONTAINER;
+    }
+
+    /**
+     * Acts on the located branch and reports whether this behaviour is now
+     * committed to that position.
+     *
+     * <p>Returns {@code false} — and touches no registry state — when the named
+     * position holds no container, after recording a reason that names it. The
+     * caller returns on {@code false} without reaching
+     * {@code getByDimension}. That ordering is the fix: the original code logged
+     * and fell through, so the bot pathed to a different chest and reported
+     * SUCCESS for a position it never used.
+     *
+     * <p>Mutant: proceed past the failure (return {@code true}, or move the
+     * registry lookup above the failure check) and the test reddens because the
+     * target is set from a position that holds no container.
+     */
+    boolean planLocated(boolean isStorageBlock, BlockPos targetPos, String dimension, String botName) {
+        if (decideLocated(isStorageBlock) == LocatedOutcome.FAIL_NO_CONTAINER) {
+            progress.setFailureReason(noContainerAtReason(targetPos));
+            currentTarget = null;
+            return false;
+        }
+        currentTarget = ContainerRegistry.get().getByPos(targetPos);
+        if (currentTarget == null) {
+            int id = ContainerRegistry.get().register(targetPos, dimension, botName);
+            currentTarget = ContainerRegistry.get().get(id);
+        }
+        phase = Phase.PATHING;
+        return true;
+    }
+
+    /** Exposed for tests: the position this behaviour is committed to, or null. */
+    ContainerRegistry.ContainerEntry currentTargetForTest() {
+        return currentTarget;
+    }
+
+    /** Exposed for tests: whether a failure has been recorded. */
+    boolean hasFailedForTest() {
+        return progress.toMap().containsKey("failure_reason");
     }
 
     private boolean hasSpace(ServerLevel level, BlockPos pos) {
