@@ -51,7 +51,8 @@ import task_suite as TS
 def _why(w) -> dict:
     """A `failure_reasons.Why` as plain fields. `Why` is a frozen dataclass
     with no as_dict, and a tuple would put an unnamed reason in the report."""
-    return {"reason": w.reason, "detail": w.detail, "measured": w.measured}
+    return {"reason": w.reason, "label": w.label, "detail": w.detail,
+            "measured": w.measured, "promoted": w.promoted}
 
 
 def failure_cause_for(rt, records, task, *, classify) -> dict | None:

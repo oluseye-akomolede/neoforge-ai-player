@@ -315,6 +315,18 @@ def execute_task(
                 return plan
             log.info("[%s] promoted the default reading to a plan: %s (bound: %s)",
                      bot_name, e.default_reading["what"], e.default_reading["bound"])
+            # The spec requires the chosen reading to be stated to the PLAYER, not
+            # only logged: log lines are invisible to the person the requirement
+            # exists for. Said once, at the moment the choice is made, so they can
+            # correct it. A chat failure must not undo a good plan.
+            try:
+                api.chat(bot_name, "I wasn't sure what you meant, so I'm going with: "
+                         + e.default_reading["what"] + " (up to "
+                         + e.default_reading["bound"] + "). Tell me if you meant "
+                         "something else.")
+            except Exception as say_err:  # noqa: BLE001
+                log.warning("[%s] could not say the promoted reading in chat: %s",
+                            bot_name, say_err)
             plan.meta["promoted_from_clarify"] = dict(e.default_reading)
             plan.meta["decline_reason"] = e.reason
         except (PlanValidationError, l3_planner.TruncatedAnswer) as e:
@@ -1320,7 +1332,119 @@ def _promote_default_reading(model, bot_name, task, decline, world_state_fn, dim
     if promoted is None or not promoted.subtasks:
         log.info("[%s] promoted reading returned no subtasks; asking instead", bot_name)
         return None
+    # A promoted reading that says it is REMOVING BLOCKS over a bounded area must
+    # become a volume clear, not the single-block MINE the planner otherwise emits
+    # for it (r18o4: a 16x16 reading planned as `MINE acacia_log count 1`; the grade
+    # needs 16). Synthesised against the bot's live feet cell, upward only, so the
+    # ground under the bot is never in the volume. Never synthesises on an
+    # unreadable position or a non-clear_area reading: today's plan stands.
+    _apply_clear_area(promoted, bot_name, reading)
     return promoted
+
+
+# Fixed caps for a promoted clear volume. The model's own numbers may only SHRINK
+# these; no reading can ask for a bigger dig than this.
+CLEAR_AREA_MAX_SIZE = 16
+CLEAR_AREA_MAX_HEIGHT = 8
+
+
+def _bot_feet_cell(bot_name):
+    """The bot's feet cell — the first air cell it stands in — or None.
+
+    `position` is a float triple; the feet cell is the block containing it, since
+    `range(y, y+height)` (the clear grader) counts from the cell the bot occupies.
+    Returns (x, y, z) ints or None when the position cannot be read. None is not
+    an error: the caller simply does not synthesise.
+    """
+    try:
+        pos = api.status(bot_name).get("position")
+    except Exception:  # noqa: BLE001
+        return None
+    # The mod serves this as {"x","y","z"} (BotPlayer.formatPos). Accept a
+    # 3-sequence too, so a caller or a test that passes either shape works.
+    if isinstance(pos, dict):
+        try:
+            vals = [pos["x"], pos["y"], pos["z"]]
+        except KeyError:
+            return None
+    elif isinstance(pos, (list, tuple)) and len(pos) == 3:
+        vals = list(pos)
+    else:
+        return None
+    try:
+        fx, fy, fz = (int(math.floor(float(v))) for v in vals)
+    except (TypeError, ValueError):
+        return None
+    return fx, fy, fz
+
+
+def _clamp_extent(value, cap):
+    """The smaller of the model's number and the cap; None when unusable."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    if n <= 0:
+        return None
+    return min(n, cap)
+
+
+def _apply_clear_area(plan, bot_name, reading):
+    """Rewrite single-block digs at the bot in a promoted plan into one volume clear.
+
+    Only for a reading whose `bound_kind` is `clear_area` with a usable size and
+    height. Anchored at the bot's feet cell, extending UPWARD only (the block the
+    bot stands on and everything below stay outside the volume). Returns the count
+    of rewritten directives (0 when nothing was synthesised, which is the normal
+    case for every other reading).
+    """
+    if not isinstance(reading, dict) or reading.get("bound_kind") != "clear_area":
+        return 0
+    size = _clamp_extent(reading.get("size"), CLEAR_AREA_MAX_SIZE)
+    height = _clamp_extent(reading.get("height"), CLEAR_AREA_MAX_HEIGHT)
+    if size is None or height is None:
+        log.info("[%s] clear_area reading has no usable extent; not synthesising",
+                 bot_name)
+        return 0
+    feet = _bot_feet_cell(bot_name)
+    if feet is None:
+        log.info("[%s] clear_area reading, but bot position unreadable; not "
+                 "synthesising", bot_name)
+        return 0
+    fx, fy, fz = feet
+    x0, y0, z0 = fx - size // 2, fy, fz - size // 2
+    rewritten = 0
+    for st in plan.subtasks:
+        out = []
+        changed = 0
+        for d in (st.directives or []):
+            if not isinstance(d, dict):
+                out.append(d)
+                continue
+            kind = str(d.get("kind", "")).upper()
+            if kind in ("MINE", "DIG", "EXCAVATE"):
+                # Replace the single-block dig with the volume clear the reading
+                # described. No regex: the extent is the clamped integer fields.
+                ex = d.get("extra") if isinstance(d.get("extra"), dict) else {}
+                ex = dict(ex)
+                ex.update({"size": size, "height": height, "depth": size})
+                nd = dict(d)
+                nd.update({"kind": "BUILD", "target": "clear",
+                           "x": x0, "y": y0, "z": z0, "extra": ex})
+                out.append(nd)
+                changed += 1
+            else:
+                out.append(d)
+        # Assign per-subtask, so a subtask that had nothing to rewrite keeps its
+        # own directive list untouched.
+        if changed:
+            st.directives = out
+            rewritten += changed
+    if rewritten:
+        log.info("[%s] promoted clear_area synthesised a %dx%d clear at (%d,%d,%d), "
+                 "%d directive(s) rewritten", bot_name, size, size, x0, y0, z0,
+                 rewritten)
+    return rewritten
 
 
 def _validate_criteria_geometry(plan: Plan) -> list[str]:

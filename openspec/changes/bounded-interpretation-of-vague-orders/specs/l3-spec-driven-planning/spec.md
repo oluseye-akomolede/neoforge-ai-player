@@ -236,6 +236,46 @@ The premise is supplied through the planner's existing world-state channel, as t
 existing geometry-retry does, so that promotion needs no new call signature and the
 promotion cannot itself be keyed on order text.
 
+The chat say above is player-visible, not a log line. The bot SHALL call the chat
+primitive so the chosen reading and its bound reach the player; a line written only
+to `agent.log` does not satisfy it, because the player the requirement exists for
+never sees the log.
+
+#### A promoted reading that removes blocks becomes a volume clear (2026-12-11, r18)
+
+`M1s` gave the planner a channel for its reading, and the model fills it. In `r18`
+(promotion fired 5 of 5, image `556f7b52`) the promoted plans then failed at the
+NEXT step: the reading was a bounded area, and the planner emitted a single-block
+`MINE acacia_log count 1` for it (`r18o4`, `agent.log` ~`:105`; the grade needs 16).
+The area primitive already exists — `BUILD target 'clear'` carrying a volume, verified
+over the whole box at `agent/plan_orchestrator.py:1741-1755` and rewritten by
+`_apply_order_volume` (`:1687`) — but nothing connected a promoted *area* reading to it.
+
+- The `default_reading` object MAY carry an optional `bound_kind`, a string. Only the
+  value `clear_area` is recognised; any other or absent value leaves today's promote
+  path exactly as it is. A promoted reading that does not say it is removing blocks
+  MUST NOT become a clear (a promoted "build here" reading is not an excavation).
+- When `bound_kind` is `clear_area`, the reading also MAY carry `size` and `height`
+  integers: the horizontal extent and vertical extent of the volume to clear, in
+  blocks. These are the model's numbers and the product MUST clamp them to fixed
+  caps — `size <= 16`, `height <= 8` — taking the smaller of the model's number and
+  the cap. The model can only shrink the volume; it can never enlarge it past the cap.
+  A non-positive or unreadable `size` or `height` means no synthesis.
+- The volume MUST be anchored at the bot's own position read at promotion time, with
+  the box's lowest layer being the bot's FEET cell (the first air cell it stands in),
+  extending UPWARD only. The block the bot stands on and every cell below it MUST NOT
+  be in the volume, so a clear can never remove the ground from under a standing bot
+  (on a floating island that is the difference between mining and falling). This
+  matches how the clear is graded: `_derive_build_criteria` verifies
+  `range(y, y+height)`, upward from `y`, and never reads below it.
+- When the bot's position cannot be read, the promotion SHALL NOT synthesise a clear
+  and SHALL take today's promote path unchanged. A box anchored on a guessed origin
+  is worse than no box.
+- The synthesis reuses the existing clear emission and its whole-volume verification;
+  it MUST NOT introduce a second clear implementation, and it MUST NOT regex, match,
+  or inspect the reading's `bound` string. The extent comes from the integer fields,
+  never from parsing prose.
+
 #### Scenario: A clarify carrying a default reading is planned and run (r17o1-shaped)
 - GIVEN an order bounded by a place the bot cannot delineate
 - AND the planner answers with a clarify whose `default_reading` is present
@@ -271,6 +311,38 @@ promotion cannot itself be keyed on order text.
 - WHEN the decline is handled
 - THEN the existing failed-plan path is taken with the original decline
 - AND no further re-call is made
+
+#### Scenario: A promoted area reading becomes a volume clear (r18o4-shaped)
+- GIVEN a clarify carrying a `default_reading` with `bound_kind` `clear_area`, `size`
+  16 and `height` 4
+- AND the bot is standing at a readable position
+- WHEN the promotion runs
+- THEN the plan clears a 16x4 volume anchored at the bot's feet cell
+- AND the plan is not a single-block `MINE`
+- AND every cell of the volume is verified clear, as any other clear is
+
+#### Scenario: The synthesized volume never includes the block the bot stands on
+- GIVEN `clear_area` with any `size` and `height` at any bot position
+- WHEN the volume is synthesized
+- THEN no cell at or below the bot's feet cell's y-1 is in the volume
+- AND the ground the bot stands on cannot be removed by its own clear
+
+#### Scenario: The model's extent is clamped, never enlarged
+- GIVEN `clear_area` with `size` 64 and `height` 40
+- WHEN the volume is synthesized
+- THEN the volume is at most 16 wide and 8 tall
+- AND no value larger than the cap reaches a directive
+
+#### Scenario: A reading that does not say clear_area is not synthesized
+- GIVEN a `default_reading` with no `bound_kind`, or `bound_kind` of some other value
+- WHEN the promotion runs
+- THEN no clear is synthesized and today's promote path is taken unchanged
+
+#### Scenario: An unreadable bot position does not synthesize a clear
+- GIVEN `clear_area` with a valid extent
+- AND the bot's position cannot be read
+- WHEN the promotion runs
+- THEN no clear is synthesized and today's promote path is taken unchanged
 
 #### Scenario: The promotion does not name the eval task
 - GIVEN the rendered plan prompt and the promotion code

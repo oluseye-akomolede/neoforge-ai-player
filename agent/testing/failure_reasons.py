@@ -68,12 +68,22 @@ _NOT_MEASURED = frozenset({"harness_error", "setup_clear_failed"})
 class Why:
     reason: str
     detail: str
+    # True when a clarify was promoted into the plan that then failed. It does
+    # not change WHICH of the seven reasons applies -- a promoted trial still
+    # failed as bad_plan/action_failed/etc. -- but it renders as the label
+    # "promoted; <reason>" so a promoted trial is never read as a plain ask.
+    promoted: bool = False
 
     def __post_init__(self):
         # A typo in a reason string would otherwise silently become an eighth
         # category that every downstream table ignores.
         if self.reason not in REASONS:
             raise ValueError(f"reason {self.reason!r} is not one of {REASONS}")
+
+    @property
+    def label(self) -> str:
+        """The cause as shown in reports: 'promoted; <reason>' after a promote."""
+        return f"promoted; {self.reason}" if self.promoted else self.reason
 
     @property
     def measured(self) -> bool:
@@ -108,6 +118,26 @@ def _declined(records: list[dict]) -> str | None:
         if isinstance(parsed, dict) and parsed.get("kind") in ("clarify", "refuse"):
             return parsed["kind"]
     return None
+
+
+def _promoted(records: list[dict]) -> bool:
+    """True if a clarify was promoted into a plan that then ran.
+
+    Only a CLARIFY can promote -- a refuse is not answerable, so it always ends
+    at the ask (plan_orchestrator gates promotion on kind == "clarify"). And the
+    promote re-planned the clarify's stated reading and ran THAT plan, so a
+    subtask-carrying close follows it. Both halves are required: a refuse with
+    any close stays an ask, and a bare clarify whose own failed close is the
+    only close (subtasks_total 0) did not act either.
+    """
+    kinds = [r.get("parsed", {}).get("kind")
+             for r in records
+             if r.get("type") == "call" and isinstance(r.get("parsed"), dict)]
+    if "clarify" not in kinds:
+        return False
+    return any(r.get("type") == "plan_close"
+               and int(r.get("subtasks_total") or 0) > 0
+               for r in records)
 
 
 def _close_status(records: list[dict]) -> str | None:
@@ -147,12 +177,35 @@ def classify(records: list[dict], *, order_text: str | None = None,
                    "no trajectory records for this trial: nothing was measured")
 
     # 2. asked_to_clarify — the bot chose to ask rather than plan.
+    #
+    # Unless a promote followed: a clarify that carried a default_reading is
+    # re-planned as that reading and RUN (plan.meta["promoted_from_clarify"] is
+    # set on the plan that resulted). In that case the trial did not end at the
+    # ask -- the bot planned and acted -- so the cause must say what the plan
+    # then did, not "asked_to_clarify". Only a decline with no promoted plan
+    # behind it is still an ask.
     kind = _declined(records)
-    if kind:
+    promoted = bool(kind) and _promoted(records)
+    if kind and not promoted:
         # The source spec lists one cause for "the bot asked instead of
         # planning"; a REFUSAL is the same decision (the bot declined the
         # order) and takes the same cause, with its kind kept in the detail.
         return Why("asked_to_clarify", f"L3 returned kind={kind!r}")
+
+    # Everything below is the plan's own outcome. When a promote was involved,
+    # the outcome stays one of the seven reasons (so tallies keep working) but
+    # the detail LEADS with "promoted; " so a promoted trial is never read as a
+    # plain ask or plain plan failure: the decision that produced the plan
+    # changes what the failure means to the reader.
+    why = _classify_plan(records, lines, timed_out, order_text)
+    if promoted:
+        return Why(why.reason, f"promoted the clarify's reading; {why.detail}",
+                   promoted=True)
+    return why
+
+
+def _classify_plan(records, lines, timed_out, order_text) -> Why:
+    """The plan's own outcome, once it is settled that this was not a bare ask."""
 
     # 3. bad_plan — a plan was attempted and produced nothing usable.
     status = _close_status(records)

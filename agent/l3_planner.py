@@ -59,11 +59,20 @@ class PlanClarification(Exception):
 
 
 def _clean_default_reading(raw):
-    """Return {"what","bound"} only if both are non-empty strings, else None.
+    """Return the cleaned reading, or None when `what`/`bound` are not both
+    non-empty strings.
 
     A half-filled object (missing key, empty string, non-string, wrong type) is
     treated as absent: promoting it would act on a reading the model did not
-    actually state, which is the invented-plan failure in a new costume."""
+    actually state, which is the invented-plan failure in a new costume.
+
+    Two OPTIONAL fields ride along when present and valid, and are dropped
+    silently when they are not — they never make the reading absent:
+      bound_kind: the only recognised value is "clear_area" (a bounded area to
+                  remove blocks from; anything else keeps today's promote path).
+      size, height: the volume's extents in blocks. Passed through as ints here;
+                  the orchestrator clamps them to fixed caps so the model can
+                  only shrink a dig, never enlarge it."""
     if not isinstance(raw, dict):
         return None
     what, bound = raw.get("what"), raw.get("bound")
@@ -72,7 +81,17 @@ def _clean_default_reading(raw):
     what, bound = what.strip(), bound.strip()
     if not what or not bound:
         return None
-    return {"what": what[:200], "bound": bound[:200]}
+    out = {"what": what[:200], "bound": bound[:200]}
+    if raw.get("bound_kind") == "clear_area":
+        out["bound_kind"] = "clear_area"
+        for key in ("size", "height"):
+            try:
+                n = int(raw.get(key))
+            except (TypeError, ValueError):
+                continue
+            if n > 0:
+                out[key] = n
+    return out
 
 
 BOT_PERSONAS = {
@@ -644,6 +663,17 @@ seconds. For example, an order about an area you cannot measure might carry
 {{"what": "a small area of ground around me", "bound": "a 16x16 block patch, up to
 a minute"}}. Leave it out when acting on a guess would be wrong — you should not
 invent a reading just to have one.
+
+When that reading means removing blocks from a bounded area, say so with one more
+key so it can be planned as an area clear rather than a single block:
+
+  "default_reading": {{"what": "...", "bound": "...", "bound_kind": "clear_area",
+                       "size": <side length in blocks>, "height": <blocks up>}}
+
+Use "bound_kind": "clear_area" ONLY for a reading whose work is taking blocks out
+of an area. size <= 16 and height <= 8; larger numbers are reduced. Omit it for
+any other kind of reading (building, fetching, moving); a reading that is not
+about removing blocks must not carry it.
 
 Script flag — for a repeating/conditional goal ONLY (see WHEN TO ASK FOR A
 SCRIPT above), add one boolean to the same object:

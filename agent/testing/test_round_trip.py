@@ -1067,25 +1067,25 @@ class FailureCauseOnlyForFailuresTest(unittest.TestCase):
 
     def test_a_failure_is_classified(self):
         import run_round_trip as R
-
-        class Why:
-            reason, detail, measured = "action_failed", "because", True
+        from failure_reasons import Why
+        # The REAL type, not a stand-in: a local stub drifted from `Why` the
+        # moment it gained `promoted`/`label`, and the split was invisible.
+        fake = Why("action_failed", "because")
 
         out = R.failure_cause_for(self.F, [], self._task(),
-                                  classify=lambda *a, **k: Why())
-        self.assertEqual(out, {"reason": "action_failed", "detail": "because",
-                               "measured": True})
+                                  classify=lambda *a, **k: fake)
+        self.assertEqual(out, {"reason": "action_failed", "label": "action_failed",
+                               "detail": "because", "measured": True,
+                               "promoted": False})
 
     def test_timeout_flag_is_derived_from_plan_found_without_close(self):
         import run_round_trip as R
         seen = {}
         rt = types.SimpleNamespace(passed=False, plan_found=True, plan_close=None)
-
-        class Why:
-            reason = detail = "x"; measured = True
+        from failure_reasons import Why
 
         R.failure_cause_for(rt, [], self._task(),
-                            classify=lambda *a, **k: seen.update(k) or Why())
+                            classify=lambda *a, **k: seen.update(k) or Why("stuck", "x"))
         self.assertTrue(seen.get("timed_out"),
                         "a seen plan with no close is a timeout to the classifier")
 

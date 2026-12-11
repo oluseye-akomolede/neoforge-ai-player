@@ -103,6 +103,35 @@ class TestPriority(unittest.TestCase):
         w = classify([call(parsed={"kind": "refuse"}), close(status="failed")])
         self.assertEqual(w.reason, "asked_to_clarify")
 
+    def test_a_promoted_clarify_reports_what_the_plan_did(self):
+        # A clarify that carried a reading is re-planned and RUN: the trial did
+        # not end at the ask, so the cause must be the plan's outcome. Without
+        # this, every promoted trial reads "asked_to_clarify" even though the
+        # bot planned and acted (the r18 report-time bug).
+        w = classify([call(parsed={"kind": "clarify",
+                                   "default_reading": {"what": "x", "bound": "y"}}),
+                      close(status="failed", total=2, done=0)])
+        self.assertEqual(w.reason, "bad_plan")
+        # The cause is labelled so a promoted trial is not read as a plain plan
+        # failure: it was a clarify that the bot then acted on.
+        self.assertTrue(w.promoted)
+        self.assertEqual(w.label, "promoted; bad_plan")
+
+    def test_a_clarify_with_no_promoted_plan_is_still_an_ask(self):
+        # The clarify's ONLY close carries no subtasks: nothing was planned from
+        # it, so it stayed an ask even though a plan_close record exists.
+        w = classify([call(parsed={"kind": "clarify",
+                                   "default_reading": {"what": "x", "bound": "y"}}),
+                      close(status="failed", total=0, done=0)])
+        self.assertEqual(w.reason, "asked_to_clarify")
+
+    def test_a_refuse_never_promotes_even_with_a_subtask_close(self):
+        # Promotion is gated on kind == "clarify"; a refuse is not answerable,
+        # so a following close with subtasks must not mask the ask.
+        w = classify([call(parsed={"kind": "refuse"}),
+                      close(status="failed", total=3, done=0)])
+        self.assertEqual(w.reason, "asked_to_clarify")
+
     def test_parse_error_beats_stuck(self):
         w = classify([call(parse_error="E")],
                      log_lines=["cancelling as stuck"])
