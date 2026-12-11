@@ -28,3 +28,20 @@
 - [ ] 5.6 One info log line per plan call reporting the local terrain summary (or that it was unavailable).
 - [ ] 5.7 Mutants: (a) drop the promotion -> an r17o1-shaped clarify with a default reading fails again; (b) ignore the field -> red; (c) a refuse carrying the field must still fail; (d) a clarify without the field must still ask.
 - [ ] 5.8 Affected suites locally, bounded; record counts. Reviewer PASS.
+
+## 6. R19: synthesise a promoted area reading into a volume clear (2026-12-11)
+- [x] 6.1 Delta: a `default_reading` may carry `bound_kind`; only `clear_area` becomes a volume clear; caps `size<=16`, `height<=8` in code; anchored at the bot's feet cell, upward only; no regex on the bound text.
+- [x] 6.2 `_apply_clear_area` rewrites single-block digs into one `BUILD target clear` at the clamped extent, reusing the existing whole-volume verification.
+- [x] 6.3 Tests: the r18o4 shaped promotion, the feet-anchored upward-only volume, the clamp, the non-clear reading, the unreadable position, and the mod's real `{x,y,z}` position shape.
+- [x] 6.4 Mutant: drop the synthesis -> the r18o4 single-block `MINE` shape returns.
+- [x] 6.5 Trial r19 o1 x5 on `eval-ddcb07c` (`b658ea01`): 2/5. `bound_kind` emitted 0/5, `synthesised` 0/5. The chat say fired 1,1,1,1,2 times. Reported on the row.
+
+## 7. R20: make `bound_kind` a required closed set (2026-12-11, lead ruling (a))
+- [x] 7.1 Delta: `bound_kind` is REQUIRED on a filled `default_reading`, from the closed set `clear_area`, `build_here`, `gather`, `go_to`, `other`; missing or unknown normalises to `other` with the raw value kept and one log line naming it; the spec states the set is enforced by the PROMPT, not by decoding, and says why.
+- [x] 7.2 Fix the live prompt: the clarify example in `_PLAN_SYSTEM_PROMPT` gains `bound_kind` and the closed set. **This is the r19 root cause** — the schema example r19 relied on lived in `_PLAN_SCRIPT_SECTION`, which is substituted ONLY when a bot is offered a script, so the eval bots that mattered were never told the field existed.
+- [x] 7.3 `BOUND_KINDS` is the single definition; `_clean_default_reading` normalises to `other` rather than rejecting, and always carries `raw_bound_kind` so the log can name what the model actually said.
+- [x] 7.4 `_apply_clear_area` logs the raw value on the non-clear path and logs a distinct line when `clear_area` found no dig to rewrite, so a quiet zero cannot read as "never fired".
+- [x] 7.5 Tests: every closed-set value survives; an invented value becomes `other` and keeps the raw; a non-string kind becomes `other`; size/height ride only with `clear_area`; both prompt renders carry the field and the whole set; no eval wording in either render.
+- [x] 7.6 Mutants, both verified applied before being read: (a) drop the closed set and the REQUIRED paragraph from the prompt -> the two prompt tests redden; (b) drop the enum in the normaliser -> the closed-set test and the end-to-end promotion test redden, i.e. the clear never fires.
+- [x] 7.7 N3 sentence in the same rev: `_apply_order_volume` precedence over a synthesised box, and why the two passes do not overlap (`:1341` promotion time vs `:893` dispatch).
+- [ ] 7.8 o1 x5 on the lead's next build, same report fields. This is o1's LAST mechanism round.

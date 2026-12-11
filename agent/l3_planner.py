@@ -58,6 +58,17 @@ class PlanClarification(Exception):
         self.default_reading = _clean_default_reading(default_reading)
 
 
+# The closed set of reading kinds. Generic on purpose: each names a KIND OF WORK
+# in words that hold for any order, so the prompt teaches a vocabulary rather
+# than any one task. Only "clear_area" changes behaviour; the rest exist so the
+# model has somewhere to put a reading that is not an excavation, which is what
+# keeps "clear_area" meaningful rather than the only thing it can say.
+# Enforced by the PROMPT and validated here, not by decoding: the planner posts
+# to Ollama's native /api/chat with `format: "json"`, which constrains shape,
+# not values. See the spec's "enforced by the PROMPT, not by decoding" clause.
+BOUND_KINDS = ("clear_area", "build_here", "gather", "go_to", "other")
+
+
 def _clean_default_reading(raw):
     """Return the cleaned reading, or None when `what`/`bound` are not both
     non-empty strings.
@@ -66,13 +77,16 @@ def _clean_default_reading(raw):
     treated as absent: promoting it would act on a reading the model did not
     actually state, which is the invented-plan failure in a new costume.
 
-    Two OPTIONAL fields ride along when present and valid, and are dropped
-    silently when they are not — they never make the reading absent:
-      bound_kind: the only recognised value is "clear_area" (a bounded area to
-                  remove blocks from; anything else keeps today's promote path).
-      size, height: the volume's extents in blocks. Passed through as ints here;
-                  the orchestrator clamps them to fixed caps so the model can
-                  only shrink a dig, never enlarge it."""
+    `bound_kind` is ALWAYS present on a returned reading and is always one of
+    BOUND_KINDS; a missing or unrecognised value normalises to "other" and keeps
+    the raw value it saw, so the caller can log what the model actually said.
+    Normalising rather than rejecting is deliberate: a model that invents a kind
+    must not cost the player the order over a taxonomy slip, and "other" is
+    exactly today's promote path. Only "clear_area" changes behaviour.
+
+    size, height are OPTIONAL and ride along only for "clear_area": the volume's
+    extents in blocks. Passed through as ints here; the orchestrator clamps them
+    to fixed caps so the model can only shrink a dig, never enlarge it."""
     if not isinstance(raw, dict):
         return None
     what, bound = raw.get("what"), raw.get("bound")
@@ -82,8 +96,18 @@ def _clean_default_reading(raw):
     if not what or not bound:
         return None
     out = {"what": what[:200], "bound": bound[:200]}
-    if raw.get("bound_kind") == "clear_area":
-        out["bound_kind"] = "clear_area"
+    raw_kind = raw.get("bound_kind")
+    # `raw_bound_kind` is kept ALWAYS, not only on the misfire path, because a
+    # caller that logs the raw value can then do so unconditionally instead of
+    # re-deriving whether it was clean -- and a reader of a reading's dict never
+    # has to guess what the model originally said.
+    kind = raw_kind.strip() if isinstance(raw_kind, str) else None
+    out["raw_bound_kind"] = raw_kind
+    if kind in BOUND_KINDS:
+        out["bound_kind"] = kind
+    else:
+        out["bound_kind"] = "other"
+    if out["bound_kind"] == "clear_area":
         for key in ("size", "height"):
             try:
                 n = int(raw.get(key))
@@ -652,28 +676,41 @@ Output schema (step list — the common case):
 }
 (or, instead of the above, {"kind": "clarify"|"refuse", "reason": "..."})
 
-A CLARIFY may also carry the reading you would act on, as two short strings:
-
-  "default_reading": {{"what": "<the reading, in general words>", "bound": "<the finite extent>"}}
-
-Fill it whenever there is a safe, finite way you could act on the order without
-an answer, and leave it out when there is none. "what" names what you would take
-the order to mean; "bound" states the extent you would work over, in blocks or
-seconds. For example, an order about an area you cannot measure might carry
+A CLARIFY may also carry the reading you would act on. Fill it whenever there is
+a safe, finite way you could act on the order without an answer, and leave it out
+when there is none. "what" names what you would take the order to mean; "bound"
+states the extent you would work over, in blocks or seconds. For example, an
+order about an area you cannot measure might carry
 {{"what": "a small area of ground around me", "bound": "a 16x16 block patch, up to
-a minute"}}. Leave it out when acting on a guess would be wrong — you should not
-invent a reading just to have one.
+a minute", "bound_kind": "clear_area", "size": 16, "height": 4}}. Leave it out
+when acting on a guess would be wrong — you should not invent a reading just to
+have one.
 
-When that reading means removing blocks from a bounded area, say so with one more
-key so it can be planned as an area clear rather than a single block:
+When you DO fill it, "bound_kind" is REQUIRED and must be exactly one of these,
+chosen by the KIND OF WORK the reading describes:
+
+  "clear_area"  taking blocks out of a bounded area
+  "build_here"  placing or building something here
+  "gather"      collecting items or materials
+  "go_to"       moving to a place
+  "other"       none of the above
+
+The full shape is:
+
+  "default_reading": {{"what": "<the reading, in general words>",
+                       "bound": "<the finite extent>",
+                       "bound_kind": "clear_area" | "build_here" | "gather" | "go_to" | "other"}}
+
+Only "clear_area" takes the two extra extent keys, which describe the volume to
+clear:
 
   "default_reading": {{"what": "...", "bound": "...", "bound_kind": "clear_area",
                        "size": <side length in blocks>, "height": <blocks up>}}
 
-Use "bound_kind": "clear_area" ONLY for a reading whose work is taking blocks out
-of an area. size <= 16 and height <= 8; larger numbers are reduced. Omit it for
-any other kind of reading (building, fetching, moving); a reading that is not
-about removing blocks must not carry it.
+Use "clear_area" ONLY for a reading whose work is taking blocks out of an area.
+size <= 16 and height <= 8; larger numbers are reduced. A reading that is not
+about removing blocks must not carry "clear_area" or those two keys — use the
+kind that matches its work instead.
 
 Script flag — for a repeating/conditional goal ONLY (see WHEN TO ASK FOR A
 SCRIPT above), add one boolean to the same object:
@@ -772,7 +809,8 @@ things at once, you MUST decline — a plausible substitution is still a lie.
 
 Return instead of a plan:
   - {{"kind": "clarify", "reason": "<one short question>", "default_reading":
-    {{"what": "...", "bound": "..."}}}} ONLY when the task
+    {{"what": "...", "bound": "...", "bound_kind": "clear_area" | "build_here" |
+      "gather" | "go_to" | "other"}}}} ONLY when the task
     names nothing determinate to act on ("go get some stuff", "make it
     better") — there is no subject to bind, so there is nothing to plan. Ask
     ONE thing: the single ambiguity that stops you acting. Do not bundle a
@@ -785,6 +823,15 @@ Return instead of a plan:
     reason: a reading in that field is one the bot can act on immediately, while
     one written only in prose asks the player and waits. Leave
     "default_reading" out when no safe, finite reading exists; ask alone.
+    "bound_kind" is REQUIRED whenever you fill "default_reading", and must be
+    exactly one of these, chosen by the KIND OF WORK the reading describes:
+    "clear_area" (taking blocks out of a bounded area), "build_here" (placing
+    or building something here), "gather" (collecting items or materials),
+    "go_to" (moving to a place), "other" (none of these). A reading that is
+    not about removing blocks must not say "clear_area". When it IS about
+    removing blocks, add the two extent keys it plans as an area clear:
+    "size": <side length in blocks, <= 16>, "height": <blocks up, <= 8>.
+    Larger numbers are reduced; the bot can only shrink the area, never grow it.
     An ask that HAS a determinate referent but no stated bound is NOT this
     case. "chop down all the trees around here" and "guard the farm until
     morning" are answerable: pick a finite, sensible reading, PLAN it, and

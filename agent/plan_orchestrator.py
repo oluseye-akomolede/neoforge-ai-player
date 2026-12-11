@@ -1398,7 +1398,16 @@ def _apply_clear_area(plan, bot_name, reading):
     of rewritten directives (0 when nothing was synthesised, which is the normal
     case for every other reading).
     """
-    if not isinstance(reading, dict) or reading.get("bound_kind") != "clear_area":
+    if not isinstance(reading, dict):
+        return 0
+    if reading.get("bound_kind") != "clear_area":
+        # The closed set is enforced by the prompt, not by decoding, so this is
+        # where the measurement for whether the field is ever emitted lives.
+        # Log the RAW value the model sent, not the normalised one: "other" is
+        # what an unrecognised or invented value becomes, and a line saying only
+        # "other" would hide exactly the misfire worth seeing.
+        log.info("[%s] promoted reading bound_kind=%r; not a clear_area, so no "
+                 "clear synthesised", bot_name, reading.get("raw_bound_kind"))
         return 0
     size = _clamp_extent(reading.get("size"), CLEAR_AREA_MAX_SIZE)
     height = _clamp_extent(reading.get("height"), CLEAR_AREA_MAX_HEIGHT)
@@ -1444,6 +1453,14 @@ def _apply_clear_area(plan, bot_name, reading):
         log.info("[%s] promoted clear_area synthesised a %dx%d clear at (%d,%d,%d), "
                  "%d directive(s) rewritten", bot_name, size, size, x0, y0, z0,
                  rewritten)
+    else:
+        # clear_area arrived with a usable extent and a readable position but the
+        # plan had no single-block dig to rewrite. That is a quiet zero and worth
+        # a line: it looks identical to "never fired" in a log that only greps
+        # for 'synthesised'.
+        log.info("[%s] clear_area reading (raw bound_kind=%r) had no MINE/DIG/"
+                 "EXCAVATE directive to rewrite; nothing synthesised", bot_name,
+                 reading.get("raw_bound_kind"))
     return rewritten
 
 

@@ -45,14 +45,19 @@ class DefaultReadingShapeTest(unittest.TestCase):
     """What counts as a reading the model actually stated."""
 
     def test_a_well_formed_reading_is_present(self):
+        """A reading the model did not classify normalises to `other` -- today's
+        promote path -- rather than being rejected for a missing field."""
         d = _decline()
         self.assertEqual(d.default_reading,
                          {"what": "a small area of ground around me",
-                          "bound": "a 16x16 block patch"})
+                          "bound": "a 16x16 block patch",
+                          "bound_kind": "other",
+                          "raw_bound_kind": None})
 
     def test_surrounding_whitespace_is_trimmed(self):
         d = _decline(reading={"what": "  an area  ", "bound": "  8 blocks  "})
-        self.assertEqual(d.default_reading, {"what": "an area", "bound": "8 blocks"})
+        self.assertEqual(d.default_reading["what"], "an area")
+        self.assertEqual(d.default_reading["bound"], "8 blocks")
 
     def test_a_missing_bound_is_not_a_reading(self):
         """KILLS: promoting on a half-filled object the model did not complete."""
@@ -81,6 +86,64 @@ class DefaultReadingShapeTest(unittest.TestCase):
         d = _decline(reading={"what": "x" * 500, "bound": "y" * 500})
         self.assertEqual(len(d.default_reading["what"]), 200)
         self.assertEqual(len(d.default_reading["bound"]), 200)
+
+    def test_every_closed_set_value_survives(self):
+        """The set is a vocabulary the model chooses from, not a filter that
+        keeps only the one value the mechanism happens to use."""
+        for kind in l3_planner.BOUND_KINDS:
+            d = _decline(reading={"what": "w", "bound": "b", "bound_kind": kind})
+            self.assertEqual(d.default_reading["bound_kind"], kind)
+
+    def test_an_invented_bound_kind_becomes_other_and_keeps_the_raw_value(self):
+        """KILLS: rejecting the reading. A taxonomy slip must not cost the
+        player the order, and the raw value must survive so it can be logged."""
+        d = _decline(reading={"what": "w", "bound": "b",
+                              "bound_kind": "excavation"})
+        self.assertEqual(d.default_reading["bound_kind"], "other")
+        self.assertEqual(d.default_reading["raw_bound_kind"], "excavation")
+
+    def test_a_non_string_bound_kind_becomes_other(self):
+        for bad in (5, ["clear_area"], {"k": "clear_area"}, True):
+            d = _decline(reading={"what": "w", "bound": "b", "bound_kind": bad})
+            self.assertEqual(d.default_reading["bound_kind"], "other", bad)
+
+    def test_size_and_height_ride_along_only_for_clear_area(self):
+        d = _decline(reading={"what": "w", "bound": "b", "bound_kind": "build_here",
+                              "size": 8, "height": 4})
+        self.assertNotIn("size", d.default_reading)
+        self.assertNotIn("height", d.default_reading)
+
+    def test_the_prompt_states_bound_kind_required_with_the_whole_set(self):
+        """The enum is enforced by the prompt, not by decoding, so the prompt
+        is the contract. Checked on BOTH renders: the clarify example that
+        carries `bound_kind` lives inside `_PLAN_SCRIPT_SECTION`, which is
+        substituted only when a bot is offered a script -- so a check on the
+        offered=False render alone would pass while the bots that matter were
+        never told. That is the r19 failure exactly: the schema example existed
+        in a template the live prompt did not use."""
+        for offered in (False, True):
+            with self.subTest(offered=offered):
+                text = l3_planner.render_plan_prompt(
+                    "Evaluator", dimensions=None, offered=offered)
+                self.assertIn('"bound_kind"', text)
+                self.assertIn("REQUIRED", text)
+                for kind in l3_planner.BOUND_KINDS:
+                    self.assertIn(kind, text)
+
+    def test_the_base_prompt_states_the_closed_set_without_the_script_section(self):
+        """A bot offered no script still gets the closed set: the script section
+        is optional, the field is not."""
+        text = l3_planner.render_plan_prompt("Evaluator", dimensions=None, offered=False)
+        self.assertIn('"bound_kind"', text)
+        for kind in l3_planner.BOUND_KINDS:
+            self.assertIn(kind, text)
+
+    def test_the_prompt_names_no_eval_task(self):
+        for offered in (False, True):
+            text = l3_planner.render_plan_prompt(
+                "Evaluator", dimensions=None, offered=offered).lower()
+            for banned in ("island extent", "cleararea order", "r19o", "r18o"):
+                self.assertNotIn(banned, text)
 
     def test_the_reading_is_not_recovered_from_the_reason(self):
         """KILLS: a regex over prose -- the eval's 3/5 named a reading in words."""
@@ -383,8 +446,8 @@ class SeamTest(unittest.TestCase):
     def test_a_well_formed_reading_is_kept_and_trimmed(self):
         c = l3_planner.PlanClarification(
             "clarify", "?", {"what": "  a patch  ", "bound": " 16x16 "})
-        self.assertEqual(c.default_reading,
-                         {"what": "a patch", "bound": "16x16"})
+        self.assertEqual(c.default_reading["what"], "a patch")
+        self.assertEqual(c.default_reading["bound"], "16x16")
 
     def test_a_refuse_with_a_reading_is_not_promoted_at_the_seam(self):
         """KILLS: dropping the kind gate -- a refusal planned and executed."""

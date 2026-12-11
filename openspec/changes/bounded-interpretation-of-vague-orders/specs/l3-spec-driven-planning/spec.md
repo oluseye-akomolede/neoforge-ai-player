@@ -251,10 +251,29 @@ The area primitive already exists — `BUILD target 'clear'` carrying a volume, 
 over the whole box at `agent/plan_orchestrator.py:1741-1755` and rewritten by
 `_apply_order_volume` (`:1687`) — but nothing connected a promoted *area* reading to it.
 
-- The `default_reading` object MAY carry an optional `bound_kind`, a string. Only the
-  value `clear_area` is recognised; any other or absent value leaves today's promote
-  path exactly as it is. A promoted reading that does not say it is removing blocks
-  MUST NOT become a clear (a promoted "build here" reading is not an excavation).
+- The `default_reading` object MUST carry `bound_kind`, a string drawn from a small
+  closed set of generic values: `clear_area`, `build_here`, `gather`, `go_to`,
+  `other`. The set is generic on purpose — each value describes a kind of work in
+  words that hold for any order, and none names a task, a suite order, or a
+  specific piece of world. The prompt's schema example MUST show the field as
+  required with these values, so a planner that follows the example cannot omit it.
+- A reply whose `default_reading` has no `bound_kind`, or a value outside the closed
+  set, MUST be treated as `other` with the raw value preserved in the reply, and
+  MUST take today's promote path exactly as it is. Treating an unrecognised value
+  as `other` rather than as an error keeps a model that invents a value from losing
+  the whole promotion, which would cost the player the order over a taxonomy slip.
+- Only `clear_area` selects the volume clear. A promoted reading that does not say
+  it is removing blocks MUST NOT become a clear (a promoted "build here" reading is
+  not an excavation).
+- The field is enforced by the PROMPT, not by decoding. The planner call reaches
+  `ollama-l3`'s native `/api/chat` with `format: "json"`, which constrains the reply
+  to be a JSON object and nothing more; the pinned model (`qwen3.8:27b-q4_K_M`,
+  read from the `llm-gateway` deployment) offers no schema-constrained decoding over
+  that endpoint, and the OpenAI-shaped `response_format` path is the frontier arm,
+  which is disabled in this eval. So the closed set is a prompt contract the code
+  validates after the fact, and this requirement does NOT claim decode-time
+  enforcement. If a schema path is added later, the enum belongs there too, and
+  this paragraph MUST change in the same rev.
 - When `bound_kind` is `clear_area`, the reading also MAY carry `size` and `height`
   integers: the horizontal extent and vertical extent of the volume to clear, in
   blocks. These are the model's numbers and the product MUST clamp them to fixed
@@ -275,6 +294,15 @@ over the whole box at `agent/plan_orchestrator.py:1741-1755` and rewritten by
   it MUST NOT introduce a second clear implementation, and it MUST NOT regex, match,
   or inspect the reading's `bound` string. The extent comes from the integer fields,
   never from parsing prose.
+- When the ORDER itself names a volume (`_apply_order_volume`,
+  `agent/plan_orchestrator.py:1811`), that volume's origin and extents take
+  precedence over a synthesised box for a directive whose size and height match it:
+  the order stated the box, so the order's coordinates win over the bot's feet. The
+  two passes do not overlap in practice — `_apply_clear_area` runs on the promoted
+  plan at promotion time (`:1341`), `_apply_order_volume` runs on the directives at
+  dispatch (`:893`) — but a reader must not have to derive which wins from the call
+  order alone. A synthesised box never carries an order volume, so it is never
+  re-origined onto coordinates the reading did not name.
 
 #### Scenario: A clarify carrying a default reading is planned and run (r17o1-shaped)
 - GIVEN an order bounded by a place the bot cannot delineate
@@ -334,9 +362,32 @@ over the whole box at `agent/plan_orchestrator.py:1741-1755` and rewritten by
 - AND no value larger than the cap reaches a directive
 
 #### Scenario: A reading that does not say clear_area is not synthesized
-- GIVEN a `default_reading` with no `bound_kind`, or `bound_kind` of some other value
+- GIVEN a `default_reading` with `bound_kind` of a recognised value other than
+  `clear_area` (`build_here`, `gather`, `go_to`, or `other`)
 - WHEN the promotion runs
 - THEN no clear is synthesized and today's promote path is taken unchanged
+
+#### Scenario: The prompt asks for bound_kind as a required field
+- GIVEN the rendered plan prompt
+- WHEN its default-reading schema example is read
+- THEN it shows `bound_kind` alongside `what` and `bound` as a key the reply carries
+- AND it lists the closed set `clear_area`, `build_here`, `gather`, `go_to`, `other`
+- AND no task name, suite order text, or eval-specific wording appears in it
+
+#### Scenario: A planner that omits bound_kind still keeps its promotion
+- GIVEN a planner reply whose `default_reading` carries `what` and `bound` but no
+  `bound_kind`
+- WHEN the field is normalised
+- THEN the reading is kept with `bound_kind` set to `other`
+- AND one log line is written naming the raw value it actually saw
+- AND the promotion proceeds on today's promote path
+
+#### Scenario: An invented bound_kind degrades to other
+- GIVEN a `default_reading` with `bound_kind` of a value outside the closed set
+- WHEN the field is normalised
+- THEN the value `other` is used for all behaviour
+- AND the raw value survives into the normalised reading so the log line can name it
+- AND no clear is synthesized from it
 
 #### Scenario: An unreadable bot position does not synthesize a clear
 - GIVEN `clear_area` with a valid extent
