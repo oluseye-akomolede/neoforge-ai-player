@@ -104,7 +104,7 @@ public class ContainerPlaceBehavior implements Behavior {
             // a chest (r3a3 :242 logged containers_placed=1 over an air block).
             progress.setFailureReason(notChest);
             progress.setPhase("failed");
-            AIPlayerMod.LOGGER.warn("[{}] container place reported no chest: {}",
+            AIPlayerMod.LOGGER.warn("[{}] container place rejected by the level: {}",
                     player.getName().getString(), notChest);
             return BehaviorResult.FAILED;
         }

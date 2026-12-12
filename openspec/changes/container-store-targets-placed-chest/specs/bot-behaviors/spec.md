@@ -38,8 +38,8 @@ read anyway.
 - GIVEN a `CONTAINER_PLACE` carrying `x`, `y`, `z` at a block that is air and within reach
 - WHEN the behaviour runs
 - THEN it conjures the chest into that block, regardless of where the bot stands or faces
-- AND `containers_placed` reports it
-- AND reading that position afterwards finds a chest
+- AND `containers_placed` reports it, on the evidence above (not a read-back of
+  the block, which this behaviour does not perform)
 
 #### Scenario: A named position that is not placeable fails, it does not fall back
 - GIVEN a `CONTAINER_PLACE` carrying coordinates whose named block is not air,
