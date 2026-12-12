@@ -19,5 +19,15 @@
 - [x] 4.2 Reviewer PASS against this spec. (PASS at `37bc2f9`, review `32f12d8` on `origin/reviewer-bot-task-evals-11-30`.)
 - [ ] 4.3 Note on row `qitem-20261209045052-f82d8ac1ae898038`.
 
-## 5. Follow-on, NOT in this change
-- [ ] 5.1 `CONTAINER_PLACE` reporting `containers_placed: 1` while the block is air is a mod change (jar + new gate hash). Spec it after 3.1 PASSes.
+## 5. The place half, in scope after the r3a x5 (2026-12-12)
+- [ ] 5.1 Spec: `bot-behaviors` ADDED "CONTAINER_PLACE honours its named position" and "A skill's failure reason names the failing child's reason"; `l3-spec-driven-planning` ADDED "A place step names where its chest goes", and Normalization passes a place's `x`/`y`/`z` through unchanged.
+- [ ] 5.2 `ContainerPlaceBehavior.start()`: with all three of `x`/`y`/`z`, place exactly there; if that block is not air or out of reach, fail with a reason naming the position. No fallback to front/above/feet. Partial or absent set keeps today's path, logged.
+- [ ] 5.3 `ContainerPlaceBehavior` MUST NOT report `containers_placed` unless the block at `placePos` is the chest it conjured.
+- [ ] 5.4 `SkillBehavior.finish()`: when the child failed with a failure reason, carry that reason into the skill's progress instead of `skill failed`. The eval log then shows it.
+- [ ] 5.5 Tests on the real runner shape: a `[CONTAINER_PLACE, CONTAINER_STORE]` sequence carrying the same `x`/`y`/`z`, asserting the skill's failure reason is the place's named reason; a place with coordinates conjures at that block; a place with coordinates at a non-placeable block fails and places nothing; a place never reports success while the named block is air. Fixtures use the plan shape the runner produces.
+- [ ] 5.6 Mutants: drop the coordinate branch from the place (front-of-bot again) must redden the place tests; restore `finish()` overwriting the child's reason must redden the skill-reason test. Verify each applies before reading the result.
+- [ ] 5.7 Reviewer PASS at the rev; lead builds jar + image + the 311-mod copy; x5 with the count/hash gate.
+
+## 6. Split out, not in this change
+- [ ] 6.1 `container_registry_pkey` duplicate on a repeated place at the same position: log-only and swallowed today (`ContainerPlaceBehavior.tick()` re-registers on every place). Backlog row, blocked on `77cfe4ec`.
+- [ ] 5.0-note `CONTAINER_PLACE` reporting `containers_placed: 1` while the block is air is now 5.3 above, not a separate change.

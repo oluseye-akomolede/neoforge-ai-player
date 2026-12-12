@@ -11,6 +11,10 @@ only — no judgment):
   translates spelling and judges nothing: whether a store should carry
   coordinates is plan content, specified under "A store step targets the chest
   the plan placed".
+- Pass a `CONTAINER_PLACE`'s `x`, `y`, `z` through unchanged, on the same rule:
+  normalization translates spelling and judges nothing, and whether a place
+  should carry coordinates is plan content, specified under "A place step names
+  where its chest goes".
 - Canonicalize COMBAT targets through the mob-synonym table (e.g.
   `minecraft:pig_zombie` / `zombie_pigman` → `minecraft:zombified_piglin`,
   `wither_boss` → `wither`, `snowman` → `snow_golem`,
@@ -55,6 +59,37 @@ only — no judgment):
 - THEN that directive is not dispatched and the attempt fails with `unknown_kind:<KIND>`
 
 ## ADDED Requirements
+
+### Requirement: A place step names where its chest goes
+
+When a plan places a chest at a stated position, the planner MUST emit the
+`CONTAINER_PLACE` carrying that position as `x`, `y`, `z`. A `CONTAINER_PLACE`
+that names no position is a chest at an unstated place, and a later store into it
+has no position to name.
+
+This belongs here, and not under "Directive Normalization", because that
+requirement normalizes a directive's spelling and does not judge what a
+directive should contain. This requirement constrains plan content.
+
+The coordinates are flat siblings of `target`, the same shape a `BUILD`
+directive already carries, not a nested position object.
+
+Coordinates are all-or-none. A directive carrying some but not all of `x`, `y`,
+`z` MUST be treated as carrying no coordinates at all — it follows the
+coordinate-less path and is logged as such.
+
+#### Scenario: A CONTAINER_PLACE names the position the plan stated (2026-12-12, r3a3)
+- GIVEN a plan whose step places a chest at a stated position
+- WHEN L3 emits the `CONTAINER_PLACE` for it
+- THEN the directive carries that position as `x`, `y`, `z`
+- AND the behaviour conjures the chest into that block
+- AND a later store naming the same position finds the chest there
+
+#### Scenario: A place and the store that follows it name the same position
+- GIVEN a plan that places a chest and then stores into it
+- WHEN L3 emits the two directives
+- THEN the `CONTAINER_PLACE` and the `CONTAINER_STORE` carry the same `x`, `y`, `z`
+- AND that position is where the chest is conjured
 
 ### Requirement: A store step targets the chest the plan placed
 

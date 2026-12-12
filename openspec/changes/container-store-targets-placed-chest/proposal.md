@@ -29,14 +29,37 @@ This is a product defect, not an eval artefact. A player who asks a bot to put
 the cobblestone in the chest it just placed gets a bot that reports success and
 has put them somewhere else.
 
-**The second defect, NOT fixed here.** In the other four r5 trials the plan
+**The second defect, now IN this change.** In the other four r5 trials the plan
 reported `containers_placed: 1` while the block at the target was still air: the
-bot placed a chest without standing where the plan named it. That is a mod-side
-fix (a jar change and a new gate hash), and it is spec'd separately after this
-one passes.
+bot placed a chest without standing where the plan named it. This change first
+scoped it out as a mod-side fix. The r3a x5 (2026-12-12, `eval-bf892e8`) showed
+it is the reason `store_in_chest` still fails after the store half landed, and it
+is in scope now.
+
+`ContainerPlaceBehavior.start()` (`:44-49`) derives its placement position from
+the bot's own body — `player.blockPosition().relative(Direction.fromYRot(
+player.getYRot()), 1)`, the block it faces — and never reads the directive's
+`x`, `y`, `z`. The planner emits the correct position and the behaviour ignores
+it. r3a3 shows the defect directly: at the log's `:242` a `CONTAINER_PLACE`
+carrying `(1,118,0)` reported `containers_placed: 1`, and `:243` immediately
+found `(1,118,0)` still air. The chest went wherever the bot was facing.
+
+**A third defect, coupled to the second.** `SkillBehavior.finish()`
+(`SkillBehavior.java:367`) sets `skill failed` when its own progress has no
+failure reason, and it never reads the child behaviour's. `ContainerPlaceBehavior`
+sets the reason for a fail; `SkillBehavior` discards it. So every skill failure
+in the eval reads `skill failed`, the operator cannot see why a step failed, and
+in r3a3 the true reason the place aborted was destroyed before it was logged.
+This is in scope because the reason the place fails must reach the operator — the
+first two fixes are unreadable in the field without it.
 
 ## What Changes
 
+- `CONTAINER_PLACE` gains the same optional coordinates, and the behaviour places
+  exactly at them or fails naming the position. A partial or absent set keeps
+  today's front-of-bot path.
+- `SkillBehavior` carries the failing child's failure reason through to its own
+  progress, so a skill's failure names why it failed.
 - `CONTAINER_STORE` gains optional coordinates, documented in the planner
   vocabulary beside `target` and `count`.
 - The planner MUST carry the coordinates of the chest its own plan placed or
@@ -53,10 +76,18 @@ one passes.
 
 ## Impact
 
-- Affected spec: `bot-behaviors` (ADDED "CONTAINER_STORE honours its named
-  position") and `l3-spec-driven-planning` (the directive vocabulary).
-- Affected code: `agent/l3_planner.py` (vocabulary + prompt), and
+- Affected spec: `bot-behaviors` (ADDED "CONTAINER_PLACE honours its named
+  position", "A skill's failure reason names the failing child's reason", and
+  "CONTAINER_STORE honours its named position") and `l3-spec-driven-planning`
+  (the directive vocabulary and the place requirement).
+- Affected code: `agent/l3_planner.py` (vocabulary + prompt),
+  `ContainerPlaceBehavior.java` (place at the named position or fail),
+  `SkillBehavior.java` (carry the child's reason), and
   `ContainerStoreBehavior.java` (fail on a named position with no container).
-- Tests: a store with coordinates targets that position; a store naming a
-  position with no container fails with the position in the reason instead of
-  depositing elsewhere; a store with no coordinates still uses the registry.
+- Tests: a place with coordinates conjures exactly there; a place naming a
+  non-placeable position fails instead of falling back; a place never reports
+  `containers_placed` while the named block is air; a skill on the real
+  `[CONTAINER_PLACE, CONTAINER_STORE]` shape shows its child's reason; a store
+  with coordinates targets that position; a store naming a position with no
+  container fails with the position in the reason instead of depositing
+  elsewhere; a store with no coordinates still uses the registry.
