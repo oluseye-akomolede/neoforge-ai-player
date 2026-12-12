@@ -31,7 +31,7 @@ spec:
         - name: MINIO_ENDPOINT
           value: "http://minio.minio.svc.cluster.local:9000"
         - name: MINIO_BUCKET_PATH
-          value: "minecraft-mods/test/lightweight-bf892e8"
+          value: "minecraft-mods/test/lightweight"
       command:
         - /bin/sh
         - -c

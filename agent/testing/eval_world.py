@@ -55,7 +55,7 @@ EVAL_PROFILES_MOUNT = "/opt/aibot-agent/eval-profiles"
 
 # The bucket the eval world loads its mods from: the SAME set the test server
 # runs, not the lightweight subset the per-test template uses.
-EVAL_MOD_BUCKET = "minecraft-mods/test/current"
+EVAL_MOD_BUCKET = "minecraft-mods/test/current-bf892e8"
 
 # A run-length TTL: an eval run is 12 tasks x 5 trials or more, and one boot is
 # 10-15 minutes on its own. The per-test 1800s would reap a run mid-suite.
