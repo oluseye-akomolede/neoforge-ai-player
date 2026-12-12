@@ -88,6 +88,8 @@ class SkillFailureReasonTest {
         assertNotNull(reason, "a throwing child must leave a reason");
         assertTrue(reason.toString().contains("container_registry_pkey"),
                 "the exception's message must be carried, not swallowed: " + reason);
+        assertTrue(thrower.stopCalled,
+                "a child that threw was still running and nothing downstream stops it");
     }
 
     @Test
@@ -137,7 +139,9 @@ class SkillFailureReasonTest {
         @Override
         public ProgressReport getProgress() { return progress; }
 
+        boolean stopCalled;
+
         @Override
-        public void stop() {}
+        public void stop() { stopCalled = true; }
     }
 }

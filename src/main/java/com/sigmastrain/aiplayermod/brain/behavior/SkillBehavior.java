@@ -160,6 +160,13 @@ public class SkillBehavior implements Behavior {
             // A child that throws leaves no failure reason of its own. Record the
             // message as the reason so the operator sees the cause, not "skill failed".
             String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            // The child was still running when it threw, and nothing downstream stops
+            // it (BotBrain's FAILED branch never calls stop()). Stop it here or it
+            // stays running behind the idle behaviour.
+            if (child != null) {
+                child.stop();
+                progress.logEvent("stopped child " + child.getClass().getSimpleName() + " after throw");
+            }
             fail("child threw: " + msg);
             return terminal;
         }

@@ -51,16 +51,36 @@ class ContainerPlaceTargetTest {
     }
 
     @Test
-    void a_reported_place_that_is_not_a_chest_is_not_a_success() {
-        // r3a3 :242 reported containers_placed=1 while :243 found air.
+    void a_write_that_did_not_happen_is_not_a_success() {
+        // r3a3 :242 reported containers_placed=1 while :243 found air. The evidence
+        // is setBlock's return, not reading the block back (true by construction).
         String reason = ContainerPlaceBehavior.notChestReason(new BlockPos(1, 118, 0), false);
 
-        assertNotNull(reason, "a place over a non-chest must not report success");
+        assertNotNull(reason, "a place whose write failed must not report success");
         assertTrue(reason.contains("1, 118, 0"), reason);
     }
 
     @Test
-    void a_real_chest_is_a_success() {
+    void xp_and_registration_come_after_the_write_check() throws Exception {
+        // Pins control-flow ORDER, which no runtime test can reach without a live
+        // ServerLevel. It is a source assertion, not a behavioural one: it would not
+        // notice the calls moving into a helper, and if that refactor happens this
+        // test must be re-pointed rather than deleted.
+        String src = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "src/main/java/com/sigmastrain/aiplayermod/brain/behavior/ContainerPlaceBehavior.java"));
+        int write = src.indexOf("boolean placed = level.setBlock(");
+        int check = src.indexOf("notChestReason(placePos, placed)");
+        int xp = src.indexOf("giveExperienceLevels(-XP_COST)");
+        int register = src.indexOf("ContainerRegistry.get().register(placePos");
+
+        assertTrue(write > 0 && check > 0 && xp > 0 && register > 0, "anchors must all be present");
+        assertTrue(write < check, "the write must be captured before it is judged");
+        assertTrue(check < xp, "XP must not be spent before the write is confirmed");
+        assertTrue(check < register, "a losing position must not be registered as a container");
+    }
+
+    @Test
+    void a_write_that_happened_is_a_success() {
         assertNull(ContainerPlaceBehavior.notChestReason(new BlockPos(1, 118, 0), true));
     }
 

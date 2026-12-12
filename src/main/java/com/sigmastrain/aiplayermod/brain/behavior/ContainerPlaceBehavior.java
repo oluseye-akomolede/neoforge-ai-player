@@ -94,15 +94,11 @@ public class ContainerPlaceBehavior implements Behavior {
 
         if (ticks < CHANNEL_TICKS) return BehaviorResult.RUNNING;
 
-        player.giveExperienceLevels(-XP_COST);
-        level.setBlock(placePos, Blocks.CHEST.defaultBlockState(), 3);
-        level.playSound(null, placePos, SoundEvents.WOOD_PLACE, SoundSource.BLOCKS, 1.0f, 1.0f);
-
-        String dimension = level.dimension().location().toString();
-        int id = ContainerRegistry.get().register(placePos, dimension, bot.getPlayer().getName().getString());
-
-        String notChest = notChestReason(placePos,
-                level.getBlockState(placePos).getBlock() instanceof net.minecraft.world.level.block.ChestBlock);
+        // setBlock's return is the only thing that says whether the write happened.
+        // Read it BEFORE spending XP and registering, so a failed write leaves no
+        // phantom registry entry for a later store to walk to.
+        boolean placed = level.setBlock(placePos, Blocks.CHEST.defaultBlockState(), 3);
+        String notChest = notChestReason(placePos, placed);
         if (notChest != null) {
             // Must never report a placed container while the named position is not
             // a chest (r3a3 :242 logged containers_placed=1 over an air block).
@@ -112,6 +108,14 @@ public class ContainerPlaceBehavior implements Behavior {
                     player.getName().getString(), notChest);
             return BehaviorResult.FAILED;
         }
+
+        // Only now that the write is confirmed: spend XP and register, so a failed
+        // write leaves no phantom registry entry for a later store to walk to.
+        player.giveExperienceLevels(-XP_COST);
+        level.playSound(null, placePos, SoundEvents.WOOD_PLACE, SoundSource.BLOCKS, 1.0f, 1.0f);
+
+        String dimension = level.dimension().location().toString();
+        int id = ContainerRegistry.get().register(placePos, dimension, bot.getPlayer().getName().getString());
 
         progress.increment("containers_placed");
         progress.logEvent("Placed container #" + id + " at " + placePos.toShortString());
@@ -152,10 +156,15 @@ public class ContainerPlaceBehavior implements Behavior {
         static LocatedPlace fail(String reason) { return new LocatedPlace(reason); }
     }
 
-    /** Why a reported place is not a place at all, naming the position, or null if it is. */
-    static String notChestReason(BlockPos pos, boolean isChest) {
-        if (isChest) return null;
-        return "placed container reported at " + pos.toShortString() + " but that block is not a chest";
+    /**
+     * Why a reported place is not a place at all, naming the position, or null if it
+     * is. Takes {@code setBlock}'s return value -- the only evidence the write
+     * happened -- rather than reading the block back, which would be true by
+     * construction on the ordinary path.
+     */
+    static String notChestReason(BlockPos pos, boolean writeSucceeded) {
+        if (writeSucceeded) return null;
+        return "placed container reported at " + pos.toShortString() + " but the block was not written";
     }
 
     static LocatedPlace decideNamed(BlockPos named, boolean air, boolean inReach) {
