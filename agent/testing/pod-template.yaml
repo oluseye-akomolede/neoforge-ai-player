@@ -31,7 +31,7 @@ spec:
         - name: MINIO_ENDPOINT
           value: "http://minio.minio.svc.cluster.local:9000"
         - name: MINIO_BUCKET_PATH
-          value: "minecraft-mods/test/lightweight"
+          value: "minecraft-mods/test/lightweight-bf892e8"
       command:
         - /bin/sh
         - -c
@@ -180,7 +180,7 @@ spec:
         initialDelaySeconds: 90
         periodSeconds: 30
     - name: agent
-      image: harbor.arcadia-ecs.local/aiplayermod/agent@sha256:86683bdfe565ed3c0b65b35ecdbb5c03b1caad5233ad8fea65458138ff9c7cc2
+      image: harbor.arcadia-ecs.local/aiplayermod/agent@sha256:7db082c092bd22f9fb4c2bef860f7599ad431588e345c757e42d8f4a02e33afe
       imagePullPolicy: IfNotPresent
       env:
         - name: MOD_API_URL
