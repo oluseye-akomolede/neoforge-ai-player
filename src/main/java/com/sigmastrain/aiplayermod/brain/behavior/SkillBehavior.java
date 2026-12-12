@@ -153,10 +153,20 @@ public class SkillBehavior implements Behavior {
             return terminal;
         }
 
-        BehaviorResult r = child.tick(bot);
+        BehaviorResult r;
+        try {
+            r = child.tick(bot);
+        } catch (RuntimeException e) {
+            // A child that throws leaves no failure reason of its own. Record the
+            // message as the reason so the operator sees the cause, not "skill failed".
+            String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            fail("child threw: " + msg);
+            return terminal;
+        }
         if (r == BehaviorResult.RUNNING) return BehaviorResult.RUNNING;
 
         boolean success = r == BehaviorResult.SUCCESS;
+        if (!success) carryChildFailureReason();
         if (leafNode != null) {
             progress.logEvent(leafNode.kind() + (success ? " ✓" : " ✗"));
         }
@@ -392,12 +402,41 @@ public class SkillBehavior implements Behavior {
 
     @Override
     public void stop() {
+        stop("stop() called");
+    }
+
+    /**
+     * Stop the skill, naming why. A skill stopped while its child was still
+     * running otherwise looks exactly like a child that failed silently: both end
+     * with no reason of their own. The record is what tells them apart.
+     */
+    public void stop(String why) {
         if (child != null) {
+            // A child still holding a non-terminal state here was RUNNING: the
+            // wrapper clears it the moment it returns anything terminal.
+            logStopOfRunningChild(why);
             child.stop();
             child = null;
         }
         leafNode = null;
         finished = true;
         terminal = BehaviorResult.FAILED;
+    }
+
+    private void logStopOfRunningChild(String why) {
+        String what = leafNode != null ? leafNode.kind() : "child";
+        progress.logEvent("stopped running " + what + ": " + why);
+        com.sigmastrain.aiplayermod.AIPlayerMod.LOGGER.warn(
+                "SkillBehaviour{}: stopped running child {} - {}", spec != null ? " " + spec.id : "",
+                what, why);
+    }
+
+    /** Carry a failed child's own reason up, so finish() does not substitute the generic one. */
+    private void carryChildFailureReason() {
+        if (child == null) return;
+        Object raw = child.getProgress().toMap().get("failure_reason");
+        if (raw != null && progress.toMap().get("failure_reason") == null) {
+            progress.setFailureReason(raw.toString());
+        }
     }
 }

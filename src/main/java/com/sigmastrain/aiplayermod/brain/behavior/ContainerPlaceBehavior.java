@@ -24,6 +24,8 @@ public class ContainerPlaceBehavior implements Behavior {
 
     private static final int XP_COST = 3;
     private static final int CHANNEL_TICKS = 5;
+    /** A named place position must be within this many blocks of the bot. */
+    private static final double MAX_PLACE_REACH = 5.0;
     private int ticks;
     private BlockPos placePos;
 
@@ -41,12 +43,29 @@ public class ContainerPlaceBehavior implements Behavior {
         }
 
         ServerPlayer player = bot.getPlayer();
-        placePos = player.blockPosition().relative(Direction.fromYRot(player.getYRot()), 1);
 
-        if (!player.level().getBlockState(placePos).isAir()) {
-            placePos = player.blockPosition().above();
+        if (directive != null && directive.hasLocation()) {
+            // A named position is honoured exactly, or refused. Never fall back
+            // to the front/above/feet heuristic: the planner asked for this spot,
+            // and placing elsewhere would register a chest nobody asked for.
+            BlockPos named = BlockPos.containing(directive.getX(), directive.getY(), directive.getZ());
+            placePos = named;
+            boolean air = player.level().getBlockState(named).isAir();
+            boolean inReach = player.blockPosition().closerThan(named, MAX_PLACE_REACH);
+            LocatedPlace outcome = decideNamed(named, air, inReach);
+            if (outcome.failed()) {
+                progress.setFailureReason(outcome.reason());
+                progress.setPhase("failed");
+                return;
+            }
+        } else {
+            placePos = player.blockPosition().relative(Direction.fromYRot(player.getYRot()), 1);
+
             if (!player.level().getBlockState(placePos).isAir()) {
-                placePos = player.blockPosition();
+                placePos = player.blockPosition().above();
+                if (!player.level().getBlockState(placePos).isAir()) {
+                    placePos = player.blockPosition();
+                }
             }
         }
 
@@ -82,6 +101,18 @@ public class ContainerPlaceBehavior implements Behavior {
         String dimension = level.dimension().location().toString();
         int id = ContainerRegistry.get().register(placePos, dimension, bot.getPlayer().getName().getString());
 
+        String notChest = notChestReason(placePos,
+                level.getBlockState(placePos).getBlock() instanceof net.minecraft.world.level.block.ChestBlock);
+        if (notChest != null) {
+            // Must never report a placed container while the named position is not
+            // a chest (r3a3 :242 logged containers_placed=1 over an air block).
+            progress.setFailureReason(notChest);
+            progress.setPhase("failed");
+            AIPlayerMod.LOGGER.warn("[{}] container place reported no chest: {}",
+                    player.getName().getString(), notChest);
+            return BehaviorResult.FAILED;
+        }
+
         progress.increment("containers_placed");
         progress.logEvent("Placed container #" + id + " at " + placePos.toShortString());
         bot.systemChat("Container #" + id + " placed at " + placePos.toShortString(), "green");
@@ -98,6 +129,40 @@ public class ContainerPlaceBehavior implements Behavior {
 
     @Override
     public ProgressReport getProgress() { return progress; }
+
+    /**
+     * Why a named place position cannot be used, naming the position, or null if
+     * it can. There is deliberately no fallback: a named position that cannot be
+     * used fails rather than placing a chest somewhere else.
+     */
+    static String notPlaceableAtReason(BlockPos pos, String why) {
+        return "cannot place container at " + pos.toShortString() + ": " + why;
+    }
+
+    /**
+     * The decision for a named place position, kept pure so a test can drive it
+     * without a live level: it must name the position when it refuses, and it must
+     * never silently redirect the chest.
+     */
+    record LocatedPlace(String reason) {
+        boolean failed() { return reason != null; }
+
+        static LocatedPlace proceed() { return new LocatedPlace(null); }
+
+        static LocatedPlace fail(String reason) { return new LocatedPlace(reason); }
+    }
+
+    /** Why a reported place is not a place at all, naming the position, or null if it is. */
+    static String notChestReason(BlockPos pos, boolean isChest) {
+        if (isChest) return null;
+        return "placed container reported at " + pos.toShortString() + " but that block is not a chest";
+    }
+
+    static LocatedPlace decideNamed(BlockPos named, boolean air, boolean inReach) {
+        if (!air) return LocatedPlace.fail(notPlaceableAtReason(named, "position is not air"));
+        if (!inReach) return LocatedPlace.fail(notPlaceableAtReason(named, "out of reach"));
+        return LocatedPlace.proceed();
+    }
 
     /**
      * Why CONTAINER_PLACE must refuse this directive target, or null if it may proceed.
