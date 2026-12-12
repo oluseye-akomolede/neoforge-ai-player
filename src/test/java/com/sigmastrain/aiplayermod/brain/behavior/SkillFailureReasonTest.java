@@ -90,6 +90,18 @@ class SkillFailureReasonTest {
                 "the exception's message must be carried, not swallowed: " + reason);
         assertTrue(thrower.stopCalled,
                 "a child that threw was still running and nothing downstream stops it");
+        // Pin the log line: without this, a mutant removing only the logEvent
+        // survives, and the evidence that we stopped a running child is gone
+        // from the operator's view even though the code still stops it.
+        Object events = skill.getProgress().toMap().get("recent_events");
+        assertNotNull(events, "the throw must log that the child was stopped");
+        assertTrue(events.toString().contains("stopped child"),
+                "the log must say a running child was stopped after a throw: " + events);
+        // The catch must clear the handle: BotBrain.cancelDirective:59 stops
+        // activeBehavior with no idle guard, so a cancel after this throw would
+        // reach the same child a second time.
+        assertFalse(skill.hasChildForTest(),
+                "a stopped child must be dropped, or cancelDoubleStop stops it again");
     }
 
     @Test

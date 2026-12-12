@@ -28,7 +28,11 @@ path is what serves an order that asks for a chest without naming a place.
 
 A place that reports success MUST leave a chest at the position it reports. The
 behaviour MUST NOT report `containers_placed` for a successful place unless the
-block at the placed position is the chest it conjured.
+world accepted the chest placement at that position. The evidence is the level's
+own result for the placement call (`setBlock` returning true), not a read-back of
+the block state: the read-back is what made the earlier check unfirable, and a
+block entity conjured in the same tick is not reliably visible to a subsequent
+read anyway.
 
 #### Scenario: A place with coordinates conjures at exactly that block
 - GIVEN a `CONTAINER_PLACE` carrying `x`, `y`, `z` at a block that is air and within reach

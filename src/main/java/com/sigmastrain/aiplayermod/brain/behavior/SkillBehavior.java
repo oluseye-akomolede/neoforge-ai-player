@@ -49,6 +49,10 @@ public class SkillBehavior implements Behavior {
 
     private final Deque<Frame> stack = new ArrayDeque<>();
     private Behavior child;
+
+    /** Test seam: whether a child handle is still held. */
+    boolean hasChildForTest() { return child != null; }
+
     private SkillNode leafNode;
     private int skillDepth;
     private int leavesExecuted;
@@ -166,6 +170,9 @@ public class SkillBehavior implements Behavior {
             if (child != null) {
                 child.stop();
                 progress.logEvent("stopped child " + child.getClass().getSimpleName() + " after throw");
+                // Clear it, or BotBrain.cancelDirective:59 (which has no !=idle check)
+                // reaches this child a second time through activeBehavior.stop().
+                child = null;
             }
             fail("child threw: " + msg);
             return terminal;

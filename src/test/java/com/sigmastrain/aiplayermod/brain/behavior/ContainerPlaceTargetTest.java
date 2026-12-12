@@ -68,10 +68,14 @@ class ContainerPlaceTargetTest {
         // test must be re-pointed rather than deleted.
         String src = java.nio.file.Files.readString(java.nio.file.Path.of(
                 "src/main/java/com/sigmastrain/aiplayermod/brain/behavior/ContainerPlaceBehavior.java"));
-        int write = src.indexOf("boolean placed = level.setBlock(");
-        int check = src.indexOf("notChestReason(placePos, placed)");
-        int xp = src.indexOf("giveExperienceLevels(-XP_COST)");
-        int register = src.indexOf("ContainerRegistry.get().register(placePos");
+        // Anchored on the calls by name so an unrelated reformat of the assignment
+        // does not turn this red, but looking up the LAST occurrence of each: the
+        // class also refunds XP on an earlier path (:73 giveExperienceLevels), and
+        // indexOf would anchor on that one and compare the wrong pair.
+        int write = src.lastIndexOf("setBlock(placePos");
+        int check = src.lastIndexOf("notChestReason(placePos,");
+        int xp = src.lastIndexOf("giveExperienceLevels(");
+        int register = src.lastIndexOf("register(placePos");
 
         assertTrue(write > 0 && check > 0 && xp > 0 && register > 0, "anchors must all be present");
         assertTrue(write < check, "the write must be captured before it is judged");
