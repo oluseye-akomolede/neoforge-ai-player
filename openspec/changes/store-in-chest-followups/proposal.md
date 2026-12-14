@@ -13,15 +13,19 @@ option A on 2026-12-14: fix the specs for all three here.
 Three specs, each covering one observed defect:
 
 - (a) `bot-behaviors` — **a coordinate-free `CONTAINER_STORE` binds to the
-  container the plan placed.** In r3a5 the store had no coordinates and took
-  the first registry id; the 16 cobblestone went into a barrel at `-7,117,8`
-  while the plan's chest at `1,118,0` stayed empty.
+  container the plan placed.** In r3a5 the store had no coordinates, the
+  registry returns an arbitrary first entry (no sort, hash-bucket order), and
+  the plan's chest at `1,118,0` stayed empty while a store reported
+  `items_stored: 16`; a barrel at `-7,117,8` was the only container registered
+  earlier.
 - (b1) `l3-spec-driven-planning` — **a failed named place is not re-issued
   unchanged.** In r3a3 the same `CONTAINER_PLACE` at `28,133,18` failed "not
-  air" and was re-sent seven times.
+  air" and was re-sent five times (ids 4-8), then three more at `28,132,18`
+  (ids 9-11) — eight sends across two positions.
 - (b2) `l3-spec-driven-planning` — **a container the bot already holds is not
   crafted.** In r3a5 the planner proposed `[CRAFT chest, CONTAINER_PLACE
-  chest]` while the bot held a chest, walked to a crafting table and lost reach.
+  chest]`, walked to a crafting table and lost reach (the log does not record
+  whether the bot held a chest at that moment).
 
 No code in this change. Each item is spec-first; the implementation follows its
 own review.

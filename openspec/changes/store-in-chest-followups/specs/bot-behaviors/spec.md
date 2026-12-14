@@ -5,26 +5,33 @@
 ### Requirement: A coordinate-free store binds to the container the plan placed
 
 A `CONTAINER_STORE` that carries no coordinates MUST bind to the container this
-plan placed — the container most recently registered by this bot in this
-dimension — and only when that container is gone or full does it fall back to
-the nearest usable container by distance, not to registry id order.
+plan placed — the container at the coordinates a companion `CONTAINER_PLACE` in
+the same plan placed — and only when that container is gone or full does it
+fall back to the nearest usable container by distance, not to whatever the
+registry returns first.
 
 Today a coordinate-free store takes the first entry the registry returns
 (`ContainerStoreBehavior.java:95` → `tickFindContainer` `:121`), and the
-registry iterates a `ConcurrentHashMap` by ascending id
-(`ContainerRegistry.java:54-60`). The first entry is decided by insertion
-order, which has nothing to do with which container this plan placed or which
-one is closest. In r3a5 the bot placed its own chest at `1,118,0`, held it
-empty, and the store deposited its 16 cobblestone into a barrel at `-7,117,8`
-because that barrel was registered first — the store reported success for a
-deposit the plan never asked for.
+registry's `getByDimension` (`ContainerRegistry.java:54-60`) iterates
+`containers.values()` with no sort — `ConcurrentHashMap` order, which is hash
+bucket order, not insertion order and not id order. The first entry is
+arbitrary. In r3a5 the log shows the bot's chest at `1,118,0` placed but empty,
+a coordinate-free store that completed `items_stored: 16`, and a barrel at
+`-7,117,8` registered as the only container before the store — so the store's
+success went somewhere other than the plan's chest. (The log does not name the
+deposit destination; the empty chest plus a successful store plus registry
+order is the inference.)
 
 The bind MUST prefer, in this order:
 
 1. a container at the coordinates a companion `CONTAINER_PLACE` in the same
    plan placed, if the store carries them (the normal path);
-2. otherwise the container this bot registered most recently in this
-   dimension, if it is a storage block with space;
+2. otherwise the container at the coordinates a companion `CONTAINER_PLACE` in
+   this plan placed, looked up by position (NOT by `placedBy` or `createdAt` —
+   `ContainerRegistry.register` is called on lookup miss too,
+   `ContainerStoreBehavior.planLocated:371` and
+   `ContainerWithdrawBehavior.java:73`, with `placedBy=bot` and a fresh
+   `createdAt`, and nothing reads `placedBy`);
 3. otherwise the nearest container in this dimension that has space.
 
 A store that binds to a container other than the one the plan placed MUST say
@@ -37,7 +44,7 @@ directive or loosen any check. The coordinates path (requirement
 "CONTAINER_STORE honours its named position", 3a) is unchanged and still takes
 precedence whenever the directive carries `x`, `y`, `z`.
 
-#### Scenario: A coordinate-free store deposits into the chest the plan just placed (2026-12-12, r3a5)
+#### Scenario: A coordinate-free store deposits into the chest the plan just placed
 - GIVEN the bot placed a chest at `1,118,0` in this plan
 - AND a `CONTAINER_STORE` carrying no `x`, `y`, `z` follows it
 - AND another container is registered earlier in the same dimension

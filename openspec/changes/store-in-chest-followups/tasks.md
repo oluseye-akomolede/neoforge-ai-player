@@ -7,8 +7,8 @@ item's code follows its own review.
 
 - [x] 1.1 Spec delta written (`specs/bot-behaviors/spec.md`, requirement "A
       coordinate-free store binds to the container the plan placed").
-- [ ] 1.2 Implementation: prefer the plan-placed container, else most recent
-      container this bot registered, else nearest by distance; log both
+- [ ] 1.2 Implementation: prefer the plan-placed container (by its placement
+      position, not `placedBy`/`createdAt`), else nearest by distance; log both
       positions when a substitute is used.
 - [ ] 1.3 Tests: the r3a5 shape — chest placed at `1,118,0`, an earlier
       container also registered — store deposits into `1,118,0`, not the

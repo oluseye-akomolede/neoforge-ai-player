@@ -17,8 +17,10 @@ Today the L1 loop returns the reason (`agent/agent.py:3541`) and
 `_l2_adjust` (`agent/agent.py:3814-3815`) has no adjustment for any container
 op — it returns `None`, so the planner logs "No adjustment possible for: cannot
 place container at 28, 133, 18: position is not air" and the next L3 call
-issues the identical directive again. In r3a3 the same identified place was
-re-sent seven times (`agent.log:124, :139, :202, :215, :228`), and the two
+issues the identical directive again. In r3a3 the same identified place at
+`28,133,18` was re-sent five times (sends at `agent.log:124, :139, :202, :215,
+:228`, ids 4-8, each failing at `:126/:141/:204/:217/:229`), then three more
+at `28,132,18` (`:290, :303, :315`) — eight across two positions, and the two
 trials that failed this way took ~570s each against ~210s for the passes.
 
 The cap is what stops the burn; the alternative position is what can make the
@@ -55,21 +57,24 @@ Today the planner proposes a `[CRAFT chest, CONTAINER_PLACE chest]` pair and the
 synthesiser wraps it verbatim into a skill — the r3a5 log shows
 `skill-synthesize: ('CRAFT', 'CONTAINER_PLACE') -> gen_craft_container_place`
 (`agent.log:104`) and the child step `{"kind": "CRAFT", "target":
-"minecraft:chest", "count": "1"}` (`:106`), even though the bot held a chest.
-The bot then walked to a crafting table (`:109`), which moved it out of reach
-of the named position and caused the placement to fail ("out of reach",
-`:124-128`); only a later GOTO back let the place work.
+"minecraft:chest", "count": "1"}` (`:106`). The bot then walked to a crafting
+table (`:107 Channeling materials for minecraft:chest`, `:109`), which moved it
+out of reach of the named position and caused the placement to fail ("out of
+reach", `:124-128`); only a later GOTO back let the place work. (What the bot
+held at the moment the craft was proposed is not recorded in the log — the
+only chest record is the end-state inventory — so the waste in r3a5 is the
+craft detour moving the bot out of reach, not a provably redundant craft.)
 
 The synthesiser itself does not add the CRAFT: it takes the directives it is
 handed (`_synthesize_skill`, `l3_planner.py:579`) and mirrors them into a
 sequence. The guard therefore belongs before synthesis — in the plan path that
 folds the planner's directives (`l3_planner.py:616`) — dropping a `CRAFT` for an
 item the bot already holds when it precedes a `CONTAINER_PLACE` of the same
-target. The prompt already names the general rule for other items ("skip
-gathering for items already owned", `agent/l3_planner.py:396`) but nothing
-applies it to a container place.
+target. The prompt already names the general rule ("skip gathering for items
+already owned", `agent/planner.py:517` and `:681`) but nothing applies it to a
+container place.
 
-#### Scenario: No CRAFT is prepended when the bot already holds the container (2026-12-12, r3a5)
+#### Scenario: No CRAFT is prepended when the bot already holds the container
 - GIVEN the bot's inventory contains a chest
 - AND an upcoming `CONTAINER_PLACE` targets `minecraft:chest`
 - WHEN the planner synthesises the skill for the place
