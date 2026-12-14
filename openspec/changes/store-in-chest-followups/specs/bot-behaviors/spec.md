@@ -74,50 +74,86 @@ precedence whenever the directive carries `x`, `y`, `z`.
 - THEN it binds to a usable container in the dimension, as today
 - AND this requirement does not turn a working generic store into a failure
 
-### Requirement: A named CONTAINER_PLACE walks into reach before it fails
+## MODIFIED Requirements
 
-When a `CONTAINER_PLACE` carries coordinates and the named block is air but the
-bot is out of reach, the behaviour MUST first walk the bot to a standable spot
-within reach of the named block and re-check air, and only then place — or fail.
-It fails naming the position only if no path is found or the walk times out
-within the behaviour's existing budget. A named block that is not air stays an
-immediate failure: walking cannot make a blocked block placeable.
+### Requirement: CONTAINER_PLACE honours its named position
 
-Today `ContainerPlaceBehavior` computes
-`inReach = player.blockPosition().closerThan(named, MAX_PLACE_REACH)` with
-`MAX_PLACE_REACH = 5.0` (`:54`) and `decideNamed` fails `out of reach` (`:172`)
-without ever moving the bot. In the x5 on 358f0fc all three failures are that
-one refusal at `1,118,0` (`r5f1 agent.log:113, :134`; r5f2 and r5f5 the same
-shape): the (b1) guard then refuses to re-send the unchanged directive
-(`agent.log:146`), so the plan ends at subtask 1 with the chest still in the
-bot's inventory (end state `minecraft:chest: 1`, bot at `28.6, 133.0, 18.2`).
-The bot was not standing near the spot it was told to place at; it had walked to
-a crafting table to craft the chest. In r5f3 the planner happened to issue a
-`GOTO 1,118,0` before the retry (`agent.log:134-141`) and the place then
-completed — which is the walk this requirement makes the behaviour perform
-itself when it is out of reach.
+A `CONTAINER_PLACE` directive MAY carry coordinates. When all three of `x`, `y`,
+`z` are present, those coordinates name the block the chest MUST be conjured
+into, and the behaviour MUST place exactly there or fail. It MUST NOT substitute
+a different position derived from where the bot happens to stand or which way it
+faces.
 
-This requirement does NOT relax the reach check and does NOT permit placing at a
-different position: the chest still goes at the named block or the behaviour
-fails naming it. It reuses the mod's existing navigation — the per-behaviour
-`moveToward`/`GoToAction.shouldJump` movement idiom used by `GotoBehavior`,
-`CraftBehavior`, `BrewBehavior`, `WideSearchBehavior` — and its existing tick
-budget; it adds no raised timeout and no new directive. A walk that finds no
-path to within reach, or does not arrive within the existing budget, fails with
-a reason naming the position and that it is unreachable; it does not place
-elsewhere.
+A place with coordinates whose named block is not air MUST fail immediately,
+with a reason naming the position, without walking and without attempting a
+placement: walking cannot make a blocked block placeable. (This clause supersedes
+the out-of-reach half of the earlier "not air, or out of reach -> fail" rule.)
 
-#### Scenario: A named place in reach does not walk
-- GIVEN a `CONTAINER_PLACE` at a named block that is air and within reach of the bot
-- WHEN the behaviour starts
-- THEN it places at the named block without walking
-- AND it does not issue a movement step
+A place with coordinates whose named block is air but out of the bot's reach
+MUST first walk the bot to a standable spot within reach of the named block,
+re-check that the block is still air, and then place — or fail naming the
+position. It MUST fail naming the position and say it is unreachable only if
+no path is found to within reach, or the walk does not arrive within the walk
+budget named below. It MUST NOT fail the moment the bot is out of reach while
+a walk can still reach the block. It MUST NOT place elsewhere on any of these
+paths: the chest still goes at the named block or the behaviour fails naming
+it.
+
+The walk uses the mod's existing navigation: the per-behaviour movement
+`GotoBehavior` performs (its own `player.move(MoverType.SELF, ...)` step plus
+`GoToAction.shouldJump`, inline — `GotoBehavior` has no `moveToward` helper;
+`CraftBehavior`, `BrewBehavior` and `WideSearchBehavior` each carry their own
+private `moveToward` of the same shape). It adds no new directive and no raised
+timeout. The walk budget is a new `MAX_WALK_TICKS` constant on
+`ContainerPlaceBehavior`, sized like `GotoBehavior.MAX_TICKS = 600` (`:37`);
+that name is the referent for "the walk budget" — `ContainerPlaceBehavior` has
+no overall tick budget today (only `CHANNEL_TICKS = 5` at `:26`), and the other
+behaviours' budgets differ (Brew `MAX_WAIT_TICKS = 500`, Craft/WideSearch none,
+agent `DIRECTIVE_MAX_SECONDS = 900`), so the budget is named and defined here
+rather than inherited from an ambiguous "existing" one.
+
+A place with coordinates MUST NOT fall back to the block in front of the bot,
+the block above it, or the bot's own cell. Reporting success for a chest
+conjured somewhere else is the defect this requirement removes: a plan that
+names a position is not served by a chest at a different one, however
+successfully the conjuring itself completes.
+
+Coordinates are all-or-none, on the same rule as the store. A directive carrying
+some but not all of `x`, `y`, `z` MUST be treated as carrying no coordinates at
+all, and is logged as such. A partial set is never half-used.
+
+A place with no coordinates keeps today's behaviour: it conjures a chest at the
+block the bot faces, falling back to the block above and then its own cell. That
+path is what serves an order that asks for a chest without naming a place.
+
+A place that reports success MUST leave a chest at the position it reports. The
+behaviour MUST NOT report `containers_placed` for a successful place unless the
+world accepted the chest placement at that position. The evidence is the level's
+own result for the placement call (`setBlock` returning true), not a read-back of
+the block state: the read-back is what made the earlier check unfirable, and a
+block entity conjured in the same tick is not reliably visible to a subsequent
+read anyway.
+
+#### Scenario: A place with coordinates conjures at exactly that block
+- GIVEN a `CONTAINER_PLACE` carrying `x`, `y`, `z` at a block that is air and within reach
+- WHEN the behaviour runs
+- THEN it conjures the chest into that block, regardless of where the bot stands or faces
+- AND `containers_placed` reports it, on the evidence above (not a read-back of
+  the block, which this behaviour does not perform)
+
+#### Scenario: A named position that is not air fails, it does not fall back
+- GIVEN a `CONTAINER_PLACE` carrying coordinates whose named block is not air
+- AND the block in front of the bot is air
+- WHEN the behaviour runs
+- THEN it does not walk and does not conjure a chest in front of the bot, above it, or in its own cell
+- AND it fails with a reason naming the position it was told to use
+- AND it does not report `containers_placed`
 
 #### Scenario: A named place out of reach walks into reach and then places
 - GIVEN a `CONTAINER_PLACE` at `1,118,0`, which is air, and the bot is out of reach
 - AND a path exists to a standable spot within reach of `1,118,0`
 - WHEN the behaviour runs
-- THEN it walks the bot to that spot
+- THEN it walks the bot to that spot (within `MAX_WALK_TICKS`)
 - AND re-checks that the named block is still air
 - AND places the chest at `1,118,0`
 - AND `containers_placed` reports it
@@ -126,13 +162,33 @@ elsewhere.
 - GIVEN a `CONTAINER_PLACE` at a named block that is air but out of reach
 - AND no path exists to a standable spot within reach of it
 - WHEN the behaviour runs
-- THEN it fails without walking in circles
+- THEN it stops after the path attempt reports no path (no repeated move steps after that)
 - AND the reason names the position and says it is unreachable
 - AND it does not place a chest anywhere else
-
-#### Scenario: A named place that is not air fails immediately, without walking
-- GIVEN a `CONTAINER_PLACE` at a named block that is not air
-- WHEN the behaviour runs
-- THEN it fails naming the position and "not air"
-- AND it does not walk or attempt a placement
 - AND it does not report `containers_placed`
+
+#### Scenario: A named place in reach does not walk
+- GIVEN a `CONTAINER_PLACE` at a named block that is air and within reach of the bot
+- WHEN the behaviour starts
+- THEN it places at the named block without walking
+- AND it does not issue a movement step
+
+#### Scenario: A place never reports success for a chest that is not there (2026-12-12, r3a3)
+- GIVEN a `CONTAINER_PLACE` carrying coordinates at a named position
+- WHEN the behaviour reports `containers_placed` as complete
+- THEN the block at that named position is a chest
+- AND a run that reports the place complete while the named block is air is a
+  failure of this requirement, not a success
+
+#### Scenario: A place with no coordinates still conjures in front of the bot
+- GIVEN a `CONTAINER_PLACE` with `target` and no coordinates
+- WHEN the behaviour runs
+- THEN it conjures the chest at the block the bot faces, as today
+- AND this path is unchanged by this requirement
+
+#### Scenario: A partial coordinate set is not half-used on a place
+- GIVEN L3 emits a `CONTAINER_PLACE` carrying some but not all of `x`, `y`, `z`
+- WHEN the directive is prepared for dispatch
+- THEN it is treated as carrying no coordinates
+- AND it follows the coordinate-less path, with a log line recording the partial
+  set and which components were present

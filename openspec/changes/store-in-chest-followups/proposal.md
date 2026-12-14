@@ -40,17 +40,23 @@ out of reach` (r5f1 `agent.log:113, :134`; r5f2 and r5f5 the same shape). The
 plan ends at subtask 1 with the chest still in inventory.
 
 Cause: `ContainerPlaceBehavior` at 358f0fc computes `inReach` with
-`MAX_PLACE_REACH = 5.0` (`:54`) and `decideNamed` fails `out of reach` (`:172`)
-without ever moving the bot. The bot had walked to a crafting table to craft the
-chest and was ~28 blocks away (`end_state bot_pos 28.6,133.0,18.2`). In r5f3 the
+`MAX_PLACE_REACH = 5.0` (`:28`; the comparison is `:54`) and `decideNamed` fails
+`out of reach` (`:172`) without ever moving the bot. The bot had walked to a
+crafting table to craft the chest and was 36.3 blocks from `1,118,0` by straight
+line (dx 27.6, dy 15, dz 18.2; `end_state bot_pos 28.6,133.0,18.2`). In r5f3 the
 planner happened to emit a `GOTO 1,118,0` before the retry (`:134-141`) and the
 place then completed — the walk the behaviour should have done itself.
 
-- `bot-behaviors` — **a named `CONTAINER_PLACE` walks into reach before it
-  fails.** The behaviour walks to a standable spot within reach (reusing the
-  per-behaviour `moveToward`/`GoToAction.shouldJump` navigation), re-checks air,
-  and places; it fails naming the position only if no path is found or the walk
-  times out within the existing budget. Not-air stays an immediate fail.
+- `bot-behaviors` — **MODIFIED `CONTAINER_PLACE honours its named position`**
+  (the 3a requirement, still pending in `container-store-targets-placed-chest`):
+  the out-of-reach half is rewritten to walk into reach before failing, not-air
+  stays immediate. The walk uses the mod's existing navigation — the inline
+  `player.move(MoverType.SELF, ...)` + `GoToAction.shouldJump` `GotoBehavior`
+  performs (no `moveToward` helper exists there; Craft/Brew/WideSearch each
+  carry their own private one) — on a new `MAX_WALK_TICKS` constant on
+  `ContainerPlaceBehavior`, sized like `GotoBehavior.MAX_TICKS = 600`; that is
+  the "walk budget" the requirement names. It fails naming the position only if
+  no path is found or the budget expires. Not-air stays an immediate fail.
 
 The b2 craft guard is left as is: it did not fire because it should not have —
 the bot did not hold a chest before crafting (`mc-server.log`: crafted from 2

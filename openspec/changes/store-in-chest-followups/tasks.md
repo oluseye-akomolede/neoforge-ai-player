@@ -36,13 +36,16 @@ Implemented against the PASSed spec 04c414b; code review PASS at aa2c2ed (review
 
 ## Round 2 — a named CONTAINER_PLACE walks into reach before it fails
 
-- [ ] 4.1 Spec delta written (`specs/bot-behaviors/spec.md`, requirement "A
-      named CONTAINER_PLACE walks into reach before it fails").
+- [ ] 4.1 Spec delta written: **MODIFIED** `CONTAINER_PLACE honours its named
+      position` in `specs/bot-behaviors/spec.md` (the 3a requirement, pending
+      in `container-store-targets-placed-chest`): not-air immediate fail;
+      out-of-reach walks into reach before failing.
 - [ ] 4.2 Implementation: `ContainerPlaceBehavior` walks the bot to a standable
-      spot within `MAX_PLACE_REACH` of the named block using the existing
-      `moveToward`/`GoToAction` navigation, re-checks air, then places; fails
-      naming the position only if no path / the walk times out within the
-      existing budget. Not-air stays an immediate fail.
+      spot within `MAX_PLACE_REACH` of the named block using the nav idiom of
+      `GotoBehavior` (`player.move(MoverType.SELF, ...)` + `GoToAction.shouldJump`),
+      re-checks air, then places; fails naming the position only if no path or
+      the new `MAX_WALK_TICKS` budget (sized like `GotoBehavior.MAX_TICKS=600`)
+      expires. Not-air stays an immediate fail.
 - [ ] 4.3 Tests: the four scenarios — in reach (no walk); out of reach +
       reachable (walk then place); out of reach + unreachable (fail naming
       position and "unreachable"); not air (immediate fail, no walk).
