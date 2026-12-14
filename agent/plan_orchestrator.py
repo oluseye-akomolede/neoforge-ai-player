@@ -49,6 +49,180 @@ log = logging.getLogger("aibot.orchestrator")
 MAX_ATTEMPTS = 3
 MAX_REPLANS_PER_SUBTASK = 2
 MAX_SPEC_REFINES = 3
+# Spec: A failed named place is not re-issued unchanged. After at most this
+# many failed attempts at the SAME named position, stop and fail the subtask
+# naming the position and the reason.
+MAX_PLACE_REPLAN_ATTEMPTS = 2
+
+# The two reasons a named CONTAINER_PLACE is refused for cause. A position
+# refused for either stays refused; a repeat is a wasted attempt.
+_PLACE_UNPLACEABLE = ("position is not air", "out of reach")
+
+
+def _named_place_key(d: dict[str, Any]) -> tuple[int, int, int] | None:
+    """(x, y, z) of a CONTAINER_PLACE that carries coordinates, else None.
+
+    All three or none, matching the store path: a partial set is not a named
+    place and is left to the fallback (front/above/feet) unchanged."""
+    if str(d.get("kind", "")).upper() != "CONTAINER_PLACE":
+        return None
+    xs, ys, zs = d.get("x"), d.get("y"), d.get("z")
+    if xs is None or ys is None or zs is None:
+        return None
+    try:
+        return (int(float(xs)), int(float(ys)), int(float(zs)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _place_failure_reason(last_result: str) -> str | None:
+    """The reason text when `last_result` is a named place failing for cause.
+
+    `agent.py` returns `FAILED CONTAINER_PLACE cannot place container at X, Y,
+    Z: <reason>` (3a wrapper text). Returns the `<reason>` when it is one of
+    the two unplaceable reasons, else None. Unplaceable is what the cap is for;
+    other place failures (no reach unrelated, interrupted) keep their path."""
+    text = str(last_result or "")
+    if "CONTAINER_PLACE" not in text or "FAILED" not in text.upper():
+        return None
+    low = text.lower()
+    for why in _PLACE_UNPLACEABLE:
+        if why in low:
+            return why
+    return None
+
+
+def _place_key_str(key: tuple[int, int, int]) -> str:
+    return f"{key[0]},{key[1]},{key[2]}"
+
+
+def _failed_place_attempts(plan: Plan, key: tuple[int, int, int]) -> int:
+    """How many attempts this plan has already made at this named position."""
+    counts = plan.meta.get("failed_named_places") or {}
+    return int(counts.get(_place_key_str(key), 0))
+
+
+def _record_failed_place(plan: Plan, key: tuple[int, int, int]) -> int:
+    counts = plan.meta.setdefault("failed_named_places", {})
+    counts[_place_key_str(key)] = int(counts.get(_place_key_str(key), 0)) + 1
+    return counts[_place_key_str(key)]
+
+
+# Directive kinds that move the bot. A named place at a refused position is a
+# legitimate retry when the step first MOVES the bot (spec: "move the bot so
+# the position is within reach and retry").
+_MOVE_KINDS = frozenset({"GOTO", "TELEPORT", "MOVE_TO", "FOLLOW"})
+
+
+def _block_reissued_named_place(plan: Plan, subtask: Subtask,
+                                directives: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Enforce the spec's guard on a re-issued named place.
+
+    A CONTAINER_PLACE at a position already known to fail (unplaceable) is not
+    re-dispatched unchanged: the directive is dropped, and a log line says so.
+    A retry that first MOVES the bot (a GOTO/TELEPORT earlier in the same step)
+    is allowed — that is how the spec's out-of-reach scenario is fixed. The cap
+    is enforced by the caller: when the count at that position has reached
+    MAX_PLACE_REPLAN_ATTEMPTS the subtask fails naming position and reason.
+    Returns the directives left to dispatch."""
+    kept: list[dict[str, Any]] = []
+    moved = False
+    for d in directives:
+        kind = str(d.get("kind", "")).upper()
+        if kind in _MOVE_KINDS:
+            moved = True
+        key = _named_place_key(d)
+        if key is None:
+            kept.append(d)
+            continue
+        prior = _failed_place_attempts(plan, key)
+        if prior > 0 and not moved:
+            why = (plan.meta.get("failed_named_place_reason") or {}).get(
+                _place_key_str(key), "unplaceable")
+            log.info("[%s] subtask %d: not re-sending CONTAINER_PLACE at %s "
+                     "(failed %d time(s) already: %s)", plan.bot, subtask.id,
+                     _place_key_str(key), prior, why)
+            continue
+        if prior > 0 and moved:
+            log.info("[%s] subtask %d: re-trying CONTAINER_PLACE at %s after a "
+                     "move (failed %d time(s) before)", plan.bot, subtask.id,
+                     _place_key_str(key), prior)
+        kept.append(d)
+    return kept
+
+
+def _plan_placed_position(plan: Plan, subtask: Subtask) -> tuple[int, int, int] | None:
+    """The position a companion CONTAINER_PLACE in this plan placed, if any.
+
+    Scans the plan's subtasks (completed ones and the current one) for a
+    CONTAINER_PLACE that carries coordinates. The most recent such placement is
+    the plan's container: r3a5 placed in subtask 1, stored (coordless) in
+    subtask 2. Returns None when the plan has no coordinate-bearing place.
+    """
+    found: tuple[int, int, int] | None = None
+    for st in plan.subtasks:
+        for d in (st.directives or []):
+            if not isinstance(d, dict):
+                continue
+            key = _named_place_key(d)
+            if key is not None:
+                found = key
+    # also the directives of the step currently being dispatched are the caller's
+    # list, not yet stored in subtask.directives at this point; callers pass
+    # them in via _attach_plan_placed_pos, which overrides with the live list.
+    return found
+
+
+def _attach_plan_placed_pos(plan: Plan, subtask: Subtask,
+                            directives: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Spec: A coordinate-free store binds to the container the plan placed.
+
+    A CONTAINER_STORE that carries no x/y/z gets the position a companion
+    CONTAINER_PLACE in the same plan placed, in the directive's `extra` as
+    `placed_at: "x y z"` (Java ContainerStoreBehavior reads it). A store that
+    carries its own x/y/z is untouched (the 3a path takes precedence). No
+    plan-placed position means no `placed_at`: Java falls back to nearest.
+    """
+    # The latest named place in this step's own directives counts too (a place
+    # and a coordless store can share one step).
+    placed: tuple[int, int, int] | None = _plan_placed_position(plan, subtask)
+    for d in directives:
+        if isinstance(d, dict):
+            k = _named_place_key(d)
+            if k is not None:
+                placed = k
+    if placed is None:
+        return directives
+    placed_str = f"{placed[0]} {placed[1]} {placed[2]}"
+    out: list[dict[str, Any]] = []
+    for d in directives:
+        if (isinstance(d, dict)
+                and str(d.get("kind", "")).upper() == "CONTAINER_STORE"
+                and d.get("x") is None and d.get("y") is None and d.get("z") is None):
+            d = dict(d)
+            extra = dict(d.get("extra") or {})
+            extra["placed_at"] = placed_str
+            d["extra"] = extra
+        out.append(d)
+    return out
+
+
+def _cap_reached_named_place(plan: Plan, subtask: Subtask,
+                             directives: list[dict[str, Any]]) -> str | None:
+    """If any named place in `directives` is at a position that has reached the
+    cap, return the failure text naming position and reason, else None."""
+    for d in directives:
+        key = _named_place_key(d)
+        if key is None:
+            continue
+        prior = _failed_place_attempts(plan, key)
+        if prior >= MAX_PLACE_REPLAN_ATTEMPTS:
+            reason = (plan.meta.get("failed_named_place_reason") or {}).get(
+                _place_key_str(key), "position is not air")
+            return (f"CONTAINER_PLACE at {_place_key_str(key)} failed {prior} "
+                    f"times in a row: {reason} — subtask failed without "
+                    f"retrying that position")
+    return None
 
 # Verbs that mean a step wants the bot to SAY something, so an IDLE-only step
 # carrying one is announced in chat instead of silently closing (see
@@ -1076,6 +1250,62 @@ def _step(plan: Plan, subtask: Subtask, model: str,
                 return False
         return True
 
+    # Spec: A failed named place is not re-issued unchanged. Two checks run
+    # before any directive is dispatched:
+    #   (1) a CONTAINER_PLACE at a position that has already failed for cause
+    #       is NOT re-sent — it is dropped and the step fails honestly with the
+    #       place's own reason (so the planner learns "position is not air"),
+    #       never silently re-issuing the same directive;
+    #   (2) once a position has failed MAX_PLACE_REPLAN_ATTEMPTS times, the
+    #       subtask stops: it fails naming the position and the reason and
+    #       spends no further attempt on it.
+    cap_fail = _cap_reached_named_place(plan, subtask, directives)
+    if cap_fail:
+        log.warning("[%s] subtask %d: %s", plan.bot, subtask.id, cap_fail)
+        telemetry.push(plan.bot, "named_place_capped", cap_fail)
+        subtask.status = "failed"
+        subtask.attempts = MAX_ATTEMPTS
+        subtask.error = cap_fail
+        plan_store.write(plan)
+        return False
+    blocked = _block_reissued_named_place(plan, subtask, directives)
+    if len(blocked) != len(directives):
+        _reasons = plan.meta.get("failed_named_place_reason") or {}
+        _blocked_names = [
+            f"{_place_key_str(k)} ({_reasons.get(_place_key_str(k), 'unplaceable')})"
+            for d in directives
+            if (k := _named_place_key(d)) is not None
+            and not any(b is d for b in blocked)
+        ]
+        # Name each refused position and its recorded reason via subtask.error
+        # so the next L3 call sees why its re-issue was refused.
+        subtask.error = (
+            "CONTAINER_PLACE not re-sent, already failed: "
+            + ", ".join(_blocked_names)
+            + " — move the bot so the position is within reach and retry, or "
+              "pick a different position")
+        log.info("[%s] subtask %d: %s", plan.bot, subtask.id, subtask.error)
+        if not blocked:
+            # Nothing was left to dispatch: the step had only the refused place.
+            # Spend the attempt so the bounded retry loop (MAX_ATTEMPTS) and the
+            # cap (MAX_PLACE_REPLAN_ATTEMPTS) still terminate it.
+            subtask.attempts += 1
+            plan_store.write(plan)
+            if subtask.attempts >= MAX_ATTEMPTS:
+                subtask.status = "failed"
+                return False
+            subtask.status = "pending"
+            plan_store.write(plan)
+            return True
+        # Some directives survive (e.g. the GOTO the planner added): dispatch
+        # them, with the refused place dropped.
+        directives = blocked
+
+    # Spec: A coordinate-free store binds to the container the plan placed.
+    # Attach the plan-placed position (extra.placed_at) for any coordless
+    # CONTAINER_STORE so Java prefers it; a store carrying x/y/z is untouched.
+    directives = _attach_plan_placed_pos(plan, subtask, directives)
+
     # Dispatch each directive via L1. A SKILL proposal carrying an inline spec
     # goes through the validate→refine loop so a mod-side validator rejection
     # is fed back to L3 and the spec is corrected in place before retrying.
@@ -1103,6 +1333,21 @@ def _step(plan: Plan, subtask: Subtask, model: str,
         except Exception as e:
             last_result = f"DISPATCH_ERROR: {e}"
             log.warning("[%s] dispatch failed for %s: %s", plan.bot, d.get("kind"), e)
+        # Spec: A failed named place is not re-issued unchanged. When THIS
+        # directive is a named CONTAINER_PLACE and its result is the wrapper's
+        # refusal naming position and reason, record the attempt so a re-issue
+        # of the same position is caught before the next dispatch.
+        _pkey = _named_place_key(d)
+        if _pkey is not None:
+            _why = _place_failure_reason(last_result)
+            if _why:
+                _rec = _record_failed_place(plan, _pkey)
+                plan.meta.setdefault("failed_named_place_reason", {})[
+                    _place_key_str(_pkey)] = _why
+                log.info("[%s] subtask %d: CONTAINER_PLACE at %s failed for cause "
+                         "(%s) — attempt %d/%d", plan.bot, subtask.id,
+                         _place_key_str(_pkey), _why, _rec,
+                         MAX_PLACE_REPLAN_ATTEMPTS)
         dispatched += 1
         if _dispatch_started(last_result):
             started += 1

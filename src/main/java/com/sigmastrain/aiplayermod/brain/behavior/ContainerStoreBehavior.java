@@ -48,6 +48,8 @@ public class ContainerStoreBehavior implements Behavior {
     private ContainerRegistry.ContainerEntry currentTarget;
 
     private BlockPos placePos;
+    /** Where the companion CONTAINER_PLACE in this plan placed its container, if any. */
+    private BlockPos plannedPos;
     private int placeTicks;
     private static final int PLACE_TICKS = 40;
     private static final int PLACE_XP_COST = 3;
@@ -92,12 +94,85 @@ public class ContainerStoreBehavior implements Behavior {
             return;
         }
 
-        candidates = ContainerRegistry.get().getByDimension(dimension);
+        plannedPos = parsePosition(directive.getExtra().get("placed_at"));
+        candidates = orderForPlan(
+                ContainerRegistry.get().getByDimension(dimension),
+                plannedPos,
+                player.blockPosition(),
+                e -> isStorageBlock(player.serverLevel(), e.pos()),
+                e -> hasSpace(player.serverLevel(), e.pos()));
+
         if (candidates.isEmpty()) {
             enterPlacing(bot);
-        } else {
-            phase = Phase.FIND_CONTAINER;
+            candidateIdx = 0;
+            return;
         }
+        ContainerRegistry.ContainerEntry first = candidates.get(0);
+        if (plannedPos != null && !first.pos().equals(plannedPos)) {
+            progress.logEvent(substitutionLog(plannedPos, first.pos()));
+        }
+        phase = Phase.FIND_CONTAINER;
+    }
+
+    /**
+     * Orders the registry candidates for a coordinate-free store: the container at
+     * the position a companion {@code CONTAINER_PLACE} placed this plan (by
+     * position, never by {@code placedBy}/{@code createdAt}) first, then the rest
+     * nearest-first by distance from the bot. Entries that are gone or full are
+     * dropped from the ordering; if nothing is left the caller enters placing.
+     */
+    static List<ContainerRegistry.ContainerEntry> orderForPlan(
+            List<ContainerRegistry.ContainerEntry> dim,
+            BlockPos planned,
+            BlockPos botPos,
+            java.util.function.Predicate<ContainerRegistry.ContainerEntry> usable,
+            java.util.function.Predicate<ContainerRegistry.ContainerEntry> hasSpace) {
+        List<ContainerRegistry.ContainerEntry> out = new ArrayList<>();
+        ContainerRegistry.ContainerEntry planEntry = null;
+        if (planned != null) {
+            for (ContainerRegistry.ContainerEntry e : dim) {
+                if (e.pos().equals(planned) && usable.test(e) && hasSpace.test(e)) {
+                    planEntry = e;
+                    break;
+                }
+            }
+        }
+        List<ContainerRegistry.ContainerEntry> rest = new ArrayList<>();
+        for (ContainerRegistry.ContainerEntry e : dim) {
+            if (planEntry != null && e.id() == planEntry.id()) continue;
+            if (!usable.test(e) || !hasSpace.test(e)) continue;
+            rest.add(e);
+        }
+        rest.sort(java.util.Comparator.comparingDouble(e -> e.pos().distSqr(botPos)));
+        if (planEntry != null) out.add(planEntry);
+        out.addAll(rest);
+        return out;
+    }
+
+    /**
+     * The position a companion {@code CONTAINER_PLACE} placed the container at,
+     * decoded from the store directive's {@code extra.placed_at} ("x y z"). A
+     * missing or malformed value means "no placement in the plan" — the store
+     * then falls back to the nearest usable container, as it always did.
+     */
+    static BlockPos parsePosition(String placedAt) {
+        if (placedAt == null || placedAt.isBlank()) return null;
+        String[] parts = placedAt.trim().split("\\s+");
+        if (parts.length != 3) return null;
+        try {
+            return new BlockPos(
+                    Integer.parseInt(parts[0]),
+                    Integer.parseInt(parts[1]),
+                    Integer.parseInt(parts[2]));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** The progress-log line for a store that did not bind to the plan's container. */
+    static String substitutionLog(BlockPos planned, BlockPos chosen) {
+        return "Store bound to " + chosen.getX() + ", " + chosen.getY() + ", " + chosen.getZ()
+                + " (plan placed at " + planned.getX() + ", " + planned.getY() + ", " + planned.getZ() + ")";
     }
 
     @Override
@@ -130,6 +205,9 @@ public class ContainerStoreBehavior implements Behavior {
 
             if (hasSpace(level, entry.pos())) {
                 currentTarget = entry;
+                if (plannedPos != null && !entry.pos().equals(plannedPos)) {
+                    progress.logEvent(substitutionLog(plannedPos, entry.pos()));
+                }
                 phase = Phase.PATHING;
                 return BehaviorResult.RUNNING;
             }

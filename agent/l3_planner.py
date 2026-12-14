@@ -598,6 +598,61 @@ def _synthesize_skill(directives: list[dict], kinds: tuple[str, ...]) -> dict | 
             "extra": {"spec": tree, "register": True}}
 
 
+def _held_item_counts(world_state_summary: str) -> dict[str, int]:
+    """Item counts the bot carries, parsed from the world-state summary.
+
+    The summary (agent.py:1815 `_l3_orchestrator_world_state`) renders
+    `holdings: minecraft:chestx1(carried), ...` and
+    `carried=[1x minecraft:chest, ...]`. Both are read because either alone
+    can be absent (holdings is capped at 15 rows; carried at 6). A missing or
+    unrecognised summary yields an empty dict, so the guard never fires without
+    evidence the bot holds the item.
+    """
+    counts: dict[str, int] = {}
+    if not world_state_summary:
+        return counts
+    for m in re.finditer(r"([a-z0-9_]+:[a-z0-9_]+)x(\d+)", world_state_summary):
+        item, n = m.group(1), int(m.group(2))
+        counts[item] = counts.get(item, 0) + n
+    for m in re.finditer(r"(\d+)x\s*([a-z0-9_]+:[a-z0-9_]+)", world_state_summary):
+        n, item = int(m.group(1)), m.group(2)
+        counts[item] = max(counts.get(item, 0), n)
+    return counts
+
+
+def _drop_craft_for_held_container(directives: list[dict],
+                                   world_state_summary: str) -> list[dict]:
+    """Spec: A container the bot already holds is not crafted.
+
+    Drop a `CRAFT` for a target the bot already carries when that `CRAFT`
+    precedes a `CONTAINER_PLACE` of the same target. The CRAFT remains when
+    the bot lacks the item. The guard runs BEFORE synthesis (the fold) so the
+    resulting sequence starts at the place, as the spec's scenario requires.
+    """
+    if not directives:
+        return directives
+    held = _held_item_counts(world_state_summary)
+    if not held:
+        return directives
+    out: list[dict] = []
+    for i, d in enumerate(directives):
+        kind = str(d.get("kind", "")).upper()
+        if kind == "CRAFT":
+            target = str(d.get("target", "")).strip().lower()
+            if target and held.get(target, 0) > 0:
+                place_same = any(
+                    str(x.get("kind", "")).upper() == "CONTAINER_PLACE"
+                    and str(x.get("target", "")).strip().lower() == target
+                    for x in directives[i + 1:]
+                )
+                if place_same:
+                    log.info("craft skipped: bot already holds %s — dropping "
+                             "CRAFT before CONTAINER_PLACE", target)
+                    continue
+        out.append(d)
+    return out
+
+
 def _collapse_to_skill(directives: list[dict]) -> list[dict]:
     """Collapse a raw directive sequence into a single SKILL directive: an exact
     seed match re-routes to that seed, otherwise a bounded reusable no-seed
@@ -1664,6 +1719,10 @@ def call_exec(model: str, plan: Plan, subtask: Subtask,
         )
         raise ValueError("L3 EXEC returned no directives")
     parsed = [d for d in directives if isinstance(d, dict) and "kind" in d]
+    # Spec: A container the bot already holds is not crafted. Drop a CRAFT for
+    # a container held when it precedes a CONTAINER_PLACE of the same target —
+    # before synthesis, so the sequence starts at the place.
+    parsed = _drop_craft_for_held_container(parsed, world_state_summary)
     parsed = _collapse_to_skill(parsed)
     call_id = trajectory_log.log_call(
         phase="exec", bot=plan.bot, model=model,
