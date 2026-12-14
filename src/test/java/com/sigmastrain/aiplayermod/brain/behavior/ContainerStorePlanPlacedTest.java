@@ -30,17 +30,18 @@ class ContainerStorePlanPlacedTest {
 
     @Test
     void the_plan_placed_position_is_chosen_first() {
-        ContainerRegistry.ContainerEntry barrel = entry(1, new BlockPos(-7, 117, 8));
-        ContainerRegistry.ContainerEntry chest = entry(3, new BlockPos(1, 118, 0));
-        // Registry returns the barrel first (hash order) — the r3a5 defect.
+        ContainerRegistry.ContainerEntry barrel = entry(1, new BlockPos(0, 118, 1));
+        ContainerRegistry.ContainerEntry chest = entry(3, new BlockPos(5, 118, 0));
+        // Registry returns the barrel first (hash order), and the barrel is CLOSER
+        // to the bot than the plan chest: nearest-first alone would pick the barrel.
         List<ContainerRegistry.ContainerEntry> dim = List.of(barrel, chest);
 
         List<ContainerRegistry.ContainerEntry> ordered = ContainerStoreBehavior.orderForPlan(
-                dim, new BlockPos(1, 118, 0), new BlockPos(0, 118, 0),
+                dim, new BlockPos(5, 118, 0), new BlockPos(0, 118, 0),
                 e -> true, e -> true);
 
         assertEquals(3, ordered.get(0).id(),
-                "the chest the plan placed at 1,118,0 must be picked first, not the barrel");
+                "the chest the plan placed at 5,118,0 must be picked first, not the nearer barrel");
     }
 
     @Test
