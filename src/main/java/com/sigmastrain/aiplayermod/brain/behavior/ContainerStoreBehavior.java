@@ -98,18 +98,12 @@ public class ContainerStoreBehavior implements Behavior {
         candidates = orderForPlan(
                 ContainerRegistry.get().getByDimension(dimension),
                 plannedPos,
-                player.blockPosition(),
-                e -> isStorageBlock(player.serverLevel(), e.pos()),
-                e -> hasSpace(player.serverLevel(), e.pos()));
+                player.blockPosition());
 
         if (candidates.isEmpty()) {
             enterPlacing(bot);
             candidateIdx = 0;
             return;
-        }
-        ContainerRegistry.ContainerEntry first = candidates.get(0);
-        if (plannedPos != null && !first.pos().equals(plannedPos)) {
-            progress.logEvent(substitutionLog(plannedPos, first.pos()));
         }
         phase = Phase.FIND_CONTAINER;
     }
@@ -118,20 +112,22 @@ public class ContainerStoreBehavior implements Behavior {
      * Orders the registry candidates for a coordinate-free store: the container at
      * the position a companion {@code CONTAINER_PLACE} placed this plan (by
      * position, never by {@code placedBy}/{@code createdAt}) first, then the rest
-     * nearest-first by distance from the bot. Entries that are gone or full are
-     * dropped from the ordering; if nothing is left the caller enters placing.
+     * nearest-first by distance from the bot.
+     *
+     * <p>This method only ORDERS — it does not touch the world. Whether an entry
+     * is a live container with space, and pruning a missing one, stay in
+     * {@link #tickFindContainer(BotPlayer)} exactly as before, one candidate per
+     * tick, so a store never scans or loads the whole registry's chunks up front.
      */
     static List<ContainerRegistry.ContainerEntry> orderForPlan(
             List<ContainerRegistry.ContainerEntry> dim,
             BlockPos planned,
-            BlockPos botPos,
-            java.util.function.Predicate<ContainerRegistry.ContainerEntry> usable,
-            java.util.function.Predicate<ContainerRegistry.ContainerEntry> hasSpace) {
+            BlockPos botPos) {
         List<ContainerRegistry.ContainerEntry> out = new ArrayList<>();
         ContainerRegistry.ContainerEntry planEntry = null;
         if (planned != null) {
             for (ContainerRegistry.ContainerEntry e : dim) {
-                if (e.pos().equals(planned) && usable.test(e) && hasSpace.test(e)) {
+                if (e.pos().equals(planned)) {
                     planEntry = e;
                     break;
                 }
@@ -140,7 +136,6 @@ public class ContainerStoreBehavior implements Behavior {
         List<ContainerRegistry.ContainerEntry> rest = new ArrayList<>();
         for (ContainerRegistry.ContainerEntry e : dim) {
             if (planEntry != null && e.id() == planEntry.id()) continue;
-            if (!usable.test(e) || !hasSpace.test(e)) continue;
             rest.add(e);
         }
         rest.sort(java.util.Comparator.comparingDouble(e -> e.pos().distSqr(botPos)));
@@ -196,16 +191,16 @@ public class ContainerStoreBehavior implements Behavior {
         while (candidateIdx < candidates.size()) {
             ContainerRegistry.ContainerEntry entry = candidates.get(candidateIdx);
 
-            if (!isStorageBlock(level, entry.pos())) {
-                ContainerRegistry.get().remove(entry.id());
-                progress.logEvent("Container #" + entry.id() + " missing — removed");
+            ScanOutcome outcome = scanCandidate(entry,
+                    isStorageBlock(level, entry.pos()),
+                    hasSpace(level, entry.pos()));
+            if (outcome == ScanOutcome.MISSING) {
                 candidateIdx++;
                 continue;
             }
-
-            if (hasSpace(level, entry.pos())) {
+            if (outcome == ScanOutcome.HAS_SPACE) {
                 currentTarget = entry;
-                if (plannedPos != null && !entry.pos().equals(plannedPos)) {
+                if (isSubstitute(plannedPos, entry.pos())) {
                     progress.logEvent(substitutionLog(plannedPos, entry.pos()));
                 }
                 phase = Phase.PATHING;
@@ -216,6 +211,39 @@ public class ContainerStoreBehavior implements Behavior {
 
         enterPlacing(bot);
         return BehaviorResult.RUNNING;
+    }
+
+    /** One lazy FIND_CONTAINER step's verdict for a candidate. */
+    enum ScanOutcome { MISSING, NO_SPACE, HAS_SPACE }
+
+    /**
+     * The per-candidate FIND_CONTAINER decision, kept pure so a test can pin it
+     * without a level. The world lookups ({@code isStorageBlock}, {@code hasSpace})
+     * are made lazily per candidate in {@link #tickFindContainer(BotPlayer)}, one
+     * per tick, and never up front for the whole registry.
+     *
+     * <p>L2: a candidate that is not a storage block is still pruned from the
+     * registry with the "missing — removed" log line — the entry stays in the
+     * ordered list so this path runs exactly as it did before ordering.
+     */
+    ScanOutcome scanCandidate(ContainerRegistry.ContainerEntry entry,
+                              boolean storage, boolean space) {
+        if (!storage) {
+            ContainerRegistry.get().remove(entry.id());
+            progress.logEvent("Container #" + entry.id() + " missing — removed");
+            return ScanOutcome.MISSING;
+        }
+        return space ? ScanOutcome.HAS_SPACE : ScanOutcome.NO_SPACE;
+    }
+
+    /**
+     * Whether a candidate other than the plan-placed position is about to be
+     * bound. Logged lazily here, at the moment a target is chosen in
+     * {@link #tickFindContainer(BotPlayer)}, so it names the container that was
+     * actually picked, not the first registry entry.
+     */
+    static boolean isSubstitute(BlockPos planned, BlockPos chosen) {
+        return planned != null && chosen != null && !chosen.equals(planned);
     }
 
     private BehaviorResult tickPathing(BotPlayer bot) {

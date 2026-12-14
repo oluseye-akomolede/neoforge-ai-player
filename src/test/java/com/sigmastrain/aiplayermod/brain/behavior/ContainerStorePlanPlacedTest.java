@@ -37,11 +37,11 @@ class ContainerStorePlanPlacedTest {
         List<ContainerRegistry.ContainerEntry> dim = List.of(barrel, chest);
 
         List<ContainerRegistry.ContainerEntry> ordered = ContainerStoreBehavior.orderForPlan(
-                dim, new BlockPos(5, 118, 0), new BlockPos(0, 118, 0),
-                e -> true, e -> true);
+                dim, new BlockPos(5, 118, 0), new BlockPos(0, 118, 0));
 
         assertEquals(3, ordered.get(0).id(),
                 "the chest the plan placed at 5,118,0 must be picked first, not the nearer barrel");
+        assertEquals(2, ordered.size(), "ordering only: no entry is dropped here");
     }
 
     @Test
@@ -49,19 +49,22 @@ class ContainerStorePlanPlacedTest {
         ContainerRegistry.ContainerEntry far = entry(1, new BlockPos(50, 70, 50));
         ContainerRegistry.ContainerEntry near = entry(2, new BlockPos(2, 70, 0));
         List<ContainerRegistry.ContainerEntry> ordered = ContainerStoreBehavior.orderForPlan(
-                List.of(far, near), null, new BlockPos(0, 70, 0), e -> true, e -> true);
+                List.of(far, near), null, new BlockPos(0, 70, 0));
 
-        assertEquals(2, ordered.get(0).id(), "with no plan position the nearest usable container comes first");
+        assertEquals(2, ordered.get(0).id(), "with no plan position the nearest container comes first");
+        assertEquals(1, ordered.get(1).id(), "the far one follows");
     }
 
     @Test
-    void an_unusable_plan_placed_entry_is_skipped() {
+    void ordering_does_not_filter_unusable_entries() {
+        // Lead review L1/L2: orderForPlan only orders. A missing entry stays in the
+        // ordered list so tickFindContainer sees it lazily and prunes it.
         ContainerRegistry.ContainerEntry barrel = entry(1, new BlockPos(-7, 117, 8));
         List<ContainerRegistry.ContainerEntry> ordered = ContainerStoreBehavior.orderForPlan(
-                List.of(barrel), new BlockPos(1, 118, 0), new BlockPos(0, 118, 0),
-                e -> false, e -> true);
+                List.of(barrel), new BlockPos(1, 118, 0), new BlockPos(0, 118, 0));
 
-        assertTrue(ordered.isEmpty(), "a plan position that is no longer a usable container must not be chosen");
+        assertEquals(1, ordered.size(), "an entry that is not the plan position must not be dropped by ordering");
+        assertEquals(1, ordered.get(0).id());
     }
 
     @Test
@@ -79,5 +82,26 @@ class ContainerStorePlanPlacedTest {
                 new BlockPos(1, 118, 0), new BlockPos(-7, 117, 8));
         assertTrue(line.contains("1, 118, 0"), "plan position must be named: " + line);
         assertTrue(line.contains("-7, 117, 8"), "chosen position must be named: " + line);
+    }
+
+    @Test
+    void a_missing_candidate_is_still_pruned_from_the_registry() {
+        // Lead review L2: ordering must not hide the lazy storage check, which
+        // prunes an entry whose block is gone. The entry stays in the ordered list,
+        // tickFindContainer sees it, and scanCandidate removes it and logs it.
+        ContainerRegistry registry = ContainerRegistry.get();
+        registry.clear();
+        int id = registry.register(new BlockPos(-7, 117, 8), "minecraft:overworld", "bot");
+        try {
+            ContainerRegistry.ContainerEntry entry = registry.get(id);
+            ContainerStoreBehavior behavior = new ContainerStoreBehavior();
+
+            assertEquals(ContainerStoreBehavior.ScanOutcome.MISSING,
+                    behavior.scanCandidate(entry, false, false),
+                    "a candidate that is not a storage block is not a usable target");
+            assertNull(registry.get(id), "the missing entry must be pruned from the registry");
+        } finally {
+            registry.clear();
+        }
     }
 }
