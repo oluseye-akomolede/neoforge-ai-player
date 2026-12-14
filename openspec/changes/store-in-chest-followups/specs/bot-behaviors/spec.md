@@ -73,3 +73,66 @@ precedence whenever the directive carries `x`, `y`, `z`.
 - WHEN the store runs
 - THEN it binds to a usable container in the dimension, as today
 - AND this requirement does not turn a working generic store into a failure
+
+### Requirement: A named CONTAINER_PLACE walks into reach before it fails
+
+When a `CONTAINER_PLACE` carries coordinates and the named block is air but the
+bot is out of reach, the behaviour MUST first walk the bot to a standable spot
+within reach of the named block and re-check air, and only then place — or fail.
+It fails naming the position only if no path is found or the walk times out
+within the behaviour's existing budget. A named block that is not air stays an
+immediate failure: walking cannot make a blocked block placeable.
+
+Today `ContainerPlaceBehavior` computes
+`inReach = player.blockPosition().closerThan(named, MAX_PLACE_REACH)` with
+`MAX_PLACE_REACH = 5.0` (`:54`) and `decideNamed` fails `out of reach` (`:172`)
+without ever moving the bot. In the x5 on 358f0fc all three failures are that
+one refusal at `1,118,0` (`r5f1 agent.log:113, :134`; r5f2 and r5f5 the same
+shape): the (b1) guard then refuses to re-send the unchanged directive
+(`agent.log:146`), so the plan ends at subtask 1 with the chest still in the
+bot's inventory (end state `minecraft:chest: 1`, bot at `28.6, 133.0, 18.2`).
+The bot was not standing near the spot it was told to place at; it had walked to
+a crafting table to craft the chest. In r5f3 the planner happened to issue a
+`GOTO 1,118,0` before the retry (`agent.log:134-141`) and the place then
+completed — which is the walk this requirement makes the behaviour perform
+itself when it is out of reach.
+
+This requirement does NOT relax the reach check and does NOT permit placing at a
+different position: the chest still goes at the named block or the behaviour
+fails naming it. It reuses the mod's existing navigation — the per-behaviour
+`moveToward`/`GoToAction.shouldJump` movement idiom used by `GotoBehavior`,
+`CraftBehavior`, `BrewBehavior`, `WideSearchBehavior` — and its existing tick
+budget; it adds no raised timeout and no new directive. A walk that finds no
+path to within reach, or does not arrive within the existing budget, fails with
+a reason naming the position and that it is unreachable; it does not place
+elsewhere.
+
+#### Scenario: A named place in reach does not walk
+- GIVEN a `CONTAINER_PLACE` at a named block that is air and within reach of the bot
+- WHEN the behaviour starts
+- THEN it places at the named block without walking
+- AND it does not issue a movement step
+
+#### Scenario: A named place out of reach walks into reach and then places
+- GIVEN a `CONTAINER_PLACE` at `1,118,0`, which is air, and the bot is out of reach
+- AND a path exists to a standable spot within reach of `1,118,0`
+- WHEN the behaviour runs
+- THEN it walks the bot to that spot
+- AND re-checks that the named block is still air
+- AND places the chest at `1,118,0`
+- AND `containers_placed` reports it
+
+#### Scenario: A named place out of reach with no path fails naming the position
+- GIVEN a `CONTAINER_PLACE` at a named block that is air but out of reach
+- AND no path exists to a standable spot within reach of it
+- WHEN the behaviour runs
+- THEN it fails without walking in circles
+- AND the reason names the position and says it is unreachable
+- AND it does not place a chest anywhere else
+
+#### Scenario: A named place that is not air fails immediately, without walking
+- GIVEN a `CONTAINER_PLACE` at a named block that is not air
+- WHEN the behaviour runs
+- THEN it fails naming the position and "not air"
+- AND it does not walk or attempt a placement
+- AND it does not report `containers_placed`

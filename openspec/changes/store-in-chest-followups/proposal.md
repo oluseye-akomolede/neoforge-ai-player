@@ -30,6 +30,32 @@ Three specs, each covering one observed defect:
 No code in this change. Each item is spec-first; the implementation follows its
 own review.
 
+## Round 2 — a named CONTAINER_PLACE walks into reach before it fails
+
+The option-A implementation above was built and run as `store_in_chest` x5 on
+`eval-358f0fc`: 2/5, gate clean (311 mods, image `fbf12b14`, modset `ae211a70`).
+All three failures are the same refusal: `cannot place container at 1, 118, 0:
+out of reach` (r5f1 `agent.log:113, :134`; r5f2 and r5f5 the same shape). The
+(b1) guard then correctly refuses an unchanged retry (`agent.log:146`), so the
+plan ends at subtask 1 with the chest still in inventory.
+
+Cause: `ContainerPlaceBehavior` at 358f0fc computes `inReach` with
+`MAX_PLACE_REACH = 5.0` (`:54`) and `decideNamed` fails `out of reach` (`:172`)
+without ever moving the bot. The bot had walked to a crafting table to craft the
+chest and was ~28 blocks away (`end_state bot_pos 28.6,133.0,18.2`). In r5f3 the
+planner happened to emit a `GOTO 1,118,0` before the retry (`:134-141`) and the
+place then completed — the walk the behaviour should have done itself.
+
+- `bot-behaviors` — **a named `CONTAINER_PLACE` walks into reach before it
+  fails.** The behaviour walks to a standable spot within reach (reusing the
+  per-behaviour `moveToward`/`GoToAction.shouldJump` navigation), re-checks air,
+  and places; it fails naming the position only if no path is found or the walk
+  times out within the existing budget. Not-air stays an immediate fail.
+
+The b2 craft guard is left as is: it did not fire because it should not have —
+the bot did not hold a chest before crafting (`mc-server.log`: crafted from 2
+oak logs), so the "needless craft" premise did not hold for these runs.
+
 ## Not in this change
 
 The `container_registry_pkey` duplicate (a separate backlog row, blocker
