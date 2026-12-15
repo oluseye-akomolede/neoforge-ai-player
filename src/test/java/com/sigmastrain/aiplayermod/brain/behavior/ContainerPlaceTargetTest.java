@@ -41,13 +41,77 @@ class ContainerPlaceTargetTest {
     }
 
     @Test
-    void a_named_position_out_of_reach_fails_naming_it() {
-        ContainerPlaceBehavior.LocatedPlace outcome =
-                ContainerPlaceBehavior.decideNamed(new BlockPos(3, 118, 4), true, false);
+    void a_named_position_out_of_reach_walks_into_reach_and_then_places() {
+        // Round 2: air but out of reach does not fail at once — it walks into
+        // reach, re-checks air, and places.
+        BlockPos named = new BlockPos(3, 118, 4);
+        ContainerPlaceBehavior.LocatedPlace start =
+                ContainerPlaceBehavior.decideNamed(named, true, false);
+        assertFalse(start.failed(), "out of reach must not fail while a walk can reach it");
+        assertTrue(start.walk(), "out of reach must enter the walk phase, not place");
 
-        assertTrue(outcome.failed(), "an unreachable named position must fail, not redirect");
-        assertTrue(outcome.reason().contains("3, 118, 4"), outcome.reason());
-        assertTrue(outcome.reason().contains("out of reach"), outcome.reason());
+        // After the walk the bot stands within reach in a walk phase tick: place.
+        ContainerPlaceBehavior.LocatedPlace arrived =
+                ContainerPlaceBehavior.decideWalk(named, true, true, 10, false);
+        assertFalse(arrived.failed(), "in reach with air must place: " + arrived.reason());
+        assertFalse(arrived.walk(), "in reach must not keep walking");
+    }
+
+    @Test
+    void a_named_place_out_of_reach_with_no_path_fails_naming_the_position_unreachable() {
+        BlockPos named = new BlockPos(1, 118, 0);
+        ContainerPlaceBehavior.LocatedPlace outcome =
+                ContainerPlaceBehavior.decideWalk(named, true, false, 5, true);
+
+        assertTrue(outcome.failed(), "no path must fail, not keep walking");
+        assertFalse(outcome.walk());
+        assertTrue(outcome.reason().contains("1, 118, 0"), outcome.reason());
+        assertTrue(outcome.reason().contains("unreachable"), outcome.reason());
+    }
+
+    @Test
+    void a_named_place_out_of_reach_whose_walk_times_out_fails_unreachable() {
+        BlockPos named = new BlockPos(1, 118, 0);
+        ContainerPlaceBehavior.LocatedPlace outcome =
+                ContainerPlaceBehavior.decideWalk(named, true, false,
+                        ContainerPlaceBehavior.maxWalkTicks(), false);
+
+        assertTrue(outcome.failed(), "a walk that never arrived within budget must fail");
+        assertTrue(outcome.reason().contains("1, 118, 0"), outcome.reason());
+        assertTrue(outcome.reason().contains("unreachable"), outcome.reason());
+    }
+
+    @Test
+    void a_named_place_in_reach_does_not_walk() {
+        ContainerPlaceBehavior.LocatedPlace outcome =
+                ContainerPlaceBehavior.decideNamed(new BlockPos(1, 118, 0), true, true);
+
+        assertFalse(outcome.failed());
+        assertFalse(outcome.walk(), "in reach must place without walking");
+    }
+
+    @Test
+    void a_named_position_not_air_never_walks() {
+        // Not air is checked before reach: a blocked block is not made
+        // placeable by walking, so it fails at once even from out of reach.
+        ContainerPlaceBehavior.LocatedPlace outcome =
+                ContainerPlaceBehavior.decideNamed(new BlockPos(1, 118, 0), false, false);
+
+        assertTrue(outcome.failed(), "a blocked named position must fail at once");
+        assertFalse(outcome.walk(), "not air must not walk");
+        assertTrue(outcome.reason().contains("1, 118, 0"), outcome.reason());
+        assertTrue(outcome.reason().contains("not air"), outcome.reason());
+    }
+
+    @Test
+    void a_walk_that_arrives_to_a_block_that_is_no_longer_air_fails_naming_it() {
+        BlockPos named = new BlockPos(1, 118, 0);
+        ContainerPlaceBehavior.LocatedPlace outcome =
+                ContainerPlaceBehavior.decideWalk(named, false, true, 10, false);
+
+        assertTrue(outcome.failed(), "re-checked air false must fail");
+        assertTrue(outcome.reason().contains("1, 118, 0"), outcome.reason());
+        assertTrue(outcome.reason().contains("not air"), outcome.reason());
     }
 
     @Test
@@ -102,6 +166,24 @@ class ContainerPlaceTargetTest {
         String reason = ContainerPlaceBehavior.notPlaceableAtReason(new BlockPos(1, 118, 0), "out of reach");
 
         assertEquals("cannot place container at 1, 118, 0: out of reach", reason);
+    }
+
+    @Test
+    void the_walk_decision_precedes_any_move_step() throws Exception {
+        // The spec's no-path clause: "it stops after the path attempt reports no
+        // path (no repeated move steps after that)". tickWalk needs a live
+        // ServerPlayer to run, so this pins control-flow ORDER in the source: the
+        // decideWalk check must appear before the first movement call, so its
+        // FAILED return precedes any move. A source assertion, like
+        // xp_and_registration_come_after_the_write_check; re-point if it refactors.
+        String src = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "src/main/java/com/sigmastrain/aiplayermod/brain/behavior/ContainerPlaceBehavior.java"));
+        int walkStart = src.indexOf("private BehaviorResult tickWalk(");
+        int decision = src.indexOf("decideWalk(named, true, false, walkTicks, stuck)", walkStart);
+        int move = src.indexOf("player.move(", walkStart);
+
+        assertTrue(walkStart > 0 && decision > walkStart && move > walkStart, "anchors must all be present");
+        assertTrue(decision < move, "the walk decision must be consulted before the movement step");
     }
 
     @Test
