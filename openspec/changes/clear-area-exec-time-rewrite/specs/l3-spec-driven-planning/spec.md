@@ -2,7 +2,21 @@
 
 <!-- Carried from openspec/changes/bounded-interpretation-of-vague-orders/specs/l3-spec-driven-planning/spec.md
      (pending change; archive bounded-interpretation-of-vague-orders before this change).
-     Restated whole per the reviewer's MODIFIED protocol; edits are marked [changed by clear-area-exec-time-rewrite]. -->
+     Restated whole per the reviewer's MODIFIED protocol. Changed sentences are spelled
+     out here so the restatement can be diffed against the parent text:
+     - extent bullet: default upward height CLEAR_AREA_DEFAULT_HEIGHT = 3 for a missing,
+       unreadable, non-positive or 1 height
+     - anchor bullet: position read at exec time (was: at promotion time)
+     - unreadable-position bullet: the exec-time rewrite does not synthesise (was: the promotion)
+     - new bullet: the rewrite is applied at exec time in _step, on the directives call_exec
+       produced
+     - order-volume bullet: corrected to the call order it describes (rewrite before
+       _apply_order_volume in _step)
+     - the "promotion needs no new call signature" paragraph: the exec path needs none either
+     - stale cites refreshed: _apply_order_volume :2073, whole-box verification at
+       _derive_build_criteria :2110-2139
+     - scenarios: exec-time wording, new default-height, one-layer, explicit-depth and
+       runner-shaped scenarios -->
 
 ### Requirement: Clarify or Refuse Instead of Inventing
 
@@ -235,8 +249,8 @@ the existing failed-plan path with the original decline unchanged. The promotion
 ONE additional call: a decline that survives it does not trigger another.
 
 The premise is supplied through the planner's existing world-state channel, as the
-existing geometry-retry does, so that promotion needs no new call signature and the
-promotion cannot itself be keyed on order text.
+existing geometry-retry does, so that neither the promotion nor the exec path needs a
+new call signature and the promotion cannot itself be keyed on order text.
 
 The chat say above is player-visible, not a log line. The bot SHALL call the chat
 primitive so the chosen reading and its bound reach the player; a line written only
@@ -250,8 +264,8 @@ never sees the log.
 NEXT step: the reading was a bounded area, and the planner emitted a single-block
 `MINE acacia_log count 1` for it (`r18o4`, `agent.log` ~`:105`; the grade needs 16).
 The area primitive already exists — `BUILD target 'clear'` carrying a volume, verified
-over the whole box at `agent/plan_orchestrator.py:1741-1755` and rewritten by
-`_apply_order_volume` (`:1687`) — but nothing connected a promoted *area* reading to it.
+over the whole box at `agent/plan_orchestrator.py:2110-2139` and rewritten by
+`_apply_order_volume` (`:2073`) — but nothing connected a promoted *area* reading to it.
 
 - The `default_reading` object MUST carry `bound_kind`, a string drawn from a small
   closed set of generic values: `clear_area`, `build_here`, `gather`, `go_to`,
@@ -289,16 +303,17 @@ over the whole box at `agent/plan_orchestrator.py:1741-1755` and rewritten by
   anchored at the feet cell, which clears only the air the bot stands in, so it
   counts as no depth. The caps and the feet-cell, upward-only anchor are
   unchanged.
-- The volume MUST be anchored at the bot's own position read at promotion time, with
-  the box's lowest layer being the bot's FEET cell (the first air cell it stands in),
+- The volume MUST be anchored at the bot's own position read at exec time (when the
+  rewrite runs in `_step`, not at promotion), with the box's lowest layer being the
+  bot's FEET cell (the first air cell it stands in),
   extending UPWARD only. The block the bot stands on and every cell below it MUST NOT
   be in the volume, so a clear can never remove the ground from under a standing bot
   (on a floating island that is the difference between mining and falling). This
   matches how the clear is graded: `_derive_build_criteria` verifies
   `range(y, y+height)`, upward from `y`, and never reads below it.
-- When the bot's position cannot be read, the promotion SHALL NOT synthesise a clear
-  and SHALL take today's promote path unchanged. A box anchored on a guessed origin
-  is worse than no box.
+- When the bot's position cannot be read at exec time, the exec-time rewrite SHALL NOT
+  synthesise a clear and the directives SHALL take today's path unchanged. A box
+  anchored on a guessed origin is worse than no box.
 - The synthesis reuses the existing clear emission and its whole-volume verification;
   it MUST NOT introduce a second clear implementation, and it MUST NOT regex, match,
   or inspect the reading's `bound` string. The extent comes from the integer fields,
@@ -315,7 +330,7 @@ over the whole box at `agent/plan_orchestrator.py:1741-1755` and rewritten by
   rewrite. A promoted plan whose reading is not `clear_area`, or whose position
   is unreadable, takes today's path unchanged.
 - When the ORDER itself names a volume (`_apply_order_volume`,
-  `agent/plan_orchestrator.py:1811`), that volume's origin and extents take
+  `agent/plan_orchestrator.py:2073`), that volume's origin and extents take
   precedence over a synthesised box for a directive whose size and height match it:
   the order stated the box, so the order's coordinates win over the bot's feet. The
   two passes run in one directive pipeline inside `_step`: the clear-area rewrite
@@ -404,7 +419,8 @@ over the whole box at `agent/plan_orchestrator.py:1741-1755` and rewritten by
 - THEN the directive dispatched is the synthesised `BUILD clear`
 - AND its box starts at the bot's feet cell at exec time and its height is the
   reading's height or the default
-- AND at promotion time the subtasks carried no directive and no rewrite happened
+- AND at promotion time the subtasks carried no directive and no rewrite ran there;
+  the rewrite ran in `_step` over the directive the exec call returned
 
 #### Scenario: A directive the planner produced on a promoted plan is materialised, not rewritten, when no reading applies
 - GIVEN a plan promoted without a `clear_area` reading
