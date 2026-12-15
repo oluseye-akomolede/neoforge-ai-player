@@ -49,4 +49,5 @@ Implemented against the PASSed spec 04c414b; code review PASS at aa2c2ed (review
 - [x] 4.3 Tests: the four scenarios — in reach (no walk); out of reach +
       reachable (walk then place); out of reach + unreachable (fail naming
       position and "unreachable"); not air (immediate fail, no walk).
-- [ ] 4.4 Reviewer PASS.
+- [x] 4.4 Reviewer PASS (review `bc2918d`, REVIEW-9848231.md at `9848231`;
+      15 tests 0 fail; mutants M1/M2 bite; validate --strict valid).
