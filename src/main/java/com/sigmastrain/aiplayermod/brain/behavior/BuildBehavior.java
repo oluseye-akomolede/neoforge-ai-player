@@ -131,21 +131,26 @@ public class BuildBehavior implements Behavior {
     }
 
     /**
-     * The clear's swept vertical extent, in layers from the origin: the box's
-     * own height (`extra.height`). For a plain clear depthBelow is 0, so this
-     * is the old clamp(height, 3, 24, 12). For a mining clear the box is
-     * taken as-is (bounded by 24 + the deepest allowed downward extent); the
-     * plain-clear floor of 3 must not lift a box whose feet sit near its top.
+     * Spec: a mining clear (clear_scope=terrain) MUST carry feet_y; its origin
+     * is the box minimum, so the origin fallback would bury the bot. Such a
+     * directive must not start -- it fails naming 'feet_y missing'. A plain
+     * clear keeps the origin.y fallback.
      */
-    static int clearVolumeHeight(int height, int depthBelow) {
-        // Spec (one model): the directive's extra.height IS the box's own
-        // height -- at synthesis the reading's upward height plus
-        // depth_below, after an order snap the order box's height as-is. The
-        // mod sweeps exactly that many layers from the origin and never adds
-        // depth_below again. A plain clear keeps the old clamp(height, 3, 24,
-        // 12); a mining clear keeps its box as-is (bounded by 24 + the
-        // deepest allowed downward extent).
-        if (depthBelow <= 0) return clamp(height, 3, 24, 12);
+    static boolean miningClearRefusesMissingFeet(boolean terrainOnly, Integer feetY) {
+        return terrainOnly && feetY == null;
+    }
+
+    /**
+     * The clear's swept vertical extent, in layers from the origin: the box's
+     * own height (`extra.height`). A mining clear (clear_scope=terrain) keeps
+     * the box AS-IS wherever the clamp put `depth_below` — the snap sets
+     * `depth_below` to 0 when the order box starts at or above the feet, so
+     * keying on `depthBelow` would send a 1-2 layer above-feet box through the
+     * plain-clear floor of 3 and sweep past the order's own height. A plain
+     * clear keeps the old clamp(height, 3, 24, 12).
+     */
+    static int clearVolumeHeight(boolean miningClear, int height) {
+        if (!miningClear) return clamp(height, 3, 24, 12);
         return Math.min(Math.max(height, 0), 24 + CLEAR_MAX_DEPTH_BELOW);
     }
 
@@ -190,11 +195,22 @@ public class BuildBehavior implements Behavior {
                 ? parseIntExtra(directive, Integer.MIN_VALUE, "feet_y")
                 : null;
         if (feetY != null && feetY == Integer.MIN_VALUE) feetY = null;
-        // clear volume is the upward height (clamped on its own, as before)
-        // plus the mining clear's depth_below layers below the feet.
+        // Spec: a mining clear (clear_scope=terrain) MUST carry feet_y; the
+        // origin is the box minimum, so falling back to it would land the bot
+        // underground. Fail the directive rather than start without it. A
+        // plain clear keeps the origin.y fallback.
+        if (miningClearRefusesMissingFeet(terrainOnly, feetY)) {
+            progress.setFailureReason("feet_y missing");
+            AIPlayerMod.LOGGER.warn("[{}] BUILD clear refused: feet_y missing",
+                    bot.getPlayer().getName().getString());
+            return;
+        }
+        // clear volume: the box's own height (extra.height) in layers from
+        // the origin. A mining clear (clear_scope=terrain) keeps it as-is; a
+        // plain clear uses the old clamp(height, 3, 24, 12).
         blueprint = clearMode
                 ? buildClearVolume(clamp(size, 3, 32, 23),
-                        clearVolumeHeight(height, depthBelow))
+                        clearVolumeHeight(terrainOnly, height))
                 : getBlueprint(blueprintName, size, height);
         if (blueprint == null) {
             progress.setFailureReason("Unknown blueprint: " + blueprintName

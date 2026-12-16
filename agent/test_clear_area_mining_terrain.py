@@ -292,6 +292,23 @@ class OrderVolumeSnapTest(unittest.TestCase):
         self.assertEqual(out["y"] + out["extra"]["height"] - 1, 121)
         self.assertEqual(out["extra"]["feet_y"], 64)
 
+    def test_snap_above_feet_short_box_is_kept_as_is_not_lifted(self):
+        """Review blocker 57c5bb7: an order box above the feet (116..117, 2
+        layers tall) snaps with depth_below 0 and height 2 — the mod's as-is
+        sweep must not lift it to the plain-clear floor of 3 (116..118)."""
+        d = self._clear(height=2, depth_below=1, collect="drops",
+                        clear_scope="terrain", feet_y=64)
+        order_short = {"x": 0, "y": 116, "z": 0, "size": 16, "depth": 16, "height": 2}
+        with mock.patch.object(po, "_bot_feet_cell", return_value=(10, 64, -7)):
+            out = po._apply_order_volume([d], order_short, "Evaluator")[0]
+        self.assertEqual(out["extra"]["depth_below"], 0)
+        self.assertEqual(out["extra"]["height"], 2,
+                         "the order box's own height, as-is")
+        self.assertEqual(out["y"], 116)
+        self.assertEqual(out["y"] + out["extra"]["height"] - 1, 117,
+                         "top is y1 — never extended to 118")
+        self.assertEqual(out["extra"]["feet_y"], 64)
+
     def test_snap_never_drops_depth_below_even_when_feet_unreadable(self):
         d = self._clear(height=6, depth_below=3, collect="drops", clear_scope="terrain")
         with mock.patch.object(po, "_bot_feet_cell", return_value=None):

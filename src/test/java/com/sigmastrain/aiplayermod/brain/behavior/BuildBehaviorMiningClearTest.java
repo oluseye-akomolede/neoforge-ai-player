@@ -38,6 +38,7 @@ class BuildBehaviorMiningClearTest {
         if (collect != null) b.extra("collect", collect);
         if (scope != null) b.extra("clear_scope", scope);
         if (depthBelow != null) b.extra("depth_below", depthBelow);
+        if (scope != null) b.extra("feet_y", "64");
         return b.build();
     }
 
@@ -83,6 +84,24 @@ class BuildBehaviorMiningClearTest {
         assertEquals(64, BuildBehavior.clearTeleportY(116, 64),
                 "origin.y + depth_below = 116 would be inside the volume");
         // A plain clear carries no feet_y: the old origin.y teleport stands.
+        assertEquals(61, BuildBehavior.clearTeleportY(61, null));
+    }
+
+    @Test
+    void a_mining_clear_without_feet_y_refuses_to_start_while_a_plain_clear_keeps_the_fallback() {
+        // Spec: a terrain clear with no usable feet_y must not start (its
+        // origin is the box minimum, so the fallback would bury the bot).
+        assertTrue(BuildBehavior.miningClearRefusesMissingFeet(true, null),
+                "terrain clear with no feet_y refuses");
+        // With a real feet_y it starts.
+        assertFalse(BuildBehavior.miningClearRefusesMissingFeet(true, 64),
+                "terrain clear with feet_y 64 starts");
+        // A plain clear (terrainOnly false, i.e. clear_scope not terrain) keeps
+        // the origin.y fallback and is not refused.
+        assertFalse(BuildBehavior.miningClearRefusesMissingFeet(false, null),
+                "a plain clear keeps the origin.y fallback");
+        // And the refusal path leaves the teleport helper untouched: with no
+        // feet_y a plain clear still lands on origin.y.
         assertEquals(61, BuildBehavior.clearTeleportY(61, null));
     }
 
@@ -194,12 +213,33 @@ class BuildBehaviorMiningClearTest {
                 "the sweep is extra.height = 6, not lifted by a floor of 3");
         // Even a snapped box of 1 or 2 layers is the order's own box: never
         // pulled up to the plain-clear floor of 3.
-        assertEquals(2, BuildBehavior.clearVolumeHeight(2, 1),
+        assertEquals(2, BuildBehavior.clearVolumeHeight(true, 2),
                 "a mining clear keeps a short height as-is");
-        assertEquals(1, BuildBehavior.clearVolumeHeight(1, 5),
+        assertEquals(1, BuildBehavior.clearVolumeHeight(true, 1),
                 "a 1-layer order box is swept as 1 layer");
         // A plain clear keeps the old floor of 3.
-        assertEquals(3, BuildBehavior.clearVolumeHeight(1, 0));
-        assertEquals(12, BuildBehavior.clearVolumeHeight(0, 0));
+        assertEquals(3, BuildBehavior.clearVolumeHeight(false, 1));
+        assertEquals(12, BuildBehavior.clearVolumeHeight(false, 0));
+    }
+
+    @Test
+    void an_above_feet_snap_with_depth_below_zero_is_not_lifted_to_the_floor() throws Exception {
+        // Review blocker 57c5bb7: the snap sets depth_below to 0 whenever the
+        // order box starts at or above the feet, so keying the as-is sweep on
+        // depthBelow > 0 sent a 1-2 layer above-feet box through the
+        // plain-clear floor of 3 and swept past the order's own height.
+        // Driven through start(): a mining clear with the order box above the
+        // feet (depth_below 0) and height 2 sweeps exactly 2 layers.
+        BuildBehavior b = started(clear("drops", "terrain", "0", "2"));
+        assertEquals(16 * 16 * 2, blueprint(b).size(),
+                "a 2-layer above-feet mining clear sweeps 2 layers, not 3");
+        int maxY = 0;
+        for (int[] off : blueprint(b)) maxY = Math.max(maxY, off[1]);
+        assertEquals(1, maxY, "the sweep is origin..origin+1, the order's own box");
+        // The mod-level answers, both the mining and the plain sweep.
+        assertEquals(2, BuildBehavior.clearVolumeHeight(true, 2),
+                "mining clear, depth_below 0, height 2 -> 2 as-is");
+        assertEquals(3, BuildBehavior.clearVolumeHeight(false, 2),
+                "plain clear keeps the floor of 3");
     }
 }
