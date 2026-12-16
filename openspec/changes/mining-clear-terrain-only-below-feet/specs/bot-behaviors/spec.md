@@ -53,8 +53,8 @@ same one clear mode already sweeps, extended downward.
 - GIVEN a `BUILD clear` with `extra.clear_scope = "terrain"`, extra.depth_below
   3, `extra.height` 7 (`height + depth_below`) and `extra.feet_y` 112
 - WHEN the clear runs with the directive origin at the box minimum (y 109)
-- THEN the sweep covers 109 through 115 (four layers above the feet and three
-  below it)
+- THEN the sweep covers 109 through 115 (the layers above the feet from 112 to
+  115, the feet layer 112 itself, and three ground layers 111..109 below it)
 - AND the cells at the feet layer (112) and down to 109 are in the sweep
 
 #### Scenario: A short snapped box above the feet is swept as-is
@@ -212,13 +212,16 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
 - GIVEN a mining clear with `extra.height` 7 (a 4-layer upward reading plus
   `depth_below` 3) and `extra.feet_y` 118, on the o1 world: cherry leaves and
   village build at y 115..121, the ground at y 113 (a sample: y 113 holds 166
-  non-air cells of the 256 footprint columns, probe row `4ea2a2dc`), and 5
-  stray terrain cells in y 115..121 (3 stone, 2 dirt)
+  non-air cells of the 256 footprint columns, probe row `4ea2a2dc`; the
+  column surfaces in the ground-column sample are 109..113, not all 113), and
+  5 stray terrain cells somewhere in y 115..116 (3 stone, 2 dirt — the probe
+  records only the region-A counts, not their y)
 - WHEN `BuildBehavior.start` runs
 - THEN a column whose surface `S(x, z)` is 113 sweeps `111..117` (`S - 3 + 1
   .. S + 4`), not `115..121`; a column whose own surface is one of the stray
-  cell layers (a terrain cell at y >= 115) sweeps from that layer, so the
-  bounding box top is at least 120, not 117
+  cell layers (a terrain cell at y >= 116) sweeps from that layer, so the
+  bounding box top is at least 120, not 117 (a stray at y 115 gives a top of
+  119, a stray at y 116 a top of 120)
 - AND the bounding box is the top of the highest column sweep over the whole
   footprint — at least 16 natural-terrain blocks are swept (the ground's
   terrain below the feet plus the stray cells), well above the 5 the
