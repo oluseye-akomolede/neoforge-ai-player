@@ -28,26 +28,33 @@ same discriminator the collect mark uses, never order text) is marked as a
 **mining clear**:
 
 1. **Anchored at the terrain surface, reaching below it.** A mining clear's volume
-   is anchored where the natural terrain is: the mod finds the **terrain surface** at
-   execution time (highest terrain cell in the 16x16 footprint at or below the feet,
-   from the same vanilla tags the terrain boundary uses) and sweeps the box from the
-   surface upward plus `depth_below` layers below it. The eval world's spawn is on a
-   cherry canopy at y 118 with the ground at y 113: the measured 16x16 patch holds
-   only **5** terrain blocks in the o1 box y 115..121 and **2015** in y 105..126
-   (probe row `4ea2a2dc`), so a feet-anchored box can never reach the o1 bar. The
-   bot is teleported clear of the footprint before its own clear runs (the same
+   is anchored where the natural terrain is: the mod finds the **per-column terrain
+   surface** at execution time (each of the 256 footprint columns digs down from the
+   feet, first natural-terrain cell within 8 layers, from the same vanilla tags the
+   terrain boundary uses) and sweeps each column from its own surface: `S(x, z) -
+   depth_below .. S(x, z) + height_up - 1`. A single highest-cell surface is not
+   used — the probe found 5 stray terrain cells in y 115..121 (3 stone, 2 dirt) over
+   the ground at y 113, and any one of them would lift a max-of-footprint surface
+   back above the ground. The eval world's spawn is on a cherry canopy at y 118
+   with the ground at y 113: the measured 16x16 patch holds only **5** terrain
+   blocks in the o1 box y 115..121 and **2015** in y 105..126 (probe row
+   `4ea2a2dc`), so a feet-anchored box can never reach the o1 bar. The bot is
+   teleported clear of the footprint before its own clear runs (the same
    attended-position rule every BUILD already uses: `BuildBehavior.start` teleports
    the bot to `origin - 2`). One volume model, applied on both sides and in the mod:
    **the directive origin is the box minimum** for a plain clear and for an
    order-named box, `extra.height` is the box's own height (the reading's upward
    height plus `depth_below` at synthesis; the order box's own height as-is after an
    order snap), and the mod sweeps exactly `extra.height` layers upward from the
-   origin (a synthesised mining clear: from the terrain surface `S`, so the box is
-   `S - (height - depth_below) .. S + depth_below`). The downward extent is the new
-   key `extra.depth_below` (never `extra.depth`, which is and stays the z-extent),
-   counted down from the surface the mod found for a synthesised mining clear (a hint
-   for an order box). The bot's real feet y is carried explicitly as `extra.feet_y`,
-   set at synthesis, and is the only source of the teleport y — never
+   origin (a synthesised mining clear: per column from its surface `S(x, z)`:
+   `S(x, z) - depth_below .. S(x, z) + height_up - 1`, with the reported box
+   `y0 = min S(x, z) - depth_below .. y1 = max S(x, z) + height_up - 1`). On
+   flat ground every `S(x, z)` equals one surface and the box is the single-layer
+   `S - depth_below .. S + height - 1`. The downward extent is the new key
+   `extra.depth_below` (never `extra.depth`, which is and stays the z-extent),
+   counted down from the column surface the mod found for a synthesised mining clear
+   (a hint for an order box). The bot's real feet y is carried explicitly as
+   `extra.feet_y`, set at synthesis, and is the only source of the teleport y — never
    `origin.y + depth_below`, which stops being the feet cell once an order box moves
    the origin (an order box 40..55 with the feet at 64 would land the bot at 48,
    underground inside the box it is clearing) and never the surface either. The

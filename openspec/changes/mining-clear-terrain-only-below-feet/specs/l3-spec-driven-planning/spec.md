@@ -187,29 +187,31 @@ bot's feet cell extended downward by `extra.depth_below` cells and upward by
   `clear_area` rule stands); the downward extent is only applied once the
   origin is the bot's real feet cell.
 - **The terrain-surface anchor (a canopy spawn).** A synthesised mining clear
-  is anchored by the mod at the **terrain surface**, not at `feet_y` — the
-  surface is a world fact the planner cannot know and MUST NOT guess (the
-  eval world's spawn is on a cherry canopy at y 118 with the ground at y 113;
-  a box anchored at `feet_y - depth_below` held 5 terrain blocks while the
-  ground y 105..126 holds 2015, probe row `4ea2a2dc`). The agent therefore
-  writes NO surface height into the directive: it keeps writing `size`,
-  `height` (= the reading's upward height + `depth_below`), `depth_below` and
-  `feet_y` exactly as it does today, and the mod finds the surface at
-  `BuildBehavior.start` and anchors the box there (`y = S - (extra.height -
-  depth_below) .. S + depth_below` for the reading's own `depth_below`; the
-  bot-behaviors delta states the single box model). `extra.depth_below` MUST be
-  read as counting down from the surface the mod found, not from `feet_y` —
-  the directive's `y0` is never the anchor for a synthesised mining clear. The
-  agent MUST NOT write `surface_y` or re-anchor the origin on any surface
-  guess.
+  is anchored by the mod at the **per-column terrain surface**, not at
+  `feet_y` and not at one layer picked by a maximum over the footprint — the
+  surface is a world fact the planner cannot know and MUST NOT guess (the eval
+  world's spawn is on a cherry canopy at y 118 with the ground at y 113; a box
+  anchored at `feet_y - depth_below` held 5 terrain blocks while the ground
+  holds 2015, and y 115..121 holds a few stray terrain cells over the ground,
+  probe row `4ea2a2dc`). The agent therefore writes NO surface height into
+  the directive: it keeps writing `size`, `height` (= the reading's upward
+  height + `depth_below`), `depth_below` and `feet_y` exactly as it does
+  today, and the mod finds each column's surface at `BuildBehavior.start`
+  (column `S(x, z)`, sweep `S(x, z) - depth_below .. S(x, z) + height_up - 1`
+  — the bot-behaviors delta states the single box model). `extra.depth_below`
+  MUST be read as counting down from the column surface the mod found, not
+  from `feet_y` — the directive's `y0` is never the anchor for a synthesised
+  mining clear. The agent MUST NOT write `surface_y` or re-anchor the origin
+  on any surface guess.
 - **The criterion runs on the box the mod actually swept.** A mining clear's
   terrain criterion names the swept box, and the mod reports the box it built
-  — the surface `S` it found and the swept extent — so the criterion is
-  checked over `y = S - (extra.height - depth_below) .. S + depth_below` (the
-  same volume the mod swept), not over the `feet_y - depth_below` anchor the
-  directive's `y0` carried before the surface was known. A mining clear whose
-  criterion was written for the feet-anchored box (the o1 box y 115..121, which
-  holds 5 terrain blocks) MUST NOT be reported complete while the surface box
+  — the bounding box of the column sweeps (`y0 = min S(x, z) - depth_below`,
+  `y1 = max S(x, z) + height_up - 1`) and the surface `S = max S(x, z)` it
+  found — so the criterion is checked over that box (the volume the mod
+  swept), not over the `feet_y - depth_below` anchor the directive's `y0`
+  carried before the surface was known. A mining clear whose criterion was
+  written for the feet-anchored box (the o1 box y 115..121, which holds 5
+  terrain blocks) MUST NOT be reported complete while the surface box
   (y 110..116) is the one the mod swept and built. If the mod refuses the
   clear at start (`no terrain within cap`, no block removed), the subtask
   fails on that refusal — it is not a completed clear.
@@ -297,19 +299,34 @@ bot's feet cell extended downward by `extra.depth_below` cells and upward by
 - AND the teleport y is `extra.feet_y` = 64: the bot lands at 64, **outside**
   the 116..121 volume, NOT at the origin 116 (inside it)
 
-#### Scenario: A canopy spawn's mining clear is anchored at the terrain surface, not the feet
+#### Scenario: A canopy spawn's mining clear is anchored at the column surfaces, not the feet
 - GIVEN the o1 world: the bot's feet at y 118 on cherry leaves (y 115..121
-  leaves and village build), the ground surface at y 113
+  leaves and village build), the ground surface at y 113 in every column
 - AND a promoted `clear_area` reading with `size` 16, `height` 4 and
   `depth_below` 3
 - WHEN the plan is dispatched and `BuildBehavior.start` runs
-- THEN the mod finds the terrain surface S = 113 and sweeps y 110..116 (S - 3
-  .. S + 4 - 1), NOT the feet-anchored 115..121
-- AND the directive carries `depth_below` 3 (now counted from S, not from the
-  feet) and the sweep holds well over 16 natural-terrain cells (the ground
-  y 105..114 holds 2015) so the o1 "mined >= 16" bar is reachable
+- THEN each column finds its surface `S(x, z)` = 113 and sweeps y 110..116
+  (`S - 3 .. S + 4 - 1`), NOT the feet-anchored 115..121; the reported box
+  is 110..116
+- AND the directive carries `depth_below` 3 (now counted from the column
+  surface, not from the feet) and the sweep holds well over 16 natural-terrain
+  cells (the ground y 105..114 holds 2015) so the o1 "mined >= 16" bar is
+  reachable
 - AND the leaves and the village build above the surface are not cleared
   (skipped by the terrain boundary, not by the box)
+
+#### Scenario: One stray terrain cell over the ground does not lift the box off the ground
+- GIVEN the same canopy world EXCEPT one footprint column has a cobblestone
+  at y 116 over the ground at y 113 (the probe found 5 such stray terrain
+  cells in y 115..121: 3 stone, 2 dirt)
+- WHEN `BuildBehavior.start` runs
+- THEN that column's surface is 116 and its sweep is 113..119 (its ground at
+  y 113 stays inside the sweep), the other 255 columns sweep 110..116 from
+  their own y 113 surface
+- AND the box collects well over 16 natural-terrain blocks (the 255-column
+  ground plus the stray column's ground) and `world_check`'s "mined items
+  rose by >= 16" bar is reachable — never a box lifted above the ground by
+  the one stray cell
 
 #### Scenario: Completion is judged on the surface-anchored box the mod swept, not the feet-anchored one
 - GIVEN the o1 world and the same reading as above
