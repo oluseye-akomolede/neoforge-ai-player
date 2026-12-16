@@ -154,8 +154,9 @@ before.
   `extra.depth` (z-extent) and `extra.height` as today, and re-derives
   `depth_below = clamp(feet_y - order_volume.y, 0, CLEAR_AREA_MAX_DEPTH)` — 0
   when the order box starts at or above the feet, capped at 8 below them — so
-  the box's bottom is the order's `y0` and its top is `y1`; it MUST NOT drop
-  `depth_below`.
+  within those bounds the box's bottom is the order's `y0` and its top is
+  `y1` (a clamp that hits 0 lifts the bottom to the feet cell; a cap at 8
+  stops it short of a deeper `y0`); it MUST NOT drop `depth_below`.
   Because a mining clear's `height` is `vertical_extent - depth_below`, a snap
   that compared the raw `height` to the order's `y1 - y0 + 1` would not fire;
   the comparison MUST use `height + depth_below`.
