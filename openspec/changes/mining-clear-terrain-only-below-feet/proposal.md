@@ -58,9 +58,9 @@ same discriminator the collect mark uses, never order text) is marked as a
    `origin.y + depth_below`, which stops being the feet cell once an order box moves
    the origin (an order box 40..55 with the feet at 64 would land the bot at 48,
    underground inside the box it is clearing) and never the surface either. The
-   completion criterion runs on the cells the mod actually swept (its per-column
-   sweeps, reported as the count of terrain blocks remaining in them = 0), not on
-   the bounding box of the sweeps and not on the pre-surface feet anchor. A plain
+   completion criterion is the mod's reported count `terrain_left` (natural-terrain
+   blocks left in its per-column sweeps) == 0 — never the bounding box of the
+   sweeps and never the pre-surface feet anchor. A plain
    clear (`clear_area` task, building pocket) keeps today's
    feet-cell upward-only anchor and teleports to `dy`.
 2. **Natural terrain only.** A mining clear removes only natural terrain blocks —
@@ -74,12 +74,13 @@ same discriminator the collect mark uses, never order text) is marked as a
    completes on the terrain cells. `sculk_replaceable_world_gen` must NOT be the
    boundary: it contains built blocks (`deepslate_bricks`, `deepslate_tiles`).
 3. **Verification follows the boundary.** A mining clear's completion criterion is
-   that no natural-terrain block remains in the cells the mod actually swept (the
-   per-column sweeps `S(x, z) - depth_below .. S(x, z) + height_up - 1`, never the
-   bounding box that spans them — a stray cell puts the bounding box at 110..119
-   while its column swept 113..119, and a bounding-box criterion would stay False
-   forever); it is NOT "every cell of the box is air" — the built cells in the
-   swept cells are meant to stay. A plain clear keeps the whole-volume air criterion.
+   the mod-reported `terrain_left == 0`: the count of natural-terrain blocks the mod
+   finds left in its per-column sweeps `S(x, z) - depth_below .. S(x, z) + height_up
+   - 1` (never the bounding box that spans them — a stray cell puts the bounding box
+   at 110..119 while its column swept 113..119, and a bounding-box criterion would
+   stay False forever). It is NOT "every cell of the box is air" — the built cells
+   in the swept cells are meant to stay. A plain clear keeps the whole-volume air
+   criterion.
 4. **Still bounded.** The same caps (`size <= 16`, `height <= 8`, `depth_below <= 8`)
    and the per-tick cap (`CLEAR_BLOCKS_PER_TICK = 16`); the downward extent is a new
    field with its own cap, clamped the same way. The order-named-volume snap

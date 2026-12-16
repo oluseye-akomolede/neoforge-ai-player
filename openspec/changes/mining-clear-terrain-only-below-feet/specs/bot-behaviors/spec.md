@@ -173,20 +173,20 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
   the sweep is per column (`S(x, z) - depth_below .. S(x, z) + height_up -
   1`), so a cell in the bounding box that lies outside a column's own sweep
   (the stray column's ground at y 110..112 beside its 113..119 sweep, a bump
-  above the feet in a low column) is NOT swept and is NOT removed. The
-  terrain criterion MUST therefore cover only the swept cells: the mod
-  reports what remains in its own per-column sweeps — the count of
-  natural-terrain blocks left inside the swept cells, which MUST be 0 for the
-  clear to be complete — and the criterion is that report (or, equivalently,
-  evaluated per column over `S(x, z) - depth_below .. S(x, z) + height_up -
-  1`, never over the bounding box that spans them). A criterion that reads
-  "no natural terrain in the reported bounding box" would stay False forever
-  whenever the box spans sweeps at different heights (the 110..119 bounding
-  box of a stray-cell world, while 110..112 of that column was never swept);
-  it MUST NOT be used. The agent reports on the mod's per-column result; a
-  mining clear whose criterion was written for `feet_y - depth_below` (y
-  115..121) MUST NOT pass while the surface box (y 110..116) is the one it
-  built.
+  above the feet in a low column) is NOT swept and is NOT removed. There is
+  ONE mechanism, the mod-reported count: the mod reports `terrain_left` in
+  the clear directive's result — the number of natural-terrain blocks left
+  inside its own per-column sweeps (`S(x, z) - depth_below .. S(x, z) +
+  height_up - 1` for each non-void column; cells in the bounding box outside
+  every column's sweep are not counted) — and the terrain criterion IS
+  `terrain_left == 0`. The agent never evaluates the terrain itself and never
+  re-derives a per-column range. A criterion that reads "no natural terrain
+  in the reported bounding box" would stay False forever whenever the box
+  spans sweeps at different heights (the 110..119 bounding box of a
+  stray-cell world, while 110..112 of that column was never swept); it MUST
+  NOT be used. A mining clear whose criterion was written for
+  `feet_y - depth_below` (y 115..121) MUST NOT pass while the surface sweep
+  (y 110..116) is the one it built.
 - A plain clear (no `clear_scope`) is unchanged: its box starts at the origin
   (the feet cell) upward, no surface search, no refusal.
 - The runner-shaped fixture is the probe's row `4ea2a2dc` world: a 16x16
@@ -220,12 +220,12 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
   ground by the one stray cell
 - AND the stray cobblestone (terrain at 116) is itself removed, the leaves
   and build beside it stay standing
-- AND once the clear finishes, the completion report is 0 terrain blocks left
-  in the swept cells (the stray column's sweep 113..119 is clear; its
-  never-swept ground at 110..112 is outside the sweep and is NOT counted), so
-  the criterion is True — it is NOT evaluated over the 110..119 bounding box,
-  which would stay False forever because that column's 110..112 was never
-  swept
+- AND once the clear finishes, the mod reports `terrain_left` = 0 — the
+  natural-terrain blocks left in its per-column sweeps (the stray column's
+  sweep 113..119 is clear; its never-swept ground at 110..112 is outside the
+  sweep and is NOT counted) — so the criterion `terrain_left == 0` is True;
+  it is NOT over the 110..119 bounding box, which would stay False forever
+  because that column's 110..112 was never swept
 
 #### Scenario: Flat ground is unchanged from today
 - GIVEN a mining clear on flat ground where the feet stand on the ground:
@@ -274,11 +274,12 @@ wool, chests, logs and leaves — is skipped and left standing. The test is
 name; `sculk_replaceable_world_gen` MUST NOT be the boundary (it contains
 `deepslate_bricks`, `deepslate_tiles`, `cobbled_deepslate`).
 
-- A skipped cell MUST NOT be a failure: the clear completes when no terrain cell
-  remains in the cells the clear actually swept (for a synthesised mining clear
-  the per-column sweeps `S(x, z) - depth_below .. S(x, z) + height_up - 1`,
-  never the bounding box that spans them; otherwise the clear's box), and the
-  built cells that stand are the intended outcome.
+- A skipped cell MUST NOT be a failure: the clear completes when its reported
+  `terrain_left` is 0 — the natural-terrain blocks left in the cells the clear
+  actually swept (for a synthesised mining clear the per-column sweeps `S(x, z)
+  - depth_below .. S(x, z) + height_up - 1`, never the bounding box that spans
+  them; otherwise the clear's box) — and the built cells that stand are the
+  intended outcome.
 - A plain clear (no `clear_scope`) MUST NOT be restricted: it removes every
   breakable block in its volume, as today.
 - The classification reads only the block state of a cell the blueprint

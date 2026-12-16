@@ -101,11 +101,12 @@
   1`, the reported box is the bounding box of the sweeps; no terrain in any
   column within the cap is a refusal (`no terrain within cap`), never a silent
   clear; the teleport y stays `extra.feet_y`; an order box keeps its anchor; the
-  criterion runs on the swept cells only (the mod reports terrain remaining in
-  its per-column sweeps = 0), never the bounding box. (Lead 21:08Z: the
+  criterion is the mod-reported `terrain_left == 0` (natural-terrain blocks
+  left in its per-column sweeps), never the bounding box. (Lead 21:08Z: the
   highest-cell surface `S = max` is broken by the stray cells in y 115..121.
   Lead 21:10Z: a bounding-box criterion contradicts the per-column sweep — the
-  stray column's 110..112 is never swept.)
+  stray column's 110..112 is never swept. Lead 21:11Z: one mechanism only,
+  the mod-reported `terrain_left` in the directive result.)
 - [x] 3.3 Scenarios: canopy spawn clears the terrain at the surface (5 → the
   ground's terrain reachable), plain clear unchanged, no-terrain refusal, order
   box keeps its anchor, completion on the swept cells (stray scenario: after the
