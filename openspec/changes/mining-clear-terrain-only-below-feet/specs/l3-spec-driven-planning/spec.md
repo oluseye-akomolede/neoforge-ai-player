@@ -150,13 +150,16 @@ before.
   clear's volume the same way: when the order names the box, the order's
   coordinates win and the extent matches the box the order stated. A mining
   clear's vertical extent is `height + depth_below`; the snap matches `size`
-  and that vertical extent against the order's box, writes `extra.size`,
-  `extra.depth` (z-extent) and `extra.height` as today, and re-derives
+  and that vertical extent against the order's box, writes `extra.size` and
+  `extra.depth` (z-extent) as today, and re-derives
   `depth_below = clamp(feet_y - order_volume.y, 0, CLEAR_AREA_MAX_DEPTH)` — 0
-  when the order box starts at or above the feet, capped at 8 below them — so
-  within those bounds the box's bottom is the order's `y0` and its top is
-  `y1` (a clamp that hits 0 lifts the bottom to the feet cell; a cap at 8
-  stops it short of a deeper `y0`); it MUST NOT drop `depth_below`.
+  when the order box starts at or above the feet, capped at 8 below them.
+  `extra.height` is then the remainder of the order box above the feet cell,
+  `order_volume.height - depth_below` (never the raw order height, which would
+  sweep `depth_below` layers past `y1`) — so within those bounds the box's
+  bottom is the order's `y0` and its top is `y1` (a clamp that hits 0 lifts
+  the bottom to the feet cell; a cap at 8 stops it short of a deeper `y0`);
+  it MUST NOT drop `depth_below`.
   Because a mining clear's `height` is `vertical_extent - depth_below`, a snap
   that compared the raw `height` to the order's `y1 - y0 + 1` would not fire;
   the comparison MUST use `height + depth_below`.
