@@ -16,10 +16,13 @@ same one clear mode already sweeps, extended downward.
   default `CLEAR_AREA_DEFAULT_DEPTH = 3`. The existing `height` cap and
   `CLEAR_BLOCKS_PER_TICK = 16` still bound the work.
 - `BuildBehavior.start` MUST teleport the bot clear of the footprint before the
-  clear runs — the attended-position rule every `BUILD` already uses
-  (`bot.teleport(dx - 2, dy, dz - 2)` from the directive's origin) — so a bot
-  is never left standing on a cell the volume is about to remove. For a plain
-  clear the anchor and the no-below-feet rule SHALL be unchanged.
+  clear runs — the attended-position rule every `BUILD` already uses — so a bot
+  is never left standing on a cell the volume is about to remove. For a mining
+  clear the directive's origin is the box's lowest layer (below the feet), so
+  the teleport MUST use the **feet y** (top of the box, i.e.
+  `origin.y + depth`), NOT `dy`; landing at `dy` would put the bot `depth`
+  layers underground. For a plain clear the anchor and the no-below-feet rule
+  SHALL be unchanged (its `dy` is the feet cell).
 - The clear computes and delivers the drops of each removed block exactly as
   the `collect` requirement says (`Block.getDrops(…, player.getMainHandItem())`
   → `BotPlayer.deliverTo`, counted in `items_collected` only for what was
@@ -31,6 +34,15 @@ same one clear mode already sweeps, extended downward.
 - THEN the cells from `origin.y - 4` up to `origin.y` (the feet layer) are in
   the sweep
 - AND the bot is teleported clear of the footprint at start
+- AND the teleport lands the bot at the original feet y (112), not at the box
+  bottom (108)
+
+#### Scenario: The mining clear's teleport does not bury the bot
+- GIVEN a mining clear whose directive origin is `y` = feet `- depth`
+- WHEN `BuildBehavior.start` teleports the bot clear of the footprint
+- THEN the bot's y is the top of the box (the original feet cell), not the
+  directive's origin y
+- AND the bot stands on air above the volume's top layer, not inside stone
 
 #### Scenario: The downward extent is clamped to the cap
 - GIVEN `extra.depth` 40

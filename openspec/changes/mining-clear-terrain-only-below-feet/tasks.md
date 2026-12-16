@@ -48,11 +48,12 @@
   volume includes `depth` layers below the origin; the loop removes a cell only
   when `BlockState.is(terrain tags / ore family)`, skips built cells without
   failing, and completes when no terrain remains; `start` teleports the bot
-  clear of the footprint (already the BUILD rule). Drops as the collect
-  requirement says. Plain clear unchanged.
+  clear of the footprint using the **feet y** (top of the box = `origin.y + depth`),
+  NOT `dy` (the box bottom, which would bury the bot), with a scenario test;
+  Drops as the collect requirement says. Plain clear unchanged.
 - [ ] 2.4 Tests: agent (`test_clear_area_collect.py` + terrain depth/marks
   cases: runner-shaped, synthesised and planner's-own, clamp/default, plain
-  clear unchanged, criteria derivation) and Java (`BuildBehaviorClearCollectTest`
+  clear unchanged, criteria derivation, teleport lands at feet y not box bottom) and Java (`BuildBehaviorClearCollectTest`
   or a sibling: volume range, terrain classification, built-block skip,
   completion on terrain, plain clear). Run bounded: Gradle `-Xmx2g`,
   `--max-workers=2`, `nice -n 19`; Python under `(ulimit -v 4194304; nice -n 19

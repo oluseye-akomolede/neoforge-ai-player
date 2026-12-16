@@ -106,11 +106,17 @@ cell extended downward by `extra.depth` cells and upward as before.
 - The block the bot stands on is NOT a reason to keep the bot in place: the
   mining clear does not depend on its own standing cell being outside the
   volume. Before the clear starts, the bot MUST be teleported clear of the
-  footprint — the same attended-position rule every `BUILD` already uses
-  (`BuildBehavior.start`: `bot.teleport(dx - 2, dy, dz - 2)`) — so the bot never
-  drops into the hole it is digging. A plain clear (no `clear_scope`) keeps the
-  feet-cell upward-only anchor and its "never include the block the bot stands
-  on" rule unchanged.
+  footprint — the same attended-position rule every `BUILD` already uses — so
+  the bot never drops into the hole it is digging. The teleport's **y MUST be
+  the original feet cell** (the top of the box), NOT the directive's origin y:
+  for a mining clear the origin is the lowest layer below the feet, so reusing
+  `dy` would place the bot `depth` layers underground, inside the stone it is
+  about to remove. The directive's origin is therefore the box minimum
+  (`origin.y = feet.y - depth`); the teleport is to `(dx - 2, feet.y, dz - 2)`
+  and the directive (or the mod) MUST carry the feet y / box top for it. A
+  plain clear (no `clear_scope`) keeps the feet-cell upward-only anchor and its
+  "never include the block the bot stands on" rule unchanged (and its `dy` is
+  already the feet cell).
 - The order-named-volume snap (`_apply_order_volume`) MUST apply to a mining
   clear's volume the same way: when the order names the box, the order's
   coordinates win and the extent matches the box the order stated (its `height`
@@ -129,6 +135,16 @@ cell extended downward by `extra.depth` cells and upward as before.
 - AND the clear removes the terrain cells at the feet layer and down to `depth`
   layers below it
 - AND the bot is teleported clear of the footprint before the clear starts
+
+#### Scenario: The clear's teleport stays on the standing surface, not the box bottom
+- GIVEN a mining clear whose box reaches `depth` 3 layers below the bot's feet
+  (feet at `y` 112, box from 109 to 115)
+- WHEN the bot is teleported clear of the footprint at start
+- THEN the bot's landing y is the original feet y (112), NOT the box's lowest
+  layer (109)
+- AND the bot is not placed inside the stone the volume is about to remove
+- AND the same rule holds for the synthesised path and the planner's own
+  `BUILD clear` path
 
 #### Scenario: A reading's downward depth is clamped, never enlarged
 - GIVEN a `clear_area` reading with `depth` 40
