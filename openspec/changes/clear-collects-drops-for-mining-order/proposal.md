@@ -19,9 +19,11 @@ The cause is that clear mode deletes the blocks and delivers nothing. In
 and never touches the drops, while `MineBehavior.java:503-511` computes
 `Block.getDrops(...)`, delivers each stack with `BotPlayer.deliverTo(player,
 drop)` and increments `items_collected`. The `o1` grading (kept as it is) reads
-the bot's inventory delta; a clear leaves it empty, so an order to **mine**
-earns nothing. The only passes (`r20`, 2/5) came from the planner emitting
-`MINE` directives instead of a clear.
+the bot's inventory delta; a clear adds nothing to the inventory, so an order
+to **mine** earns nothing (o1o4's end inventory is `{minecraft:grass_block: 64}`
+only because `_provision_materials` supplied the planner's own holdings
+criterion, not because of the clear). The only passes (`r20`, 2/5) came from
+the planner emitting `MINE` directives instead of a clear.
 
 ## What Changes
 
