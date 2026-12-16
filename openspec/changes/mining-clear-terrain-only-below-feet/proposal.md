@@ -33,13 +33,20 @@ same discriminator the collect mark uses, never order text) is marked as a
    mining clear does not depend on the bot's own standing position being cleared — the
    bot is teleported clear of the footprint before its own clear runs (the same
    attended-position rule every BUILD already uses: `BuildBehavior.start` teleports
-   the bot to `origin - 2`). A plain clear (`clear_area` task, building pocket) keeps
-   today's feet-cell upward-only anchor.
+   the bot to `origin - 2`). One volume model, applied on both sides and in the mod:
+   **the directive origin is the box minimum**, the mod sweeps `height + depth_below`
+   layers from the origin upward, and the feet cell is `origin.y + depth_below`. The
+   downward extent is the new key `extra.depth_below` (never `extra.depth`, which is
+   and stays the z-extent). The teleport's y is the feet cell
+   (`origin.y + depth_below`), not the directive's origin y — `dy` is the box bottom
+   and would bury the bot the depth it is about to dig. A plain clear (`clear_area`
+   task, building pocket) keeps today's feet-cell upward-only anchor.
 2. **Natural terrain only.** A mining clear removes only natural terrain blocks —
-   the vanilla ground-only tags (`base_stone_overworld`, `dirt`, `sand`, the ore
-   tags) plus the loose ground blocks in no ground-only tag (`gravel`, `soul_soil`,
-   `clay`, `netherrack`, `basalt`, `blackstone`), the same family as `MINING_DROPS`
-   — and leaves built or planted blocks (planks, stone bricks, books, lanterns, wood
+   the vanilla ground-only tags (`base_stone_overworld`, `dirt`, `sand`, the eight
+   per-ore tags) plus the loose ground blocks that have no ground-only tag
+   (`gravel`, `soul_soil`, `clay`, `netherrack`, `basalt`, `blackstone`, by block-id
+   equality), the same family of blocks as the o1 grade's `MINING_DROPS` drops —
+   and leaves built or planted blocks (planks, stone bricks, books, lanterns, wood
    stripped by a player, placed slabs/stairs/fences) standing. The volume may straddle
    a build: the terrain cells in it are removed, the rest stay, and the clear
    completes on the terrain cells. `sculk_replaceable_world_gen` must NOT be the
@@ -48,9 +55,17 @@ same discriminator the collect mark uses, never order text) is marked as a
    that no natural-terrain block remains in the volume; it is NOT "every cell of the
    box is air" — the built cells in the box are meant to stay. A plain clear keeps the
    whole-volume air criterion.
-4. **Still bounded.** The same caps (`size <= 16`, `height <= 8`, `depth <= 8`) and the
-   per-tick cap (`CLEAR_BLOCKS_PER_TICK = 16`); the downward extent is a new field
-   with its own cap, clamped the same way. No world scan beyond the volume.
+4. **Still bounded.** The same caps (`size <= 16`, `height <= 8`, `depth_below <= 8`)
+   and the per-tick cap (`CLEAR_BLOCKS_PER_TICK = 16`); the downward extent is a new
+   field with its own cap, clamped the same way. The order-named-volume snap matches
+   `height + depth_below` against the order's vertical extent and re-derives
+   `depth_below` from the bot's feet. No world scan beyond the volume.
+
+It also amends, for promoted `clear_area` readings only, two statements in the
+unarchived `clear-area-exec-time-rewrite` change: its "upward only / the cells below
+the feet cell are not in the volume" anchor, and its scenario that "every cell of the
+volume is verified clear". Both stay true for a plain clear; a mining clear is the
+exception this change defines.
 
 ## Non-goals
 
