@@ -72,10 +72,10 @@ the vanilla block tags (`BlockState.is(tag)`) and block-id equality:
 eight per-ore tags (`#minecraft:coal_ores`, `#minecraft:iron_ores`,
 `#minecraft:copper_ores`, `#minecraft:gold_ores`, `#minecraft:redstone_ores`,
 `#minecraft:lapis_ores`, `#minecraft:diamond_ores`, `#minecraft:emerald_ores`),
-plus the six loose ground blocks that have no vanilla block tag and are matched
+`#minecraft:base_stone_nether` (`netherrack`, `basalt`, `blackstone`), plus three
+loose ground blocks that have no ground-only vanilla block tag and are matched
 by block-id equality: `minecraft:gravel`, `minecraft:soul_soil`,
-`minecraft:clay`, `minecraft:netherrack`, `minecraft:basalt`,
-`minecraft:blackstone`. Every other block in the volume — planks, stone bricks,
+`minecraft:clay`. Every other block in the volume — planks, stone bricks,
 deepslate bricks, slabs, stairs, fences, doors, lanterns, books, chains, glass,
 wool, chests, logs and leaves — is skipped and left standing. The test is
 `BlockState.is(tag)` / block-id equality, never a string match on a block's

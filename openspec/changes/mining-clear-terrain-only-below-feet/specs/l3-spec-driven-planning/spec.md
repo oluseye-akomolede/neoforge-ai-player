@@ -38,8 +38,8 @@ extent.
   `_apply_order_volume` MUST NOT drop `extra.collect`, `extra.clear_scope` or
   `extra.depth_below` from the directive. `_apply_order_volume` MUST keep
   writing only `extra.size`, `extra.depth` (z-extent) and `extra.height`; it
-  MUST NOT touch `extra.depth_below` (it may recompute it when it snaps — see
-  the volume requirement).
+  MUST NOT drop `extra.depth_below` — on a snap it re-derives it (see the
+  volume requirement), and otherwise leaves it as marked.
 - A plain "clear this box" order that plans directly (no clarify, no promoted
   reading — the `clear_area` task shape) MUST NOT be marked. Its grading (all
   cells of the box air) is unaffected either way: drops do not change what the
@@ -152,8 +152,10 @@ before.
   clear's vertical extent is `height + depth_below`; the snap matches `size`
   and that vertical extent against the order's box, writes `extra.size`,
   `extra.depth` (z-extent) and `extra.height` as today, and re-derives
-  `extra.depth_below = feet_y - order_volume.y` (clamped) so the box's bottom
-  is the order's `y0` and its top is `y1`; it MUST NOT drop `depth_below`.
+  `depth_below = clamp(feet_y - order_volume.y, 0, CLEAR_AREA_MAX_DEPTH)` — 0
+  when the order box starts at or above the feet, capped at 8 below them — so
+  the box's bottom is the order's `y0` and its top is `y1`; it MUST NOT drop
+  `depth_below`.
   Because a mining clear's `height` is `vertical_extent - depth_below`, a snap
   that compared the raw `height` to the order's `y1 - y0 + 1` would not fire;
   the comparison MUST use `height + depth_below`.
@@ -209,7 +211,7 @@ before.
 - AND the order names a box from `y0` 116 to `y1` 123
 - WHEN `_apply_order_volume` snaps the directive
 - THEN the origin is the order's min corner and the box is 116..123
-- AND `extra.depth_below` is `feet_y - 116` (clamped), and the z-extent key
+- AND `extra.depth_below` is `clamp(feet_y - 116, 0, 8)`, and the z-extent key
   `extra.depth` still holds the order's z-extent
 
 #### Scenario: Completion of a mining clear is judged on terrain, not every cell air
@@ -235,10 +237,10 @@ not block ids; do not copy it as the block set): stone, dirt, sand and the ores.
   `#minecraft:sand`, the eight per-ore tags (`#minecraft:coal_ores`,
   `#minecraft:iron_ores`, `#minecraft:copper_ores`, `#minecraft:gold_ores`,
   `#minecraft:redstone_ores`, `#minecraft:lapis_ores`,
-  `#minecraft:diamond_ores`, `#minecraft:emerald_ores`), plus six loose ground
-  blocks that have **no** vanilla block tag and are matched by block-id
-  equality: `minecraft:gravel`, `minecraft:soul_soil`, `minecraft:clay`,
-  `minecraft:netherrack`, `minecraft:basalt`, `minecraft:blackstone`. The test
+  `#minecraft:diamond_ores`, `#minecraft:emerald_ores`), `#minecraft:base_stone_nether`
+  (`netherrack`, `basalt`, `blackstone`), plus three loose ground blocks that have
+  no ground-only vanilla block tag and are matched by block-id equality:
+  `minecraft:gravel`, `minecraft:soul_soil`, `minecraft:clay`. The test
   is `BlockState.is(tag)` / block-id equality, never a string match on a
   block's name. `sculk_replaceable_world_gen` MUST NOT be the boundary: it
   contains built blocks (`deepslate_bricks`, `deepslate_tiles`,

@@ -42,10 +42,10 @@ same discriminator the collect mark uses, never order text) is marked as a
    and would bury the bot the depth it is about to dig. A plain clear (`clear_area`
    task, building pocket) keeps today's feet-cell upward-only anchor.
 2. **Natural terrain only.** A mining clear removes only natural terrain blocks —
-   the vanilla ground-only tags (`base_stone_overworld`, `dirt`, `sand`, the eight
-   per-ore tags) plus the loose ground blocks that have no ground-only tag
-   (`gravel`, `soul_soil`, `clay`, `netherrack`, `basalt`, `blackstone`, by block-id
-   equality), the same family of blocks as the o1 grade's `MINING_DROPS` drops —
+   the vanilla ground-only tags (`base_stone_overworld`, `base_stone_nether`, `dirt`,
+   `sand`, the eight per-ore tags) plus three loose ground blocks that have no
+   ground-only tag (`gravel`, `soul_soil`, `clay`, by block-id equality), the same
+   family of blocks as the o1 grade's `MINING_DROPS` drops —
    and leaves built or planted blocks (planks, stone bricks, books, lanterns, wood
    stripped by a player, placed slabs/stairs/fences) standing. The volume may straddle
    a build: the terrain cells in it are removed, the rest stay, and the clear
