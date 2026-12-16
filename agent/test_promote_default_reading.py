@@ -558,9 +558,14 @@ class ClearSynthesisTest(unittest.TestCase):
             [{"kind": "MINE", "target": "x", "count": 1}])
         ex = plan.subtasks[0].directives[0]["extra"]
         self.assertEqual(ex["size"], po.CLEAR_AREA_MAX_SIZE)
-        self.assertEqual(ex["height"], po.CLEAR_AREA_MAX_HEIGHT)
+        # extra.height is the box's own height: the clamped upward extent
+        # plus depth_below (spec: mining-clear-terrain-only-below-feet)
+        self.assertEqual(ex["height"],
+                         po.CLEAR_AREA_MAX_HEIGHT + ex["depth_below"])
         self.assertLessEqual(ex["size"], 16)
-        self.assertLessEqual(ex["height"], 8)
+        self.assertLessEqual(ex["height"],
+                             po.CLEAR_AREA_MAX_HEIGHT
+                             + po.CLEAR_AREA_MAX_DEPTH)
 
     def test_a_non_clear_reading_is_left_on_todays_promote_path(self):
         """LIMIT 1: a 'build here' reading must never become a clear."""

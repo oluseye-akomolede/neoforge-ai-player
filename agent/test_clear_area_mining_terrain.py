@@ -1,12 +1,15 @@
-"""mining-clear-terrain-only-below-feet (spec 8383973): a clear for a promoted
+"""mining-clear-terrain-only-below-feet: a clear for a promoted
 `clear_area` reading is a MINING clear.
 
   - it reaches below the feet: origin is the box MINIMUM (feet.y - depth_below)
     and the sweep is height + depth_below layers, in ONE model in both tools;
   - it is marked collect=drops, clear_scope=terrain (plain clears unmarked);
   - extra.depth_below is a NEW key (extra.depth stays the z-extent);
-  - an order-volume snap re-derives depth_below (throwing away the feet cell's
-    delta if the order box differs) and never drops the key.
+  - extra.feet_y carries the bot's real feet y explicitly (synthesis, or the
+    mark on a planner's own clear) — the teleport y, NEVER origin.y +
+    depth_below;
+  - an order-volume snap makes the order's box win AS-IS (bottom y0, top y1,
+    its own height); depth_below is re-derived as a hint and never dropped.
 
 Runner-shaped fixture throughout (the lesson from r20): the promoted plan
 carries NO directives, so every _step test stubs l3_planner.call_exec.
@@ -113,9 +116,22 @@ class BoxModelTest(unittest.TestCase):
         self.assertEqual((d["x"], d["y"], d["z"]), (2, 61, -15),
                          "origin y must be feet.y - depth_below (the box minimum)")
         self.assertEqual(d["extra"]["depth_below"], 3)
-        self.assertEqual(d["extra"]["height"], 4)
+        self.assertEqual(d["extra"]["height"], 7,
+                         "extra.height is the box's own full height (4 above the feet + 3 below)")
         self.assertEqual(d["extra"]["depth"], 16, "extra.depth stays the z-extent")
         self.assertEqual(d["extra"]["size"], 16)
+        self.assertEqual(d["extra"]["feet_y"], 64,
+                         "synthesis carries the bot's real feet y explicitly")
+
+    def test_planners_own_clear_gets_feet_y_for_the_teleport(self):
+        """A clear the planner emitted (no rewrite) has no feet_y until the
+        mark adds the bot's real feet y — the teleport never derives it from
+        origin + depth_below."""
+        d = {"kind": "BUILD", "target": "clear", "x": 2, "y": 61, "z": -15,
+             "extra": {"size": 16, "height": 4, "depth": 16}}
+        with mock.patch.object(po, "_bot_feet_cell", return_value=self.FEET):
+            out = po._mark_clear_collect([d], "Evaluator", _reading())
+        self.assertEqual(out[0]["extra"]["feet_y"], 64)
 
     def test_default_depth_below_when_the_reading_names_none(self):
         for reading in (_reading(), _reading(depth_below=None), _reading(depth_below=0),
@@ -131,13 +147,13 @@ class BoxModelTest(unittest.TestCase):
         self.assertEqual(out[0]["y"], 56)
 
     def test_the_box_reaches_below_the_feet_and_keeps_the_upward_extent(self):
-        """The whole box: bottom = y0, top = y0 + height + depth_below - 1.
-        feet 64, depth_below 3, height 4 -> 61..67; the feet cell 64 is
-        y0 + 3."""
+        """The whole box: bottom = y0, top = y0 + extra.height - 1, because
+        extra.height is the box's own full height. feet 64, depth_below 3,
+        4 layers above -> box 61..67 (height 7); the feet cell 64 is y0 + 3."""
         out, _ = self._rewrite(_reading(height=4, depth_below=3))
         d = out[0]
         bottom = d["y"]
-        top = d["y"] + d["extra"]["height"] + d["extra"]["depth_below"] - 1
+        top = d["y"] + d["extra"]["height"] - 1
         self.assertEqual((bottom, top), (61, 67))
         self.assertEqual(bottom + d["extra"]["depth_below"], 64, "feet cell")
 
@@ -212,72 +228,79 @@ class OrderVolumeSnapTest(unittest.TestCase):
         return {"kind": "BUILD", "target": "clear", "x": 2, "y": 64, "z": -15,
                 "extra": ex}
 
-    def test_a_matching_mining_clear_snaps_and_re_derives_depth_below(self):
-        d = self._clear(depth_below=3, collect="drops", clear_scope="terrain")
-        # height 4 + depth_below 3 = 7 != order height 6 -> no snap.
+    def test_a_matching_mining_clear_snaps_with_the_order_box_as_is(self):
+        d = self._clear(height=4, depth_below=3, collect="drops", clear_scope="terrain",
+                        feet_y=64)
+        # height 4 != order height 6 -> no snap.
         out = po._apply_order_volume([d], self.ORDER, "Evaluator")[0]
         self.assertEqual((out["x"], out["y"], out["z"]), (2, 64, -15))
 
-        # height 3 + depth_below 3 = 6 == order height 6 -> snap.
-        d2 = self._clear(height=3, depth_below=3, collect="drops", clear_scope="terrain")
+        # height 6 == order height 6 -> snap; the order's box wins AS-IS:
+        # bottom y0 116, height 6, top y1 121, and the carried feet_y stays 64.
+        d2 = self._clear(height=6, depth_below=3, collect="drops", clear_scope="terrain",
+                         feet_y=64)
         with mock.patch.object(po, "_bot_feet_cell", return_value=(10, 64, -7)):
             out2 = po._apply_order_volume([d2], self.ORDER, "Evaluator")[0]
         self.assertEqual((out2["x"], out2["y"], out2["z"]), (0, 116, 0))
         self.assertEqual(out2["extra"]["height"], 6)
         self.assertEqual(out2["extra"]["depth"], 16)
+        self.assertEqual(out2["y"] + out2["extra"]["height"] - 1, 121, "top is y1")
+        self.assertEqual(out2["extra"]["feet_y"], 64,
+                         "feet_y is the bot's real feet y, carried through the snap")
         # feet 64 - order y0 116 = -52 -> clamped to 0 (order box above the
         # feet: nothing below them belongs to the order's box).
         self.assertEqual(out2["extra"]["depth_below"], 0)
 
-    def test_depth_below_is_clamped_between_zero_and_eight_on_snap(self):
+    def test_depth_below_is_a_clamped_hint_and_the_order_box_keeps_its_extent(self):
         order_deep = {"x": 0, "y": 59, "z": 0, "size": 16, "depth": 16, "height": 6}
-        d = self._clear(height=3, depth_below=3, collect="drops", clear_scope="terrain")
+        d = self._clear(height=6, depth_below=3, collect="drops", clear_scope="terrain",
+                        feet_y=64)
         with mock.patch.object(po, "_bot_feet_cell", return_value=(10, 64, -7)):
             out = po._apply_order_volume([d], order_deep, "Evaluator")[0]
-        self.assertEqual(out["extra"]["depth_below"], 5)  # 64 - 59
-        # height is the remainder of the order box above the feet cell
-        # (order height 6 - depth_below 5), so the sweep is exactly 59..64.
-        self.assertEqual(out["extra"]["height"], 1)
-        self.assertEqual(out["y"] + out["extra"]["height"]
-                         + out["extra"]["depth_below"] - 1, 64)
-        # Cap edge (spec: "A snapped height stays the box top when a clamp
-        # bites"): a 16-tall order box 40..55 with the feet at 64 — the cap
-        # at 8 bites. depth_below is 8, height is order height - depth_below
-        # = 8, so the sweep is still 40..55 and the top is y1 55.
+        self.assertEqual(out["extra"]["depth_below"], 5)  # 64 - 59, a hint only
+        self.assertEqual(out["extra"]["height"], 6, "the order box's own height, as-is")
+        self.assertEqual(out["y"] + out["extra"]["height"] - 1, 64, "top is y1")
+        self.assertEqual(out["extra"]["feet_y"], 64)
+        # Cap edge (lead 13:09Z): a 16-tall order box 40..55 with the feet at
+        # 64 — the cap at 8 bites. The box is the order's, 40..55; the
+        # teleport uses the carried feet_y 64, never origin.y + depth_below
+        # (40 + 8 = 48 would be underground inside the box it clears).
         order_way_down = {"x": 0, "y": 40, "z": 0, "size": 16, "depth": 16, "height": 16}
-        # The snap fires on a matching extent: height + depth_below == order
-        # height (16), so this directive matches the deep box.
-        d_deep = self._clear(height=13, depth_below=3, collect="drops",
-                             clear_scope="terrain")
+        d_deep = self._clear(height=16, depth_below=3, collect="drops",
+                             clear_scope="terrain", feet_y=64)
         with mock.patch.object(po, "_bot_feet_cell", return_value=(10, 64, -7)):
             out2 = po._apply_order_volume([d_deep], order_way_down, "Evaluator")[0]
         self.assertEqual(out2["extra"]["depth_below"], 8)  # capped
-        self.assertEqual(out2["extra"]["height"], 8)
-        self.assertEqual(out2["y"] + out2["extra"]["height"]
-                         + out2["extra"]["depth_below"] - 1, 55)
+        self.assertEqual(out2["extra"]["height"], 16, "order box as-is")
+        self.assertEqual(out2["y"], 40)
+        self.assertEqual(out2["y"] + out2["extra"]["height"] - 1, 55, "top is y1")
+        self.assertEqual(out2["extra"]["feet_y"], 64,
+                         "teleport y is the real feet y, outside the 40..55 volume")
 
-    def test_snap_above_feet_clamp_zero_keeps_the_whole_box_above_the_feet(self):
-        """Spec: "A snap where the order box starts above the feet keeps the
-        whole box above the feet" — depth_below clamps to 0 (the order box is
-        above the feet) and height is the order box's own height, so the
-        sweep is 116..121, not shortened by a negative depth."""
-        d = self._clear(height=3, depth_below=3, collect="drops", clear_scope="terrain")
+    def test_snap_above_feet_keeps_the_whole_order_box_and_the_real_feet_y(self):
+        """Lead 13:09Z: an order box above the feet (116..121, feet at 64) —
+        the order's box wins as-is (height 6, top 121) and the teleport y is
+        the carried feet_y 64, not origin.y + depth_below (116, inside the
+        volume)."""
+        d = self._clear(height=6, depth_below=3, collect="drops", clear_scope="terrain",
+                        feet_y=64)
         order_above = {"x": 0, "y": 116, "z": 0, "size": 16, "depth": 16, "height": 6}
         with mock.patch.object(po, "_bot_feet_cell", return_value=(10, 64, -7)):
             out = po._apply_order_volume([d], order_above, "Evaluator")[0]
         self.assertEqual(out["extra"]["depth_below"], 0)
         self.assertEqual(out["extra"]["height"], 6)
-        self.assertEqual(out["y"] + out["extra"]["height"]
-                         + out["extra"]["depth_below"] - 1, 121)
+        self.assertEqual(out["y"] + out["extra"]["height"] - 1, 121)
+        self.assertEqual(out["extra"]["feet_y"], 64)
 
     def test_snap_never_drops_depth_below_even_when_feet_unreadable(self):
-        d = self._clear(height=3, depth_below=3, collect="drops", clear_scope="terrain")
+        d = self._clear(height=6, depth_below=3, collect="drops", clear_scope="terrain")
         with mock.patch.object(po, "_bot_feet_cell", return_value=None):
             out = po._apply_order_volume([d], self.ORDER, "Evaluator")[0]
         self.assertEqual((out["x"], out["y"], out["z"]), (0, 116, 0))
         self.assertIn("depth_below", out["extra"],
                       "the snap MUST NOT drop extra.depth_below")
-        self.assertEqual(out["extra"]["depth_below"], 3)
+        self.assertEqual(out["extra"]["depth_below"], 3,
+                         "feet unreadable: the hint is kept, never dropped")
 
     def test_a_plain_clear_snap_is_unchanged(self):
         """depth_below 0 on a plain clear: the old height comparison and the

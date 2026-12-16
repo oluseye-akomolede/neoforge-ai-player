@@ -78,6 +78,12 @@ public class BuildBehavior implements Behavior {
     // from the directive origin (the box minimum); the feet cell is origin.y
     // + depthBelow. extra.depth stays the z-extent. 0 for a plain clear.
     private int depthBelow;
+    // Spec: the teleport y is the bot's real feet y carried explicitly as
+    // extra.feet_y, NEVER origin.y + depthBelow -- an order-volume snap can
+    // move the origin to the order's y0 with a clamp-limited depth_below, so
+    // that sum is not the feet cell (48 for a box 40..55 with feet at 64;
+    // 116 for a box above the feet). null when the directive carries none.
+    private Integer feetY;
     private static final int CLEAR_MAX_DEPTH_BELOW = 8;
     private static final int CLEAR_BLOCKS_PER_TICK = 16;
 
@@ -113,33 +119,34 @@ public class BuildBehavior implements Behavior {
             "minecraft:gravel", "minecraft:soul_soil", "minecraft:clay");
 
     /**
-     * Spec: "The clear's teleport stays on the standing surface, not the box
-     * bottom" (the lead's 12:37Z point). The directive origin is the box
-     * minimum, so for a clear the bot lands at origin.y + depthBelow -- the
-     * original feet cell. For a plain clear depthBelow is 0, so this is
-     * origin.y as before. Separated for the unit test.
+     * Spec: the clear's teleport y is the bot's real feet y -- the explicit
+     * extra.feet_y set at synthesis, never derived from origin.y and
+     * depth_below (once an order box wins the origin is the order's y0 and a
+     * capped depth_below gives 48 for feet at 64 -- underground inside the
+     * box; an order box above the feet gives the origin 116, inside the
+     * volume). For a plain clear (no feet_y) the old origin.y stands.
      */
-    static int clearTeleportY(int originY, int depthBelow) {
-        return originY + Math.max(depthBelow, 0);
+    static int clearTeleportY(int originY, Integer feetY) {
+        return feetY != null ? feetY : originY;
     }
 
     /**
-     * The clear's swept vertical extent: the upward `height` clamped 3..24
-     * (as before) plus the layers below the feet. For a plain clear
-     * depthBelow is 0, so this is the old clamp(height, 3, 24, 12). For a
-     * mining clear whose upward height is the remainder of the order box
-     * above the feet (it can be 0 or 1), the aggregate must not be lifted by
-     * the plain-clear floor of 3: the sweep is exactly the order box's own
-     * height (`height + depthBelow`), clamped only when the total is
-     * nonsense.
+     * The clear's swept vertical extent, in layers from the origin: the box's
+     * own height (`extra.height`). For a plain clear depthBelow is 0, so this
+     * is the old clamp(height, 3, 24, 12). For a mining clear the box is
+     * taken as-is (bounded by 24 + the deepest allowed downward extent); the
+     * plain-clear floor of 3 must not lift a box whose feet sit near its top.
      */
     static int clearVolumeHeight(int height, int depthBelow) {
+        // Spec (one model): the directive's extra.height IS the box's own
+        // height -- at synthesis the reading's upward height plus
+        // depth_below, after an order snap the order box's height as-is. The
+        // mod sweeps exactly that many layers from the origin and never adds
+        // depth_below again. A plain clear keeps the old clamp(height, 3, 24,
+        // 12); a mining clear keeps its box as-is (bounded by 24 + the
+        // deepest allowed downward extent).
         if (depthBelow <= 0) return clamp(height, 3, 24, 12);
-        int total = Math.max(height, 0) + depthBelow;
-        // An order box is at least one layer tall, so height + depthBelow is
-        // always positive here; the cap is the plain-clear maximum plus the
-        // deepest allowed downward extent.
-        return Math.min(total, 24 + CLEAR_MAX_DEPTH_BELOW);
+        return Math.min(Math.max(height, 0), 24 + CLEAR_MAX_DEPTH_BELOW);
     }
 
     @Override
@@ -177,6 +184,12 @@ public class BuildBehavior implements Behavior {
                 ? clamp(parseIntExtra(directive, 0, "depth_below"), 0,
                         CLEAR_MAX_DEPTH_BELOW, 0)
                 : 0;
+        // Spec: the teleport y is the carried feet y, never origin.y +
+        // depth_below. Set at synthesis; present on every mining clear.
+        feetY = clearMode && directive.getExtra().containsKey("feet_y")
+                ? parseIntExtra(directive, Integer.MIN_VALUE, "feet_y")
+                : null;
+        if (feetY != null && feetY == Integer.MIN_VALUE) feetY = null;
         // clear volume is the upward height (clamped on its own, as before)
         // plus the mining clear's depth_below layers below the feet.
         blueprint = clearMode
@@ -197,7 +210,7 @@ public class BuildBehavior implements Behavior {
             // Stand adjacent to the origin so the build is attended. For a
             // clear the origin is the box minimum: land on the feet cell
             // (origin.y + depthBelow), not the box bottom.
-            bot.teleport(dx - 2, clearMode ? clearTeleportY((int) dy, depthBelow) : dy,
+            bot.teleport(dx - 2, clearMode ? clearTeleportY((int) dy, feetY) : dy,
                     dz - 2);
         } else {
             origin = player.blockPosition().relative(Direction.fromYRot(player.getYRot()), 2);

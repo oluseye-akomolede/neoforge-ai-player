@@ -1734,10 +1734,12 @@ def _rewrite_clear_area(directives, bot_name, reading, feet=_UNSET_FEET):
     fx, fy, fz = feet
     depth_below = _clear_area_depth(reading)
     # One model (spec): the directive origin is the box MINIMUM -- y0 is
-    # depth_below layers BELOW the feet cell -- and the mod sweeps
-    # height + depth_below layers from it upward. The upward extent is
-    # unchanged (feet .. feet + height - 1); extra.depth stays the z-extent.
+    # depth_below layers BELOW the feet cell -- and extra.height is the box's
+    # own full height: the reading's upward `height` plus depth_below layers
+    # below it (feet .. feet + height - 1 upward, unchanged). The mod sweeps
+    # extra.height layers from the origin. extra.depth stays the z-extent.
     x0, y0, z0 = fx - size // 2, fy - depth_below, fz - size // 2
+    box_height = height + depth_below
     out = []
     rewritten = 0
     for d in (directives or []):
@@ -1750,8 +1752,11 @@ def _rewrite_clear_area(directives, bot_name, reading, feet=_UNSET_FEET):
             # described. No regex: the extent is the clamped integer fields.
             ex = d.get("extra") if isinstance(d.get("extra"), dict) else {}
             ex = dict(ex)
-            ex.update({"size": size, "height": height, "depth": size,
-                       "depth_below": depth_below})
+            # extra.feet_y carries the bot's real feet y explicitly (spec: the
+            # teleport y is never derived from origin.y + depth_below -- once
+            # an order box has moved the origin that sum is not the feet cell).
+            ex.update({"size": size, "height": box_height, "depth": size,
+                       "depth_below": depth_below, "feet_y": fy})
             nd = dict(d)
             nd.update({"kind": "BUILD", "target": "clear",
                        "x": x0, "y": y0, "z": z0, "extra": ex})
@@ -1785,13 +1790,17 @@ def _mark_clear_collect(directives, bot_name, reading):
     `extra.depth_below` is kept when the directive already carries a usable
     one (the synthesised clear set it from the reading; an order-volume snap
     re-derived it); otherwise it is set from the reading (clamped, default
-    CLEAR_AREA_DEFAULT_DEPTH). `extra.depth` (the z-extent) is never touched.
+    CLEAR_AREA_DEFAULT_DEPTH). `extra.feet_y` is the bot's real feet y, read
+    here when the directive does not already carry one -- it is the only
+    source of a teleport y and is never derived from origin + depth_below.
+    `extra.depth` (the z-extent) is never touched.
     Returns a new list; the caller's list is not mutated.
     """
     if not (isinstance(reading, dict)
             and str(reading.get("bound_kind", "")).strip().lower() == "clear_area"):
         return directives
     reading_depth = _clear_area_depth(reading)
+    feet = _bot_feet_cell(bot_name) if bot_name else None
     out = []
     marked = 0
     for d in (directives or []):
@@ -1809,6 +1818,8 @@ def _mark_clear_collect(directives, bot_name, reading):
             if existing is None:
                 existing = reading_depth
             ex["depth_below"] = existing
+            if "feet_y" not in ex and feet is not None:
+                ex["feet_y"] = feet[1]
             nd["extra"] = ex
             out.append(nd)
             marked += 1
@@ -2226,11 +2237,12 @@ def _apply_order_volume(directives: list[dict], order_volume: dict[str, int] | N
                 size = height = depth_below = 0
             if depth_below < 0:
                 depth_below = 0
-            # A mining clear measures its vertical extent as height + the
-            # layers below the feet (spec: "height + depth_below"); a plain
-            # clear has depth_below 0, so this is the old height comparison.
+            # extra.height is the box's own full height (a mining clear's
+            # upward height + depth_below at synthesis, the order box's height
+            # after a snap); a plain clear has depth_below 0 so this is the
+            # old height comparison.
             if (size == order_volume["size"]
-                    and height + depth_below == order_volume["height"]):
+                    and height == order_volume["height"]):
                 nd = dict(d)
                 nd["x"], nd["y"], nd["z"] = (order_volume["x"], order_volume["y"],
                                              order_volume["z"])
@@ -2239,22 +2251,30 @@ def _apply_order_volume(directives: list[dict], order_volume: dict[str, int] | N
                                                          order_volume["depth"],
                                                          order_volume["height"])
                 if "depth_below" in extra and "collect" in extra:
-                    # Snap of a mining clear: the order's box wins. Re-derive
-                    # the layers below the feet from the bot's feet cell and
-                    # the order's y0; never drop the key.
-                    feet = _bot_feet_cell(bot_name) if bot_name else None
-                    if feet is not None:
-                        ex["depth_below"] = max(0, min(feet[1] - order_volume["y"],
-                                                       CLEAR_AREA_MAX_DEPTH))
-                    # The swept volume is height + depth_below and must be the
-                    # order box's own height, whatever the clamp did to
-                    # depth_below: height = order height - depth_below (so the
-                    # top is always the order's y1; with depth_below clamped to
-                    # 0 the whole box is above the feet and height is the order
-                    # height; capped at 8, the bottom stops short and the top
-                    # still lands on y1). Never the raw order height: that
-                    # would sweep depth_below layers past y1.
-                    ex["height"] = max(0, order_volume["height"] - ex["depth_below"])
+                    # Snap of a mining clear: the order's box wins AS-IS --
+                    # the swept box is exactly the order's y0..y1, its own
+                    # height, never reduced and never extended, whatever the
+                    # clamp did to depth_below. depth_below is re-derived as
+                    # a hint only (`clamp(feet_y - order_y0, 0, max)`); the
+                    # teleport y comes from extra.feet_y, never from origin.y
+                    # + depth_below.
+                    feet_y = extra.get("feet_y")
+                    if feet_y is None:
+                        feet = _bot_feet_cell(bot_name) if bot_name else None
+                        feet_y = feet[1] if feet is not None else None
+                    if feet_y is not None:
+                        try:
+                            ex["depth_below"] = max(0, min(
+                                int(feet_y) - order_volume["y"],
+                                CLEAR_AREA_MAX_DEPTH))
+                        except (TypeError, ValueError):
+                            pass
+                    else:
+                        # No feet y: depth_below is only a hint (never a
+                        # teleport anchor), leave the existing one.
+                        ex["depth_below"] = max(0, min(
+                            int(ex.get("depth_below", 0) or 0),
+                            CLEAR_AREA_MAX_DEPTH))
                 nd["extra"] = ex
                 out.append(nd)
                 continue
@@ -2296,9 +2316,8 @@ def _derive_build_criteria(subtask: Subtask, directives: list[dict]) -> str | No
             # box is x..x+size-1, y..y+height-1, z..z+size-1 for both plain and
             # mining clears -- a plain clear's origin is the feet cell).
             if str(extra.get("clear_scope", "")).strip().lower() == "terrain":
-                depth_below = int(extra.get("depth_below", 0) or 0)
                 x1 = x + max(size, 0) - 1
-                y1 = y + max(height + depth_below, 0) - 1
+                y1 = y + max(height, 0) - 1
                 z1 = z + max(size, 0) - 1
                 clauses[("terrain", x, y, z)] = (
                     f"no natural terrain in ({x},{y},{z}) to ({x1},{y1},{z1})")

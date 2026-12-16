@@ -88,20 +88,23 @@ class ExecTimeRewriteTest(unittest.TestCase):
         height = d["extra"]["height"]
         depth_below = d["extra"]["depth_below"]
         # Mining clear (spec: mining-clear-terrain-only-below-feet): the origin
-        # is the box minimum, depth_below layers below the feet cell, and the
-        # sweep is height + depth_below layers; the feet cell is origin.y +
-        # depth_below.
+        # is the box minimum, depth_below layers below the feet cell; extra.height
+        # is the box's own height (upward height + depth_below) and the mod sweeps
+        # exactly extra.height layers; extra.feet_y carries the real feet y.
         self.assertEqual(depth_below, po.CLEAR_AREA_DEFAULT_DEPTH)
         self.assertEqual(d["y"], fy - depth_below,
                          "the box origin is the minimum: feet cell minus depth_below")
         self.assertEqual(d["x"], fx - size // 2)
         self.assertEqual(d["z"], fz - size // 2)
-        self.assertEqual((size, height), (16, 4))
+        self.assertEqual((size, height), (16, 4 + depth_below),
+                         "extra.height is the box's own full height")
         self.assertEqual(d["y"] + depth_below, fy, "the feet cell is origin.y + depth_below")
-        self.assertEqual(d["y"] + height + depth_below, fy + height,
-                         "the upward extent (feet .. feet + height - 1) is unchanged")
-        self.assertIn(fy - 1, range(d["y"], d["y"] + height + depth_below),
+        self.assertEqual(d["y"] + height, fy + 4,
+                         "the upward extent (feet .. feet + height_up - 1) is unchanged")
+        self.assertIn(fy - 1, range(d["y"], d["y"] + height),
                       "a mining clear reaches below the feet")
+        self.assertEqual(d["extra"]["feet_y"], fy,
+                         "the teleport y is the bot's real feet y, carried explicitly")
 
     def test_default_height_when_the_reading_names_no_depth(self):
         """KILLS: the old 'height None -> no synthesis' rule: the MINE is
@@ -120,7 +123,9 @@ class ExecTimeRewriteTest(unittest.TestCase):
                     plan, [{"kind": "MINE", "target": "minecraft:dirt", "count": 1}])
                 self.assertEqual(dispatched[0]["kind"], "BUILD")
                 self.assertEqual(dispatched[0]["extra"]["height"],
-                                 po.CLEAR_AREA_DEFAULT_HEIGHT)
+                                 po.CLEAR_AREA_DEFAULT_HEIGHT
+                                 + po.CLEAR_AREA_DEFAULT_DEPTH,
+                                 "extra.height is the box's own height (upward + depth_below)")
 
     def test_a_one_layer_reading_gets_the_default_depth(self):
         """height 1 at the feet cell clears only air. KILLS: honouring 1."""
@@ -128,7 +133,8 @@ class ExecTimeRewriteTest(unittest.TestCase):
         dispatched = self._drive(
             plan, [{"kind": "MINE", "target": "minecraft:grass_block", "count": 1}])
         self.assertEqual(dispatched[0]["extra"]["height"],
-                         po.CLEAR_AREA_DEFAULT_HEIGHT)
+                         po.CLEAR_AREA_DEFAULT_HEIGHT
+                         + po.CLEAR_AREA_DEFAULT_DEPTH)
         self.assertEqual(dispatched[0]["y"],
                          self.FEET[1] - po.CLEAR_AREA_DEFAULT_DEPTH,
                          "origin is the box minimum (feet cell minus depth_below)")
@@ -139,7 +145,9 @@ class ExecTimeRewriteTest(unittest.TestCase):
         plan = _promoted_plan(_reading(height=4))
         dispatched = self._drive(
             plan, [{"kind": "MINE", "target": "minecraft:grass_block", "count": 1}])
-        self.assertEqual(dispatched[0]["extra"]["height"], 4)
+        self.assertEqual(dispatched[0]["extra"]["height"],
+                         4 + dispatched[0]["extra"]["depth_below"],
+                         "extra.height is the box's own height (4 above + depth_below)")
 
     def test_explicit_depth_is_still_clamped_to_the_cap(self):
         plan = _promoted_plan(_reading(size=64, height=40))
@@ -147,7 +155,9 @@ class ExecTimeRewriteTest(unittest.TestCase):
             plan, [{"kind": "MINE", "target": "minecraft:grass_block", "count": 1}])
         ex = dispatched[0]["extra"]
         self.assertEqual(ex["size"], po.CLEAR_AREA_MAX_SIZE)
-        self.assertEqual(ex["height"], po.CLEAR_AREA_MAX_HEIGHT)
+        self.assertEqual(ex["height"],
+                         po.CLEAR_AREA_MAX_HEIGHT + ex["depth_below"],
+                         "extra.height is the box's own height (clamped upward + depth_below)")
 
     def test_a_plan_without_a_reading_takes_todays_path(self):
         """KILLS: synthesising a clear on a plan that was not promoted from a

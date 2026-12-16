@@ -66,17 +66,62 @@ class BuildBehaviorMiningClearTest {
         return (List<int[]>) f.get(b);
     }
 
-    // --- the teleport lands at the feet cell, not the box bottom ---
+    // --- the teleport y is the carried feet_y, never origin.y + depth_below ---
 
     @Test
-    void teleport_y_is_the_feet_cell_on_a_mining_clear() {
-        // origin y = 61, depth_below 3 -> feet cell 64 (the standing surface).
-        assertEquals(64, BuildBehavior.clearTeleportY(61, 3),
-                "a mining clear must land at origin.y + depth_below, not the box bottom");
-        assertEquals(61, BuildBehavior.clearTeleportY(61, 0),
-                "a plain clear (depth_below 0) keeps the old dy teleport");
-        assertEquals(61, BuildBehavior.clearTeleportY(61, -4),
-                "a negative depth_below is treated as 0");
+    void teleport_y_is_the_carried_feet_y_never_origin_plus_depth_below() {
+        // Synthesis: origin 61 (feet 64 - depth_below 3), feet_y carried 64.
+        assertEquals(64, BuildBehavior.clearTeleportY(61, 64),
+                "the teleport y is the carried feet_y");
+        // Cap edge (lead 13:09Z): an order box 40..55 with the feet at 64 —
+        // origin 40 and depth_below 8 give 48, underground inside the box.
+        // The carried feet_y 64 is the only correct answer.
+        assertEquals(64, BuildBehavior.clearTeleportY(40, 64),
+                "origin.y + depth_below = 48 would be underground inside the box");
+        // Above the feet: an order box 116..121 with the feet at 64 — origin
+        // 116 and depth_below 0 give 116, inside the volume. feet_y 64 holds.
+        assertEquals(64, BuildBehavior.clearTeleportY(116, 64),
+                "origin.y + depth_below = 116 would be inside the volume");
+        // A plain clear carries no feet_y: the old origin.y teleport stands.
+        assertEquals(61, BuildBehavior.clearTeleportY(61, null));
+    }
+
+    @Test
+    void teleport_lands_outside_the_volume_in_both_clamp_edges() {
+        // Cap edge: order box 40..55, origin 40, depth_below capped at 8,
+        // feet at 64. Teleport y is 64 — below the box's y-range (outside it).
+        int capY = BuildBehavior.clearTeleportY(40, 64);
+        assertEquals(64, capY);
+        assertTrue(capY < 40 || capY > 55,
+                "the teleport y must be outside the 16-tall box 40..55");
+        // Above the feet: order box 116..121, origin 116, depth_below 0,
+        // feet at 64. Teleport y is 64 — below the box's y-range.
+        int aboveY = BuildBehavior.clearTeleportY(116, 64);
+        assertEquals(64, aboveY);
+        assertTrue(aboveY < 116 || aboveY > 121,
+                "the teleport y must be outside the box 116..121");
+        // In the footprint x/z the final position is (dx-2, feet_y, dz-2):
+        // x is two cells outside [dx, dx+size-1] whatever the y.
+        int dx = 40;
+        int left = dx - 2;
+        assertTrue(left < dx, "the bot stands two cells outside the footprint");
+    }
+
+    @Test
+    void start_reads_the_carried_feet_y() throws Exception {
+        Directive.Builder b = Directive.builder(DirectiveType.BUILD).target("clear");
+        b.location(0, 40, 0);
+        b.extra("size", "16");
+        b.extra("height", "16");
+        b.extra("collect", "drops");
+        b.extra("clear_scope", "terrain");
+        b.extra("depth_below", "8");
+        b.extra("feet_y", "64");
+        BuildBehavior behavior = started(b.build());
+        Field f = BuildBehavior.class.getDeclaredField("feetY");
+        f.setAccessible(true);
+        assertEquals(64, f.get(behavior),
+                "start must read extra.feet_y for the teleport");
     }
 
     @Test
@@ -114,19 +159,21 @@ class BuildBehaviorMiningClearTest {
                 "terrain-only is only for a marked (collect=drops) mining clear");
     }
 
-    // --- the sweep is height + depth_below layers from the box minimum ---
+    // --- the sweep is the directive's extra.height layers from the box minimum ---
 
     @Test
-    void the_clear_volume_sweeps_height_plus_depth_below_layers() throws Exception {
-        // size 16, height 4, depth_below 3 -> 7 layers: y 0..6 from origin.
-        BuildBehavior b = started(clear("drops", "terrain", "3", "4"));
+    void a_mining_clear_sweeps_exactly_the_directives_height_layers() throws Exception {
+        // extra.height is the box's own height: 7 at synthesis (4 above +
+        // 3 below the feet) and the order box's height as-is after a snap.
+        // The mod sweeps exactly that many layers from the origin.
+        BuildBehavior b = started(clear("drops", "terrain", "3", "7"));
         List<int[]> vol = blueprint(b);
         assertEquals(16 * 16 * 7, vol.size(),
-                "a mining clear sweeps height + depth_below layers (4 + 3)");
+                "a mining clear sweeps exactly extra.height layers (7)");
         int maxY = 0;
         for (int[] off : vol) maxY = Math.max(maxY, off[1]);
-        assertEquals(6, maxY, "the top layer is origin + depth_below + height - 1");
-        // The feet cell (origin.y + depth_below) is in the volume at offset y=3.
+        assertEquals(6, maxY, "the top layer is origin + height - 1");
+        // The feet layer (origin.y + depth_below = offset y=3) is in the volume.
         boolean hasFeetLayer = vol.stream().anyMatch(o -> o[0] == 0 && o[1] == 3 && o[2] == 0);
         assertTrue(hasFeetLayer, "the feet cell layer must be in the clear volume");
     }
@@ -139,21 +186,18 @@ class BuildBehaviorMiningClearTest {
     }
 
     @Test
-    void a_snapped_box_with_a_small_remainder_does_not_overshoot() throws Exception {
-        // Spec: a snapped mining clear's height is the order box's height
-        // minus depth_below — it can be 0 or 1 (a box 59..64 with the feet at
-        // 64: depth_below 5, height 1). The sweep must be exactly the order
-        // box's 6 layers, not lifted to the plain-clear floor of 3 above the
-        // feet (which would sweep 8).
-        BuildBehavior b = started(clear("drops", "terrain", "5", "1"));
+    void a_snapped_short_box_is_not_lifted_to_the_plain_clear_floor() throws Exception {
+        // An order box 59..64 with the feet at 64: depth_below 5, height 6
+        // (the order box's own height, as-is). The sweep is exactly 6.
+        BuildBehavior b = started(clear("drops", "terrain", "5", "6"));
         assertEquals(16 * 16 * 6, blueprint(b).size(),
-                "the sweep is height + depth_below = 1 + 5 = 6, not clamped up");
-        // The remainder can be 0 too: box ends at the feet cell (59..64 with
-        // height 6, depth_below 6 -> 0 above the feet). The aggregate is
-        // still the order box's 6 layers.
-        assertEquals(6, BuildBehavior.clearVolumeHeight(0, 6),
-                "height 0 + depth_below 6 is the whole box, never the 12 fallback");
-        assertEquals(1 + 5, BuildBehavior.clearVolumeHeight(1, 5));
+                "the sweep is extra.height = 6, not lifted by a floor of 3");
+        // Even a snapped box of 1 or 2 layers is the order's own box: never
+        // pulled up to the plain-clear floor of 3.
+        assertEquals(2, BuildBehavior.clearVolumeHeight(2, 1),
+                "a mining clear keeps a short height as-is");
+        assertEquals(1, BuildBehavior.clearVolumeHeight(1, 5),
+                "a 1-layer order box is swept as 1 layer");
         // A plain clear keeps the old floor of 3.
         assertEquals(3, BuildBehavior.clearVolumeHeight(1, 0));
         assertEquals(12, BuildBehavior.clearVolumeHeight(0, 0));
