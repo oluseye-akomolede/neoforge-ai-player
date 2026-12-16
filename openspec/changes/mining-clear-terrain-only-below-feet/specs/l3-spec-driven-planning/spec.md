@@ -186,6 +186,41 @@ bot's feet cell extended downward by `extra.depth_below` cells and upward by
   synthesis MUST NOT place a box anchored on a guessed origin (the existing
   `clear_area` rule stands); the downward extent is only applied once the
   origin is the bot's real feet cell.
+- **The terrain-surface anchor (a canopy spawn).** A synthesised mining clear
+  is anchored by the mod at the **terrain surface**, not at `feet_y` — the
+  surface is a world fact the planner cannot know and MUST NOT guess (the
+  eval world's spawn is on a cherry canopy at y 118 with the ground at y 113;
+  a box anchored at `feet_y - depth_below` held 5 terrain blocks while the
+  ground y 105..126 holds 2015, probe row `4ea2a2dc`). The agent therefore
+  writes NO surface height into the directive: it keeps writing `size`,
+  `height` (= the reading's upward height + `depth_below`), `depth_below` and
+  `feet_y` exactly as it does today, and the mod finds the surface at
+  `BuildBehavior.start` and anchors the box there (`y = S - (extra.height -
+  depth_below) .. S + depth_below` for the reading's own `depth_below`; the
+  bot-behaviors delta states the single box model). `extra.depth_below` MUST be
+  read as counting down from the surface the mod found, not from `feet_y` —
+  the directive's `y0` is never the anchor for a synthesised mining clear. The
+  agent MUST NOT write `surface_y` or re-anchor the origin on any surface
+  guess.
+- **The criterion runs on the box the mod actually swept.** A mining clear's
+  terrain criterion names the swept box, and the mod reports the box it built
+  — the surface `S` it found and the swept extent — so the criterion is
+  checked over `y = S - (extra.height - depth_below) .. S + depth_below` (the
+  same volume the mod swept), not over the `feet_y - depth_below` anchor the
+  directive's `y0` carried before the surface was known. A mining clear whose
+  criterion was written for the feet-anchored box (the o1 box y 115..121, which
+  holds 5 terrain blocks) MUST NOT be reported complete while the surface box
+  (y 110..116) is the one the mod swept and built. If the mod refuses the
+  clear at start (`no terrain within cap`, no block removed), the subtask
+  fails on that refusal — it is not a completed clear.
+- **The surface anchor does not touch the order box or the teleport.** A
+  mining clear snapped to an order box (`_apply_order_volume`) keeps that box
+  as-is: the surface search does not run, the origin, `extra.height` and the
+  carried `extra.feet_y` are the order's. The teleport y is still
+  `extra.feet_y` (the real feet, never the surface, never the origin) and a
+  mining clear with no usable `extra.feet_y` is still refused naming `feet_y
+  missing`. A plain clear is untouched (no surface search, upward-only anchor
+  at the feet cell).
 
 #### Scenario: A mining clear's volume reaches the ground below the feet
 - GIVEN a plan promoted from a `clear_area` reading with `size` 16, `height` 4
@@ -261,6 +296,49 @@ bot's feet cell extended downward by `extra.depth_below` cells and upward by
   `order_volume.height` = 6 — the sweep is 116..121
 - AND the teleport y is `extra.feet_y` = 64: the bot lands at 64, **outside**
   the 116..121 volume, NOT at the origin 116 (inside it)
+
+#### Scenario: A canopy spawn's mining clear is anchored at the terrain surface, not the feet
+- GIVEN the o1 world: the bot's feet at y 118 on cherry leaves (y 115..121
+  leaves and village build), the ground surface at y 113
+- AND a promoted `clear_area` reading with `size` 16, `height` 4 and
+  `depth_below` 3
+- WHEN the plan is dispatched and `BuildBehavior.start` runs
+- THEN the mod finds the terrain surface S = 113 and sweeps y 110..116 (S - 3
+  .. S + 4 - 1), NOT the feet-anchored 115..121
+- AND the directive carries `depth_below` 3 (now counted from S, not from the
+  feet) and the sweep holds well over 16 natural-terrain cells (the ground
+  y 105..114 holds 2015) so the o1 "mined >= 16" bar is reachable
+- AND the leaves and the village build above the surface are not cleared
+  (skipped by the terrain boundary, not by the box)
+
+#### Scenario: Completion is judged on the surface-anchored box the mod swept, not the feet-anchored one
+- GIVEN the o1 world and the same reading as above
+- WHEN the subtask's completion is evaluated
+- THEN the terrain criterion names the box the mod actually swept (S 113 →
+  y 110..116), not the pre-surface feet anchor y 115..121
+- AND a criterion written for the feet-anchored box MUST NOT report the
+  subtask complete while the surface box is the one that was built
+- AND when the mod refuses at start (`no terrain within cap`, nothing removed)
+  the subtask fails on the refusal, not as a completed clear
+
+#### Scenario: The surface anchor is decided by the mod at start, never guessed by the planner
+- GIVEN a synthesised mining clear anywhere (flat ground, canopy spawn, a
+  pocket underground)
+- WHEN the agent writes the directive
+- THEN it writes no `surface_y` and no surface-derived origin: it writes
+  `size`, `height`, `depth_below` (the reading's, clamped) and `feet_y` only
+- AND the mod, not the planner, anchors the box at the terrain surface it
+  finds at `BuildBehavior.start`; a plan whose reading gives no usable
+  surface is not a reason for the planner to invent one
+
+#### Scenario: An order box keeps its anchor and the teleport keeps its feet
+- GIVEN a mining clear snapped to an order box (see "The order-named box wins
+  for a mining clear")
+- WHEN the snapped directive starts
+- THEN no terrain-surface search runs and the box stays the order's y0..y1
+- AND the teleport y is still `extra.feet_y` (never the surface, never
+  `origin.y + depth_below`), and a snapped mining clear with no usable
+  `extra.feet_y` is still refused naming `feet_y missing`
 
 #### Scenario: Completion of a mining clear is judged on terrain, not every cell air
 - GIVEN a mining clear on a promoted `clear_area` plan

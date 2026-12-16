@@ -27,25 +27,33 @@ A clear done on behalf of a mining-type order (the promoted `clear_area` reading
 same discriminator the collect mark uses, never order text) is marked as a
 **mining clear**:
 
-1. **Below the feet as well as above it.** A mining clear's volume extends downward
-   from the feet cell as well as upward. The block the bot stands on and the cells
-   under it are in the volume; the bot stands on a cell it is about to remove, so the
-   mining clear does not depend on the bot's own standing position being cleared — the
+1. **Anchored at the terrain surface, reaching below it.** A mining clear's volume
+   is anchored where the natural terrain is: the mod finds the **terrain surface** at
+   execution time (highest terrain cell in the 16x16 footprint at or below the feet,
+   from the same vanilla tags the terrain boundary uses) and sweeps the box from the
+   surface upward plus `depth_below` layers below it. The eval world's spawn is on a
+   cherry canopy at y 118 with the ground at y 113: the measured 16x16 patch holds
+   only **5** terrain blocks in the o1 box y 115..121 and **2015** in y 105..126
+   (probe row `4ea2a2dc`), so a feet-anchored box can never reach the o1 bar. The
    bot is teleported clear of the footprint before its own clear runs (the same
    attended-position rule every BUILD already uses: `BuildBehavior.start` teleports
    the bot to `origin - 2`). One volume model, applied on both sides and in the mod:
-   **the directive origin is the box minimum**, `extra.height` is the box's own
-   height (the reading's upward height plus `depth_below` layers at synthesis; the
-   order box's own height as-is after an order snap), and the mod sweeps exactly
-   `extra.height` layers from the origin upward. The downward extent is the new key
-   `extra.depth_below` (never `extra.depth`, which is and stays the z-extent), a
-   hint of how many layers the box holds below the feet. The bot's real feet y is
-   carried explicitly as `extra.feet_y`, set at synthesis, and is the only source
-   of the teleport y — never `origin.y + depth_below`, which stops being the feet
-   cell once an order box moves the origin (an order box 40..55 with the feet at
-   64 would land the bot at 48, underground inside the box it is clearing). A
-   plain clear (`clear_area` task, building pocket) keeps today's feet-cell
-   upward-only anchor and teleports to `dy`.
+   **the directive origin is the box minimum** for a plain clear and for an
+   order-named box, `extra.height` is the box's own height (the reading's upward
+   height plus `depth_below` at synthesis; the order box's own height as-is after an
+   order snap), and the mod sweeps exactly `extra.height` layers upward from the
+   origin (a synthesised mining clear: from the terrain surface `S`, so the box is
+   `S - (height - depth_below) .. S + depth_below`). The downward extent is the new
+   key `extra.depth_below` (never `extra.depth`, which is and stays the z-extent),
+   counted down from the surface the mod found for a synthesised mining clear (a hint
+   for an order box). The bot's real feet y is carried explicitly as `extra.feet_y`,
+   set at synthesis, and is the only source of the teleport y — never
+   `origin.y + depth_below`, which stops being the feet cell once an order box moves
+   the origin (an order box 40..55 with the feet at 64 would land the bot at 48,
+   underground inside the box it is clearing) and never the surface either. The
+   completion criterion runs on the box the mod actually swept, not the pre-surface
+   feet anchor. A plain clear (`clear_area` task, building pocket) keeps today's
+   feet-cell upward-only anchor and teleports to `dy`.
 2. **Natural terrain only.** A mining clear removes only natural terrain blocks —
    the vanilla ground-only tags (`base_stone_overworld`, `base_stone_nether`, `dirt`,
    `sand`, the eight per-ore tags) plus three loose ground blocks that have no
@@ -95,6 +103,18 @@ No trial's end inventory holds stone, dirt, cobblestone, gravel or sand — the 
 is at y=117 and below; the box stops at y=118. The natural terrain blocks the clear
 did remove (cherry log, cherry leaves, grass_block from CHANNEL in o1o4) yielded
 cherry_sapling and sticks, which are not in `MINING_DROPS` either.
+
+o1 x5 on eval-b6f8e0e (image `743fa02a`, mod_set_hash `ce4079ab`, 12-16 14:21Z–14:54Z)
+was **0/5 again** with terrain-only working: the three synthesised trials cleared
+exactly the 5 natural-terrain blocks of the box (cobblestone 3, dirt 2) — the village
+and wood in y 115..121 stayed standing — and `world_check` read "mined items rose by 5
+(need >= 16)". Root cause probed read-only (`o1dump6` + `o1fill`, row `4ea2a2dc`): the
+bot spawns on a cherry canopy at feet 118; the 16x16 box y 115..121 is leaves and
+village build with **0 terrain-tagged cells in the 47-cell sample** and exactly **5**
+terrain cells in the whole box (fill `air replace #tag` replies: base_stone_overworld
+3, dirt 2). The same 16x16 over y 105..126 holds **2015** terrain cells (base_stone
+_overworld 943, dirt 1022, coal_ores 42, iron_ores 7, emerald_ores 1): the ground is
+y 113 and below. The clear is right; the anchor at `feet_y` is what misses the terrain.
 
 ## Follow-ups (not this change)
 

@@ -84,6 +84,121 @@ same one clear mode already sweeps, extended downward.
 - THEN the volume starts at the origin (the feet layer) and extends upward
   only
 
+### Requirement: The mining clear's box is anchored at the local terrain surface
+
+A mining clear carries no order box; its volume is where the natural terrain
+is, and the natural terrain is not where the bot's feet are. The eval world is
+`level-type: normal`, seed `20261130`: the bot spawns at feet y 118 on a cherry
+canopy and village build, while the ground is at y 113 — five layers below the
+feet — so a box anchored at `feet_y - depth_below` (y 115..121) holds 5 terrain
+blocks out of 1792 cells while the ground y 105..126 holds 2015 (measured by
+the `fill … air replace #tag` probe, row `4ea2a2dc`). The mod MUST therefore
+find the **terrain surface** at execution time — the highest terrain cell in
+the footprint, from the same vanilla tags the terrain boundary uses — and
+anchor the box there; the planner MUST NOT guess a surface height.
+
+- **The surface anchor.** For a mining clear (`collect = "drops"` and
+  `clear_scope = "terrain"`) that carries no order box (not snapped by
+  `_apply_order_volume` — see the l3 requirement), the box's top layer is the
+  **terrain surface**, `S = max { y <= feet_y : some cell in the footprint
+  at y is natural terrain }` — the highest layer in the 16x16 footprint at or
+  below the feet cell that holds at least one natural-terrain block (the same
+  tags as `isNaturalTerrain`: `#base_stone_overworld`, `#base_stone_nether`,
+  `#dirt`, `#sand`, the eight per-ore tags, and the loose ground block ids
+  `gravel`, `soul_soil`, `clay`). It is found by the mod in
+  `BuildBehavior.start` from the loaded level (no new chunk load, no world
+  scan beyond the footprint), one cell state read per column layer down from
+  the feet with early exit at the first terrain hit, bounded by
+  `CLEAR_MAX_DEPTH_BELOW = 8` layers below the feet.
+- **The box.** The box runs from `S` upward for `extra.height` layers — `y = S
+  .. S + extra.height - 1` — so everything above the surface that is still
+  terrain is inside the box and the built blocks are inside it too (they are
+  skipped by the terrain boundary, not by being outside the box). The box's
+  x/z footprint is unchanged (`origin.x .. origin.x + size - 1`, `origin.z ..
+  origin.z + size - 1`). `extra.height` is the reading's upward height plus
+  `extra.depth_below`, exactly as today; the reading's `depth_below` (default
+  3, cap 8) is how deep the box goes **below the surface**: the box bottom is
+  `S - depth_below`. The mod sets `surface_y` — the surface layer it found —
+  and sweeps `y = surface_y .. surface_y + extra.height - 1`, which for the
+  default 3 and a 4-layer reading is `S - 3 .. S + 4 - 1`.
+- **The downward extent is counted from the surface, not the feet.**
+  `extra.depth_below` MUST count down from `S` (the terrain surface), not from
+  `feet_y`: on a canopy spawn the box reaches `S - depth_below` (y 110 for
+  S = 113, depth_below 3), never `feet_y - depth_below` (y 115). The cap
+  (`CLEAR_AREA_MAX_DEPTH = 8`) still bounds `depth_below`, and the total
+  vertical span of the sweep SHALL be bounded by `extra.height +
+  CLEAR_MAX_DEPTH_BELOW` (as `clearVolumeHeight` already bounds it).
+- **The surface is searched at most the cap below the feet.** The search reads
+  layers `feet_y` down to `feet_y - CLEAR_MAX_DEPTH_BELOW` (feet 118 → y 110
+  and up); a terrain surface deeper than the cap below the feet is out of
+  reach. When NO terrain cell is found in that range (a void, a deep build
+  overhang, a body of water over stone beyond the cap), the mining clear MUST
+  NOT start: `BuildBehavior.start` fails the directive naming `no terrain
+  within cap` and removes no block — a refusal, never a silent 5-terrain-block
+  clear.
+- **Teleport y stays `extra.feet_y`.** The bot stands above the box (on the
+  canopy, feet 118, box 110..116) and the teleport keeps its y at the feet:
+  `(dx - 2, extra.feet_y, dz - 2)`. `extra.feet_y` is still required (a
+  mining clear without a usable `extra.feet_y` still fails naming `feet_y
+  missing`), and the teleport y is still never derived from the origin or the
+  surface. The order-box snap is unchanged: when an order names a box, that
+  box wins as-is (origin, `extra.height`, the carried `feet_y`), the
+  terrain-surface anchor is NOT applied, and the snap re-derives `depth_below`
+  as a hint from `feet_y - order.y0` exactly as today.
+- **Criteria follow the box the mod built.** The agent cannot see the terrain
+  surface at plan time (no planner guess), so the terrain criterion's volume
+  is the box the mod actually sweeps: the clause names `S` (the surface layer
+  the mod found and reported) and the swept extent, or the mod reports the
+  final box extent it swept and the completion check runs on that box. A
+  mining clear whose criterion was written for `feet_y - depth_below` (y
+  115..121) MUST NOT pass while the surface box (y 110..116) is the one it
+  built.
+- A plain clear (no `clear_scope`) is unchanged: its box starts at the origin
+  (the feet cell) upward, no surface search, no refusal.
+- The runner-shaped fixture is the probe's row `4ea2a2dc` world: a 16x16
+  footprint at feet y 118 on cherry leaves with village build above and a
+  ground at y 113 (stone, dirt, coal, iron, emerald ore), read from the
+  column data (`/tmp/o1dump/raw.json`'s per-layer histogram and the 5 ground
+  columns).
+
+#### Scenario: A canopy spawn clears the terrain at the surface, not the leaves at the feet
+- GIVEN a mining clear with `extra.height` 7 (a 4-layer upward reading plus
+  `depth_below` 3) and `extra.feet_y` 118, on the o1 world: cherry leaves at
+  y 115..121, ground at y 113
+- WHEN `BuildBehavior.start` runs
+- THEN the terrain surface `S` is found at y 113 and the box is `110..116`
+  (S - 3 .. S + 4 - 1), not `115..121`
+- AND at least 16 natural-terrain blocks are in the box (the 2015 terrain
+  blocks of the 16x16 ground at y 105..114 are reachable)
+- AND the leaves at the feet layer are skipped (not terrain) and stay standing
+
+#### Scenario: Flat ground is unchanged from today
+- GIVEN a mining clear on flat ground where the feet stand on the ground:
+  feet 112, the terrain surface `S` is 111 (the block under the feet)
+- WHEN `BuildBehavior.start` runs
+- THEN the box is `111 - 3 .. 111 + 4 - 1` = `108..114` — the same `feet_y -
+  depth_below .. feet_y + height - 1` box the feet anchor gave (feet 112,
+  depth_below 3, height 4 → 109..115 when S is the feet cell 112; on flat
+  ground S = feet - 1 gives 108..114)
+- AND the volume reaches the blocks under the feet exactly as the feet anchor
+  did
+
+#### Scenario: No terrain within the cap is a refusal, not a silent clear
+- GIVEN a mining clear whose column layers from the feet down to `feet_y -
+  CLEAR_MAX_DEPTH_BELOW` (y 110 with feet at 118) hold no natural-terrain
+  block at all (only leaves, planks, glass, or air)
+- WHEN `BuildBehavior.start` runs
+- THEN the directive fails naming `no terrain within cap`
+- AND no block is removed and the clear does not start
+
+#### Scenario: An order box keeps its own anchor
+- GIVEN a mining clear snapped to an order box 40..55 (16 layers) with the
+  feet at 64
+- WHEN `BuildBehavior.start` runs
+- THEN the box is the order's 40..55 as-is — no terrain-surface search, no
+  re-anchoring, `depth_below` 8 is a hint only
+- AND the teleport y is still `extra.feet_y` (64), outside the box
+
 ### Requirement: A mining clear removes natural terrain only
 
 For a `BUILD clear` with `extra.clear_scope = "terrain"`, the clear loop MUST

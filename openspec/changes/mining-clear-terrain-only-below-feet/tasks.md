@@ -86,3 +86,22 @@
   key on every cell air; make a plain clear terrain-only; key the mark on the
   order text.
 - [x] 2.6 Affected suite run bounded; no image, no jar, no pin, no pods.
+
+## 3. Spec follow-up: anchor at the terrain surface (row `affd336c`)
+
+- [x] 3.1 Evidence: probe row `4ea2a2dc` — the o1 box y 115..121 (a cherry canopy
+  at feet 118) holds exactly 5 terrain cells (base_stone_overworld 3, dirt 2);
+  y 105..126 holds 2015; o1 x5 on eval-b6f8e0e cleared only those 5 and read
+  "mined items rose by 5 (need >= 16)".
+- [x] 3.2 Spec (`bot-behaviors` + `l3`): a synthesised mining clear is anchored
+  at the terrain surface `S` the mod finds at `BuildBehavior.start` (highest
+  terrain cell in the footprint at or below the feet, cap 8 below the feet); the
+  box is `S - (extra.height - depth_below) .. S + depth_below`; no terrain within
+  the cap is a refusal (`no terrain within cap`), never a silent clear; the
+  teleport y stays `extra.feet_y`; an order box keeps its anchor; the criterion
+  runs on the box the mod actually swept.
+- [x] 3.3 Scenarios: canopy spawn clears the terrain at the surface (5 → the
+  ground's terrain reachable), flat ground unchanged, no-terrain refusal, order
+  box keeps its anchor, completion on the swept box, planner writes no surface
+  height.
+- [x] 3.4 `openspec validate mining-clear-terrain-only-below-feet --strict` rc 0.
