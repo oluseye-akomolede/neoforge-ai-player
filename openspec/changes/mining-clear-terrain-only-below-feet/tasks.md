@@ -122,7 +122,7 @@
   non-air of 256 columns; the 2015 count is an upper bound); (3) the l3
   ground-reach and teleport scenarios no longer use the feet-anchored 109..115
   numbers; (4) the code tasks below added.
-- [ ] 3.6 Code — `BuildBehavior.java` (surface anchor): at start, for a
+- [x] 3.6 Code — `BuildBehavior.java` (surface anchor): at start, for a
   synthesised mining clear (`collect=drops`, `clear_scope=terrain`, no order
   box) read each of the 256 footprint columns from `feet_y` down to
   `feet_y - CLEAR_MAX_DEPTH_BELOW` for the first `isNaturalTerrain` cell ->
@@ -130,17 +130,42 @@
   height_up`; no terrain in any column within the cap -> fail the directive naming `no
   terrain within cap`; teleport y stays `extra.feet_y`; order box and plain
   clear took their existing paths.
-- [ ] 3.7 Code — `BuildBehavior.java` (terrain_left): after the clear, count the
+  Done: `findColumnSurface`, `columnSweep`, `anchorSpans`, `spansToBlueprint`,
+  `usesSurfaceAnchor`, `orderBoxSpans`; `orderBox` read from the snap's
+  `extra.order_box` marker (`_apply_order_volume` writes it); `start()` builds
+  `clearSpans` and the blueprint from the union of the per-column sweeps, or
+  refuses with `no terrain within cap`.
+- [x] 3.7 Code — `BuildBehavior.java` (terrain_left): after the clear, count the
   natural-terrain blocks left in the mod's own per-column sweeps and put
   `terrain_left` in the directive result.
-- [ ] 3.8 Code — `agent/plan_orchestrator.py`: the terrain criterion is
+  Done: `countTerrainLeft` over `clearSpans` (the synthesised per-column sweeps,
+  or the order box's own spans) on the clear's completion; a plain clear
+  reports none.
+- [x] 3.8 Code — `agent/plan_orchestrator.py`: the terrain criterion is
   `terrain_left == 0` from the directive result, never a re-derived box; the
   planner writes no `surface_y`; the per-column criterion clause is replaced by
   the mod-reported count.
-- [ ] 3.9 Tests: per scenario (canopy spawn, stray cell over the ground at
+  Done: `_derive_build_criteria` emits `terrain_left == 0` for a terrain-scope
+  clear; `criteria_eval._strategy_terrain_left` (before `_strategy_result_text`)
+  reads the count from the directive result text; a failure token fails first,
+  a missing count in a result text is not met; the planner writes no
+  `surface_y`.
+- [x] 3.9 Tests: per scenario (canopy spawn, stray cell over the ground at
   116 over 113 collecting >= 16 and criterion True after the clear, flat
   ground 109..115, no-terrain refusal, order box kept + feet teleport, planner
   writes no surface height); a Java test for the per-column sweep with
   `isNaturalTerrain` where the test harness allows, otherwise the existing
   gap is stated plainly; mutation-check each new guard.
+  Done: Java `BuildBehaviorMiningClearTest` 22/22 (geometry over a predicate
+  reader — canopy, flat, stray column, refusal, anchor spans over the
+  footprint, order box spans, order_box read) + Python
+  `test_clear_area_mining_terrain.py` / `test_clear_area_collect.py` (criterion,
+  refusal fails on its refusal, order_box marker, runner-shaped, no surface_y).
+  `isNaturalTerrain(BlockState)` itself still has no direct Java test (the
+  vanilla tag registry is not on the unit-test classpath — the existing gap;
+  the pure geometry is tested over a predicate instead). Mutants: Python 4/4
+  bit (old box clause, dropped order_box marker, terrain_left inverted,
+  strategy moved after result_text); Java 6/6 bit (findColumnSurface direction,
+  columnSweep +1, countTerrainLeft top cell, anchorSpans cap, orderBox=false,
+  usesSurfaceAnchor ignores orderBox); every file restored byte-identical.
 - [ ] 3.10 Affected suites (bounded), then `rig send` the reviewed sha.

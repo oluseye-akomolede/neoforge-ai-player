@@ -251,5 +251,100 @@ class MarkClearCollectTest(unittest.TestCase):
         self.assertNotIn("collect", d.get("extra") or {})
 
 
+class SurfaceAnchorCriterionTest(unittest.TestCase):
+    """Spec e64a181: a mining clear's terrain criterion is the mod-reported
+    count `terrain_left == 0` (the natural-terrain blocks left in the mod's
+    own per-column sweeps), never a re-derived box nor the bounding box. The
+    planner writes no surface_y; an order box snapped by _apply_order_volume
+    carries the order_box marker the mod keys on to skip the surface anchor.
+    Driven through the real _step on the runner-shaped promoted plan.
+    """
+
+    def _drive(self, plan, exec_directives, feet=(10, 64, -7)):
+        import unittest.mock as mock
+        dispatched = []
+
+        def fake_exec(**kw):
+            return (list(exec_directives), "call-1")
+
+        def fake_dispatch(d):
+            dispatched.append(dict(d))
+            return "FAILED BUILD: test stops after first dispatch"
+
+        with mock.patch.object(po.l3_planner, "call_exec", side_effect=fake_exec), \
+             mock.patch.object(po.plan_store, "write"), \
+             mock.patch.object(po.telemetry, "push"), \
+             mock.patch.object(po, "_provision_materials",
+                               side_effect=lambda bot, ds, crit: ds), \
+             mock.patch.object(po, "_bot_feet_cell",
+                               return_value=feet), \
+             mock.patch.object(po, "evaluate_criteria",
+                               return_value=(False, "not done", "pending")):
+            po._step(plan, plan.subtasks[0], "m", fake_dispatch,
+                     lambda: "world", dim_list=[], cancel_event=None)
+        return dispatched
+
+    def test_the_runner_shaped_clear_derives_terrain_left_zero_not_a_box(self):
+        """KILLS: deriving a bounding-box 'no natural terrain in (x,y,z) to'
+        clause (the old o1 bug: the box never clears), or querying blocks."""
+        plan = _promoted_plan(_reading())
+        # The runner's L3 emitted a block-at criterion for the clear; _step
+        # grounds it from the ACTUAL dispatched directive.
+        plan.subtasks[0].criteria = "block at (-8,118,-8) is minecraft:air"
+        dispatched = self._drive(
+            plan, [{"kind": "MINE", "target": "minecraft:grass_block", "count": 1}])
+        self.assertEqual(len(dispatched), 1)
+        d = dispatched[0]
+        self.assertEqual((d["kind"], d["target"]), ("BUILD", "clear"))
+        self.assertEqual(plan.subtasks[0].criteria, "terrain_left == 0")
+        self.assertNotIn("no natural terrain", plan.subtasks[0].criteria)
+        self.assertNotIn("minecraft:air", plan.subtasks[0].criteria)
+
+    def test_the_planner_writes_no_surface_y(self):
+        """Spec: the planner writes no surface_y and no surface-derived
+        origin; the mod finds S itself from the carried feet_y."""
+        plan = _promoted_plan(_reading())
+        dispatched = self._drive(
+            plan, [{"kind": "BUILD", "target": "clear", "x": -8, "y": 115,
+                    "z": -8, "extra": {"size": 16, "height": 7, "depth": 16}}])
+        ex = dispatched[0].get("extra") or {}
+        self.assertNotIn("surface_y", ex)
+        self.assertEqual(ex.get("collect"), "drops")
+        self.assertEqual(ex.get("clear_scope"), "terrain")
+        self.assertIn("feet_y", ex)
+
+    def test_a_snap_writes_the_order_box_marker_so_the_mod_skips_the_anchor(self):
+        """Spec: a mining clear snapped to an order box keeps that box as-is;
+        _apply_order_volume writes extra.order_box -- the signal the mod keys
+        usesSurfaceAnchor(terrainOnly, orderBox) on."""
+        plan = _promoted_plan(
+            _reading(size=16, height=8),
+            task="dig out the 16x8 box from (-8, 118, -8) to (7, 128, 7)")
+        dispatched = self._drive(
+            plan, [{"kind": "MINE", "target": "minecraft:grass_block", "count": 1}])
+        ex = dispatched[0].get("extra") or {}
+        self.assertEqual((dispatched[0]["x"], dispatched[0]["y"],
+                          dispatched[0]["z"]), (-8, 118, -8))
+        self.assertEqual(ex.get("order_box"), "1")
+
+    def test_a_synthesised_clear_has_no_order_box_marker(self):
+        plan = _promoted_plan(_reading())
+        dispatched = self._drive(
+            plan, [{"kind": "MINE", "target": "minecraft:grass_block", "count": 1}])
+        ex = dispatched[0].get("extra") or {}
+        self.assertNotIn("order_box", ex)
+
+    def test_the_order_box_marker_survives_into_the_l3_terrain_criterion(self):
+        """An order box keeps the same terrain_left criterion: the mod reports
+        terrain_left for its own box (the order box), still 0 required."""
+        plan = _promoted_plan(
+            _reading(size=16, height=8),
+            task="dig out the 16x8 box from (-8, 118, -8) to (7, 128, 7)")
+        plan.subtasks[0].criteria = "block at (-8,118,-8) is minecraft:air"
+        self._drive(
+            plan, [{"kind": "MINE", "target": "minecraft:grass_block", "count": 1}])
+        self.assertEqual(plan.subtasks[0].criteria, "terrain_left == 0")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

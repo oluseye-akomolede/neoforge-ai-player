@@ -330,9 +330,12 @@ class OrderVolumeSnapTest(unittest.TestCase):
 
 
 class TerrainCriteriaTest(unittest.TestCase):
-    """Spec: "Completion of a mining clear is judged on terrain, not every cell
-    air". A clear_scope=terrain clear derives ONE terrain clause over the
-    volume; a plain clear keeps the every-cell-air clauses."""
+    """Spec: "A mining clear's terrain criterion is `terrain_left == 0`,
+    where terrain_left is the count the mod reports in the clear directive's
+    result: the natural-terrain blocks left inside its own per-column sweeps."
+    The agent never queries blocks and never re-derives a box: the criterion
+    is the mod-reported count. A plain clear keeps the every-cell-air clauses.
+    """
 
     def _crit(self, directives, criteria="block at (0,118,0) is minecraft:air"):
         from types import SimpleNamespace
@@ -346,11 +349,12 @@ class TerrainCriteriaTest(unittest.TestCase):
         return {"kind": "BUILD", "target": "clear", "x": 2, "y": 61, "z": -15,
                 "extra": e}
 
-    def test_a_mining_clear_derives_one_terrain_clause_over_the_volume(self):
+    def test_a_mining_clear_derives_the_mod_reported_terrain_left_clause(self):
         crit = self._crit([self._mining_clear()])
-        # one clause, the box corners, NOT a per-cell air clause
+        # The mod-reported count, never a bounding box and never per-cell air.
         self.assertNotIn("minecraft:air", crit)
-        self.assertEqual(crit, "no natural terrain in (2,61,-15) to (4,64,-13)")
+        self.assertNotIn("no natural terrain", crit)
+        self.assertEqual(crit, "terrain_left == 0")
 
     def test_a_plain_clear_keeps_the_every_cell_air_clauses(self):
         d = {"kind": "BUILD", "target": "clear", "x": 2, "y": 64, "z": -15,
@@ -358,42 +362,106 @@ class TerrainCriteriaTest(unittest.TestCase):
         crit = self._crit([d])
         self.assertEqual(len(crit.split(" AND ")), 3 * 3 * 2)
         self.assertIn("block at (2,64,-15) is minecraft:air", crit)
-        self.assertNotIn("natural terrain", crit)
+        self.assertNotIn("terrain_left", crit)
 
-    def test_the_derived_terrain_clause_passes_with_a_built_block_standing(self):
-        import criteria_eval
-        sub = self._crit([self._mining_clear()])
-        from types import SimpleNamespace
-        sub = SimpleNamespace(criteria=sub)
-
-        def fake_block_at(bot, x, y, z):
-            if (x, y, z) == (3, 62, -14):
-                return {"block": "minecraft:stone_bricks"}  # built, left standing
-            return {"block": "minecraft:air"}
-
-        with mock.patch.object(criteria_eval.api, "block_at",
-                               side_effect=fake_block_at):
-            ok, reason = criteria_eval._strategy_world_state("bot", sub)
-        self.assertTrue(ok, reason)
-        self.assertIn("no natural terrain", reason)
-
-    def test_the_derived_terrain_clause_fails_naming_a_remaining_terrain_cell(self):
+    def test_terrain_left_zero_passes_and_never_queries_the_world(self):
         import criteria_eval
         crit = self._crit([self._mining_clear()])
         from types import SimpleNamespace
         sub = SimpleNamespace(criteria=crit)
 
-        def fake_block_at(bot, x, y, z):
-            if (x, y, z) == (2, 61, -15):
-                return {"block": "minecraft:stone"}
-            return {"block": "minecraft:air"}
-
         with mock.patch.object(criteria_eval.api, "block_at",
-                               side_effect=fake_block_at):
-            ok, reason = criteria_eval._strategy_world_state("bot", sub)
+                               side_effect=AssertionError("agent must not query blocks")):
+            ok, strategy, reason = criteria_eval.evaluate(
+                "bot", sub,
+                last_result_text="COMPLETED BUILD {'items_collected': 5} result={'terrain_left': 0}")
+        self.assertTrue(ok, reason)
+        self.assertEqual(strategy, "terrain_left")
+        self.assertIn("terrain_left == 0", reason)
+
+    def test_terrain_left_nonzero_fails_even_when_the_result_says_completed(self):
+        import criteria_eval
+        crit = self._crit([self._mining_clear()])
+        from types import SimpleNamespace
+        sub = SimpleNamespace(criteria=crit)
+
+        ok, strategy, reason = criteria_eval.evaluate(
+            "bot", sub,
+            last_result_text="COMPLETED BUILD {'items_collected': 5} result={'terrain_left': 3}")
         self.assertFalse(ok)
-        self.assertIn("(2,61,-15)", reason)
-        self.assertIn("minecraft:stone", reason)
+        self.assertEqual(strategy, "terrain_left")
+        self.assertIn("terrain_left=3", reason)
+
+    def test_a_refused_clear_fails_on_its_refusal_not_a_count(self):
+        import criteria_eval
+        crit = self._crit([self._mining_clear()])
+        from types import SimpleNamespace
+        sub = SimpleNamespace(criteria=crit)
+
+        ok, strategy, reason = criteria_eval.evaluate(
+            "bot", sub,
+            last_result_text="FAILED BUILD no terrain within cap")
+        self.assertFalse(ok)
+        # The terrain strategy decides the terrain_left clause and honours
+        # the failure token first (never "COMPLETED" over a refusal).
+        self.assertEqual(strategy, "terrain_left")
+        self.assertIn("failure token", reason)
+
+    def test_terrain_left_with_no_count_in_a_completed_result_is_not_met(self):
+        import criteria_eval
+        crit = self._crit([self._mining_clear()])
+        from types import SimpleNamespace
+        sub = SimpleNamespace(criteria=crit)
+
+        ok, strategy, reason = criteria_eval.evaluate(
+            "bot", sub, last_result_text="COMPLETED BUILD {}")
+        # Spec: the criterion IS terrain_left == 0 (the mod-reported count);
+        # a COMPLETED token without the count must not satisfy it.
+        self.assertFalse(ok)
+        self.assertEqual(strategy, "terrain_left")
+        self.assertIn("terrain_left missing", reason)
+        # No result text at all leaves it to the L3 fallback / inconclusive.
+        ok2, strategy2, _ = criteria_eval.evaluate("bot", sub, last_result_text="")
+        self.assertFalse(ok2)
+        self.assertEqual(strategy2, "inconclusive")
+
+    def test_terrain_vs_built_classification_is_exact_not_substring(self):
+        import criteria_eval as ce
+        for b in ("minecraft:stone", "minecraft:dirt", "minecraft:gravel",
+                  "minecraft:deepslate_iron_ore", "minecraft:netherrack",
+                  "minecraft:soul_soil", "minecraft:clay", "minecraft:basalt"):
+            self.assertTrue(ce.is_natural_terrain_block(b), b)
+        for b in ("minecraft:stone_bricks", "minecraft:deepslate_bricks",
+                  "minecraft:oak_planks", "minecraft:oak_log",
+                  "minecraft:lantern", "minecraft:glass", "minecraft:air",
+                  "other:stone"):
+            self.assertFalse(ce.is_natural_terrain_block(b), b)
+
+
+class SurfaceAnchorMarkerTest(unittest.TestCase):
+    """Spec: the mod's surface anchor runs only on a synthesised mining clear;
+    an order box snapped by _apply_order_volume keeps its box as-is and
+    carries the `order_box` marker the mod keys on."""
+
+    def test_a_snap_writes_the_order_box_marker(self):
+        order = {"x": 0, "y": 116, "z": 0, "size": 16, "depth": 16, "height": 6}
+        d = {"kind": "BUILD", "target": "clear", "x": 2, "y": 64, "z": -15,
+             "extra": {"size": 16, "height": 6, "depth": 16,
+                       "collect": "drops", "clear_scope": "terrain",
+                       "depth_below": "3", "feet_y": "64"}}
+        out = po._apply_order_volume([d], order, "Evaluator")[0]
+        self.assertEqual(out["extra"].get("order_box"), "1")
+        # the order box still wins as-is
+        self.assertEqual((out["x"], out["y"], out["z"]), (0, 116, 0))
+
+    def test_a_synthesised_mining_clear_carries_no_order_box_marker(self):
+        d = {"kind": "BUILD", "target": "clear", "x": 2, "y": 61, "z": -15,
+             "extra": {"size": 3, "height": 4, "depth": 3,
+                       "collect": "drops", "clear_scope": "terrain"}}
+        out = po._apply_order_volume([d], None, "Evaluator")[0]
+        self.assertNotIn("order_box", out["extra"])
+        # The planner writes no surface height either.
+        self.assertNotIn("surface_y", out["extra"])
 
     def test_terrain_vs_built_classification_is_exact_not_substring(self):
         import criteria_eval as ce

@@ -45,6 +45,16 @@ _TERRAIN_PATTERN = re.compile(
     r"\)?\s*(?:\.\.|-|to)\s*\(?\s*(-?\d+)[,\s]+(-?\d+)[,\s]+(-?\d+)",
     re.IGNORECASE,
 )
+# Spec: "The criterion is the mod-reported count over the swept cells, not the
+# bounding box." A mining clear's terrain criterion is `terrain_left == 0`,
+# where terrain_left is the count the mod reports in the clear directive's
+# result (the natural-terrain blocks left inside its own per-column sweeps).
+# The agent never evaluates the terrain itself and never re-derives a box --
+# only the mod knows the per-column surface S(x,z).
+_TERRAIN_LEFT_CLAUSE = re.compile(r"^\s*terrain_left\s*==\s*0\s*$", re.IGNORECASE)
+# The directive's result dict is rendered into the dispatch result text as a
+# Python repr: "COMPLETED BUILD {'items_collected': 5} result={'terrain_left': 0}".
+_TERRAIN_LEFT_RESULT = re.compile(r"['\"]terrain_left['\"]\s*:\s*(-?\d+)")
 
 # The natural-terrain boundary for the terrain clause, mirroring BuildBehavior
 # .isNaturalTerrain (Java) and the spec's vanilla tag list. The Python evaluator
@@ -166,6 +176,10 @@ def evaluate(bot_name: str, subtask: Subtask,
     sk = _strategy_kills(bot_name, subtask, plan)
     if sk is not None:
         return sk[0], "kill_stat", sk[1]
+
+    tl = _strategy_terrain_left(subtask, last_result_text)
+    if tl is not None:
+        return tl[0], "terrain_left", tl[1]
 
     s2 = _strategy_result_text(subtask, last_result_text)
     if s2 is not None:
@@ -471,6 +485,47 @@ def _strategy_kills(bot_name: str, subtask: Subtask, plan) -> tuple[bool, str] |
 
 
 # ── Strategy 2: result text heuristic ──────────────────────────────────────
+
+
+def _strategy_terrain_left(subtask: Subtask, last_result_text: str) -> tuple[bool, str] | None:
+    """Spec: a mining clear's terrain criterion is the mod-reported count
+    `terrain_left == 0` from the clear directive's result -- the
+    natural-terrain blocks left in the mod's own per-column sweeps. The agent
+    never queries blocks and never re-derives the surface box.
+
+    Only a clause that IS `terrain_left == 0` is decided here: a clause
+    without it (a plain clear, an order box, a block-at criterion) is left to
+    the other strategies. Returns None when the result text carries no
+    terrain_left count, so a failed/refused clear falls through to the
+    failure-token strategy.
+    """
+    criterion = subtask.criteria or ""
+    clauses = [c.strip() for c in _CLAUSE_SPLIT.split(criterion) if c.strip()]
+    tl_clauses = [c for c in clauses if _TERRAIN_LEFT_CLAUSE.match(c)]
+    if not tl_clauses:
+        return None
+    # A failed/refused clear (e.g. "no terrain within cap") cannot satisfy
+    # the criterion even if an earlier result line still carries a count.
+    # Evaluate the failure-token check FIRST so the generic result-text
+    # success token ("COMPLETED") can never decide a terrain_left clause.
+    upper = (last_result_text or "").upper()
+    if any(tok in upper for tok in _FAILURE_TOKENS):
+        return False, "last directive result contained failure token"
+    m = None
+    for mm in _TERRAIN_LEFT_RESULT.finditer(last_result_text or ""):
+        m = mm
+    if not m:
+        # The clause IS terrain_left == 0: a result text that carries no
+        # count (a stale mod, a directive that never reached the clear)
+        # does NOT satisfy it. Without any result text, leave it to the L3
+        # fallback / inconclusive.
+        if last_result_text:
+            return False, "terrain_left missing from the clear's result"
+        return None
+    left = int(m.group(1))
+    if left == 0:
+        return True, "mod-reported terrain_left == 0"
+    return False, f"terrain_left={left}: natural terrain remains in the swept cells"
 
 
 _FAILURE_TOKENS = ("FAILED", "ERROR", "TIMEOUT", "ABORTED")

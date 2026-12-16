@@ -2250,6 +2250,12 @@ def _apply_order_volume(directives: list[dict], order_volume: dict[str, int] | N
                 ex["size"], ex["depth"], ex["height"] = (order_volume["size"],
                                                          order_volume["depth"],
                                                          order_volume["height"])
+                # Spec: a mining clear snapped to an order box keeps that box
+                # as-is -- the mod's surface search does NOT run on it. The
+                # marker is written on every snap so the mod can tell a
+                # snapped order box from a synthesised mining clear (whose
+                # box the surface anchor computes).
+                ex["order_box"] = "1"
                 if "depth_below" in extra and "collect" in extra:
                     # Snap of a mining clear: the order's box wins AS-IS --
                     # the swept box is exactly the order's y0..y1, its own
@@ -2308,19 +2314,18 @@ def _derive_build_criteria(subtask: Subtask, directives: list[dict]) -> str | No
             # settlement fails on the first non-air cell and names it.
             size = int(extra.get("size", 23) or 23)
             height = int(extra.get("height", size) or size)
-            # Spec: "Completion of a mining clear is judged on terrain, not
-            # every cell air". A clear with clear_scope=terrain (a mining clear)
-            # leaves built blocks standing, so an every-cell-air criterion could
-            # never pass. One terrain clause names the WHOLE swept volume (the
-            # origin is the box minimum and height is the swept layers, so the
-            # box is x..x+size-1, y..y+height-1, z..z+size-1 for both plain and
-            # mining clears -- a plain clear's origin is the feet cell).
+            # Spec: "The criterion is the mod-reported count over the swept
+            # cells, not the bounding box." A clear with clear_scope=terrain
+            # (a mining clear) is judged on the count the mod reports in the
+            # clear directive's result: the natural-terrain blocks left in
+            # its own per-column sweeps (S(x,z) - depth_below + 1 ..
+            # S(x,z) + height_up). The agent cannot know S(x,z), so it never
+            # re-derives a box: a bounding-box "no natural terrain" clause
+            # would stay False forever on a stray cell, and a feet-anchored
+            # box (y 115..121) is not the surface sweep the mod swept. One
+            # clause: the mod-reported count is zero.
             if str(extra.get("clear_scope", "")).strip().lower() == "terrain":
-                x1 = x + max(size, 0) - 1
-                y1 = y + max(height, 0) - 1
-                z1 = z + max(size, 0) - 1
-                clauses[("terrain", x, y, z)] = (
-                    f"no natural terrain in ({x},{y},{z}) to ({x1},{y1},{z1})")
+                clauses[("terrain_left",)] = "terrain_left == 0"
                 continue
             for bx in range(x, x + max(size, 0)):
                 for bz in range(z, z + max(size, 0)):
