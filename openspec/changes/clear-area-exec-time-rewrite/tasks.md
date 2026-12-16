@@ -64,7 +64,7 @@
   - M4 anchor at the block below the feet: the box scenario must go red.
 - [x] 2.5 Run the affected tests only, bounded (`nice -n 19`, `ulimit -v
   4194304`), and `openspec validate --strict`.
-- [ ] 2.6 Reviewer code review against this spec; hand back the reviewed sha.
+- [x] 2.6 Reviewer code review against this spec; hand back the reviewed sha. — PASS on b846d2a (review 09b3bd).
 
 ## 3. Not in this change
 
