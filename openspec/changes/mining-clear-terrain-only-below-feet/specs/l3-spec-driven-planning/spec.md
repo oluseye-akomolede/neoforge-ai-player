@@ -224,8 +224,8 @@ mod at start) downward by `extra.depth_below` cells and upward by the reading's
   re-derive a per-column range — only the mod knows `S(x, z)`. It is never
   the bounding box of the sweeps (`y0 = min S(x, z) - depth_below + 1`, `y1 =
   max S(x, z) + height_up`): a bounding-box "no natural terrain" criterion
-  would stay False forever on a stray cell (the 111..119 box when the stray
-  column sweeps 114..119 and its 113 is never swept), so the plan would
+  would stay False forever on a stray cell (the 111..120 box when the stray
+  column sweeps 114..120 and its 113 is never swept), so the plan would
   never complete. It is also not the `feet_y - depth_below` anchor the
   directive's `y0` carried before the surface was known: a criterion written
   for the feet-anchored box (the o1 box y 115..121, which holds 5 terrain
@@ -333,7 +333,7 @@ mod at start) downward by `extra.depth_below` cells and upward by the reading's
 - THEN a column whose surface `S(x, z)` is 113 sweeps y 111..117 (`S - 3 + 1
   .. S + 4`), NOT the feet-anchored 115..121; a column whose own surface is a
   stray cell layer (y >= 115) sweeps from that layer, so the bounding box top
-  is at least 119, not 117
+  is at least 120, not 117
 - AND the directive carries `depth_below` 3 (now counted from the column
   surface, not from the feet) and the sweep holds well over 16 natural-terrain
   cells — the ground's terrain below the feet plus the stray cells (the 2015
@@ -347,7 +347,7 @@ mod at start) downward by `extra.depth_below` cells and upward by the reading's
   at y 116 over the ground at y 113 (the probe found 5 such stray terrain
   cells in y 115..121: 3 stone, 2 dirt)
 - WHEN `BuildBehavior.start` runs
-- THEN that column's surface is 116 and its sweep is 114..119 (its ground at
+- THEN that column's surface is 116 and its sweep is 114..120 (its ground at
   y 113 is below the sweep's bottom 114, not in it), the other 255 columns
   sweep 111..117 from their own y 113 surface
 - AND the box collects well over 16 natural-terrain blocks (the 255-column
@@ -356,8 +356,8 @@ mod at start) downward by `extra.depth_below` cells and upward by the reading's
   the one stray cell
 - AND after the clear the criterion is True: the mod reports `terrain_left`
   = 0 — the terrain blocks left in its per-column sweeps (the stray column
-  114..119 clear, its never-swept 113 not counted) — and the criterion
-  is `terrain_left == 0`; it MUST NOT be "no natural terrain in the 111..119
+  114..120 clear, its never-swept 113 not counted) — and the criterion
+  is `terrain_left == 0`; it MUST NOT be "no natural terrain in the 111..120
   bounding box", which would stay False forever
 
 #### Scenario: Completion is judged on the surface-anchored box the mod swept, not the feet-anchored one

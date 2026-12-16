@@ -79,7 +79,7 @@ same discriminator the collect mark uses, never order text) is marked as a
    the mod-reported `terrain_left == 0`: the count of natural-terrain blocks the mod
    finds left in its per-column sweeps `S(x, z) - depth_below + 1 .. S(x, z) +
    height_up` (never the bounding box that spans them — a stray cell puts the
-   bounding box at 111..119 while that column swept 114..119, and a bounding-box
+   bounding box at 111..120 while that column swept 114..120, and a bounding-box
    criterion would stay False forever). It is NOT "every cell of the box is air" — the built cells
    in the swept cells are meant to stay. A plain clear keeps the whole-volume air
    criterion.

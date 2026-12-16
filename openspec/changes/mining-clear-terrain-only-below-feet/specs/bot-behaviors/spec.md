@@ -158,7 +158,7 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
   (`CLEAR_AREA_MAX_DEPTH = 8`) still bounds `depth_below`.
 - **A stray terrain cell does not move the box.** A terrain cell standing
   over the ground — one cobblestone at y 116 over ground at y 113 — is that
-  column's own surface: the column's `S(x, z)` is 116 and its sweep is 114..119
+  column's own surface: the column's `S(x, z)` is 116 and its sweep is 114..120
   (`116 - 3 + 1 .. 116 + 4`); the column's ground at y 113 is NOT in that
   sweep (it lies below the sweep's bottom 114), and the other 255 columns
   anchor on their own y 113 ground (sweep 111..117). The box collects the
@@ -185,7 +185,7 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
   agent cannot see the terrain surface at plan time (no planner guess), and
   the sweep is per column (`S(x, z) - depth_below + 1 .. S(x, z) + height_up`),
   so a cell in the bounding box that lies outside a column's own sweep (the
-  stray column's ground at y 113 beside its 114..119 sweep, a bump above the
+  stray column's ground at y 113 beside its 114..120 sweep, a bump above the
   feet in a low column) is NOT swept and is NOT removed. There is ONE
   mechanism, the mod-reported count: the mod reports `terrain_left` in the
   clear directive's result — the number of natural-terrain blocks left inside
@@ -195,7 +195,7 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
   == 0`. The agent never evaluates the terrain itself and never re-derives a
   per-column range. A criterion that reads "no natural terrain in the
   reported bounding box" would stay False forever whenever the box spans
-  sweeps at different heights (the 111..119 bounding box of a stray-cell
+  sweeps at different heights (the 111..120 bounding box of a stray-cell
   world, while 113..113 of that column was never swept); it MUST NOT be
   used. A mining clear whose criterion was written for `feet_y - depth_below`
   (y 115..121) MUST NOT pass while the surface sweep (y 111..117) is the one
@@ -218,7 +218,7 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
 - THEN a column whose surface `S(x, z)` is 113 sweeps `111..117` (`S - 3 + 1
   .. S + 4`), not `115..121`; a column whose own surface is one of the stray
   cell layers (a terrain cell at y >= 115) sweeps from that layer, so the
-  bounding box top is at least 119, not 117
+  bounding box top is at least 120, not 117
 - AND the bounding box is the top of the highest column sweep over the whole
   footprint — at least 16 natural-terrain blocks are swept (the ground's
   terrain below the feet plus the stray cells), well above the 5 the
@@ -232,7 +232,7 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
   `depth_below` 3, `height_up` 4) EXCEPT one column with a cobblestone at y 116
   standing over the same ground at y 113 (a stray village/boulder block)
 - WHEN `BuildBehavior.start` runs
-- THEN that column's surface is 116 and its own sweep is `114..119`
+- THEN that column's surface is 116 and its own sweep is `114..120`
   (`116 - 3 + 1 .. 116 + 4`), its ground at y 113 is NOT in that sweep (below
   114), and the other 255 columns sweep `111..117` from their own surface
 - AND the box collects well over 16 natural-terrain blocks — the 255-column
@@ -242,9 +242,9 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
   and build beside it stay standing
 - AND once the clear finishes, the mod reports `terrain_left` = 0 — the
   natural-terrain blocks left in its per-column sweeps (the stray column's
-  sweep 114..119 is clear; its never-swept ground at 113 is outside the sweep
+  sweep 114..120 is clear; its never-swept ground at 113 is outside the sweep
   and is NOT counted) — so the criterion `terrain_left == 0` is True; it is
-  NOT over the 111..119 bounding box, which would stay False forever because
+  NOT over the 111..120 bounding box, which would stay False forever because
   that column's 113 was never swept
 
 #### Scenario: Flat ground gives exactly today's box
