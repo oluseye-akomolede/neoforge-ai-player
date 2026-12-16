@@ -12,17 +12,22 @@ same one clear mode already sweeps, extended downward.
 - **One model, stated once.** The directive origin is the **box minimum**
   (`x0, y0, z0`) and the sweep is the directive's own `extra.height` layers
   from the origin upward: the box is `y = origin.y .. origin.y + extra.height
-  - 1`, for a plain clear and a mining clear alike. At synthesis a mining
-  clear's `extra.height` is the existing upward height plus `extra.depth_below`
-  (the layers **below the feet**, clamped to `CLEAR_AREA_MAX_DEPTH = 8`,
-  default `CLEAR_AREA_DEFAULT_DEPTH = 3`); after an order-volume snap it is the
-  order's box height as-is (`_apply_order_volume`). A mining clear sweeps
-  exactly `extra.height` layers — the plain-clear floor of 3 MUST NOT lift a
-  snapped box of 1 or 2 layers (the order box above the feet snaps with
-  `depth_below` 0; a height of 2 is swept as 2, never 3). The mod reads
-  `extra.clear_scope`, `extra.depth_below` (a hint only) and `extra.feet_y`;
-  it MUST NOT read `extra.depth` for the downward extent (that key is the
-  z-extent).
+  - 1` for a plain clear and for a mining clear snapped to an order box. A
+  **synthesised** mining clear (no order box) is the exception to the origin
+  anchor: the mod finds each footprint column's own terrain surface `S(x, z)`
+  at `BuildBehavior.start` and sweeps that column `S(x, z) - depth_below ..
+  S(x, z) + height_up - 1` (see the surface-anchor requirement below); the
+  directive's `y0` is never the anchor for it. At synthesis a mining clear's
+  `extra.height` is the existing upward height plus `extra.depth_below` (the
+  layers the sweep reaches below the column surface, clamped to
+  `CLEAR_AREA_MAX_DEPTH = 8`, default `CLEAR_AREA_DEFAULT_DEPTH = 3`); after an
+  order-volume snap it is the order's box height as-is (`_apply_order_volume`).
+  A mining clear sweeps exactly its `extra.height` — the plain-clear floor of 3
+  MUST NOT lift a snapped box of 1 or 2 layers (the order box above the feet
+  snaps with `depth_below` 0; a height of 2 is swept as 2, never 3). The mod
+  reads `extra.clear_scope`, `extra.depth_below` (the downward extent, a hint
+  only; never an anchor for a synthesised clear) and `extra.feet_y`; it MUST
+  NOT read `extra.depth` for the downward extent (that key is the z-extent).
 - `BuildBehavior.start` MUST teleport the bot clear of the footprint before the
   clear runs — the attended-position rule every `BUILD` already uses — so a bot
   is never left standing on a cell the volume is about to remove. For a mining
@@ -107,7 +112,10 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
   any one of them not standing on the ground would take a highest-cell
   surface back up above the ground. The surface is therefore **per column**,
   never a single layer chosen by a maximum over the footprint.
-- **The surface is per column.** Each of the 256 footprint columns is read
+- **The surface is per column.** (`height_up` below is the reading's upward
+  height: `height_up = extra.height - depth_below`, `extra.height` the
+  reading's upward height plus `depth_below` as today.) Each of the 256
+  footprint columns is read
   on its own: from `feet_y` down to `feet_y - CLEAR_MAX_DEPTH_BELOW` (cap
   `CLEAR_MAX_DEPTH_BELOW = 8`), the first natural-terrain cell is that
   column's surface `S(x, z)` — one state read per cell with early exit (the
@@ -118,16 +126,13 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
   scan beyond the footprint), only `feet_y .. feet_y - 8` — at most 9 cells
   per column. A column with no terrain cell in that range is a **void column**
   (a pillar of water, a deep overhang, a build to the floor): it is skipped,
-  contributes no box cell, and does not stop the other columns. A single
-  layer `S` is still reported for the criterion: `S = max { S(x, z) }` over
-  the non-void columns (the highest column surface — the top of the terrain
-  the clear found).
+  contributes no box cell, and does not stop the other columns.
 - **The box is the union of the column sweeps.** Each non-void column sweeps
   `S(x, z) - depth_below .. S(x, z) + height_up - 1` (`depth_below` the
   reading's, default 3, capped at 8; `height_up = extra.height -
-  depth_below`, `extra.height` the reading's upward height plus `depth_below`
-  exactly as today — its total vertical span stays bounded by `extra.height
-  + CLEAR_MAX_DEPTH_BELOW`). The x/z footprint is unchanged (`origin.x ..
+  depth_below`, the reading's upward height — the sweep's total vertical span
+  is `height_up + depth_below = extra.height`, the same total vertical span
+  the feet-anchored box had). The x/z footprint is unchanged (`origin.x ..
   origin.x + size - 1`, `origin.z .. origin.z + size - 1`). The mod's
   reported box for the criterion is the bounding box of the swept cells:
   `x, z` the footprint, `y0 = min { S(x, z) } - depth_below`, `y1 = max {
@@ -136,8 +141,10 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
   height_up - 1`; a cell in the bounding box that is outside a column's own
   sweep (a tall bump beside a low ground) is not part of the clear and is
   not removed. On flat ground every `S(x, z)` equals the one surface and the
-  box is the single-layer `S - depth_below .. S + height_up - 1` it always
-  was.
+  bounding box is `S - depth_below .. S + height_up - 1` — the surface anchor,
+  which is one layer below the feet-anchored `feet_y - depth_below ..
+  feet_y + height_up - 1` when the feet stand on the ground (feet 112, S 111:
+  sweep 108..114, not 109..115).
 - **The downward extent is counted from the column surface, not the feet.**
   `extra.depth_below` MUST count down from `S(x, z)` (the column's terrain
   surface), not from `feet_y`: on a canopy spawn with ground at y 113 the
@@ -197,14 +204,21 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
 
 #### Scenario: A canopy spawn clears the terrain at the column surfaces, not the leaves at the feet
 - GIVEN a mining clear with `extra.height` 7 (a 4-layer upward reading plus
-  `depth_below` 3) and `extra.feet_y` 118, on the o1 world: cherry leaves at
-  y 115..121, ground at y 113 in every footprint column
+  `depth_below` 3) and `extra.feet_y` 118, on the o1 world: cherry leaves and
+  village build at y 115..121, the ground at y 113 (a sample: y 113 holds 166
+  non-air cells of the 256 footprint columns, probe row `4ea2a2dc`), and 5
+  stray terrain cells in y 115..121 (3 stone, 2 dirt)
 - WHEN `BuildBehavior.start` runs
-- THEN each footprint column finds its own surface `S(x, z)` at y 113 and
-  sweeps `110..116` (`S - 3 .. S + 4 - 1`), not `115..121`
-- AND the reported box is `110..116` (the bounding box of the 256 column
-  sweeps) and at least 16 natural-terrain blocks are in it (the 2015 terrain
-  blocks of the 16x16 ground are reachable)
+- THEN a column whose surface `S(x, z)` is 113 sweeps `110..116` (`S - 3 .. S
+  + 4 - 1`), not `115..121`; a column whose own surface is one of the stray
+  cell layers (a terrain cell at y >= 115) sweeps from that layer, so the
+  bounding box top is at least 118, not 116
+- AND the bounding box is the top of the highest column sweep over the whole
+  footprint — at least 16 natural-terrain blocks are swept (the ground's
+  terrain below the feet plus the stray cells), well above the 5 the
+  feet-anchored 115..121 box held; the 2015 figure is the y 105..126 count
+  and is an UPPER BOUND only (the sweep is 110..116 on a y 113 column, so
+  terrain below 110 is not reached)
 - AND the leaves at the feet layer are skipped (not terrain) and stay standing
 
 #### Scenario: A stray terrain cell over the ground does not lift the box off the ground
@@ -227,17 +241,20 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
   it is NOT over the 110..119 bounding box, which would stay False forever
   because that column's 110..112 was never swept
 
-#### Scenario: Flat ground is unchanged from today
+#### Scenario: Flat ground shifts the box down one layer, and that is the model
 - GIVEN a mining clear on flat ground where the feet stand on the ground:
-  feet 112, every column's surface `S(x, z)` is 111 (the block under the
-  feet)
+  feet 112, the block under the feet is terrain, so every column's surface
+  `S(x, z)` is 111; `depth_below` 3, `height_up` 4 (`extra.height` 7)
 - WHEN `BuildBehavior.start` runs
-- THEN the box is `111 - 3 .. 111 + 4 - 1` = `108..114` — the same `feet_y -
-  depth_below .. feet_y + height - 1` box the feet anchor gave (feet 112,
-  depth_below 3, height 4 → 109..115 when S is the feet cell 112; on flat
-  ground S = feet - 1 gives 108..114)
-- AND the volume reaches the blocks under the feet exactly as the feet anchor
-  did
+- THEN each column sweeps `111 - 3 .. 111 + 4 - 1` = `108..114`
+- AND that is one layer below the feet-anchored box `feet_y - depth_below ..
+  feet_y + 4 - 1` = `109..115` that the pre-surface text gave for the same
+  GIVEN: the downward extent now counts from the terrain surface (111), not
+  from the feet cell (112), so the box starts at 108, not 109, and ends at
+  114, not 115 — the model deliberately differs from the feet anchor here,
+  and the 109..115 form is NOT the answer for this GIVEN
+- AND the scene still clears the terrain under and around the feet (108..114
+  holds the ground)
 
 #### Scenario: No terrain within the cap is a refusal, not a silent clear
 - GIVEN a mining clear whose column layers from the feet down to `feet_y -

@@ -112,3 +112,32 @@
   box keeps its anchor, completion on the swept cells (stray scenario: after the
   clear the criterion is True), planner writes no surface height.
 - [x] 3.4 `openspec validate mining-clear-terrain-only-below-feet --strict` rc 0.
+- [ ] 3.5 Reviewer blockers on `698635f`/`6b3f753` fixed in the same change:
+  (1) flat-ground body vs scenario aligned (surface anchor is one layer below
+  the feet anchor when the feet stand on the ground; sweep 108..114, not
+  109..115); (2) the canopy scenario's data matches the probe (y 113 holds 166
+  non-air of 256 columns; the 2015 count is an upper bound); (3) the l3
+  ground-reach and teleport scenarios no longer use the feet-anchored 109..115
+  numbers; (4) the code tasks below added.
+- [ ] 3.6 Code — `BuildBehavior.java` (surface anchor): at start, for a
+  synthesised mining clear (`collect=drops`, `clear_scope=terrain`, no order
+  box) read each of the 256 footprint columns from `feet_y` down to
+  `feet_y - CLEAR_MAX_DEPTH_BELOW` for the first `isNaturalTerrain` cell ->
+  `S(x, z)`; sweep each column `S(x, z) - depth_below .. S(x, z) + height_up -
+  1`; no terrain in any column within the cap -> fail the directive naming `no
+  terrain within cap`; teleport y stays `extra.feet_y`; order box and plain
+  clear took their existing paths.
+- [ ] 3.7 Code — `BuildBehavior.java` (terrain_left): after the clear, count the
+  natural-terrain blocks left in the mod's own per-column sweeps and put
+  `terrain_left` in the directive result.
+- [ ] 3.8 Code — `agent/plan_orchestrator.py`: the terrain criterion is
+  `terrain_left == 0` from the directive result, never a re-derived box; the
+  planner writes no `surface_y`; the per-column criterion clause is replaced by
+  the mod-reported count.
+- [ ] 3.9 Tests: per scenario (canopy spawn, stray cell over the ground at
+  116 over 113 collecting >= 16 and criterion True after the clear, flat
+  ground 108..114, no-terrain refusal, order box kept + feet teleport, planner
+  writes no surface height); a Java test for the per-column sweep with
+  `isNaturalTerrain` where the test harness allows, otherwise the existing
+  gap is stated plainly; mutation-check each new guard.
+- [ ] 3.10 Affected suites (bounded), then `rig send` the reviewed sha.

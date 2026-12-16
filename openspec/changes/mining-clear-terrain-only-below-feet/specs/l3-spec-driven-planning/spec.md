@@ -108,18 +108,23 @@ extent.
 
 A clear on a promoted `clear_area` plan is a **mining clear**: the player asked
 for the blocks on the island, so the volume it clears MUST reach the ground
-under the bot, not only the air in front of it. At synthesis the volume is the
-bot's feet cell extended downward by `extra.depth_below` cells and upward by
-`height` as before; a snap then moves it to the order's own box.
+under the bot, not only the air in front of it. At synthesis the volume is a
+per-column sweep from each column's terrain surface `S(x, z)` (found by the
+mod at start) downward by `extra.depth_below` cells and upward by the reading's
+`height` as before; a snap then moves it to the order's own box as-is.
 
 - **One model, stated once.** Two different facts are never derived from one
   another: **where the box is** and **where the bot's feet are**.
   - The directive origin is the **box minimum**
     (`x0 = feet.x - size/2`, `y0 = feet.y - depth_below`, `z0 = feet.z - size/2`)
     and the mod sweeps the directive's `extra.height` layers upward from it —
-    the swept box is `y = origin.y .. origin.y + extra.height - 1`. A clear
-    swept from the origin is the whole volume, for a plain clear and a mining
-    clear alike.
+    the swept box is `y = origin.y .. origin.y + extra.height - 1` — for a
+    plain clear and for a mining clear snapped to an order box. A synthesised
+    mining clear (no order box) is the exception: its `y0` is never the anchor
+    — the mod finds each column's terrain surface `S(x, z)` at start and
+    sweeps `S(x, z) - depth_below .. S(x, z) + height_up - 1` per column (see
+    the terrain-surface anchor requirement below and the bot-behaviors
+    delta's single box model).
   - The bot's **feet y is carried explicitly** as `extra.feet_y` (a string
     integer, the feet cell read at synthesis), and is the only source of a
     teleport y. It MUST NEVER be derived from `origin.y` and `depth_below`:
@@ -136,8 +141,9 @@ bot's feet cell extended downward by `extra.depth_below` cells and upward by
     a teleport formula. The mod reads `extra.clear_scope`, `extra.depth_below`
     and `extra.feet_y`.
   - The upward extent is unchanged (a plain clear of `height` 4 at feet 112
-    covers 112..115; a mining clear with `depth_below` 3 and `height` 4 covers
-    109..115, feet still at 112, `extra.feet_y` = 112).
+    covers 112..115; a synthesised mining clear with `depth_below` 3 and
+    height_up 4 sweeps `S(x, z) - 3 .. S(x, z) + 4 - 1` per column, feet still
+    at 112, `extra.feet_y` = 112; the planner writes no surface y).
 - The directive carries `extra.depth_below` (a positive integer, as a string)
   measured in layers below the feet cell, clamped to `CLEAR_AREA_MAX_DEPTH = 8`
   — the same "smaller of the model's number and the cap" rule as `height`,
@@ -234,22 +240,24 @@ bot's feet cell extended downward by `extra.depth_below` cells and upward by
 #### Scenario: A mining clear's volume reaches the ground below the feet
 - GIVEN a plan promoted from a `clear_area` reading with `size` 16, `height` 4
   and `depth_below` 3
-- AND the bot stands at a readable position at feet y 112 with ground at y 111
+- AND the bot stands at a readable position at feet y 112 with the ground
+  surface at y 111 in every column
 - WHEN the plan is promoted and the subtask's directives are produced at exec time
 - THEN the dispatched `BUILD clear` carries `extra.clear_scope = "terrain"`,
-  `extra.depth_below = "3"`, `extra.feet_y = "112"` and origin `y0 = 109`
-  (feet 112 - 3)
-- AND `extra.height` is 7 (the box's own height: 4 above the feet + 3 below),
-  so the mod sweeps 7 layers and the volume is 109..115
+  `extra.depth_below = "3"`, `extra.feet_y = "112"` and `extra.height = 7`
+  (height_up 4 + depth_below 3); the planner writes no surface y and the
+  directive's origin is the box minimum the mod finds from the surface
+- AND the mod finds `S(x, z)` = 111 in every column and sweeps
+  `S - 3 .. S + 4 - 1` = 108..114 (7 layers), not the feet-anchored 109..115
 - AND the clear removes the terrain cells at the feet layer and down to
-  `depth_below` layers below it
+  `depth_below` layers below the surface it stands on
 
 #### Scenario: The clear's teleport stays on the standing surface, not the box bottom
-- GIVEN a mining clear whose box reaches `depth_below` 3 layers below the bot's
-  feet (feet at `y` 112, origin 109, box 109..115)
+- GIVEN a mining clear whose per-column sweep reaches `depth_below` 3 layers
+  below the bot's feet (feet at `y` 112, ground surface 111, sweep 108..114)
 - WHEN the bot is teleported clear of the footprint at start
-- THEN the bot's landing y is `extra.feet_y` (112), NOT the box's lowest layer
-  (109)
+- THEN the bot's landing y is `extra.feet_y` (112), NOT the sweep's lowest
+  layer (108)
 - AND the bot is not placed inside the stone the volume is about to remove
 - AND the same rule holds for the synthesised path and the planner's own
   `BUILD clear` path ("A teleport for a mining clear lands at the carried feet y", bot-behaviors)
@@ -308,17 +316,21 @@ bot's feet cell extended downward by `extra.depth_below` cells and upward by
 
 #### Scenario: A canopy spawn's mining clear is anchored at the column surfaces, not the feet
 - GIVEN the o1 world: the bot's feet at y 118 on cherry leaves (y 115..121
-  leaves and village build), the ground surface at y 113 in every column
+  leaves and village build), the ground at y 113 (a sample: y 113 holds 166
+  non-air cells of the 256 columns, probe row `4ea2a2dc`), and 5 stray terrain
+  cells in y 115..121
 - AND a promoted `clear_area` reading with `size` 16, `height` 4 and
   `depth_below` 3
 - WHEN the plan is dispatched and `BuildBehavior.start` runs
-- THEN each column finds its surface `S(x, z)` = 113 and sweeps y 110..116
-  (`S - 3 .. S + 4 - 1`), NOT the feet-anchored 115..121; the reported box
-  is 110..116
+- THEN a column whose surface `S(x, z)` is 113 sweeps y 110..116 (`S - 3 .. S
+  + 4 - 1`), NOT the feet-anchored 115..121; a column whose own surface is a
+  stray cell layer (y >= 115) sweeps from that layer, so the bounding box top
+  is at least 118, not 116
 - AND the directive carries `depth_below` 3 (now counted from the column
   surface, not from the feet) and the sweep holds well over 16 natural-terrain
-  cells (the ground y 105..114 holds 2015) so the o1 "mined >= 16" bar is
-  reachable
+  cells — the ground's terrain below the feet plus the stray cells (the 2015
+  figure is the y 105..126 count, an upper bound; terrain below the sweep's
+  110 is not reached) so the o1 "mined >= 16" bar is reachable
 - AND the leaves and the village build above the surface are not cleared
   (skipped by the terrain boundary, not by the box)
 
@@ -344,9 +356,9 @@ bot's feet cell extended downward by `extra.depth_below` cells and upward by
 - GIVEN the o1 world and the same reading as above
 - WHEN the subtask's completion is evaluated
 - THEN the terrain criterion covers the cells the mod actually swept (per
-  column `S(x, z) - 3 .. S(x, z) + 4 - 1` = y 110..116 on flat ground), not
-  the pre-surface feet anchor y 115..121, and never the bounding box of the
-  sweeps when columns differ
+  column `S(x, z) - 3 .. S(x, z) + 4 - 1`; on flat ground at S 113 that is
+  110..116), not the pre-surface feet anchor y 115..121, and never the
+  bounding box of the sweeps when columns differ
 - AND a criterion written for the feet-anchored box MUST NOT report the
   subtask complete while the surface sweep is the one that was built
 - AND when the mod refuses at start (`no terrain within cap`, nothing removed)

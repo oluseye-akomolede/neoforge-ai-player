@@ -49,8 +49,10 @@ same discriminator the collect mark uses, never order text) is marked as a
    origin (a synthesised mining clear: per column from its surface `S(x, z)`:
    `S(x, z) - depth_below .. S(x, z) + height_up - 1`, with the reported box
    `y0 = min S(x, z) - depth_below .. y1 = max S(x, z) + height_up - 1`). On
-   flat ground every `S(x, z)` equals one surface and the box is the single-layer
-   `S - depth_below .. S + height - 1`. The downward extent is the new key
+   flat ground every `S(x, z)` equals one surface and the bounding box is the
+   single-layer `S - depth_below .. S + height_up - 1` — one layer below the
+   feet-anchored box when the feet stand on the ground (feet 112, S 111: sweep
+   108..114, not 109..115). The downward extent is the new key
    `extra.depth_below` (never `extra.depth`, which is and stays the z-extent),
    counted down from the column surface the mod found for a synthesised mining clear
    (a hint for an order box). The bot's real feet y is carried explicitly as
