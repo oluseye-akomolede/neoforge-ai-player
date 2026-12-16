@@ -68,14 +68,17 @@
   loose grounds, skips built cells without failing, and completes when no
   terrain remains; `start` teleports the bot clear of the footprint using the
   carried **`extra.feet_y`** (the bot's real feet y), NOT `dy` and never
-  `origin.y + depth_below`, with a scenario test; drops as the
-  collect requirement says. Plain clear unchanged.
+  `origin.y + depth_below`, with a scenario test; a mining clear with no
+  usable `feet_y` fails the directive naming `feet_y missing` (plain clear
+  keeps the `origin.y` fallback); drops as the collect requirement says.
+  Plain clear unchanged.
 - [x] 2.4 Tests: agent (`test_clear_area_collect.py` + terrain depth/marks
   cases: runner-shaped, synthesised and planner's-own, clamp/default, plain
   clear unchanged, criteria derivation, `depth_below` not the z-extent,
   order-volume snap) and Java (`BuildBehaviorClearCollectTest` or a sibling:
   one-origin volume range, terrain classification, built-block skip, completion
-  on terrain, plain clear, teleport lands at feet y not box bottom). Run bounded: Gradle `-Xmx2g`,
+  on terrain, plain clear, teleport lands at feet y not box bottom,
+  missing-feet_y refusal). Run bounded: Gradle `-Xmx2g`,
   `--max-workers=2`, `nice -n 19`; Python under `(ulimit -v 4194304; nice -n 19
   python3 -m unittest …)`.
 - [x] 2.5 Mutants, each run and restored (md5 == HEAD): drop the `clear_scope`

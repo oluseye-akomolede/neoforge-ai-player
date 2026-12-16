@@ -161,7 +161,11 @@ bot's feet cell extended downward by `extra.depth_below` cells and upward by
   the footprint (`dx - 2` is two blocks clear of the box's min x). A plain clear
   (no `clear_scope`) keeps the feet-cell upward-only anchor and its "never
   include the block the bot stands on" rule unchanged (and its `dy` is already
-  the feet cell, with no `feet_y` field).
+  the feet cell, with no `feet_y` field). A mining clear that carries NO
+  usable `extra.feet_y` MUST NOT start: the mod fails the directive before any
+  block is touched, naming `feet_y missing` (its origin is the box minimum, so
+  the `origin.y` fallback would bury the bot) — the synthesis-time `feet_y`
+  contract is therefore hard, not best-effort.
 - **The order's box wins as-is.** The order-named-volume snap
   (`_apply_order_volume`) applies to a mining clear the same way it applies to
   every other clear: when the order names the box, the order's coordinates and

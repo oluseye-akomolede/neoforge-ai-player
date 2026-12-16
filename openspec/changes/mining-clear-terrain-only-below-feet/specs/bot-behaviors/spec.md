@@ -16,7 +16,10 @@ same one clear mode already sweeps, extended downward.
   clear's `extra.height` is the existing upward height plus `extra.depth_below`
   (the layers **below the feet**, clamped to `CLEAR_AREA_MAX_DEPTH = 8`,
   default `CLEAR_AREA_DEFAULT_DEPTH = 3`); after an order-volume snap it is the
-  order's box height as-is (`_apply_order_volume`). The mod reads
+  order's box height as-is (`_apply_order_volume`). A mining clear sweeps
+  exactly `extra.height` layers — the plain-clear floor of 3 MUST NOT lift a
+  snapped box of 1 or 2 layers (the order box above the feet snaps with
+  `depth_below` 0; a height of 2 is swept as 2, never 3). The mod reads
   `extra.clear_scope`, `extra.depth_below` (a hint only) and `extra.feet_y`;
   it MUST NOT read `extra.depth` for the downward extent (that key is the
   z-extent).
@@ -28,9 +31,13 @@ same one clear mode already sweeps, extended downward.
   depth_below`: once an order box has moved the origin that sum is not the
   feet cell (a box 40..55 with feet 64 gives 48, underground inside the box;
   a box 116..121 above the feet gives 116, inside the volume). The teleport is
-  to `(dx - 2, extra.feet_y, dz - 2)`, x/z outside the footprint. For a plain
-  clear (no `clear_scope` marker, no `feet_y` field) the anchor and the
-  no-below-feet rule SHALL be unchanged (its `dy` is the feet cell).
+  to `(dx - 2, extra.feet_y, dz - 2)`, x/z outside the footprint. A mining
+  clear that carries NO usable `extra.feet_y` MUST NOT start: it MUST fail the
+  directive before any block is touched, with a failure reason naming
+  `feet_y missing` — the origin is the box minimum, so falling back to it
+  would still bury the bot. For a plain clear (no `clear_scope` marker, no
+  `feet_y` field) the anchor and the no-below-feet rule SHALL be unchanged
+  (its `dy` is the feet cell, and it keeps the `origin.y` fallback).
 - The clear computes and delivers the drops of each removed block exactly as
   the `collect` requirement says (`Block.getDrops(…, player.getMainHandItem())`
   → `BotPlayer.deliverTo`, counted in `items_collected` only for what was
@@ -44,12 +51,27 @@ same one clear mode already sweeps, extended downward.
   below it)
 - AND the cells at the feet layer (112) and down to 109 are in the sweep
 
+#### Scenario: A short snapped box above the feet is swept as-is
+- GIVEN a mining clear snapped to an order box 116..117 (height 2) with the
+  feet at 64, so `extra.depth_below` is 0
+- WHEN the clear volume is built
+- THEN it sweeps 2 layers (116 and 117), not 3 — the plain-clear floor of 3
+  MUST NOT lift a mining clear's snapped height
+
 #### Scenario: The mining clear's teleport does not bury the bot
 - GIVEN a mining clear whose directive origin is `y` = feet `- depth_below`
 - WHEN `BuildBehavior.start` teleports the bot clear of the footprint
 - THEN the bot's y is `extra.feet_y` (the feet cell), not the directive's
   origin y and not `origin.y + depth_below` when an order box moved the origin
 - AND the bot is not placed inside the stone the volume is about to remove
+
+#### Scenario: A mining clear without feet_y refuses to start
+- GIVEN a `BUILD clear` with `extra.clear_scope = "terrain"` and `collect =
+  "drops"` but no (or an unusable) `extra.feet_y`
+- WHEN `BuildBehavior.start` runs
+- THEN the directive fails with reason `feet_y missing` and no block is removed
+- AND a plain clear with no `feet_y` still starts, anchored on its `dy`
+  (the feet cell)
 
 #### Scenario: The downward extent is clamped to the cap
 - GIVEN `extra.depth_below` 40
@@ -116,6 +138,6 @@ name; `sculk_replaceable_world_gen` MUST NOT be the boundary (it contains
   `minecraft:netherrack`, `minecraft:basalt` or `minecraft:blackstone`
 - WHEN the mining clear classifies the cell
 - THEN it is treated as terrain
-- AND a cell whose block is in none of those tags and is not one of those six
-  blocks (a plank, a stone brick, a deepslate brick) is treated as built and
-  skipped
+- AND a cell whose block is in none of those tags and is not one of the three
+  loose ground blocks (`gravel`, `soul_soil`, `clay`) (a plank, a stone brick,
+  a deepslate brick) is treated as built and skipped
