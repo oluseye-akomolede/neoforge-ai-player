@@ -154,12 +154,23 @@ before.
   `extra.depth` (z-extent) as today, and re-derives
   `depth_below = clamp(feet_y - order_volume.y, 0, CLEAR_AREA_MAX_DEPTH)` — 0
   when the order box starts at or above the feet, capped at 8 below them.
-  `extra.height` is then the remainder of the order box above the feet cell,
-  `order_volume.height - depth_below` (never the raw order height, which would
-  sweep `depth_below` layers past `y1`) — so within those bounds the box's
-  bottom is the order's `y0` and its top is `y1` (a clamp that hits 0 lifts
-  the bottom to the feet cell; a cap at 8 stops it short of a deeper `y0`);
-  it MUST NOT drop `depth_below`.
+  `extra.height` is then the part of the order box **above the feet cell**:
+  `extra.height = order_volume.height - depth_below`, the order box's own
+  height minus the layers now below the feet. With `depth_below =
+  clamp(feet_y - order_volume.y, 0, CLEAR_AREA_MAX_DEPTH)` this is:
+  `order_volume.height - (feet_y - order_volume.y)` while the clamp is not
+  hit (a box 59..64, 6 tall, with the feet at 64 gives `depth_below` 5 and
+  `height` 1 — the box ends at the feet cell), `order_volume.height` when
+  `depth_below` clamps to 0 (the order box starts at or above the feet, so
+  the whole box is above the feet cell and the sweep is exactly the order's
+  box), and `order_volume.height - CLEAR_AREA_MAX_DEPTH` when the cap at 8
+  bites (the box's bottom stops at `feet_y - 8` and its top stays `y1` — a
+  box 40..55, 16 tall, with the feet at 64 gives `depth_below` 8 and
+  `height` 8). The mod's sweep of `height + depth_below` layers from the
+  origin is therefore always the order's `order_volume.height`, so the box's
+  top is always the order's `y1`. It MUST NOT use the raw order height as
+  `height` (that would sweep `depth_below` layers past `y1`) and MUST NOT
+  drop `depth_below`.
   Because a mining clear's `height` is `vertical_extent - depth_below`, a snap
   that compared the raw `height` to the order's `y1 - y0 + 1` would not fire;
   the comparison MUST use `height + depth_below`.
@@ -217,6 +228,32 @@ before.
 - THEN the origin is the order's min corner and the box is 116..123
 - AND `extra.depth_below` is `clamp(feet_y - 116, 0, 8)`, and the z-extent key
   `extra.depth` still holds the order's z-extent
+- AND `extra.height` is `order_volume.height - depth_below` so the box top
+  stays 123 whatever the clamp did to the bottom
+
+#### Scenario: A snapped height stays the box top when a clamp bites
+- GIVEN a mining clear snapped to an order box 6 layers tall from `y0` 59 to
+  `y1` 64, with the bot's feet at y 64 (so `feet_y - y0` is 5, inside the cap)
+- WHEN `_apply_order_volume` snaps the directive
+- THEN `extra.depth_below` is 5 and `extra.height` is `order_volume.height
+  - depth_below` = 1 (one layer above the feet cell), so the sweep is
+  59..64 and ends at `y1` — NOT the raw order height 6, which would sweep
+  59..69
+- AND for a deeper order box from `y0` 40 to `y1` 55 (16 tall) with the feet
+  at y 64 (feet_y - y0 = 24, capped at 8): `extra.depth_below` is 8, the
+  origin is 40, and `extra.height` is `order_volume.height - depth_below`
+  = 16 - 8 = 8, so the sweep is 40..55 — the top is still `y1`, and the
+  cap's effect is the bottom only
+
+#### Scenario: A snap where the order box starts above the feet keeps the whole box above the feet
+- GIVEN a mining clear snapped to an order box from `y0` 116 to `y1` 121 (6
+  layers tall) with the bot's feet at y 64 (the box is above the bot)
+- WHEN `_apply_order_volume` snaps the directive
+- THEN `extra.depth_below` is `clamp(64 - 116, 0, 8)` = 0 (nothing below the
+  feet belongs to the order's box)
+- AND `extra.height` is `order_volume.height` = 6 — when `depth_below` is
+  clamped to 0 the whole box is above the feet cell, the height is the
+  order box's own height and the sweep is 116..121
 
 #### Scenario: Completion of a mining clear is judged on terrain, not every cell air
 - GIVEN a mining clear on a promoted `clear_area` plan
