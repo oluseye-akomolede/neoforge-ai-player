@@ -327,14 +327,15 @@ mod at start) downward by `extra.depth_below` cells and upward by the reading's
   leaves and village build), the ground at y 113 (a sample: y 113 holds 166
   non-air cells of the 256 columns, probe row `4ea2a2dc`; the column surfaces
   in the ground-column sample are 109..113, not all 113), and 5 stray terrain
-  cells somewhere in y 115..116 (the probe records only the region-A counts)
+  cells somewhere in y 115..121 (the probe records only the region-A counts in
+  y 115..121, not their y)
 - AND a promoted `clear_area` reading with `size` 16, `height` 4 and
   `depth_below` 3
 - WHEN the plan is dispatched and `BuildBehavior.start` runs
 - THEN a column whose surface `S(x, z)` is 113 sweeps y 111..117 (`S - 3 + 1
   .. S + 4`), NOT the feet-anchored 115..121; a column whose own surface is a
-  stray cell layer (y >= 116) sweeps from that layer, so the bounding box top
-  is at least 120, not 117 (a stray at y 115 gives a top of 119, a stray at
+  stray cell layer (y >= 115) sweeps from that layer, so the bounding box top
+  is at least 119, not 117 (a stray at y 115 gives a top of 119, a stray at
   y 116 a top of 120)
 - AND the directive carries `depth_below` 3 (now counted from the column
   surface, not from the feet) and the sweep holds well over 16 natural-terrain

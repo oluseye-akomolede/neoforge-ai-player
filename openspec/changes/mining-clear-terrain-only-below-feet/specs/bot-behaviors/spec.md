@@ -214,13 +214,13 @@ and anchor each column on it; the planner MUST NOT guess a surface height.
   village build at y 115..121, the ground at y 113 (a sample: y 113 holds 166
   non-air cells of the 256 footprint columns, probe row `4ea2a2dc`; the
   column surfaces in the ground-column sample are 109..113, not all 113), and
-  5 stray terrain cells somewhere in y 115..116 (3 stone, 2 dirt — the probe
-  records only the region-A counts, not their y)
+  5 stray terrain cells somewhere in y 115..121 (3 stone, 2 dirt — the probe
+  records only the region-A counts in y 115..121, not their y)
 - WHEN `BuildBehavior.start` runs
 - THEN a column whose surface `S(x, z)` is 113 sweeps `111..117` (`S - 3 + 1
   .. S + 4`), not `115..121`; a column whose own surface is one of the stray
-  cell layers (a terrain cell at y >= 116) sweeps from that layer, so the
-  bounding box top is at least 120, not 117 (a stray at y 115 gives a top of
+  cell layers (a terrain cell at y >= 115) sweeps from that layer, so the
+  bounding box top is at least 119, not 117 (a stray at y 115 gives a top of
   119, a stray at y 116 a top of 120)
 - AND the bounding box is the top of the highest column sweep over the whole
   footprint — at least 16 natural-terrain blocks are swept (the ground's
