@@ -108,21 +108,36 @@ extent.
 
 A clear on a promoted `clear_area` plan is a **mining clear**: the player asked
 for the blocks on the island, so the volume it clears MUST reach the ground
-under the bot, not only the air in front of it. The volume is the bot's feet
-cell extended downward by `extra.depth_below` cells and upward by `height` as
-before.
+under the bot, not only the air in front of it. At synthesis the volume is the
+bot's feet cell extended downward by `extra.depth_below` cells and upward by
+`height` as before; a snap then moves it to the order's own box.
 
-- **One model, stated once.** The directive origin is the **box minimum**
-  (`x0 = feet.x - size/2`, `y0 = feet.y - depth_below`, `z0 = feet.z - size/2`).
-  The mod sweeps `height + depth_below` layers from the origin upward — the
-  existing `height` layers **above the feet** plus the `depth_below` layers
-  **below the feet** — so the box is
-  `y = origin.y .. origin.y + height + depth_below - 1` and the **feet cell is
-  `origin.y + depth_below`**. The upward extent is unchanged (a plain clear of
-  `height` 4 at feet 112 covers 112..115; a mining clear with `depth_below` 3
-  and `height` 4 covers 109..115, feet still at 112). The mod reads
-  `extra.clear_scope` and `extra.depth_below`; it derives the feet y as
-  `origin.y + depth_below` and **needs no extra field** for it.
+- **One model, stated once.** Two different facts are never derived from one
+  another: **where the box is** and **where the bot's feet are**.
+  - The directive origin is the **box minimum**
+    (`x0 = feet.x - size/2`, `y0 = feet.y - depth_below`, `z0 = feet.z - size/2`)
+    and the mod sweeps the directive's `extra.height` layers upward from it —
+    the swept box is `y = origin.y .. origin.y + extra.height - 1`. A clear
+    swept from the origin is the whole volume, for a plain clear and a mining
+    clear alike.
+  - The bot's **feet y is carried explicitly** as `extra.feet_y` (a string
+    integer, the feet cell read at synthesis), and is the only source of a
+    teleport y. It MUST NEVER be derived from `origin.y` and `depth_below`:
+    once the order's box wins (see the snap requirement) the origin can be the
+    order's `y0` with a clamp-limited `depth_below`, so `origin.y +
+    depth_below` is neither the feet cell nor even inside the bot's standing
+    surface (an order box 40..55 with the feet at 64 and `depth_below` 8 gives
+    40 + 8 = 48, underground in the stone the clear is about to remove; an
+    order box above the feet with `depth_below` 0 gives the origin 116, inside
+    the volume, not feet 64).
+  - `extra.depth_below` is a **hint** of how many layers the box holds below
+    the feet (`clamp(feet_y - origin.y, 0, 8)`), for the terrain/volume
+    reasoning and the snap; it is not an anchor and the mod MUST NOT use it in
+    a teleport formula. The mod reads `extra.clear_scope`, `extra.depth_below`
+    and `extra.feet_y`.
+  - The upward extent is unchanged (a plain clear of `height` 4 at feet 112
+    covers 112..115; a mining clear with `depth_below` 3 and `height` 4 covers
+    109..115, feet still at 112, `extra.feet_y` = 112).
 - The directive carries `extra.depth_below` (a positive integer, as a string)
   measured in layers below the feet cell, clamped to `CLEAR_AREA_MAX_DEPTH = 8`
   — the same "smaller of the model's number and the cap" rule as `height`,
@@ -139,41 +154,30 @@ before.
   volume. Before the clear starts, the bot MUST be teleported clear of the
   footprint — the same attended-position rule every `BUILD` already uses — so
   the bot never drops into the hole it is digging. The teleport's **y MUST be
-  the original feet cell** (`origin.y + depth_below`, computed by the mod),
-  NOT the directive's origin y: for a mining clear the origin is the lowest
-  layer below the feet, so reusing `dy` would place the bot `depth_below` layers
-  underground, inside the stone it is about to remove. The teleport is to
-  `(dx - 2, origin.y + depth_below, dz - 2)`. A plain clear (no `clear_scope`)
-  keeps the feet-cell upward-only anchor and its "never include the block the
-  bot stands on" rule unchanged (and its `dy` is already the feet cell).
-- The order-named-volume snap (`_apply_order_volume`) MUST apply to a mining
-  clear's volume the same way: when the order names the box, the order's
-  coordinates win and the extent matches the box the order stated. A mining
-  clear's vertical extent is `height + depth_below`; the snap matches `size`
-  and that vertical extent against the order's box, writes `extra.size` and
-  `extra.depth` (z-extent) as today, and re-derives
-  `depth_below = clamp(feet_y - order_volume.y, 0, CLEAR_AREA_MAX_DEPTH)` — 0
-  when the order box starts at or above the feet, capped at 8 below them.
-  `extra.height` is then the part of the order box **above the feet cell**:
-  `extra.height = order_volume.height - depth_below`, the order box's own
-  height minus the layers now below the feet. With `depth_below =
-  clamp(feet_y - order_volume.y, 0, CLEAR_AREA_MAX_DEPTH)` this is:
-  `order_volume.height - (feet_y - order_volume.y)` while the clamp is not
-  hit (a box 59..64, 6 tall, with the feet at 64 gives `depth_below` 5 and
-  `height` 1 — the box ends at the feet cell), `order_volume.height` when
-  `depth_below` clamps to 0 (the order box starts at or above the feet, so
-  the whole box is above the feet cell and the sweep is exactly the order's
-  box), and `order_volume.height - CLEAR_AREA_MAX_DEPTH` when the cap at 8
-  bites (the box's bottom stops at `feet_y - 8` and its top stays `y1` — a
-  box 40..55, 16 tall, with the feet at 64 gives `depth_below` 8 and
-  `height` 8). The mod's sweep of `height + depth_below` layers from the
-  origin is therefore always the order's `order_volume.height`, so the box's
-  top is always the order's `y1`. It MUST NOT use the raw order height as
-  `height` (that would sweep `depth_below` layers past `y1`) and MUST NOT
-  drop `depth_below`.
-  Because a mining clear's `height` is `vertical_extent - depth_below`, a snap
-  that compared the raw `height` to the order's `y1 - y0 + 1` would not fire;
-  the comparison MUST use `height + depth_below`.
+  `extra.feet_y`** — the bot's real feet y, set at synthesis — and NEVER
+  `origin.y` (the box bottom) or `origin.y + depth_below`: the latter is not
+  the feet cell once an order box has moved the origin (see the one-model
+  bullet). The teleport is to `(dx - 2, extra.feet_y, dz - 2)` — x and z outside
+  the footprint (`dx - 2` is two blocks clear of the box's min x). A plain clear
+  (no `clear_scope`) keeps the feet-cell upward-only anchor and its "never
+  include the block the bot stands on" rule unchanged (and its `dy` is already
+  the feet cell, with no `feet_y` field).
+- **The order's box wins as-is.** The order-named-volume snap
+  (`_apply_order_volume`) applies to a mining clear the same way it applies to
+  every other clear: when the order names the box, the order's coordinates and
+  extent win. The snap matches `size` and the directive's vertical extent
+  (`extra.height`) against the order's box, writes `extra.size`, `extra.depth`
+  (z-extent) and `extra.height = order_volume.height` as today, and re-derives
+  `depth_below = clamp(feet_y - order_volume.y, 0, CLEAR_AREA_MAX_DEPTH)` (0
+  when the order box starts at or above the feet, capped at 8 below them) as a
+  hint only. The swept box is then exactly the order's `y0 .. y1` — the
+  order's own `height`, never reduced and never extended, whatever the clamp
+  did. It MUST NOT drop `depth_below` or `feet_y`.
+  The teleport y is the bot's real feet y from `extra.feet_y` and is never
+  recomputed from the snapped origin: the bot stands at `(dx - 2, feet_y,
+  dz - 2)`, x/z outside the footprint and the feet cell unchanged (a box
+  40..55 with feet at 64 lands the bot at 64, not 48; a box 116..121 with
+  feet at 64 lands the bot at 64, not 116).
 - When the bot's position cannot be read at exec time, a mining clear's
   synthesis MUST NOT place a box anchored on a guessed origin (the existing
   `clear_area` rule stands); the downward extent is only applied once the
@@ -185,9 +189,10 @@ before.
 - AND the bot stands at a readable position at feet y 112 with ground at y 111
 - WHEN the plan is promoted and the subtask's directives are produced at exec time
 - THEN the dispatched `BUILD clear` carries `extra.clear_scope = "terrain"`,
-  `extra.depth_below = "3"` and origin `y0 = 109` (feet 112 - 3)
-- AND its volume is 109..115 (height 4 above the feet, 3 below it, 7 layers
-  from the origin)
+  `extra.depth_below = "3"`, `extra.feet_y = "112"` and origin `y0 = 109`
+  (feet 112 - 3)
+- AND `extra.height` is 7 (the box's own height: 4 above the feet + 3 below),
+  so the mod sweeps 7 layers and the volume is 109..115
 - AND the clear removes the terrain cells at the feet layer and down to
   `depth_below` layers below it
 
@@ -195,11 +200,11 @@ before.
 - GIVEN a mining clear whose box reaches `depth_below` 3 layers below the bot's
   feet (feet at `y` 112, origin 109, box 109..115)
 - WHEN the bot is teleported clear of the footprint at start
-- THEN the bot's landing y is the original feet y (112 = `origin.y + 3`), NOT
-  the box's lowest layer (109)
+- THEN the bot's landing y is `extra.feet_y` (112), NOT the box's lowest layer
+  (109)
 - AND the bot is not placed inside the stone the volume is about to remove
 - AND the same rule holds for the synthesised path and the planner's own
-  `BUILD clear` path
+  `BUILD clear` path ("A teleport for a mining clear lands at the carried feet y", bot-behaviors)
 
 #### Scenario: A reading's downward depth is clamped, never enlarged
 - GIVEN a `clear_area` reading with `depth_below` 40
@@ -222,38 +227,36 @@ before.
 - AND the block the bot stands on and the cells below it are NOT in the volume
 
 #### Scenario: The order-named box wins for a mining clear
-- GIVEN a mining clear whose `size` is 16 and `height + depth_below` is 8
+- GIVEN a mining clear whose `size` is 16 and whose box is 8 layers tall
+  (`extra.height` 8)
 - AND the order names a box from `y0` 116 to `y1` 123
 - WHEN `_apply_order_volume` snaps the directive
 - THEN the origin is the order's min corner and the box is 116..123
-- AND `extra.depth_below` is `clamp(feet_y - 116, 0, 8)`, and the z-extent key
+- AND `extra.depth_below` is `clamp(feet_y - 116, 0, 8)` and the z-extent key
   `extra.depth` still holds the order's z-extent
-- AND `extra.height` is `order_volume.height - depth_below` so the box top
-  stays 123 whatever the clamp did to the bottom
+- AND `extra.height` is `order_volume.height` = 8, so the sweep is exactly the
+  order's box whatever the clamp did to `depth_below`
 
-#### Scenario: A snapped height stays the box top when a clamp bites
-- GIVEN a mining clear snapped to an order box 6 layers tall from `y0` 59 to
-  `y1` 64, with the bot's feet at y 64 (so `feet_y - y0` is 5, inside the cap)
-- WHEN `_apply_order_volume` snaps the directive
-- THEN `extra.depth_below` is 5 and `extra.height` is `order_volume.height
-  - depth_below` = 1 (one layer above the feet cell), so the sweep is
-  59..64 and ends at `y1` — NOT the raw order height 6, which would sweep
-  59..69
-- AND for a deeper order box from `y0` 40 to `y1` 55 (16 tall) with the feet
-  at y 64 (feet_y - y0 = 24, capped at 8): `extra.depth_below` is 8, the
-  origin is 40, and `extra.height` is `order_volume.height - depth_below`
-  = 16 - 8 = 8, so the sweep is 40..55 — the top is still `y1`, and the
-  cap's effect is the bottom only
+#### Scenario: A snapped clear teleports to the bot's real feet y when the cap bites
+- GIVEN a mining clear snapped to a deep order box from `y0` 40 to `y1` 55 (16
+  layers tall) with the bot's feet at y 64 (so `feet_y - y0` is 24, capped)
+- WHEN `_apply_order_volume` snaps the directive and `BuildBehavior.start`
+  teleports the bot clear of the footprint
+- THEN `extra.depth_below` is 8 (the cap; a hint only) and `extra.height` is 16
+  — the sweep is 40..55
+- AND the teleport y is `extra.feet_y` = 64: the bot lands at 64, **outside**
+  the 40..55 volume, NOT at `origin.y + depth_below` = 48 (underground, inside
+  the box)
 
-#### Scenario: A snap where the order box starts above the feet keeps the whole box above the feet
+#### Scenario: A snapped clear teleports to the bot's real feet y when the box is above the feet
 - GIVEN a mining clear snapped to an order box from `y0` 116 to `y1` 121 (6
   layers tall) with the bot's feet at y 64 (the box is above the bot)
-- WHEN `_apply_order_volume` snaps the directive
-- THEN `extra.depth_below` is `clamp(64 - 116, 0, 8)` = 0 (nothing below the
-  feet belongs to the order's box)
-- AND `extra.height` is `order_volume.height` = 6 — when `depth_below` is
-  clamped to 0 the whole box is above the feet cell, the height is the
-  order box's own height and the sweep is 116..121
+- WHEN `_apply_order_volume` snaps the directive and `BuildBehavior.start`
+  teleports the bot clear of the footprint
+- THEN `extra.depth_below` is `clamp(64 - 116, 0, 8)` = 0 and `extra.height` is
+  `order_volume.height` = 6 — the sweep is 116..121
+- AND the teleport y is `extra.feet_y` = 64: the bot lands at 64, **outside**
+  the 116..121 volume, NOT at the origin 116 (inside it)
 
 #### Scenario: Completion of a mining clear is judged on terrain, not every cell air
 - GIVEN a mining clear on a promoted `clear_area` plan

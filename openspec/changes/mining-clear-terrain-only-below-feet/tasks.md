@@ -7,11 +7,14 @@
   and `extra.depth_below` (clamped to `CLEAR_AREA_MAX_DEPTH = 8`, default
   `CLEAR_AREA_DEFAULT_DEPTH = 3`) — a new key, never `extra.depth`, which stays
   the z-extent — so its volume reaches below the feet cell as well as above.
-  One model: origin is the box minimum, the sweep is `height + depth_below`
-  layers upward, feet = `origin.y + depth_below`. The teleport y is the feet
-  cell (`origin.y + depth_below`), NOT `dy` (which would bury the bot). The
-  order-volume snap matches `height + depth_below` and re-derives `depth_below`.
-  A plain clear keeps the feet-cell upward-only anchor.
+  One model: origin is the box minimum, `extra.height` is the box's own height
+  (`height + depth_below` at synthesis, the order box's height as-is after a
+  snap), and the mod sweeps exactly `extra.height` layers upward. The bot's
+  real feet y is carried explicitly as `extra.feet_y` (set at synthesis) and is
+  the only source of the teleport y, NEVER `origin.y + depth_below` (not the
+  feet cell once an order box moves the origin) and never `dy`. The
+  order-volume snap matches `size` and `height` and re-derives `depth_below` as
+  a hint. A plain clear keeps the feet-cell upward-only anchor and `dy`.
 - [x] 1.3 State the boundary in `bot-behaviors`: a `clear_scope = "terrain"`
   clear removes natural terrain only, decided by the vanilla block tags
   (`base_stone_overworld`, `base_stone_nether`, `dirt`, `sand`, the eight
@@ -50,22 +53,22 @@
   `extra.depth` (z-extent) untouched. The directive origin is the box minimum
   (`y0 = feet.y - depth_below`). Keep both marks through `_repair_directive`
   and `_apply_order_volume`; `_apply_order_volume` matches
-  `height + depth_below` and re-derives `depth_below`.
+  `size` and `height` and re-derives `depth_below` as a hint, taking the order box as-is.
 - [x] 2.1b `_rewrite_clear_area`: place the synthesised clear at
-  `y0 = feet.y - depth_below` and extend the sweep by `height + depth_below`
-  layers so the upward extent is unchanged.
+  `y0 = feet.y - depth_below`, set `extra.height = height + depth_below` (the
+  box's own height), `extra.depth_below` and `extra.feet_y`, so the upward
+  extent is unchanged.
 - [x] 2.2 `_derive_build_criteria`: for a `clear_scope = "terrain"` clear the
   criterion is "no natural-terrain block remains in the volume" (a terrain
   check), not an air clause for every cell; a plain clear keeps the whole-volume
   air clauses.
 - [x] 2.3 `BuildBehavior.java`: clear mode with `clear_scope = "terrain"` —
-  volume is `height + depth_below` layers from the origin upward (feet =
-  `origin.y + depth_below`); the loop removes a cell only when
+  volume is `extra.height` layers from the origin upward; the loop removes a cell only when
   `BlockState.is(terrain tags / ore family)` or block-id equality for the three
   loose grounds, skips built cells without failing, and completes when no
   terrain remains; `start` teleports the bot clear of the footprint using the
-  **feet y** (`origin.y + depth_below`, computed by the mod), NOT `dy` (the
-  box bottom, which would bury the bot), with a scenario test; drops as the
+  carried **`extra.feet_y`** (the bot's real feet y), NOT `dy` and never
+  `origin.y + depth_below`, with a scenario test; drops as the
   collect requirement says. Plain clear unchanged.
 - [x] 2.4 Tests: agent (`test_clear_area_collect.py` + terrain depth/marks
   cases: runner-shaped, synthesised and planner's-own, clamp/default, plain

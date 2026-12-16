@@ -10,46 +10,45 @@ the bot as well as the air in front of it. The blueprint the mod builds is the
 same one clear mode already sweeps, extended downward.
 
 - **One model, stated once.** The directive origin is the **box minimum**
-  (`x0, y0, z0`). The sweep is `height + depth_below` layers from the origin
-  upward: the existing `height` layers **above the feet** plus the
-  `depth_below` layers **below the feet**, where `depth_below` comes from the
-  directive's `extra.depth_below` clamped to `CLEAR_AREA_MAX_DEPTH = 8` with
-  default `CLEAR_AREA_DEFAULT_DEPTH = 3`. The **feet cell is
-  `origin.y + depth_below`**; the box is
-  `y = origin.y .. origin.y + height + depth_below - 1`. `size` (width and
-  depth, unchanged) and `CLEAR_BLOCKS_PER_TICK = 16` still bound the work. The
-  mod reads `extra.depth_below`; it MUST NOT read `extra.depth` for the
-  downward extent (that key is the z-extent).
+  (`x0, y0, z0`) and the sweep is the directive's own `extra.height` layers
+  from the origin upward: the box is `y = origin.y .. origin.y + extra.height
+  - 1`, for a plain clear and a mining clear alike. At synthesis a mining
+  clear's `extra.height` is the existing upward height plus `extra.depth_below`
+  (the layers **below the feet**, clamped to `CLEAR_AREA_MAX_DEPTH = 8`,
+  default `CLEAR_AREA_DEFAULT_DEPTH = 3`); after an order-volume snap it is the
+  order's box height as-is (`_apply_order_volume`). The mod reads
+  `extra.clear_scope`, `extra.depth_below` (a hint only) and `extra.feet_y`;
+  it MUST NOT read `extra.depth` for the downward extent (that key is the
+  z-extent).
 - `BuildBehavior.start` MUST teleport the bot clear of the footprint before the
   clear runs — the attended-position rule every `BUILD` already uses — so a bot
   is never left standing on a cell the volume is about to remove. For a mining
-  clear the teleport's **y MUST be the feet cell** (`origin.y + depth_below`),
-  NOT the directive's origin y: the origin is the lowest layer below the feet,
-  so landing at `dy` would put the bot `depth_below` layers underground, inside
-  the stone it is about to remove. The teleport is to
-  `(dx - 2, origin.y + depth_below, dz - 2)`. For a plain clear (no
-  `clear_scope` marker) the anchor and the no-below-feet rule SHALL be
-  unchanged (its `dy` is the feet cell).
+  clear the teleport's **y MUST be the carried `extra.feet_y`** — the bot's
+  real feet y, set at synthesis — and NEVER `origin.y` or `origin.y +
+  depth_below`: once an order box has moved the origin that sum is not the
+  feet cell (a box 40..55 with feet 64 gives 48, underground inside the box;
+  a box 116..121 above the feet gives 116, inside the volume). The teleport is
+  to `(dx - 2, extra.feet_y, dz - 2)`, x/z outside the footprint. For a plain
+  clear (no `clear_scope` marker, no `feet_y` field) the anchor and the
+  no-below-feet rule SHALL be unchanged (its `dy` is the feet cell).
 - The clear computes and delivers the drops of each removed block exactly as
   the `collect` requirement says (`Block.getDrops(…, player.getMainHandItem())`
   → `BotPlayer.deliverTo`, counted in `items_collected` only for what was
   delivered, overflow to the vault).
 
 #### Scenario: A mining clear removes the ground below the feet
-- GIVEN a `BUILD clear` with `extra.clear_scope = "terrain"`, `extra.depth_below`
-  3 and `extra.height` 4
-- WHEN the clear runs with the directive origin at the box minimum (feet at
-  `origin.y + 3`)
-- THEN the sweep covers `origin.y` through `origin.y + 6` (four layers above
-  the feet and three below it)
-- AND the cells at the feet layer and down to `depth_below` layers below it are
-  in the sweep
+- GIVEN a `BUILD clear` with `extra.clear_scope = "terrain"`, extra.depth_below
+  3, `extra.height` 7 (`height + depth_below`) and `extra.feet_y` 112
+- WHEN the clear runs with the directive origin at the box minimum (y 109)
+- THEN the sweep covers 109 through 115 (four layers above the feet and three
+  below it)
+- AND the cells at the feet layer (112) and down to 109 are in the sweep
 
 #### Scenario: The mining clear's teleport does not bury the bot
 - GIVEN a mining clear whose directive origin is `y` = feet `- depth_below`
 - WHEN `BuildBehavior.start` teleports the bot clear of the footprint
-- THEN the bot's y is the feet cell (`origin.y + depth_below`), not the
-  directive's origin y
+- THEN the bot's y is `extra.feet_y` (the feet cell), not the directive's
+  origin y and not `origin.y + depth_below` when an order box moved the origin
 - AND the bot is not placed inside the stone the volume is about to remove
 
 #### Scenario: The downward extent is clamped to the cap

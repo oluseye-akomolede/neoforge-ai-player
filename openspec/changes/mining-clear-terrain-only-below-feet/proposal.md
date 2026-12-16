@@ -34,13 +34,18 @@ same discriminator the collect mark uses, never order text) is marked as a
    bot is teleported clear of the footprint before its own clear runs (the same
    attended-position rule every BUILD already uses: `BuildBehavior.start` teleports
    the bot to `origin - 2`). One volume model, applied on both sides and in the mod:
-   **the directive origin is the box minimum**, the mod sweeps `height + depth_below`
-   layers from the origin upward, and the feet cell is `origin.y + depth_below`. The
-   downward extent is the new key `extra.depth_below` (never `extra.depth`, which is
-   and stays the z-extent). The teleport's y is the feet cell
-   (`origin.y + depth_below`), not the directive's origin y — `dy` is the box bottom
-   and would bury the bot the depth it is about to dig. A plain clear (`clear_area`
-   task, building pocket) keeps today's feet-cell upward-only anchor.
+   **the directive origin is the box minimum**, `extra.height` is the box's own
+   height (the reading's upward height plus `depth_below` layers at synthesis; the
+   order box's own height as-is after an order snap), and the mod sweeps exactly
+   `extra.height` layers from the origin upward. The downward extent is the new key
+   `extra.depth_below` (never `extra.depth`, which is and stays the z-extent), a
+   hint of how many layers the box holds below the feet. The bot's real feet y is
+   carried explicitly as `extra.feet_y`, set at synthesis, and is the only source
+   of the teleport y — never `origin.y + depth_below`, which stops being the feet
+   cell once an order box moves the origin (an order box 40..55 with the feet at
+   64 would land the bot at 48, underground inside the box it is clearing). A
+   plain clear (`clear_area` task, building pocket) keeps today's feet-cell
+   upward-only anchor and teleports to `dy`.
 2. **Natural terrain only.** A mining clear removes only natural terrain blocks —
    the vanilla ground-only tags (`base_stone_overworld`, `base_stone_nether`, `dirt`,
    `sand`, the eight per-ore tags) plus three loose ground blocks that have no
@@ -57,9 +62,10 @@ same discriminator the collect mark uses, never order text) is marked as a
    whole-volume air criterion.
 4. **Still bounded.** The same caps (`size <= 16`, `height <= 8`, `depth_below <= 8`)
    and the per-tick cap (`CLEAR_BLOCKS_PER_TICK = 16`); the downward extent is a new
-   field with its own cap, clamped the same way. The order-named-volume snap matches
-   `height + depth_below` against the order's vertical extent and re-derives
-   `depth_below` from the bot's feet. No world scan beyond the volume.
+   field with its own cap, clamped the same way. The order-named-volume snap
+   matches `size` and the box's `height` against the order's box, takes the order
+   box as-is, and re-derives `depth_below` from the bot's feet as a hint. No world
+   scan beyond the volume.
 
 It also amends, for promoted `clear_area` readings only, two statements in the
 unarchived `clear-area-exec-time-rewrite` change: its "upward only / the cells below
