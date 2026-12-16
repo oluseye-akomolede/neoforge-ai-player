@@ -1050,6 +1050,19 @@ def _step(plan: Plan, subtask: Subtask, model: str,
                     return False
             return True
 
+    # Clear-area rewrite (spec: "A promoted reading that removes blocks becomes
+    # a volume clear"). Runs HERE, on the directive list call_exec just produced,
+    # because that is where directives exist: at promotion time the subtasks
+    # carry none. Before _repair_directive / _apply_order_volume, so a
+    # synthesised box matching an order-named volume is re-origined onto the
+    # order's coordinates by the later pass. The reading was stored on the plan
+    # by the promotion (:504); a plan not promoted from a clear_area reading
+    # takes today's path unchanged.
+    _promoted_reading = plan.meta.get("promoted_from_clarify")
+    if isinstance(_promoted_reading, dict):
+        directives, _clear_rewrites = _rewrite_clear_area(
+            directives, plan.bot, _promoted_reading)
+
     # Validate / repair directives BEFORE dispatch (TELEPORT especially).
     # l2-mcp's flags are collected, not just logged: an `unknown_kind:<KIND>`
     # flag must stop the dispatch below, so the repair pass cannot swallow it.
@@ -1577,13 +1590,11 @@ def _promote_default_reading(model, bot_name, task, decline, world_state_fn, dim
     if promoted is None or not promoted.subtasks:
         log.info("[%s] promoted reading returned no subtasks; asking instead", bot_name)
         return None
-    # A promoted reading that says it is REMOVING BLOCKS over a bounded area must
-    # become a volume clear, not the single-block MINE the planner otherwise emits
-    # for it (r18o4: a 16x16 reading planned as `MINE acacia_log count 1`; the grade
-    # needs 16). Synthesised against the bot's live feet cell, upward only, so the
-    # ground under the bot is never in the volume. Never synthesises on an
-    # unreadable position or a non-clear_area reading: today's plan stands.
-    _apply_clear_area(promoted, bot_name, reading)
+    # The clear_area rewrite does NOT run here. At promotion time the plan's
+    # subtasks carry no directives yet (`directives` is assigned only after the
+    # exec call in _step), so a rewrite here is structurally dead. It runs in
+    # _step over the directive list call_exec produced, from the reading stored
+    # on plan.meta["promoted_from_clarify"].
     return promoted
 
 
@@ -1591,6 +1602,13 @@ def _promote_default_reading(model, bot_name, task, decline, world_state_fn, dim
 # these; no reading can ask for a bigger dig than this.
 CLEAR_AREA_MAX_SIZE = 16
 CLEAR_AREA_MAX_HEIGHT = 8
+# Upward height used when a clear_area reading names an area (a usable size) but
+# no depth: height absent, unreadable, non-positive, or 1. A one-layer box
+# anchored at the feet cell clears only the air the bot stands in (r20), so 1
+# counts as no depth. An explicit height of 2+ is honoured (clamped to the cap).
+CLEAR_AREA_DEFAULT_HEIGHT = 3
+
+_UNSET_FEET = object()
 
 
 def _bot_feet_cell(bot_name):
@@ -1634,17 +1652,17 @@ def _clamp_extent(value, cap):
     return min(n, cap)
 
 
-def _apply_clear_area(plan, bot_name, reading):
-    """Rewrite single-block digs at the bot in a promoted plan into one volume clear.
+def _clear_area_extents(reading, bot_name):
+    """(size, height) for a clear_area reading, or None when nothing synthesises.
 
-    Only for a reading whose `bound_kind` is `clear_area` with a usable size and
-    height. Anchored at the bot's feet cell, extending UPWARD only (the block the
-    bot stands on and everything below stay outside the volume). Returns the count
-    of rewritten directives (0 when nothing was synthesised, which is the normal
-    case for every other reading).
+    size is the clamped horizontal extent; None when the reading is not
+    clear_area or names no usable size. height is the clamped explicit height,
+    or CLEAR_AREA_DEFAULT_HEIGHT when the reading names no depth (height absent,
+    unreadable, non-positive, or 1 -- a one-layer box at the feet clears only
+    air). Logs the reason for every 0 path, as the rewrite always has.
     """
     if not isinstance(reading, dict):
-        return 0
+        return None
     if reading.get("bound_kind") != "clear_area":
         # The closed set is enforced by the prompt, not by decoding, so this is
         # where the measurement for whether the field is ever emitted lives.
@@ -1653,59 +1671,89 @@ def _apply_clear_area(plan, bot_name, reading):
         # "other" would hide exactly the misfire worth seeing.
         log.info("[%s] promoted reading bound_kind=%r; not a clear_area, so no "
                  "clear synthesised", bot_name, reading.get("raw_bound_kind"))
-        return 0
+        return None
     size = _clamp_extent(reading.get("size"), CLEAR_AREA_MAX_SIZE)
-    height = _clamp_extent(reading.get("height"), CLEAR_AREA_MAX_HEIGHT)
-    if size is None or height is None:
+    if size is None:
         log.info("[%s] clear_area reading has no usable extent; not synthesising",
                  bot_name)
-        return 0
-    feet = _bot_feet_cell(bot_name)
+        return None
+    height = _clamp_extent(reading.get("height"), CLEAR_AREA_MAX_HEIGHT)
+    if height is None or height == 1:
+        height = CLEAR_AREA_DEFAULT_HEIGHT
+    return size, height
+
+
+def _rewrite_clear_area(directives, bot_name, reading, feet=_UNSET_FEET):
+    """Rewrite the single-block digs in ONE directive list into a volume clear.
+
+    Returns (new_list, rewritten_count); the caller's list is not mutated. Only
+    for a reading whose `bound_kind` is `clear_area` with a usable size.
+    Anchored at the bot's feet cell read NOW (the rewrite runs in _step, at exec
+    time, over the directives call_exec just produced), extending UPWARD only:
+    the block the bot stands on and everything below stay outside the volume.
+    """
+    ext = _clear_area_extents(reading, bot_name)
+    if ext is None:
+        return directives, 0
+    size, height = ext
+    if feet is _UNSET_FEET:
+        feet = _bot_feet_cell(bot_name)
     if feet is None:
         log.info("[%s] clear_area reading, but bot position unreadable; not "
                  "synthesising", bot_name)
-        return 0
+        return directives, 0
     fx, fy, fz = feet
     x0, y0, z0 = fx - size // 2, fy, fz - size // 2
+    out = []
     rewritten = 0
-    for st in plan.subtasks:
-        out = []
-        changed = 0
-        for d in (st.directives or []):
-            if not isinstance(d, dict):
-                out.append(d)
-                continue
-            kind = str(d.get("kind", "")).upper()
-            if kind in ("MINE", "DIG", "EXCAVATE"):
-                # Replace the single-block dig with the volume clear the reading
-                # described. No regex: the extent is the clamped integer fields.
-                ex = d.get("extra") if isinstance(d.get("extra"), dict) else {}
-                ex = dict(ex)
-                ex.update({"size": size, "height": height, "depth": size})
-                nd = dict(d)
-                nd.update({"kind": "BUILD", "target": "clear",
-                           "x": x0, "y": y0, "z": z0, "extra": ex})
-                out.append(nd)
-                changed += 1
-            else:
-                out.append(d)
-        # Assign per-subtask, so a subtask that had nothing to rewrite keeps its
-        # own directive list untouched.
-        if changed:
-            st.directives = out
-            rewritten += changed
+    for d in (directives or []):
+        if not isinstance(d, dict):
+            out.append(d)
+            continue
+        kind = str(d.get("kind", "")).upper()
+        if kind in ("MINE", "DIG", "EXCAVATE"):
+            # Replace the single-block dig with the volume clear the reading
+            # described. No regex: the extent is the clamped integer fields.
+            ex = d.get("extra") if isinstance(d.get("extra"), dict) else {}
+            ex = dict(ex)
+            ex.update({"size": size, "height": height, "depth": size})
+            nd = dict(d)
+            nd.update({"kind": "BUILD", "target": "clear",
+                       "x": x0, "y": y0, "z": z0, "extra": ex})
+            out.append(nd)
+            rewritten += 1
+        else:
+            out.append(d)
     if rewritten:
         log.info("[%s] promoted clear_area synthesised a %dx%d clear at (%d,%d,%d), "
                  "%d directive(s) rewritten", bot_name, size, size, x0, y0, z0,
                  rewritten)
     else:
         # clear_area arrived with a usable extent and a readable position but the
-        # plan had no single-block dig to rewrite. That is a quiet zero and worth
+        # list had no single-block dig to rewrite. That is a quiet zero and worth
         # a line: it looks identical to "never fired" in a log that only greps
         # for 'synthesised'.
         log.info("[%s] clear_area reading (raw bound_kind=%r) had no MINE/DIG/"
                  "EXCAVATE directive to rewrite; nothing synthesised", bot_name,
                  reading.get("raw_bound_kind"))
+    return out, rewritten
+
+
+def _apply_clear_area(plan, bot_name, reading):
+    """Plan-level wrapper: apply the clear-area rewrite to each subtask's list.
+
+    Kept for callers/tests that hold a plan; `_step` uses `_rewrite_clear_area`
+    on the directive list it is about to dispatch. Returns the count of
+    rewritten directives.
+    """
+    rewritten = 0
+    for st in plan.subtasks:
+        out, changed = _rewrite_clear_area(st.directives or [], bot_name, reading)
+        # Assign per-subtask, so a subtask that had nothing to rewrite keeps its
+        # own directive list untouched.
+        if changed:
+            st.directives = out
+            rewritten += changed
     return rewritten
 
 

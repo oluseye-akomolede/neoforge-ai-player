@@ -22,23 +22,26 @@
 
 ## 2. Code (after the spec review PASS)
 
-- [ ] 2.1 Move the clear-area rewrite to exec time. In `_step`, call
-  `_apply_clear_area(directives, bot_name, reading)` right after
+- [x] 2.1 Move the clear-area rewrite to exec time. In `_step`, call
+  `_rewrite_clear_area(directives, plan.bot, reading)` right after
   `l3_planner.call_exec` yields `directives`, before `_repair_directive`, reading
   `plan.meta.get("promoted_from_clarify")`. Remove the call from
-  `_promote_default_reading`. `_apply_clear_area` takes the directive list and
-  returns the new list (or the same list object is not required; the order
-  stays the same, the rewritten directive keeps its position). The log lines
-  stay as they are: the synthesis line on success, the "not a clear_area" and
-  "position unreadable" lines as today, and the "had no MINE/DIG/EXCAVATE
-  directive to rewrite" line when no directive was rewritten.
-- [ ] 2.2 Default height: add `CLEAR_AREA_DEFAULT_HEIGHT = 3` next to
+  `_promote_default_reading`. The list-level helper is named
+  `_rewrite_clear_area` (returns the new list + count); `_apply_clear_area(plan,
+  bot_name, reading)` is kept as the plan-level wrapper for callers/tests that
+  hold a plan. The order stays the same, the rewritten directive keeps its
+  position. The log lines stay as they are: the synthesis line on success, the
+  "not a clear_area" and "position unreadable" lines as today, and the "had no
+  MINE/DIG/EXCAVATE directive to rewrite" line when no directive was rewritten.
+- [x] 2.2 Default height: add `CLEAR_AREA_DEFAULT_HEIGHT = 3` next to
   `CLEAR_AREA_MAX_SIZE` / `CLEAR_AREA_MAX_HEIGHT`. The extent rule for `height`:
   a readable positive height of 2 or more is clamped to `CLEAR_AREA_MAX_HEIGHT`
   and honoured; a missing, unreadable, non-positive, or 1 height is
   `CLEAR_AREA_DEFAULT_HEIGHT`. `size` keeps today's rule (missing, unreadable or
   non-positive → no synthesis).
-- [ ] 2.3 Tests in `agent/test_promote_default_reading.py`:
+- [x] 2.3 Tests (the new exec-time/runner-shaped scenarios are in
+  `agent/test_clear_area_exec_time.py`; `agent/test_promote_default_reading.py`
+  keeps the promotion-level scenarios, now calling the list helper):
   - the existing `ClearSynthesisTest` fixtures keep their directive shapes
     (they now call `_apply_clear_area` with a directive list) and cover the
     scenarios: labelled dig → clear, half coordinate carrying → unchanged,
@@ -52,14 +55,14 @@
   - the real seam: promotion stores the reading on the plan
     (`plan.meta["promoted_from_clarify"]`) and leaves `directives` empty; `_step`
     uses that reading.
-- [ ] 2.4 Mutants, each run and restored (md5 == HEAD):
+- [x] 2.4 Mutants, each run and restored (md5 == HEAD):
   - M1 restore the promotion-time call (or drop the exec-time call): the
     runner-shaped fixture must go red;
   - M2 use the reading's height even when it is 0; the height-0/missing
     scenario must go red;
   - M3 drop the height-1 → default rule: the `height: 1` scenario must go red;
   - M4 anchor at the block below the feet: the box scenario must go red.
-- [ ] 2.5 Run the affected tests only, bounded (`nice -n 19`, `ulimit -v
+- [x] 2.5 Run the affected tests only, bounded (`nice -n 19`, `ulimit -v
   4194304`), and `openspec validate --strict`.
 - [ ] 2.6 Reviewer code review against this spec; hand back the reviewed sha.
 

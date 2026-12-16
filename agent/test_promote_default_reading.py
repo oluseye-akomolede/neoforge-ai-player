@@ -190,9 +190,10 @@ class PromotionTest(unittest.TestCase):
         self.assertIsNotNone(plan, "a named default reading was not promoted")
         self.assertEqual(len(calls), 1, "expected exactly one re-call")
 
-    def test_a_promoted_area_reading_comes_back_as_a_volume_clear(self):
-        """KILLS: dropping the clear synthesis at the seam -- the r18o4
-        'MINE acacia_log count 1' shape must come back (this test reddens)."""
+    def test_promotion_no_longer_rewrites_at_promotion_time(self):
+        """The clear_area rewrite runs at exec time in _step, not here. KILLS:
+        restoring the promotion-time call -- the plan comes back from
+        _promote_default_reading with its MINE already rewritten to BUILD."""
         import unittest.mock as mock
         from plan_schema import Plan, Subtask
         reading = {"what": "a patch around me", "bound": "a 16x16 patch",
@@ -215,11 +216,9 @@ class PromotionTest(unittest.TestCase):
                 "m", "Evaluator", "clear a patch",
                 _decline(reading=reading), lambda: "pos=0,118,0", ["overworld"])
         self.assertIsNotNone(plan)
-        d = plan.subtasks[0].directives[0]
-        self.assertEqual(
-            d["kind"], "BUILD",
-            "the promoted MINE survived: the r18o4 single-block shape is back")
-        self.assertEqual(d["target"], "clear")
+        self.assertEqual(plan.subtasks[0].directives[0]["kind"], "MINE",
+                         "promotion-time rewrite is back: directives exist at "
+                         "promotion time only in a synthetic plan, not the runner's")
 
     def test_the_premise_is_stated_and_carries_the_bound(self):
         plan, calls = self._run(lambda n: _Plan([{"id": 1}]))
