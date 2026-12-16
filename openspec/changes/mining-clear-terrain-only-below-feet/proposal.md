@@ -32,7 +32,7 @@ same discriminator the collect mark uses, never order text) is marked as a
    surface** at execution time (each of the 256 footprint columns digs down from the
    feet, first natural-terrain cell within 8 layers, from the same vanilla tags the
    terrain boundary uses) and sweeps each column from its own surface: `S(x, z) -
-   depth_below .. S(x, z) + height_up - 1`. A single highest-cell surface is not
+   depth_below + 1 .. S(x, z) + height_up`. A single highest-cell surface is not
    used — the probe found 5 stray terrain cells in y 115..121 (3 stone, 2 dirt) over
    the ground at y 113, and any one of them would lift a max-of-footprint surface
    back above the ground. The eval world's spawn is on a cherry canopy at y 118
@@ -47,12 +47,12 @@ same discriminator the collect mark uses, never order text) is marked as a
    height plus `depth_below` at synthesis; the order box's own height as-is after an
    order snap), and the mod sweeps exactly `extra.height` layers upward from the
    origin (a synthesised mining clear: per column from its surface `S(x, z)`:
-   `S(x, z) - depth_below .. S(x, z) + height_up - 1`, with the reported box
-   `y0 = min S(x, z) - depth_below .. y1 = max S(x, z) + height_up - 1`). On
+   `S(x, z) - depth_below + 1 .. S(x, z) + height_up`, with the reported box
+   `y0 = min S(x, z) - depth_below + 1 .. y1 = max S(x, z) + height_up`). On
    flat ground every `S(x, z)` equals one surface and the bounding box is the
-   single-layer `S - depth_below .. S + height_up - 1` — one layer below the
-   feet-anchored box when the feet stand on the ground (feet 112, S 111: sweep
-   108..114, not 109..115). The downward extent is the new key
+   single-layer `S - depth_below + 1 .. S + height_up` — when the feet stand on
+   the ground (`S` = feet − 1) this is exactly the feet-anchored box (feet 112,
+   S 111: sweep 109..115, the same layers as today). The downward extent is the new key
    `extra.depth_below` (never `extra.depth`, which is and stays the z-extent),
    counted down from the column surface the mod found for a synthesised mining clear
    (a hint for an order box). The bot's real feet y is carried explicitly as
@@ -77,10 +77,10 @@ same discriminator the collect mark uses, never order text) is marked as a
    boundary: it contains built blocks (`deepslate_bricks`, `deepslate_tiles`).
 3. **Verification follows the boundary.** A mining clear's completion criterion is
    the mod-reported `terrain_left == 0`: the count of natural-terrain blocks the mod
-   finds left in its per-column sweeps `S(x, z) - depth_below .. S(x, z) + height_up
-   - 1` (never the bounding box that spans them — a stray cell puts the bounding box
-   at 110..119 while its column swept 113..119, and a bounding-box criterion would
-   stay False forever). It is NOT "every cell of the box is air" — the built cells
+   finds left in its per-column sweeps `S(x, z) - depth_below + 1 .. S(x, z) +
+   height_up` (never the bounding box that spans them — a stray cell puts the
+   bounding box at 111..119 while that column swept 114..119, and a bounding-box
+   criterion would stay False forever). It is NOT "every cell of the box is air" — the built cells
    in the swept cells are meant to stay. A plain clear keeps the whole-volume air
    criterion.
 4. **Still bounded.** The same caps (`size <= 16`, `height <= 8`, `depth_below <= 8`)

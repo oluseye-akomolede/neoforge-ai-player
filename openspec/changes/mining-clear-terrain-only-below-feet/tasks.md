@@ -97,25 +97,28 @@
   at the **per-column** terrain surface `S(x, z)` the mod finds at
   `BuildBehavior.start` (each footprint column's own first terrain cell within
   8 layers below the feet; a stray terrain cell moves only its own column, never
-  the box); each column sweeps `S(x, z) - depth_below .. S(x, z) + height_up -
-  1`, the reported box is the bounding box of the sweeps; no terrain in any
+  the box); each column sweeps `S(x, z) - depth_below + 1 .. S(x, z) + height_up`,
+  the reported box is the bounding box of the sweeps; no terrain in any
   column within the cap is a refusal (`no terrain within cap`), never a silent
   clear; the teleport y stays `extra.feet_y`; an order box keeps its anchor; the
   criterion is the mod-reported `terrain_left == 0` (natural-terrain blocks
   left in its per-column sweeps), never the bounding box. (Lead 21:08Z: the
   highest-cell surface `S = max` is broken by the stray cells in y 115..121.
   Lead 21:10Z: a bounding-box criterion contradicts the per-column sweep — the
-  stray column's 110..112 is never swept. Lead 21:11Z: one mechanism only,
-  the mod-reported `terrain_left` in the directive result.)
+  stray column's 113 is never swept. Lead 21:11Z: one mechanism only,
+  the mod-reported `terrain_left` in the directive result. Lead 21:22Z:
+  `depth_below` counts ground layers including S — sweep
+  `S - depth_below + 1 .. S + height_up`, so flat ground (S = feet-1) gives
+  exactly today's 109..115 and the canopy box is 111..117.)
 - [x] 3.3 Scenarios: canopy spawn clears the terrain at the surface (5 → the
   ground's terrain reachable), plain clear unchanged, no-terrain refusal, order
   box keeps its anchor, completion on the swept cells (stray scenario: after the
   clear the criterion is True), planner writes no surface height.
 - [x] 3.4 `openspec validate mining-clear-terrain-only-below-feet --strict` rc 0.
-- [ ] 3.5 Reviewer blockers on `698635f`/`6b3f753` fixed in the same change:
+- [x] 3.5 Reviewer blockers on `698635f`/`6b3f753` fixed in the same change:
   (1) flat-ground body vs scenario aligned (surface anchor is one layer below
-  the feet anchor when the feet stand on the ground; sweep 108..114, not
-  109..115); (2) the canopy scenario's data matches the probe (y 113 holds 166
+  the feet anchor when the feet stand on the ground; sweep 109..115, the same
+  layers as today); (2) the canopy scenario's data matches the probe (y 113 holds 166
   non-air of 256 columns; the 2015 count is an upper bound); (3) the l3
   ground-reach and teleport scenarios no longer use the feet-anchored 109..115
   numbers; (4) the code tasks below added.
@@ -123,8 +126,8 @@
   synthesised mining clear (`collect=drops`, `clear_scope=terrain`, no order
   box) read each of the 256 footprint columns from `feet_y` down to
   `feet_y - CLEAR_MAX_DEPTH_BELOW` for the first `isNaturalTerrain` cell ->
-  `S(x, z)`; sweep each column `S(x, z) - depth_below .. S(x, z) + height_up -
-  1`; no terrain in any column within the cap -> fail the directive naming `no
+  `S(x, z)`; sweep each column `S(x, z) - depth_below + 1 .. S(x, z) +
+  height_up`; no terrain in any column within the cap -> fail the directive naming `no
   terrain within cap`; teleport y stays `extra.feet_y`; order box and plain
   clear took their existing paths.
 - [ ] 3.7 Code — `BuildBehavior.java` (terrain_left): after the clear, count the
@@ -136,7 +139,7 @@
   the mod-reported count.
 - [ ] 3.9 Tests: per scenario (canopy spawn, stray cell over the ground at
   116 over 113 collecting >= 16 and criterion True after the clear, flat
-  ground 108..114, no-terrain refusal, order box kept + feet teleport, planner
+  ground 109..115, no-terrain refusal, order box kept + feet teleport, planner
   writes no surface height); a Java test for the per-column sweep with
   `isNaturalTerrain` where the test harness allows, otherwise the existing
   gap is stated plainly; mutation-check each new guard.
