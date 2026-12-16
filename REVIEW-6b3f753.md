@@ -1,0 +1,62 @@
+# REVIEW 6b3f753 — mining-clear-terrain-only-below-feet (spec delta: terrain-surface anchor + terrain_left criterion)
+
+- **Rev**: `6b3f753` on `minecraft-wt-deepseek` (tip; pushed). Chain since the reviewed code rev: `b6f8e0e` → `d3c924c` → `698635f` → `fd03ded` → `6b3f753`.
+- **Base**: code PASS at `b6f8e0e` (REVIEW-b6f8e0e.md), spec `8dc46cf`.
+- **Tree reviewed**: detached worktree at `6b3f753`; `git diff --name-only b6f8e0e 6b3f753` = the four change files only (proposal, bot-behaviors, l3, tasks; no code, no other change).
+- **Verdict: CHANGES NEEDED** — 4 blockers (stale "one model" that contradicts the per-column anchor; the same GIVEN giving two boxes, `109..115` vs `108..114`; the canopy scenario factually wrong against the delta's own probe; `terrain_left` defined as the criterion with no code task and no carrier). 4 non-blocking notes.
+
+## Verified at the rev
+
+- `openspec validate mining-clear-terrain-only-below-feet --strict` → `Change 'mining-clear-terrain-only-below-feet' is valid`, rc=0 (run in `/tmp/rev-6b3f753`). It validates syntax only; it caught none of the blockers below.
+- Delta is additive: no scenario removed vs `b6f8e0e`; no sibling change touched.
+- Probe re-read from `/tmp/o1dump/fill_counts.json` (row `4ea2a2dc`), the bytes the delta cites:
+  - region A `-8 115 -8 7 121 7` (the o1 box, 16×16×7): `base_stone_overworld` **3**, `dirt` **2**, every other tag 0 → **5** terrain cells inside the 16×16 footprint at y 115..121.
+  - region B `-8 105 -8 7 126 7` (y 105..126, 22 layers): 943 + 1022 + 42 + 7 + 1 = **2015**.
+  - `raw.json` per-layer non-air: y109 252, y110 243, y111 214, y112 182, y113 166, y114 126, y115 83 … y121 18 — y113 is not full (166 of 256).
+  - **The probe does not record which y the 5 region-A cells are at.** It only bounds them to y 115..121 inside the footprint.
+- Code at the rev: `grep -rn terrain_left --include=*.java --include=*.py .` → 0 hits. `agent/criteria_eval.py:301-320` evaluates the terrain clause as "no natural terrain in (x0,y0,z0) to (x1,y1,z1)" — a scan over every cell of the whole reported box (`_TERRAIN_PATTERN` at `:43`, matched at `:306`, the `for bx/by/bz` scan at `:314-320`); `agent/plan_orchestrator.py:2318-2324` still writes that box clause (`x..x+size-1, y..y+height-1, z..z+size-1` with the origin's `y`); `agent/plan_orchestrator.py:1741` still writes `y0 = fy - depth_below`. No Java surface search exists (`BuildBehavior.java` only has the feet-anchored `extra.height` sweep).
+
+## Blockers
+
+### Blocker 1 — "One model, stated once" still says the origin is the anchor "for a plain clear and a mining clear alike"
+
+- `specs/bot-behaviors/spec.md:12-16`: "the sweep is the directive's own `extra.height` layers from the origin upward: the box is `y = origin.y .. origin.y + extra.height - 1`, **for a plain clear and a mining clear alike**."
+- `specs/l3-spec-driven-planning/spec.md:118-121`: "the mod sweeps the directive's `extra.height` layers upward from it — the swept box is `y = origin.y .. origin.y + extra.height - 1`. **A clear swept from the origin is the whole volume, for a plain clear and a mining clear alike.**"
+- The new requirement contradicts them: bot-behaviors `:141-145` "`extra.depth_below` MUST count down from `S(x, z)` … not from `feet_y` … never `feet_y - depth_below` (y 115)"; l3 `:199-203` ("the mod finds each column's surface at `BuildBehavior.start` (column `S(x, z)`, sweep `S(x, z) - depth_below .. S(x, z) + height_up - 1` … The agent MUST NOT write `surface_y` or re-anchor the origin"); bot-behaviors `:125-139` ("the mod's reported box for the criterion is the bounding box of the swept cells … `y0 = min { S(x,z) } - depth_below`").
+- Both "One model" bullets predate the delta (identical at `b6f8e0e`) and carry no `MODIFIED` header. A directive still has a now-stale origin (`y0 = feet.y - depth_below`, `plan_orchestrator.py:1741`), so "the swept box is `origin.y .. origin.y + extra.height - 1`" is false for every synthesised mining clear and for the stray-column case. The spec-first pass was to rewrite them; they are the first thing a reader meets and describe the old anchor.
+
+### Blocker 2 — the same GIVEN, feet and reading give two boxes: `109..115` vs `108..114`
+
+- Flat ground: feet 112, ground surface `S(x, z) = 111` in every column, `depth_below` 3, `height` 4 (`extra.height` 7 → `height_up = 7 − 3 = 4`).
+- **Pre-surface scenarios** `specs/l3-spec-driven-planning/spec.md:234-245` ("A mining clear's volume reaches the ground below the feet"): same GIVEN (feet 112 ground 111, `depth_below` 3, `height` 4) → "origin `y0 = 109` (feet 112 - 3) … the mod sweeps 7 layers and the volume is **109..115**"; same in `specs/bot-behaviors/spec.md:46-50` ("the sweep covers 109 through 115"; "origin at the box minimum (y 109)"), and `l3:140` ("109..115, feet still at 112"), `l3:249` ("origin 109, box 109..115"), `l3:118` (`y0 = feet.y - depth_below`).
+- **New scenario** `specs/bot-behaviors/spec.md:230-239` ("Flat ground is unchanged from today"): same GIVEN (feet 112, `S(x, z)` = 111) → "the box is `111 - 3 .. 111 + 4 - 1` = **108..114**", with its own parenthetical "(feet 112, depth_below 3, height 4 → 109..115 when S is the feet cell 112; on flat ground S = feet - 1 gives 108..114)".
+- Every pre-surface scenario and formula is written for `S ≡ feet_y`; the surface anchor puts `S = feet_y − 1`, so the box shifts down one layer and the old numbers are wrong under the new model. The title "unchanged from today" is also false: 108..114 is not 109..115. **Pick one model and state it once**: today two live boxes exist in the same ADDED delta for the same world, with no `MODIFIED` header marking the old scenarios superseded.
+
+### Blocker 3 — the o1 canopy scenario is factually wrong against the delta's own probe
+
+`specs/bot-behaviors/spec.md:197-208` ("A canopy spawn clears the terrain at the column surfaces, not the leaves at the feet") and the same GIVEN in `l3:309-323`:
+- "the o1 world: cherry leaves at y 115..121, ground at y 113 **in every footprint column**" — false. The delta's own probe: **5** terrain cells (3 `base_stone_overworld` = stone, 2 dirt) at y 115..121 inside the 16×16 footprint (`proposal.md:36-40`, `:128-129`; bot-behaviors `:105-108`; l3 `:195`, `:328`). Those are terrain cells above the y 113 ground, so for those columns `S(x, z)` is the cell's own layer (115..121) under the requirement's own rule (bot-behaviors `:109-118`: "first natural-terrain cell within `feet_y .. feet_y - 8`"), not 113; their sweep is `S−3 .. S+3` (112..118 for a y 115 cell; 118..124 for y 121).
+- "each footprint column finds its own surface `S(x, z)` at y 113 and sweeps `110..116`" and "the reported box is `110..116` (the bounding box of the 256 column sweeps)" — the bounding box is `y0 = min S − 3` to `y1 = max S + 4 − 1` (bot-behaviors `:131-133`): with 5 stray columns `max S ≥ 115` → `y1 ≥ 118`. The probe does not give the five cells' exact `y`, so the scenario must not name `110..116` as the o1 box. `110..116` holds only on a world with no terrain at y 115..121.
+- "(the 2015 terrain blocks of the 16x16 ground are reachable)" and l3 `:320` "(the ground y 105..114 holds 2015)" — **2015 is the count in y 105..126** (region B, 22 layers: 943+1022+42+7+1). A surface sweep of `S−3 .. S+3` covers y 110..116 (higher for stray columns); the deep band y 105..109 is **not** in any sweep. The l3 line is wrong twice: its range is 105..114 while the probe's 2015 is 105..126, and the reachable band is 110..116 (or higher for stray columns). Say the reachable band and let the per-layer histogram give the number.
+- The remedy is in the delta's own shape: scenario `:210-228` already models one stray column (S = 116, sweep 113..119, box 110..119, `terrain_left` excludes never-swept 110..112). The canopy scenario should use the probe's five stray columns the same way, not "every column S = 113".
+
+### Blocker 4 — `terrain_left` is defined as the criterion in both deltas but has no code task and no carrier
+
+- bot-behaviors `:175-184` and l3 `:206-222`: "the mod reports `terrain_left` in the clear directive's result … the terrain criterion IS `terrain_left == 0`. The agent never evaluates the terrain itself and never re-derives a per-column range."
+- At the reviewed rev `terrain_left` exists nowhere in code (`grep -rn terrain_left --include=*.java --include=*.py .` → 0; `BuildBehavior`'s result carries no such field), and the agent's criterion path is the old box clause: `plan_orchestrator.py:2318-2324` writes `no natural terrain in (x…z) to (x1…z1)`, evaluated by `criteria_eval.py:305-320` as a whole-box scan over the reported box — the very bounding-box criterion the spec now forbids (`:215-218`: "a bounding-box \"no natural terrain\" criterion would stay False forever"). The spec says the agent no longer evaluates terrain, but the live code does. Nothing in the spec says what the agent does until the mod reports the field.
+- `tasks.md` section 3 has only 3.1–3.4, all `[x]`, and they are evidence / spec / scenarios / validate **only** (3.2 is the spec text, 3.3 scenarios, 3.4 validate). Section 2 (2.1–2.6) is `[x]` and describes the old feet anchor ("The directive origin is the box minimum (`y0 = feet.y - depth_below`)", 2.1 `:53-54`; 2.1b `:57-60`; 2.3 `:65-66` "volume is `extra.height` layers from the origin upward"). No task names: the mod's per-column `S(x,z)` search at `BuildBehavior.start`, the `no terrain within cap` refusal, the `height_up` definition, the mod computing and reporting `terrain_left` (per-column sweeps `S(x,z) − depth_below .. S(x,z) + height_up − 1`), the directive-result carrier field, the agent reading it as the criterion (replacing `_derive_build_criteria`'s box clause and `criteria_eval._eval_clause`'s terrain pattern), tests, or mutants. tasks.md marks the spec follow-up complete while the spec now requires code that does not exist.
+
+## Non-blocking
+
+1. **`height_up` is used 18 times and defined once, inside another clause.** bot-behaviors `:127-128` ("`height_up = extra.height - depth_below`") is the only definition (10 mentions in bot-behaviors, 3 in l3 at `:200,210,215`, 4 in proposal — l3 never defines it, so a reader of l3 alone cannot tell whether it is the reading's `height` or `extra.height − depth_below`). Scenarios use `height_up 4` with `extra.height` 7 / depth 3. Define it once, beside `extra.height`.
+2. **`terrain_left` for a plain clear is unstated.** Every criterion sentence is about a mining clear; a plain clear is "unchanged" (`bot-behaviors:190-191`) and its criterion is the whole-volume air clause. bot-behaviors `:277-282` ("A skipped cell MUST NOT be a failure: the clear completes when its reported `terrain_left` is 0 — … otherwise the clear's box") reads as if `terrain_left` is reported for a plain clear too. State whether the mod reports `terrain_left` on every `BUILD clear` result or only mining clears.
+3. **`S = max { S(x, z) }` sentence survives in the requirement** (bot-behaviors `:122-124`): "A single layer `S` is still reported for the criterion: `S = max { S(x, z) }` over the non-void columns". The criterion is now `terrain_left`, not the single layer; this reads as a competing report. Drop it or say what still consumes `S`.
+4. **The probe's "ground at y 113" is a sample.** `raw.json` shows y113 non-air 166 of 256 and `by_layer_sample` grass at 113 only in the sampled columns. "The ground is at y 113" is fine as a mode; the scenario's "surface is 113 in every column" is the part that must go (blocker 3), and any number for the reachable terrain should come from the per-layer histogram, not from a sample.
+
+## What would close it
+
+- Blockers 1+2: rewrite the two "One model" bullets and every pre-surface `109..115` / `origin.y` scenario to the per-column surface model, or mark them MODIFIED with the new numbers; one live box per GIVEN.
+- Blocker 3: the canopy scenario uses the probe's five stray columns (S = the stray cell's layer, 113 for the rest; box `min S − 3 .. max S + 3`), and the 2015 sentence cites y 105..126 with the swept band named.
+- Blocker 4: tasks.md gets the code tasks (unticked): mod `S(x,z)` search + refusal, `terrain_left` report + directive-result carrier, agent consumes it as the criterion (replacing the box clause and `criteria_eval`'s terrain pattern), tests, mutants; and the spec says what the agent's criterion is until the mod reports the field.
+
+**Verdict: CHANGES NEEDED** at `6b3f753`.
