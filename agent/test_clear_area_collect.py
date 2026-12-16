@@ -133,9 +133,12 @@ class MarkClearCollectTest(unittest.TestCase):
         mark. Drive the real _step with the real _repair_directive and an
         order text naming a matching box, so _apply_order_volume re-origins
         the directive and rebuilds its extra."""
+        # height 8 + depth_below 3 = 11 layers: the order's box is 16x11x16
+        # (y 118..128), so the snap matches on height + depth_below (spec:
+        # mining-clear-terrain-only-below-feet).
         plan = _promoted_plan(
             _reading(size=16, height=8),
-            task="dig out the 16x8 box from (-8, 118, -8) to (7, 125, 7)")
+            task="dig out the 16x8 box from (-8, 118, -8) to (7, 128, 7)")
         dispatched = self._drive(plan, [
             {"kind": "MINE", "target": "minecraft:grass_block", "count": 1}])
         self.assertEqual(len(dispatched), 1)

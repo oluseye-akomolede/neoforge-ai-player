@@ -15,6 +15,7 @@ import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
@@ -67,7 +68,60 @@ public class BuildBehavior implements Behavior {
     // order: deliver each removed block's drops like MineBehavior does.
     // Unmarked clears keep destroyBlock(pos, false): no drops.
     private boolean collectDrops;
+    // Spec: "A clear for a promoted clear_area reading is marked as a mining
+    // clear". extra.clear_scope = "terrain" on a marked clear: break only
+    // natural-terrain blocks (leaves built blocks standing), complete when no
+    // natural-terrain block remains in the volume. Unmarked clears remove
+    // every breakable block as before.
+    private boolean terrainOnly;
+    // Spec: the mining clear's vertical extent is height + depth_below layers
+    // from the directive origin (the box minimum); the feet cell is origin.y
+    // + depthBelow. extra.depth stays the z-extent. 0 for a plain clear.
+    private int depthBelow;
+    private static final int CLEAR_MAX_DEPTH_BELOW = 8;
     private static final int CLEAR_BLOCKS_PER_TICK = 16;
+
+    /**
+     * Spec: "Only natural-terrain blocks are broken by a mining clear".
+     * Vanilla ground tags from GameEvent.Tags (see TerrainClearTags in the
+     * test), then three loose ground blocks that carry no ground-only vanilla
+     * block tag, matched by block id. NEVER a string match on a block name,
+     * and NOT sculk_replaceable_world_gen (it holds deepslate_bricks,
+     * deepslate_tiles, cobbled_deepslate -- built blocks).
+     */
+    static boolean isNaturalTerrain(BlockState state) {
+        if (state == null) return false;
+        if (state.is(BlockTags.BASE_STONE_OVERWORLD)
+                || state.is(BlockTags.BASE_STONE_NETHER)
+                || state.is(BlockTags.DIRT)
+                || state.is(BlockTags.SAND)
+                || state.is(BlockTags.COAL_ORES)
+                || state.is(BlockTags.IRON_ORES)
+                || state.is(BlockTags.COPPER_ORES)
+                || state.is(BlockTags.GOLD_ORES)
+                || state.is(BlockTags.REDSTONE_ORES)
+                || state.is(BlockTags.EMERALD_ORES)
+                || state.is(BlockTags.LAPIS_ORES)
+                || state.is(BlockTags.DIAMOND_ORES)) {
+            return true;
+        }
+        ResourceLocation id = BuiltInRegistries.BLOCK.getKey(state.getBlock());
+        return LOOSE_GROUND_IDS.contains(id.toString());
+    }
+
+    private static final java.util.Set<String> LOOSE_GROUND_IDS = java.util.Set.of(
+            "minecraft:gravel", "minecraft:soul_soil", "minecraft:clay");
+
+    /**
+     * Spec: "The clear's teleport stays on the standing surface, not the box
+     * bottom" (the lead's 12:37Z point). The directive origin is the box
+     * minimum, so for a clear the bot lands at origin.y + depthBelow -- the
+     * original feet cell. For a plain clear depthBelow is 0, so this is
+     * origin.y as before. Separated for the unit test.
+     */
+    static int clearTeleportY(int originY, int depthBelow) {
+        return originY + Math.max(depthBelow, 0);
+    }
 
     @Override
     public void start(BotPlayer bot, Directive directive) {
@@ -94,8 +148,21 @@ public class BuildBehavior implements Behavior {
         clearMode = "clear".equals(blueprintName);
         collectDrops = clearMode
                 && "drops".equals(directive.getExtra().get("collect"));
+        terrainOnly = clearMode
+                && "drops".equals(directive.getExtra().get("collect"))
+                && "terrain".equals(directive.getExtra().get("clear_scope"));
+        // depth_below is a mining-clear mark: set only when the directive
+        // carries one (the agent sets it for collect=drops clears); an absent
+        // or non-positive value is 0 layers below the feet.
+        depthBelow = clearMode && directive.getExtra().containsKey("depth_below")
+                ? clamp(parseIntExtra(directive, 0, "depth_below"), 0,
+                        CLEAR_MAX_DEPTH_BELOW, 0)
+                : 0;
+        // clear volume is the upward height (clamped on its own, as before)
+        // plus the mining clear's depth_below layers below the feet.
         blueprint = clearMode
-                ? buildClearVolume(clamp(size, 3, 32, 23), clamp(height, 3, 24, 12))
+                ? buildClearVolume(clamp(size, 3, 32, 23),
+                        clamp(height, 3, 24, 12) + depthBelow)
                 : getBlueprint(blueprintName, size, height);
         if (blueprint == null) {
             progress.setFailureReason("Unknown blueprint: " + blueprintName
@@ -108,8 +175,11 @@ public class BuildBehavior implements Behavior {
         double dx = directive.getX(), dy = directive.getY(), dz = directive.getZ();
         if (dx != 0 || dy != 0 || dz != 0) {
             origin = new BlockPos((int) dx, (int) dy, (int) dz);
-            // Stand adjacent to the origin so the build is attended.
-            bot.teleport(dx - 2, dy, dz - 2);
+            // Stand adjacent to the origin so the build is attended. For a
+            // clear the origin is the box minimum: land on the feet cell
+            // (origin.y + depthBelow), not the box bottom.
+            bot.teleport(dx - 2, clearMode ? clearTeleportY((int) dy, depthBelow) : dy,
+                    dz - 2);
         } else {
             origin = player.blockPosition().relative(Direction.fromYRot(player.getYRot()), 2);
         }
@@ -198,7 +268,13 @@ public class BuildBehavior implements Behavior {
                 int[] off = blueprint.get(placeIndex);
                 BlockPos pos = origin.offset(off[0], off[1], off[2]);
                 BlockState st = level.getBlockState(pos);
-                if (!st.isAir() && st.getDestroySpeed(level, pos) >= 0) {
+                // Spec: a mining clear breaks natural terrain only; a built
+                // block (planks, bricks, stripped wood, lanterns, ...) is left
+                // standing and is not a failure. A plain clear still removes
+                // every breakable block.
+                boolean breakable = !st.isAir() && st.getDestroySpeed(level, pos) >= 0
+                        && (!terrainOnly || isNaturalTerrain(st));
+                if (breakable) {
                     if (collectDrops) {
                         // Same sequence as MineBehavior.java:500-511: compute
                         // drops with the main-hand tool BEFORE the break,

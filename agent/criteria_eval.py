@@ -36,6 +36,58 @@ _BLOCK_PATTERN = re.compile(
     r"block\s+at\s*\(?\s*(-?\d+)[,\s]+(-?\d+)[,\s]+(-?\d+)\)?\s+is\s+([a-z0-9_:]+)",
     re.IGNORECASE,
 )
+# Spec: "Completion of a mining clear is judged on terrain, not every cell air".
+# A terrain-only clear's criterion is one clause naming its box; it is met when
+# no natural-terrain block remains in the volume. A built block left standing
+# inside the volume does NOT fail it. Fields are the box corners (x0,y0,z0)-(x1,y1,z1).
+_TERRAIN_PATTERN = re.compile(
+    r"no\s+natural[\s-]*terrain\s+in\s*\(?\s*(-?\d+)[,\s]+(-?\d+)[,\s]+(-?\d+)"
+    r"\)?\s*(?:\.\.|-|to)\s*\(?\s*(-?\d+)[,\s]+(-?\d+)[,\s]+(-?\d+)",
+    re.IGNORECASE,
+)
+
+# The natural-terrain boundary for the terrain clause, mirroring BuildBehavior
+# .isNaturalTerrain (Java) and the spec's vanilla tag list. The Python evaluator
+# has no vanilla tag registry, so the ids the tags hold are listed here. Two
+# families are expanded per-ore because the tags are per-ore: x_ores and
+# deepslate_x_ores. NEVER a substring/name match: membership is exact id.
+_NATURAL_TERRAIN_BARE = frozenset({
+    # #minecraft:base_stone_overworld
+    "stone", "granite", "diorite", "andesite", "tuff", "deepslate",
+    # #minecraft:dirt
+    "dirt", "coarse_dirt", "podzol", "rooted_dirt", "grass_block", "moss_block",
+    "mud", "muddy_mangrove_roots",
+    # #minecraft:sand (and soul_sand, which is in the sand tag in vanilla)
+    "sand", "red_sand", "soul_sand", "suspicious_sand",
+    # #minecraft:base_stone_nether
+    "netherrack", "basalt", "blackstone",
+    # eight per-ore tags (overworld ores + their deepslate forms)
+    "coal_ore", "deepslate_coal_ore",
+    "iron_ore", "deepslate_iron_ore",
+    "copper_ore", "deepslate_copper_ore",
+    "gold_ore", "deepslate_gold_ore",
+    "redstone_ore", "deepslate_redstone_ore",
+    "emerald_ore", "deepslate_emerald_ore",
+    "lapis_ore", "deepslate_lapis_ore",
+    "diamond_ore", "deepslate_diamond_ore",
+    # three loose ground blocks with no ground-only vanilla block tag
+    "gravel", "soul_soil", "clay",
+})
+
+
+def is_natural_terrain_block(block_id: str) -> bool:
+    """True when `block_id` (namespaced or bare) is a natural-terrain block.
+
+    Exact block-id membership against the Python mirror of the vanilla ground
+    tags (see _NATURAL_TERRAIN_BARE). Never a substring match: 'stone_bricks'
+    is NOT terrain, 'deepslate_bricks' is NOT terrain, a log is NOT terrain.
+    """
+    b = str(block_id or "").strip().lower()
+    if ":" in b:
+        ns, _, b = b.partition(":")
+        if ns != "minecraft":
+            return False
+    return b in _NATURAL_TERRAIN_BARE
 
 # Blocks no bot can make air by digging. A clear/excavate criterion demands
 # `air` at every cell in its box; where a cell ends up holding one of these,
@@ -246,6 +298,30 @@ def _strategy_world_state(bot_name: str, subtask: Subtask) -> tuple[bool, str] |
 
 
 def _eval_clause(bot_name: str, clause: str) -> tuple[bool, str] | None:
+    # Terrain clause FIRST: "no natural terrain in (x0,y0,z0) to (x1,y1,z1)".
+    # Met when no cell of the box holds a natural-terrain block (spec: a built
+    # block left standing does not fail a mining clear). Fails naming the first
+    # terrain cell still standing. Runs before the block-at pattern so the
+    # clause's corners can never be read as a "block at ... is ..." test.
+    mt = _TERRAIN_PATTERN.search(clause)
+    if mt:
+        x0, y0, z0 = int(mt.group(1)), int(mt.group(2)), int(mt.group(3))
+        x1, y1, z1 = int(mt.group(4)), int(mt.group(5)), int(mt.group(6))
+        xlo, xhi = min(x0, x1), max(x0, x1)
+        ylo, yhi = min(y0, y1), max(y0, y1)
+        zlo, zhi = min(z0, z1), max(z0, z1)
+        try:
+            for bx in range(xlo, xhi + 1):
+                for by in range(ylo, yhi + 1):
+                    for bz in range(zlo, zhi + 1):
+                        got = api.block_at(bot_name, bx, by, bz).get("block", "")
+                        if is_natural_terrain_block(got):
+                            return (False, f"terrain remains at ({bx},{by},{bz}): {got}")
+            return (True, f"no natural terrain in ({xlo},{ylo},{zlo})..({xhi},{yhi},{zhi})")
+        except Exception as e:
+            log.debug("terrain query failed: %s", e)
+            return None
+
     # Block-at check (before position: "block at (x,y,z)" also matches
     # the position pattern)
     m = _BLOCK_PATTERN.search(clause)

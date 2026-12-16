@@ -1082,7 +1082,8 @@ def _step(plan: Plan, subtask: Subtask, model: str,
     # Snap a clear/BUILD directive onto the box the order literally names, so the
     # cleared volume AND its verification cover what was asked (12-07 near-miss:
     # the model read the box centre as the min corner and missed the bottom layers).
-    directives = _apply_order_volume(directives, _order_volume_from_text(plan.task))
+    directives = _apply_order_volume(directives, _order_volume_from_text(plan.task),
+                                     plan.bot)
     # Re-assert the drop-collect mark after the pipeline (spec: the mark
     # survives `_repair_directive` and `_apply_order_volume`; idempotent).
     directives = _mark_clear_collect(directives, plan.bot, _promoted_reading)
@@ -1615,8 +1616,28 @@ CLEAR_AREA_MAX_HEIGHT = 8
 # anchored at the feet cell clears only the air the bot stands in (r20), so 1
 # counts as no depth. An explicit height of 2+ is honoured (clamped to the cap).
 CLEAR_AREA_DEFAULT_HEIGHT = 3
+# Downward extent for a mining clear (spec: "A mining clear reaches below the
+# feet as well as above them"): layers below the feet cell, a NEW key
+# `extra.depth_below` (extra.depth is the z-extent and keeps that meaning).
+# Default 3 when the reading names none (absent, unreadable, non-positive, 1);
+# capped at CLEAR_AREA_MAX_DEPTH like height is capped by CLEAR_AREA_MAX_HEIGHT.
+CLEAR_AREA_MAX_DEPTH = 8
+CLEAR_AREA_DEFAULT_DEPTH = 3
 
 _UNSET_FEET = object()
+
+
+def _clear_area_depth(reading):
+    """Downward extent (layers below the feet) for a clear_area reading.
+
+    Clamped to CLEAR_AREA_MAX_DEPTH, default CLEAR_AREA_DEFAULT_DEPTH when the
+    reading names no usable depth (absent, unreadable, non-positive, or 1 --
+    a one-layer downward box removes only the block the bot stands on).
+    """
+    depth = _clamp_extent((reading or {}).get("depth_below"), CLEAR_AREA_MAX_DEPTH)
+    if depth is None or depth == 1:
+        depth = CLEAR_AREA_DEFAULT_DEPTH
+    return depth
 
 
 def _bot_feet_cell(bot_name):
@@ -1711,7 +1732,12 @@ def _rewrite_clear_area(directives, bot_name, reading, feet=_UNSET_FEET):
                  "synthesising", bot_name)
         return directives, 0
     fx, fy, fz = feet
-    x0, y0, z0 = fx - size // 2, fy, fz - size // 2
+    depth_below = _clear_area_depth(reading)
+    # One model (spec): the directive origin is the box MINIMUM -- y0 is
+    # depth_below layers BELOW the feet cell -- and the mod sweeps
+    # height + depth_below layers from it upward. The upward extent is
+    # unchanged (feet .. feet + height - 1); extra.depth stays the z-extent.
+    x0, y0, z0 = fx - size // 2, fy - depth_below, fz - size // 2
     out = []
     rewritten = 0
     for d in (directives or []):
@@ -1724,7 +1750,8 @@ def _rewrite_clear_area(directives, bot_name, reading, feet=_UNSET_FEET):
             # described. No regex: the extent is the clamped integer fields.
             ex = d.get("extra") if isinstance(d.get("extra"), dict) else {}
             ex = dict(ex)
-            ex.update({"size": size, "height": height, "depth": size})
+            ex.update({"size": size, "height": height, "depth": size,
+                       "depth_below": depth_below})
             nd = dict(d)
             nd.update({"kind": "BUILD", "target": "clear",
                        "x": x0, "y": y0, "z": z0, "extra": ex})
@@ -1734,8 +1761,8 @@ def _rewrite_clear_area(directives, bot_name, reading, feet=_UNSET_FEET):
             out.append(d)
     if rewritten:
         log.info("[%s] promoted clear_area synthesised a %dx%d clear at (%d,%d,%d), "
-                 "%d directive(s) rewritten", bot_name, size, size, x0, y0, z0,
-                 rewritten)
+                 "depth_below %d (feet y %d), %d directive(s) rewritten",
+                 bot_name, size, size, x0, y0, z0, depth_below, fy, rewritten)
     else:
         # clear_area arrived with a usable extent and a readable position but the
         # list had no single-block dig to rewrite. That is a quiet zero and worth
@@ -1750,15 +1777,21 @@ def _rewrite_clear_area(directives, bot_name, reading, feet=_UNSET_FEET):
 def _mark_clear_collect(directives, bot_name, reading):
     """Mark every BUILD clear on a promoted clear_area plan to collect drops.
 
-    Spec: "A clear for a promoted clear_area reading is marked to collect its
-    drops". The discriminator is the promoted reading (`bound_kind` ==
-    "clear_area"), never the order text. The marker is `extra.collect =
-    "drops"`, a string because the mod's directive extra is Map<String,String>.
+    Spec: "A clear for a promoted clear_area reading is marked as a mining
+    clear". The discriminator is the promoted reading (`bound_kind` ==
+    "clear_area"), never the order text. The markers are `extra.collect =
+    "drops"`, `extra.clear_scope = "terrain"` and `extra.depth_below`, all
+    strings because the mod's directive extra is Map<String,String>.
+    `extra.depth_below` is kept when the directive already carries a usable
+    one (the synthesised clear set it from the reading; an order-volume snap
+    re-derived it); otherwise it is set from the reading (clamped, default
+    CLEAR_AREA_DEFAULT_DEPTH). `extra.depth` (the z-extent) is never touched.
     Returns a new list; the caller's list is not mutated.
     """
     if not (isinstance(reading, dict)
             and str(reading.get("bound_kind", "")).strip().lower() == "clear_area"):
         return directives
+    reading_depth = _clear_area_depth(reading)
     out = []
     marked = 0
     for d in (directives or []):
@@ -1771,6 +1804,11 @@ def _mark_clear_collect(directives, bot_name, reading):
             ex = d.get("extra") if isinstance(d.get("extra"), dict) else {}
             ex = dict(ex)
             ex["collect"] = "drops"
+            ex["clear_scope"] = "terrain"
+            existing = _clamp_extent(ex.get("depth_below"), CLEAR_AREA_MAX_DEPTH)
+            if existing is None:
+                existing = reading_depth
+            ex["depth_below"] = existing
             nd["extra"] = ex
             out.append(nd)
             marked += 1
@@ -1778,7 +1816,8 @@ def _mark_clear_collect(directives, bot_name, reading):
             out.append(d)
     if marked:
         log.info("[%s] clear on a promoted clear_area plan: marked %d BUILD "
-                 "clear directive(s) to collect drops", bot_name, marked)
+                 "clear directive(s) as a mining clear (collect=drops, "
+                 "clear_scope=terrain, depth_below)", bot_name, marked)
     return out
 
 
@@ -2161,7 +2200,8 @@ def _order_volume_from_text(task: str) -> dict[str, int] | None:
             "size": x1 - x0 + 1, "height": y1 - y0 + 1, "depth": z1 - z0 + 1}
 
 
-def _apply_order_volume(directives: list[dict], order_volume: dict[str, int] | None) -> list[dict]:
+def _apply_order_volume(directives: list[dict], order_volume: dict[str, int] | None,
+                        bot_name: str | None = None) -> list[dict]:
     """Snap a clear/BUILD directive's origin to the order's true min corner when
     its extent matches the box the order named. The model reads 'from A to B' and
     may emit either a min corner or a centre; with a matching extent the origin is
@@ -2181,9 +2221,16 @@ def _apply_order_volume(directives: list[dict], order_volume: dict[str, int] | N
             try:
                 size = int(extra.get("size", d.get("size", 0)) or 0)
                 height = int(extra.get("height", d.get("height", size)) or size)
+                depth_below = int(extra.get("depth_below", 0) or 0)
             except (TypeError, ValueError):
-                size = height = 0
-            if size == order_volume["size"] and height == order_volume["height"]:
+                size = height = depth_below = 0
+            if depth_below < 0:
+                depth_below = 0
+            # A mining clear measures its vertical extent as height + the
+            # layers below the feet (spec: "height + depth_below"); a plain
+            # clear has depth_below 0, so this is the old height comparison.
+            if (size == order_volume["size"]
+                    and height + depth_below == order_volume["height"]):
                 nd = dict(d)
                 nd["x"], nd["y"], nd["z"] = (order_volume["x"], order_volume["y"],
                                              order_volume["z"])
@@ -2191,6 +2238,20 @@ def _apply_order_volume(directives: list[dict], order_volume: dict[str, int] | N
                 ex["size"], ex["depth"], ex["height"] = (order_volume["size"],
                                                          order_volume["depth"],
                                                          order_volume["height"])
+                if "depth_below" in extra and "collect" in extra:
+                    # Snap of a mining clear: the order's box wins. Re-derive
+                    # the layers below the feet from the bot's feet cell and
+                    # the order's y0; never drop the key.
+                    feet = _bot_feet_cell(bot_name) if bot_name else None
+                    if feet is not None:
+                        ex["depth_below"] = max(0, min(feet[1] - order_volume["y"],
+                                                       CLEAR_AREA_MAX_DEPTH))
+                    # The swept volume is height + depth_below; keeping the
+                    # order's raw height would overshoot the order's y1 by
+                    # depth_below layers, so the upward height is the remainder
+                    # of the order box above the feet cell.
+                    if ex["depth_below"]:
+                        ex["height"] = max(0, order_volume["height"] - ex["depth_below"])
                 nd["extra"] = ex
                 out.append(nd)
                 continue
@@ -2224,6 +2285,21 @@ def _derive_build_criteria(subtask: Subtask, directives: list[dict]) -> str | No
             # settlement fails on the first non-air cell and names it.
             size = int(extra.get("size", 23) or 23)
             height = int(extra.get("height", size) or size)
+            # Spec: "Completion of a mining clear is judged on terrain, not
+            # every cell air". A clear with clear_scope=terrain (a mining clear)
+            # leaves built blocks standing, so an every-cell-air criterion could
+            # never pass. One terrain clause names the WHOLE swept volume (the
+            # origin is the box minimum and height is the swept layers, so the
+            # box is x..x+size-1, y..y+height-1, z..z+size-1 for both plain and
+            # mining clears -- a plain clear's origin is the feet cell).
+            if str(extra.get("clear_scope", "")).strip().lower() == "terrain":
+                depth_below = int(extra.get("depth_below", 0) or 0)
+                x1 = x + max(size, 0) - 1
+                y1 = y + max(height + depth_below, 0) - 1
+                z1 = z + max(size, 0) - 1
+                clauses[("terrain", x, y, z)] = (
+                    f"no natural terrain in ({x},{y},{z}) to ({x1},{y1},{z1})")
+                continue
             for bx in range(x, x + max(size, 0)):
                 for bz in range(z, z + max(size, 0)):
                     for by in range(y, y + max(height, 0)):

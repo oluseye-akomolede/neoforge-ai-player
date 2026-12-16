@@ -14,9 +14,9 @@
   A plain clear keeps the feet-cell upward-only anchor.
 - [x] 1.3 State the boundary in `bot-behaviors`: a `clear_scope = "terrain"`
   clear removes natural terrain only, decided by the vanilla block tags
-  (`base_stone_overworld`, `dirt`, `sand`, the eight per-ore tags) plus six
-  block-id grounds (`gravel`, `soul_soil`, `clay`, `netherrack`, `basalt`,
-  `blackstone`), leaving structure/placed blocks standing;
+  (`base_stone_overworld`, `base_stone_nether`, `dirt`, `sand`, the eight
+  per-ore tags) plus three loose block-id grounds (`gravel`, `soul_soil`,
+  `clay`, which have no ground-only tag), leaving structure/placed blocks standing;
   `sculk_replaceable_world_gen` is NOT the boundary; a plain clear is unchanged.
 - [x] 1.4 State the completion change: a mining clear's criterion is "no
   natural-terrain block remains in the volume", not "every cell air"; a plain
@@ -42,7 +42,7 @@
 
 ## 2. Code (after the spec review PASS)
 
-- [ ] 2.1 `agent/plan_orchestrator.py`: extend `_mark_clear_collect` to also set
+- [x] 2.1 `agent/plan_orchestrator.py`: extend `_mark_clear_collect` to also set
   `extra.clear_scope = "terrain"` on every `BUILD clear` of a promoted
   `clear_area` plan (both paths); set `extra.depth_below` from the reading
   (clamped, default `CLEAR_AREA_DEFAULT_DEPTH = 3`) on the synthesised clear
@@ -51,23 +51,23 @@
   (`y0 = feet.y - depth_below`). Keep both marks through `_repair_directive`
   and `_apply_order_volume`; `_apply_order_volume` matches
   `height + depth_below` and re-derives `depth_below`.
-- [ ] 2.1b `_rewrite_clear_area`: place the synthesised clear at
+- [x] 2.1b `_rewrite_clear_area`: place the synthesised clear at
   `y0 = feet.y - depth_below` and extend the sweep by `height + depth_below`
   layers so the upward extent is unchanged.
-- [ ] 2.2 `_derive_build_criteria`: for a `clear_scope = "terrain"` clear the
+- [x] 2.2 `_derive_build_criteria`: for a `clear_scope = "terrain"` clear the
   criterion is "no natural-terrain block remains in the volume" (a terrain
   check), not an air clause for every cell; a plain clear keeps the whole-volume
   air clauses.
-- [ ] 2.3 `BuildBehavior.java`: clear mode with `clear_scope = "terrain"` —
+- [x] 2.3 `BuildBehavior.java`: clear mode with `clear_scope = "terrain"` —
   volume is `height + depth_below` layers from the origin upward (feet =
   `origin.y + depth_below`); the loop removes a cell only when
-  `BlockState.is(terrain tags / ore family)` or block-id equality for the six
+  `BlockState.is(terrain tags / ore family)` or block-id equality for the three
   loose grounds, skips built cells without failing, and completes when no
   terrain remains; `start` teleports the bot clear of the footprint using the
   **feet y** (`origin.y + depth_below`, computed by the mod), NOT `dy` (the
   box bottom, which would bury the bot), with a scenario test; drops as the
   collect requirement says. Plain clear unchanged.
-- [ ] 2.4 Tests: agent (`test_clear_area_collect.py` + terrain depth/marks
+- [x] 2.4 Tests: agent (`test_clear_area_collect.py` + terrain depth/marks
   cases: runner-shaped, synthesised and planner's-own, clamp/default, plain
   clear unchanged, criteria derivation, `depth_below` not the z-extent,
   order-volume snap) and Java (`BuildBehaviorClearCollectTest` or a sibling:
@@ -75,8 +75,8 @@
   on terrain, plain clear, teleport lands at feet y not box bottom). Run bounded: Gradle `-Xmx2g`,
   `--max-workers=2`, `nice -n 19`; Python under `(ulimit -v 4194304; nice -n 19
   python3 -m unittest …)`.
-- [ ] 2.5 Mutants, each run and restored (md5 == HEAD): drop the `clear_scope`
+- [x] 2.5 Mutants, each run and restored (md5 == HEAD): drop the `clear_scope`
   mark; drop the terrain tag check; drop the below-feet cells; make completion
   key on every cell air; make a plain clear terrain-only; key the mark on the
   order text.
-- [ ] 2.6 Affected suite run bounded; no image, no jar, no pin, no pods.
+- [x] 2.6 Affected suite run bounded; no image, no jar, no pin, no pods.

@@ -1,0 +1,347 @@
+"""mining-clear-terrain-only-below-feet (spec 8383973): a clear for a promoted
+`clear_area` reading is a MINING clear.
+
+  - it reaches below the feet: origin is the box MINIMUM (feet.y - depth_below)
+    and the sweep is height + depth_below layers, in ONE model in both tools;
+  - it is marked collect=drops, clear_scope=terrain (plain clears unmarked);
+  - extra.depth_below is a NEW key (extra.depth stays the z-extent);
+  - an order-volume snap re-derives depth_below (throwing away the feet cell's
+    delta if the order box differs) and never drops the key.
+
+Runner-shaped fixture throughout (the lesson from r20): the promoted plan
+carries NO directives, so every _step test stubs l3_planner.call_exec.
+"""
+
+import os
+import sys
+import unittest
+import unittest.mock as mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_agent_script_branch  # noqa: F401  (installs agent.py's stub imports)
+import plan_orchestrator as po
+from plan_schema import Plan, Subtask
+
+
+def _reading(**kw):
+    r = {"what": "a small patch of ground around me",
+         "bound": "a 16x16 block patch", "bound_kind": "clear_area",
+         "size": 16, "height": 4, "raw_bound_kind": "clear_area"}
+    r.update(kw)
+    return r
+
+
+def _promoted_plan(reading, bot="Evaluator", task="mine all the blocks on our current island"):
+    return Plan(
+        task=task, bot=bot,
+        created_at="2026-12-15T00:00:00", status="executing",
+        subtasks=[Subtask(id=1, description="dig the patch", criteria="")],
+        current_subtask_id=1,
+        meta={"promoted_from_clarify": dict(reading)})
+
+
+def _unpromoted_plan(bot="Evaluator", task="clear a 3x3x3 hole"):
+    return Plan(
+        task=task, bot=bot,
+        created_at="2026-12-15T00:00:00", status="executing",
+        subtasks=[Subtask(id=1, description="clear the hole", criteria="")],
+        current_subtask_id=1,
+        meta={})
+
+
+class _Drive:
+    """Step a plan with a stubbed exec; return the dispatched directives."""
+
+    def __init__(self, test, feet=(10, 64, -7), exec_directives=None):
+        self.test = test
+        self.feet = feet
+        self.exec_directives = exec_directives if exec_directives is not None else [
+            {"kind": "MINE", "target": "minecraft:stone", "count": 1}]
+
+    def run(self, plan, order_volume=None):
+        dispatched = []
+
+        def fake_exec(**kw):
+            return ([dict(d) for d in self.exec_directives], "c1")
+
+        def fake_dispatch(d):
+            dispatched.append(dict(d))
+            return "FAILED MINE: stop"
+
+        patches = [
+            mock.patch.object(po.l3_planner, "call_exec", side_effect=fake_exec),
+            mock.patch.object(po.plan_store, "write"),
+            mock.patch.object(po.telemetry, "push"),
+            mock.patch.object(po, "_provision_materials",
+                              side_effect=lambda bot, ds, crit: ds),
+            mock.patch.object(po, "_bot_feet_cell", return_value=self.feet),
+            mock.patch.object(po, "evaluate_criteria",
+                              return_value=(False, "not done", "pending")),
+        ]
+        if order_volume is not None:
+            patches.append(mock.patch.object(po, "_order_volume_from_text",
+                                             return_value=dict(order_volume)))
+        for p in patches:
+            p.start()
+        try:
+            po._step(plan, plan.subtasks[0], "m", fake_dispatch,
+                     lambda: "world", dim_list=[], cancel_event=None)
+        finally:
+            for p in patches:
+                p.stop()
+        return dispatched
+
+
+class BoxModelTest(unittest.TestCase):
+    """One model: origin = box minimum, sweep height + depth_below, feet cell
+    at origin.y + depth_below."""
+
+    FEET = (10, 64, -7)
+
+    def _rewrite(self, reading):
+        with mock.patch.object(po, "_bot_feet_cell", return_value=self.FEET):
+            return po._rewrite_clear_area([{"kind": "MINE", "target": "minecraft:stone",
+                                            "count": 1}],
+                                          {"bot": "Evaluator"}, reading)
+
+    def test_origin_is_the_box_minimum_and_extra_carries_depth_below(self):
+        out, _ = self._rewrite(_reading(size=16, height=4, depth_below=3))
+        d = out[0]
+        self.assertEqual(d["kind"], "BUILD")
+        self.assertEqual(d["target"], "clear")
+        # 16x16 centred on x=10, z=-7 -> x0=2, z0=-15; y0 = 64 - 3.
+        self.assertEqual((d["x"], d["y"], d["z"]), (2, 61, -15),
+                         "origin y must be feet.y - depth_below (the box minimum)")
+        self.assertEqual(d["extra"]["depth_below"], 3)
+        self.assertEqual(d["extra"]["height"], 4)
+        self.assertEqual(d["extra"]["depth"], 16, "extra.depth stays the z-extent")
+        self.assertEqual(d["extra"]["size"], 16)
+
+    def test_default_depth_below_when_the_reading_names_none(self):
+        for reading in (_reading(), _reading(depth_below=None), _reading(depth_below=0),
+                        _reading(depth_below=1), _reading(depth_below="x")):
+            out, _ = self._rewrite(reading)
+            self.assertEqual(out[0]["extra"]["depth_below"], 3,
+                             f"reading {reading.get('depth_below')!r} must default to 3")
+            self.assertEqual(out[0]["y"], 61)
+
+    def test_depth_below_is_capped_at_eight(self):
+        out, _ = self._rewrite(_reading(depth_below=50))
+        self.assertEqual(out[0]["extra"]["depth_below"], 8)
+        self.assertEqual(out[0]["y"], 56)
+
+    def test_the_box_reaches_below_the_feet_and_keeps_the_upward_extent(self):
+        """The whole box: bottom = y0, top = y0 + height + depth_below - 1.
+        feet 64, depth_below 3, height 4 -> 61..67; the feet cell 64 is
+        y0 + 3."""
+        out, _ = self._rewrite(_reading(height=4, depth_below=3))
+        d = out[0]
+        bottom = d["y"]
+        top = d["y"] + d["extra"]["height"] + d["extra"]["depth_below"] - 1
+        self.assertEqual((bottom, top), (61, 67))
+        self.assertEqual(bottom + d["extra"]["depth_below"], 64, "feet cell")
+
+
+class MarkMiningClearTest(unittest.TestCase):
+    """Both clear paths get the markers; plain clears stay unmarked."""
+
+    FEET = (10, 64, -7)
+
+    def test_synthesised_clear_carries_collect_terrain_and_depth_below(self):
+        plan = _promoted_plan(_reading(height=4, depth_below=3))
+        dispatched = _Drive(self, self.FEET).run(plan)
+        d = dispatched[0]
+        self.assertEqual(d["kind"], "BUILD")
+        self.assertEqual(d["target"], "clear")
+        self.assertEqual(d["extra"]["collect"], "drops")
+        self.assertEqual(d["extra"]["clear_scope"], "terrain")
+        self.assertEqual(d["extra"]["depth_below"], 3)
+
+    def test_planners_own_clear_is_marked_too(self):
+        """The planner's own BUILD clear (no MINE/DIG/EXCAVATE to rewrite) is
+        marked: collect=drops, clear_scope=terrain, depth_below (default 3)."""
+        plan = _promoted_plan(_reading(height=8))
+        dispatched = _Drive(self, self.FEET, exec_directives=[
+            {"kind": "BUILD", "target": "clear", "x": -8, "y": 118, "z": -8,
+             "extra": {"size": 16, "height": 8, "depth": 16}}]).run(plan)
+        d = dispatched[0]
+        self.assertEqual(d["target"], "clear")
+        self.assertEqual(d["extra"]["collect"], "drops")
+        self.assertEqual(d["extra"]["clear_scope"], "terrain")
+        self.assertEqual(d["extra"]["depth_below"], 3)
+
+    def test_planners_own_clear_keeps_a_depth_below_it_already_names(self):
+        plan = _promoted_plan(_reading(height=8, depth_below=5))
+        dispatched = _Drive(self, self.FEET, exec_directives=[
+            {"kind": "BUILD", "target": "clear", "x": -8, "y": 110, "z": -8,
+             "extra": {"size": 16, "height": 8, "depth": 16, "depth_below": 5}}]).run(plan)
+        self.assertEqual(dispatched[0]["extra"]["depth_below"], 5)
+
+    def test_plain_clear_stays_unmarked(self):
+        """A plan with no promoted clear_area reading: the BUILD clear the
+        planner emitted is NOT marked collect/terrain/depth_below."""
+        plan = _unpromoted_plan()
+        dispatched = _Drive(self, self.FEET, exec_directives=[
+            {"kind": "BUILD", "target": "clear", "x": 0, "y": 0, "z": 0,
+             "extra": {"size": 3, "height": 3, "depth": 3}}]).run(plan)
+        d = dispatched[0]
+        self.assertNotIn("collect", d["extra"])
+        self.assertNotIn("clear_scope", d["extra"])
+        self.assertNotIn("depth_below", d["extra"])
+
+    def test_discriminator_is_the_reading_never_the_order_text(self):
+        """An order naming 'mine' but no promoted clear_area reading must not
+        mark the clear: keying on order text would mark plain clears."""
+        plan = _unpromoted_plan(task="mine all the blocks on our current island")
+        dispatched = _Drive(self, self.FEET, exec_directives=[
+            {"kind": "BUILD", "target": "clear", "x": 0, "y": 0, "z": 0,
+             "extra": {"size": 3, "height": 3, "depth": 3}}]).run(plan)
+        self.assertNotIn("collect", dispatched[0]["extra"])
+
+
+class OrderVolumeSnapTest(unittest.TestCase):
+    """Spec: the order-named volume wins; height + depth_below is what matches;
+    depth_below is re-derived from the feet cell and the order's y0; the key
+    is never dropped."""
+
+    ORDER = {"x": 0, "y": 116, "z": 0, "size": 16, "depth": 16, "height": 6}
+
+    def _clear(self, **extra):
+        ex = {"size": 16, "height": 4, "depth": 16}
+        ex.update(extra)
+        return {"kind": "BUILD", "target": "clear", "x": 2, "y": 64, "z": -15,
+                "extra": ex}
+
+    def test_a_matching_mining_clear_snaps_and_re_derives_depth_below(self):
+        d = self._clear(depth_below=3, collect="drops", clear_scope="terrain")
+        # height 4 + depth_below 3 = 7 != order height 6 -> no snap.
+        out = po._apply_order_volume([d], self.ORDER, "Evaluator")[0]
+        self.assertEqual((out["x"], out["y"], out["z"]), (2, 64, -15))
+
+        # height 3 + depth_below 3 = 6 == order height 6 -> snap.
+        d2 = self._clear(height=3, depth_below=3, collect="drops", clear_scope="terrain")
+        with mock.patch.object(po, "_bot_feet_cell", return_value=(10, 64, -7)):
+            out2 = po._apply_order_volume([d2], self.ORDER, "Evaluator")[0]
+        self.assertEqual((out2["x"], out2["y"], out2["z"]), (0, 116, 0))
+        self.assertEqual(out2["extra"]["height"], 6)
+        self.assertEqual(out2["extra"]["depth"], 16)
+        # feet 64 - order y0 116 = -52 -> clamped to 0 (order box above the
+        # feet: nothing below them belongs to the order's box).
+        self.assertEqual(out2["extra"]["depth_below"], 0)
+
+    def test_depth_below_is_clamped_between_zero_and_eight_on_snap(self):
+        order_deep = {"x": 0, "y": 59, "z": 0, "size": 16, "depth": 16, "height": 6}
+        d = self._clear(height=3, depth_below=3, collect="drops", clear_scope="terrain")
+        with mock.patch.object(po, "_bot_feet_cell", return_value=(10, 64, -7)):
+            out = po._apply_order_volume([d], order_deep, "Evaluator")[0]
+        self.assertEqual(out["extra"]["depth_below"], 5)  # 64 - 59
+        # height is the remainder of the order box above the feet cell
+        # (order height 6 - depth_below 5), so the sweep is exactly 59..64.
+        self.assertEqual(out["extra"]["height"], 1)
+        self.assertEqual(out["y"] + out["extra"]["height"]
+                         + out["extra"]["depth_below"] - 1, 64)
+        order_way_down = {"x": 0, "y": 40, "z": 0, "size": 16, "depth": 16, "height": 6}
+        with mock.patch.object(po, "_bot_feet_cell", return_value=(10, 64, -7)):
+            out2 = po._apply_order_volume([d], order_way_down, "Evaluator")[0]
+        self.assertEqual(out2["extra"]["depth_below"], 8)  # capped
+
+    def test_snap_never_drops_depth_below_even_when_feet_unreadable(self):
+        d = self._clear(height=3, depth_below=3, collect="drops", clear_scope="terrain")
+        with mock.patch.object(po, "_bot_feet_cell", return_value=None):
+            out = po._apply_order_volume([d], self.ORDER, "Evaluator")[0]
+        self.assertEqual((out["x"], out["y"], out["z"]), (0, 116, 0))
+        self.assertIn("depth_below", out["extra"],
+                      "the snap MUST NOT drop extra.depth_below")
+        self.assertEqual(out["extra"]["depth_below"], 3)
+
+    def test_a_plain_clear_snap_is_unchanged(self):
+        """depth_below 0 on a plain clear: the old height comparison and the
+        old extra, no depth_below key added."""
+        d = {"kind": "BUILD", "target": "clear", "x": 2, "y": 64, "z": -15,
+             "extra": {"size": 16, "height": 6, "depth": 16}}
+        out = po._apply_order_volume([d], self.ORDER, "Evaluator")[0]
+        self.assertEqual((out["x"], out["y"], out["z"]), (0, 116, 0))
+        self.assertNotIn("depth_below", out["extra"])
+
+
+class TerrainCriteriaTest(unittest.TestCase):
+    """Spec: "Completion of a mining clear is judged on terrain, not every cell
+    air". A clear_scope=terrain clear derives ONE terrain clause over the
+    volume; a plain clear keeps the every-cell-air clauses."""
+
+    def _crit(self, directives, criteria="block at (0,118,0) is minecraft:air"):
+        from types import SimpleNamespace
+        sub = SimpleNamespace(criteria=criteria)
+        return po._derive_build_criteria(sub, directives)
+
+    def _mining_clear(self, **ex):
+        e = {"size": 3, "height": 4, "depth": 3, "collect": "drops",
+             "clear_scope": "terrain"}
+        e.update(ex)
+        return {"kind": "BUILD", "target": "clear", "x": 2, "y": 61, "z": -15,
+                "extra": e}
+
+    def test_a_mining_clear_derives_one_terrain_clause_over_the_volume(self):
+        crit = self._crit([self._mining_clear()])
+        # one clause, the box corners, NOT a per-cell air clause
+        self.assertNotIn("minecraft:air", crit)
+        self.assertEqual(crit, "no natural terrain in (2,61,-15) to (4,64,-13)")
+
+    def test_a_plain_clear_keeps_the_every_cell_air_clauses(self):
+        d = {"kind": "BUILD", "target": "clear", "x": 2, "y": 64, "z": -15,
+             "extra": {"size": 3, "height": 2, "depth": 3}}
+        crit = self._crit([d])
+        self.assertEqual(len(crit.split(" AND ")), 3 * 3 * 2)
+        self.assertIn("block at (2,64,-15) is minecraft:air", crit)
+        self.assertNotIn("natural terrain", crit)
+
+    def test_the_derived_terrain_clause_passes_with_a_built_block_standing(self):
+        import criteria_eval
+        sub = self._crit([self._mining_clear()])
+        from types import SimpleNamespace
+        sub = SimpleNamespace(criteria=sub)
+
+        def fake_block_at(bot, x, y, z):
+            if (x, y, z) == (3, 62, -14):
+                return {"block": "minecraft:stone_bricks"}  # built, left standing
+            return {"block": "minecraft:air"}
+
+        with mock.patch.object(criteria_eval.api, "block_at",
+                               side_effect=fake_block_at):
+            ok, reason = criteria_eval._strategy_world_state("bot", sub)
+        self.assertTrue(ok, reason)
+        self.assertIn("no natural terrain", reason)
+
+    def test_the_derived_terrain_clause_fails_naming_a_remaining_terrain_cell(self):
+        import criteria_eval
+        crit = self._crit([self._mining_clear()])
+        from types import SimpleNamespace
+        sub = SimpleNamespace(criteria=crit)
+
+        def fake_block_at(bot, x, y, z):
+            if (x, y, z) == (2, 61, -15):
+                return {"block": "minecraft:stone"}
+            return {"block": "minecraft:air"}
+
+        with mock.patch.object(criteria_eval.api, "block_at",
+                               side_effect=fake_block_at):
+            ok, reason = criteria_eval._strategy_world_state("bot", sub)
+        self.assertFalse(ok)
+        self.assertIn("(2,61,-15)", reason)
+        self.assertIn("minecraft:stone", reason)
+
+    def test_terrain_vs_built_classification_is_exact_not_substring(self):
+        import criteria_eval as ce
+        for b in ("minecraft:stone", "minecraft:dirt", "minecraft:gravel",
+                  "minecraft:deepslate_iron_ore", "minecraft:netherrack",
+                  "minecraft:soul_soil", "minecraft:clay", "minecraft:basalt"):
+            self.assertTrue(ce.is_natural_terrain_block(b), b)
+        for b in ("minecraft:stone_bricks", "minecraft:deepslate_bricks",
+                  "minecraft:oak_planks", "minecraft:oak_log",
+                  "minecraft:lantern", "minecraft:glass", "minecraft:air",
+                  "other:stone"):
+            self.assertFalse(ce.is_natural_terrain_block(b), b)
+
+
+if __name__ == "__main__":
+    unittest.main()

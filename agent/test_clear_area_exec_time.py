@@ -86,11 +86,22 @@ class ExecTimeRewriteTest(unittest.TestCase):
         fx, fy, fz = self.FEET
         size = d["extra"]["size"]
         height = d["extra"]["height"]
-        self.assertEqual(d["y"], fy, "the box must start at the bot's feet cell")
+        depth_below = d["extra"]["depth_below"]
+        # Mining clear (spec: mining-clear-terrain-only-below-feet): the origin
+        # is the box minimum, depth_below layers below the feet cell, and the
+        # sweep is height + depth_below layers; the feet cell is origin.y +
+        # depth_below.
+        self.assertEqual(depth_below, po.CLEAR_AREA_DEFAULT_DEPTH)
+        self.assertEqual(d["y"], fy - depth_below,
+                         "the box origin is the minimum: feet cell minus depth_below")
         self.assertEqual(d["x"], fx - size // 2)
         self.assertEqual(d["z"], fz - size // 2)
         self.assertEqual((size, height), (16, 4))
-        self.assertNotIn(fy - 1, range(d["y"], d["y"] + height))
+        self.assertEqual(d["y"] + depth_below, fy, "the feet cell is origin.y + depth_below")
+        self.assertEqual(d["y"] + height + depth_below, fy + height,
+                         "the upward extent (feet .. feet + height - 1) is unchanged")
+        self.assertIn(fy - 1, range(d["y"], d["y"] + height + depth_below),
+                      "a mining clear reaches below the feet")
 
     def test_default_height_when_the_reading_names_no_depth(self):
         """KILLS: the old 'height None -> no synthesis' rule: the MINE is
@@ -118,7 +129,11 @@ class ExecTimeRewriteTest(unittest.TestCase):
             plan, [{"kind": "MINE", "target": "minecraft:grass_block", "count": 1}])
         self.assertEqual(dispatched[0]["extra"]["height"],
                          po.CLEAR_AREA_DEFAULT_HEIGHT)
-        self.assertEqual(dispatched[0]["y"], self.FEET[1])
+        self.assertEqual(dispatched[0]["y"],
+                         self.FEET[1] - po.CLEAR_AREA_DEFAULT_DEPTH,
+                         "origin is the box minimum (feet cell minus depth_below)")
+        self.assertEqual(dispatched[0]["y"] + dispatched[0]["extra"]["depth_below"],
+                         self.FEET[1])
 
     def test_an_explicit_depth_of_two_or_more_is_honoured(self):
         plan = _promoted_plan(_reading(height=4))
@@ -192,7 +207,9 @@ class OrderVolumePrecedenceTest(unittest.TestCase):
         import unittest.mock as mock
         plan = _promoted_plan(_reading(height=4))
         plan.task = "clear a 16x16 patch at 0,118,0"
-        ov = {"x": 0, "y": 118, "z": 0, "size": 16, "depth": 16, "height": 4}
+        # height 4 + depth_below 3 = 7 layers: the order's box is 16x7x16
+        # (y 118..124); the snap matches on height + depth_below (spec).
+        ov = {"x": 0, "y": 118, "z": 0, "size": 16, "depth": 16, "height": 7}
         dispatched = []
         def fake_exec(**kw):
             return ([{"kind": "MINE", "target": "minecraft:grass_block", "count": 1}], "c1")
@@ -232,13 +249,19 @@ class HelperTest(unittest.TestCase):
                 [{"kind": "MINE", "target": "x", "count": 1}],
                 "Evaluator", reading)
 
-    def test_the_volume_never_includes_the_block_below_the_feet(self):
+    def test_the_volume_reaches_below_the_feet_to_the_box_minimum(self):
+        """Amended by mining-clear-terrain-only-below-feet: the box origin is
+        the minimum, depth_below layers below the feet cell, and the sweep is
+        height + depth_below layers. The feet cell is origin.y + depth_below."""
         out, n = self._rewrite(_reading())
         self.assertEqual(n, 1)
         d = out[0]
         fx, fy, fz = self.FEET
-        self.assertEqual(d["y"], fy)
-        self.assertNotIn(fy - 1, range(d["y"], d["y"] + d["extra"]["height"]))
+        depth_below = d["extra"]["depth_below"]
+        self.assertEqual(depth_below, po.CLEAR_AREA_DEFAULT_DEPTH)
+        self.assertEqual(d["y"], fy - depth_below)
+        self.assertEqual(d["y"] + depth_below, fy, "feet cell = origin.y + depth_below")
+        self.assertIn(fy - 1, range(d["y"], d["y"] + d["extra"]["height"] + depth_below))
         self.assertIn(fx, range(d["x"], d["x"] + d["extra"]["size"]))
         self.assertIn(fz, range(d["z"], d["z"] + d["extra"]["size"]))
 

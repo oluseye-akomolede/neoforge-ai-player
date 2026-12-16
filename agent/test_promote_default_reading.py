@@ -526,9 +526,10 @@ class ClearSynthesisTest(unittest.TestCase):
         self.assertEqual(d["target"], "clear")
         self.assertIn("size", d.get("extra", {}))
 
-    def test_the_volume_never_contains_the_block_below_the_feet(self):
-        """The lead's safety correction: a box topping out at the feet removes
-        the ground the bot stands on. Clear upward from the feet cell only."""
+    def test_the_volume_reaches_below_the_feet_to_the_box_minimum(self):
+        """Amended by mining-clear-terrain-only-below-feet: the box origin is
+        the minimum, depth_below layers below the feet cell, and the sweep is
+        height + depth_below layers (the upward extent unchanged)."""
         plan, n = self._apply(
             self._reading(),
             [{"kind": "MINE", "target": "x", "count": 1}])
@@ -537,16 +538,16 @@ class ClearSynthesisTest(unittest.TestCase):
         x0, y0, z0 = d["x"], d["y"], d["z"]
         height = d["extra"]["height"]
         size = d["extra"]["size"]
-        # The standing block (feet_y - 1) is outside the cleared range.
-        self.assertEqual(y0, fy, "the clear must start at the feet cell")
-        cleared_ys = set(range(y0, y0 + height))
-        self.assertNotIn(fy - 1, cleared_ys,
-                         "the block the bot stands on is inside the volume")
-        # Nothing below the feet cell can be in the volume at all.
-        self.assertTrue(min(cleared_ys) >= fy,
-                        "the volume reaches below the bot's feet cell")
-        # And the standing cell is inside the horizontal footprint, so the
-        # previous assertion is about Y, not about missing the column.
+        depth_below = d["extra"]["depth_below"]
+        self.assertEqual(depth_below, po.CLEAR_AREA_DEFAULT_DEPTH)
+        self.assertEqual(y0, fy - depth_below,
+                         "origin is the box minimum: feet cell minus depth_below")
+        self.assertEqual(y0 + depth_below, fy, "feet cell = origin.y + depth_below")
+        cleared_ys = set(range(y0, y0 + height + depth_below))
+        self.assertIn(fy - 1, cleared_ys,
+                      "a mining clear reaches the block the bot stands on")
+        self.assertIn(fy + height - 1, cleared_ys, "the top is unchanged: feet + height - 1")
+        self.assertNotIn(fy + height, cleared_ys, "the top does not grow")
         self.assertIn(fx, range(x0, x0 + size))
         self.assertIn(fz, range(z0, z0 + size))
 
