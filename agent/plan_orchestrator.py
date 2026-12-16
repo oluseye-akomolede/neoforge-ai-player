@@ -1062,6 +1062,11 @@ def _step(plan: Plan, subtask: Subtask, model: str,
     if isinstance(_promoted_reading, dict):
         directives, _clear_rewrites = _rewrite_clear_area(
             directives, plan.bot, _promoted_reading)
+    # Spec: "A clear for a promoted clear_area reading is marked to collect its
+    # drops". Right after the rewrite, so a synthesised clear is marked too,
+    # and before the directive pipeline; re-asserted after the pipeline below
+    # so a normaliser that drops unknown extras cannot lose the mark.
+    directives = _mark_clear_collect(directives, plan.bot, _promoted_reading)
 
     # Validate / repair directives BEFORE dispatch (TELEPORT especially).
     # l2-mcp's flags are collected, not just logged: an `unknown_kind:<KIND>`
@@ -1078,6 +1083,9 @@ def _step(plan: Plan, subtask: Subtask, model: str,
     # cleared volume AND its verification cover what was asked (12-07 near-miss:
     # the model read the box centre as the min corner and missed the bottom layers).
     directives = _apply_order_volume(directives, _order_volume_from_text(plan.task))
+    # Re-assert the drop-collect mark after the pipeline (spec: the mark
+    # survives `_repair_directive` and `_apply_order_volume`; idempotent).
+    directives = _mark_clear_collect(directives, plan.bot, _promoted_reading)
 
     # Read the bot's own dimension once for this attempt (agent._bot_position
     # reads it the same way; this is the L2-usable form). "" when unreadable —
@@ -1737,6 +1745,41 @@ def _rewrite_clear_area(directives, bot_name, reading, feet=_UNSET_FEET):
                  "EXCAVATE directive to rewrite; nothing synthesised", bot_name,
                  reading.get("raw_bound_kind"))
     return out, rewritten
+
+
+def _mark_clear_collect(directives, bot_name, reading):
+    """Mark every BUILD clear on a promoted clear_area plan to collect drops.
+
+    Spec: "A clear for a promoted clear_area reading is marked to collect its
+    drops". The discriminator is the promoted reading (`bound_kind` ==
+    "clear_area"), never the order text. The marker is `extra.collect =
+    "drops"`, a string because the mod's directive extra is Map<String,String>.
+    Returns a new list; the caller's list is not mutated.
+    """
+    if not (isinstance(reading, dict)
+            and str(reading.get("bound_kind", "")).strip().lower() == "clear_area"):
+        return directives
+    out = []
+    marked = 0
+    for d in (directives or []):
+        if not isinstance(d, dict):
+            out.append(d)
+            continue
+        if (str(d.get("kind", "")).upper() == "BUILD"
+                and str(d.get("target", "")).strip().lower() == "clear"):
+            nd = dict(d)
+            ex = d.get("extra") if isinstance(d.get("extra"), dict) else {}
+            ex = dict(ex)
+            ex["collect"] = "drops"
+            nd["extra"] = ex
+            out.append(nd)
+            marked += 1
+        else:
+            out.append(d)
+    if marked:
+        log.info("[%s] clear on a promoted clear_area plan: marked %d BUILD "
+                 "clear directive(s) to collect drops", bot_name, marked)
+    return out
 
 
 def _apply_clear_area(plan, bot_name, reading):

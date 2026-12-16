@@ -35,26 +35,26 @@
 
 ## 2. Code (after the spec review PASS)
 
-- [ ] 2.1 `agent/plan_orchestrator.py`: in `_step`, after
+- [x] 2.1 `agent/plan_orchestrator.py`: in `_step`, after
   `_rewrite_clear_area(...)` and before the directive pipeline, when the
   promoted reading's `bound_kind == "clear_area"`, set `extra.collect = "drops"`
   on every directive whose kind is `BUILD` and target is `clear`. Leave every
   other plan unchanged. Keep the mark through `_repair_directive` and
   `_apply_order_volume`.
-- [ ] 2.2 `BuildBehavior.java`: in the clear branch, when `extra.collect`
+- [x] 2.2 `BuildBehavior.java`: in the clear branch, when `extra.collect`
   equals `"drops"`, compute `Block.getDrops(state, level, pos, be, player,
   player.getMainHandItem())` (block entity only when the state has one, as
   `MineBehavior.java:500-503` does), deliver each stack with
   `BotPlayer.deliverTo(player, drop)`, increment `items_collected` by the
   delivered count when `delivered > 0`, then `level.destroyBlock(pos, false,
   player)`. Unmarked clears keep today's call exactly.
-- [ ] 2.3 Tests (`agent/test_clear_area_collect.py`), runner-shaped fixture:
+- [x] 2.3 Tests (`agent/test_clear_area_collect.py`), runner-shaped fixture:
   promote a plan with empty directives and `plan.meta["promoted_from_clarify"]`,
   stub `l3_planner.call_exec`; assert the dispatched `BUILD clear` carries
   `extra.collect = "drops"` for both the synthesised-clear path and the
   planner's-own-clear path; assert no marker on a non-promoted plan or a
   non-`clear_area` reading; assert no code parses `plan.task`.
-- [ ] 2.4 Mutants, each run and restored (md5 == HEAD): drop the marker in
+- [x] 2.4 Mutants, each run and restored (md5 == HEAD): drop the marker in
   `_step`; key the marker on the order text; drop the `collect` check in clear
   mode; count computed drops instead of delivered.
-- [ ] 2.5 Affected suite run bounded; no image, no jar, no pin, no pods.
+- [x] 2.5 Affected suite run bounded; no image, no jar, no pin, no pods.

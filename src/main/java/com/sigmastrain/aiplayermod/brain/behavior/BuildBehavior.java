@@ -15,6 +15,7 @@ import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
@@ -61,6 +62,11 @@ public class BuildBehavior implements Behavior {
     // "clear" excavates instead of placing (finding 21 follow-up: structures
     // must be built in a cleared pocket, not embedded in solid terrain).
     private boolean clearMode;
+    // Spec: "A marked clear delivers each removed block's drops". extra.collect
+    // = "drops" on a BUILD clear means the clear is on behalf of a mining-type
+    // order: deliver each removed block's drops like MineBehavior does.
+    // Unmarked clears keep destroyBlock(pos, false): no drops.
+    private boolean collectDrops;
     private static final int CLEAR_BLOCKS_PER_TICK = 16;
 
     @Override
@@ -86,6 +92,8 @@ public class BuildBehavior implements Behavior {
         int size = parseIntExtra(directive, 0, "size", "length", "width");
         int height = parseIntExtra(directive, 0, "height");
         clearMode = "clear".equals(blueprintName);
+        collectDrops = clearMode
+                && "drops".equals(directive.getExtra().get("collect"));
         blueprint = clearMode
                 ? buildClearVolume(clamp(size, 3, 32, 23), clamp(height, 3, 24, 12))
                 : getBlueprint(blueprintName, size, height);
@@ -121,6 +129,31 @@ public class BuildBehavior implements Behavior {
         bot.systemChat("Building " + blueprintName + " (" + totalBlocks + " blocks)", "aqua");
         AIPlayerMod.LOGGER.info("[{}] BUILD {} at {} with {} ({} blocks)",
                 player.getName().getString(), blueprintName, origin, materialId, totalBlocks);
+    }
+
+    /**
+     * Spec: "A marked clear delivers each removed block's drops". Deliver each
+     * drop stack through {@code deliver} (BotPlayer.deliverTo in the field:
+     * carried inventory first, overflow to the vault) and count only what was
+     * DELIVERED in items_collected — the same accounting as MineBehavior.
+     * A stack the bot cannot receive (deliver returns 0) is skipped: the block
+     * is still cleared and the clear does not fail.
+     *
+     * <p>Separate from the clear loop so the accounting is unit-testable
+     * without a ServerLevel.
+     */
+    static int deliverDrops(
+            java.util.function.ToIntFunction<ItemStack> deliver,
+            List<ItemStack> drops,
+            ProgressReport progress) {
+        int total = 0;
+        for (ItemStack drop : drops) {
+            int delivered = deliver.applyAsInt(drop);
+            if (delivered <= 0) continue;
+            progress.increment("items_collected", delivered);
+            total += delivered;
+        }
+        return total;
     }
 
     private static int parseIntExtra(Directive directive, int fallback, String... keys) {
@@ -166,7 +199,23 @@ public class BuildBehavior implements Behavior {
                 BlockPos pos = origin.offset(off[0], off[1], off[2]);
                 BlockState st = level.getBlockState(pos);
                 if (!st.isAir() && st.getDestroySpeed(level, pos) >= 0) {
-                    level.destroyBlock(pos, false);
+                    if (collectDrops) {
+                        // Same sequence as MineBehavior.java:500-511: compute
+                        // drops with the main-hand tool BEFORE the break,
+                        // deliver each stack (BotPlayer.deliverTo -> carried
+                        // inventory, overflow to the vault), and count only
+                        // what was DELIVERED in items_collected. A block whose
+                        // drops never reach the bot is still cleared and does
+                        // not fail the clear.
+                        var be = st.hasBlockEntity() ? level.getBlockEntity(pos) : null;
+                        List<ItemStack> drops = Block.getDrops(st, level, pos, be, player,
+                                player.getMainHandItem());
+                        deliverDrops(stack -> BotPlayer.deliverTo(player, stack),
+                                drops, progress);
+                        level.destroyBlock(pos, false, player);
+                    } else {
+                        level.destroyBlock(pos, false);
+                    }
                     blocksPlaced++;
                 }
                 placeIndex++;
