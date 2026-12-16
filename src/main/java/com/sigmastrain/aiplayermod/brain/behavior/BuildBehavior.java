@@ -123,6 +123,25 @@ public class BuildBehavior implements Behavior {
         return originY + Math.max(depthBelow, 0);
     }
 
+    /**
+     * The clear's swept vertical extent: the upward `height` clamped 3..24
+     * (as before) plus the layers below the feet. For a plain clear
+     * depthBelow is 0, so this is the old clamp(height, 3, 24, 12). For a
+     * mining clear whose upward height is the remainder of the order box
+     * above the feet (it can be 0 or 1), the aggregate must not be lifted by
+     * the plain-clear floor of 3: the sweep is exactly the order box's own
+     * height (`height + depthBelow`), clamped only when the total is
+     * nonsense.
+     */
+    static int clearVolumeHeight(int height, int depthBelow) {
+        if (depthBelow <= 0) return clamp(height, 3, 24, 12);
+        int total = Math.max(height, 0) + depthBelow;
+        // An order box is at least one layer tall, so height + depthBelow is
+        // always positive here; the cap is the plain-clear maximum plus the
+        // deepest allowed downward extent.
+        return Math.min(total, 24 + CLEAR_MAX_DEPTH_BELOW);
+    }
+
     @Override
     public void start(BotPlayer bot, Directive directive) {
         progress.reset();
@@ -162,7 +181,7 @@ public class BuildBehavior implements Behavior {
         // plus the mining clear's depth_below layers below the feet.
         blueprint = clearMode
                 ? buildClearVolume(clamp(size, 3, 32, 23),
-                        clamp(height, 3, 24, 12) + depthBelow)
+                        clearVolumeHeight(height, depthBelow))
                 : getBlueprint(blueprintName, size, height);
         if (blueprint == null) {
             progress.setFailureReason("Unknown blueprint: " + blueprintName

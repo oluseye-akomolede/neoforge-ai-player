@@ -2246,12 +2246,15 @@ def _apply_order_volume(directives: list[dict], order_volume: dict[str, int] | N
                     if feet is not None:
                         ex["depth_below"] = max(0, min(feet[1] - order_volume["y"],
                                                        CLEAR_AREA_MAX_DEPTH))
-                    # The swept volume is height + depth_below; keeping the
-                    # order's raw height would overshoot the order's y1 by
-                    # depth_below layers, so the upward height is the remainder
-                    # of the order box above the feet cell.
-                    if ex["depth_below"]:
-                        ex["height"] = max(0, order_volume["height"] - ex["depth_below"])
+                    # The swept volume is height + depth_below and must be the
+                    # order box's own height, whatever the clamp did to
+                    # depth_below: height = order height - depth_below (so the
+                    # top is always the order's y1; with depth_below clamped to
+                    # 0 the whole box is above the feet and height is the order
+                    # height; capped at 8, the bottom stops short and the top
+                    # still lands on y1). Never the raw order height: that
+                    # would sweep depth_below layers past y1.
+                    ex["height"] = max(0, order_volume["height"] - ex["depth_below"])
                 nd["extra"] = ex
                 out.append(nd)
                 continue

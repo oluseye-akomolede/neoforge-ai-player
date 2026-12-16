@@ -137,4 +137,25 @@ class BuildBehaviorMiningClearTest {
         assertEquals(16 * 16 * 4, blueprint(b).size(),
                 "a plain clear sweeps height layers only");
     }
+
+    @Test
+    void a_snapped_box_with_a_small_remainder_does_not_overshoot() throws Exception {
+        // Spec: a snapped mining clear's height is the order box's height
+        // minus depth_below — it can be 0 or 1 (a box 59..64 with the feet at
+        // 64: depth_below 5, height 1). The sweep must be exactly the order
+        // box's 6 layers, not lifted to the plain-clear floor of 3 above the
+        // feet (which would sweep 8).
+        BuildBehavior b = started(clear("drops", "terrain", "5", "1"));
+        assertEquals(16 * 16 * 6, blueprint(b).size(),
+                "the sweep is height + depth_below = 1 + 5 = 6, not clamped up");
+        // The remainder can be 0 too: box ends at the feet cell (59..64 with
+        // height 6, depth_below 6 -> 0 above the feet). The aggregate is
+        // still the order box's 6 layers.
+        assertEquals(6, BuildBehavior.clearVolumeHeight(0, 6),
+                "height 0 + depth_below 6 is the whole box, never the 12 fallback");
+        assertEquals(1 + 5, BuildBehavior.clearVolumeHeight(1, 5));
+        // A plain clear keeps the old floor of 3.
+        assertEquals(3, BuildBehavior.clearVolumeHeight(1, 0));
+        assertEquals(12, BuildBehavior.clearVolumeHeight(0, 0));
+    }
 }

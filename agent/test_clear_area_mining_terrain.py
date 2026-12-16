@@ -240,10 +240,35 @@ class OrderVolumeSnapTest(unittest.TestCase):
         self.assertEqual(out["extra"]["height"], 1)
         self.assertEqual(out["y"] + out["extra"]["height"]
                          + out["extra"]["depth_below"] - 1, 64)
-        order_way_down = {"x": 0, "y": 40, "z": 0, "size": 16, "depth": 16, "height": 6}
+        # Cap edge (spec: "A snapped height stays the box top when a clamp
+        # bites"): a 16-tall order box 40..55 with the feet at 64 — the cap
+        # at 8 bites. depth_below is 8, height is order height - depth_below
+        # = 8, so the sweep is still 40..55 and the top is y1 55.
+        order_way_down = {"x": 0, "y": 40, "z": 0, "size": 16, "depth": 16, "height": 16}
+        # The snap fires on a matching extent: height + depth_below == order
+        # height (16), so this directive matches the deep box.
+        d_deep = self._clear(height=13, depth_below=3, collect="drops",
+                             clear_scope="terrain")
         with mock.patch.object(po, "_bot_feet_cell", return_value=(10, 64, -7)):
-            out2 = po._apply_order_volume([d], order_way_down, "Evaluator")[0]
+            out2 = po._apply_order_volume([d_deep], order_way_down, "Evaluator")[0]
         self.assertEqual(out2["extra"]["depth_below"], 8)  # capped
+        self.assertEqual(out2["extra"]["height"], 8)
+        self.assertEqual(out2["y"] + out2["extra"]["height"]
+                         + out2["extra"]["depth_below"] - 1, 55)
+
+    def test_snap_above_feet_clamp_zero_keeps_the_whole_box_above_the_feet(self):
+        """Spec: "A snap where the order box starts above the feet keeps the
+        whole box above the feet" — depth_below clamps to 0 (the order box is
+        above the feet) and height is the order box's own height, so the
+        sweep is 116..121, not shortened by a negative depth."""
+        d = self._clear(height=3, depth_below=3, collect="drops", clear_scope="terrain")
+        order_above = {"x": 0, "y": 116, "z": 0, "size": 16, "depth": 16, "height": 6}
+        with mock.patch.object(po, "_bot_feet_cell", return_value=(10, 64, -7)):
+            out = po._apply_order_volume([d], order_above, "Evaluator")[0]
+        self.assertEqual(out["extra"]["depth_below"], 0)
+        self.assertEqual(out["extra"]["height"], 6)
+        self.assertEqual(out["y"] + out["extra"]["height"]
+                         + out["extra"]["depth_below"] - 1, 121)
 
     def test_snap_never_drops_depth_below_even_when_feet_unreadable(self):
         d = self._clear(height=3, depth_below=3, collect="drops", clear_scope="terrain")
