@@ -203,18 +203,22 @@ bot's feet cell extended downward by `extra.depth_below` cells and upward by
   from `feet_y` — the directive's `y0` is never the anchor for a synthesised
   mining clear. The agent MUST NOT write `surface_y` or re-anchor the origin
   on any surface guess.
-- **The criterion runs on the box the mod actually swept.** A mining clear's
-  terrain criterion names the swept box, and the mod reports the box it built
-  — the bounding box of the column sweeps (`y0 = min S(x, z) - depth_below`,
-  `y1 = max S(x, z) + height_up - 1`) and the surface `S = max S(x, z)` it
-  found — so the criterion is checked over that box (the volume the mod
-  swept), not over the `feet_y - depth_below` anchor the directive's `y0`
-  carried before the surface was known. A mining clear whose criterion was
-  written for the feet-anchored box (the o1 box y 115..121, which holds 5
-  terrain blocks) MUST NOT be reported complete while the surface box
-  (y 110..116) is the one the mod swept and built. If the mod refuses the
-  clear at start (`no terrain within cap`, no block removed), the subtask
-  fails on that refusal — it is not a completed clear.
+- **The criterion runs on the swept cells, not the bounding box.** A mining
+  clear's terrain criterion covers only the cells the mod actually swept —
+  per column `S(x, z) - depth_below .. S(x, z) + height_up - 1`, reported by
+  the mod as the count of natural-terrain blocks remaining in its own
+  per-column sweeps, which MUST be 0 for completion (equivalently, evaluated
+  per column over the same range) — never the bounding box of the sweeps
+  (`y0 = min S(x, z) - depth_below`, `y1 = max S(x, z) + height_up - 1`): a
+  bounding-box "no natural terrain" criterion would stay False forever on a
+  stray cell (the 110..119 box when the stray column sweeps 113..119 and its
+  110..112 is never swept), so the plan would never complete. It is also not
+  the `feet_y - depth_below` anchor the directive's `y0` carried before the
+  surface was known: a criterion written for the feet-anchored box (the o1
+  box y 115..121, which holds 5 terrain blocks) MUST NOT be reported complete
+  while the surface box (y 110..116) is the one the mod swept and built. If
+  the mod refuses the clear at start (`no terrain within cap`, no block
+  removed), the subtask fails on that refusal — it is not a completed clear.
 - **The surface anchor does not touch the order box or the teleport.** A
   mining clear snapped to an order box (`_apply_order_volume`) keeps that box
   as-is: the surface search does not run, the origin, `extra.height` and the
@@ -327,14 +331,20 @@ bot's feet cell extended downward by `extra.depth_below` cells and upward by
   ground plus the stray column's ground) and `world_check`'s "mined items
   rose by >= 16" bar is reachable — never a box lifted above the ground by
   the one stray cell
+- AND after the clear the criterion is True: the mod reports 0 terrain blocks
+  left in its per-column sweeps (the stray column 113..119 clear, its
+  never-swept 110..112 not counted); the criterion MUST NOT be "no natural
+  terrain in the 110..119 bounding box", which would stay False forever
 
 #### Scenario: Completion is judged on the surface-anchored box the mod swept, not the feet-anchored one
 - GIVEN the o1 world and the same reading as above
 - WHEN the subtask's completion is evaluated
-- THEN the terrain criterion names the box the mod actually swept (S 113 →
-  y 110..116), not the pre-surface feet anchor y 115..121
+- THEN the terrain criterion covers the cells the mod actually swept (per
+  column `S(x, z) - 3 .. S(x, z) + 4 - 1` = y 110..116 on flat ground), not
+  the pre-surface feet anchor y 115..121, and never the bounding box of the
+  sweeps when columns differ
 - AND a criterion written for the feet-anchored box MUST NOT report the
-  subtask complete while the surface box is the one that was built
+  subtask complete while the surface sweep is the one that was built
 - AND when the mod refuses at start (`no terrain within cap`, nothing removed)
   the subtask fails on the refusal, not as a completed clear
 
@@ -361,8 +371,9 @@ bot's feet cell extended downward by `extra.depth_below` cells and upward by
 - GIVEN a mining clear on a promoted `clear_area` plan
 - WHEN the subtask's completion is evaluated
 - THEN the criterion MUST be met when no natural-terrain block remains in the
-  volume (the terrain-emptied check) — a built block left standing in the volume
-  does not block it
+  swept cells (the terrain-emptied check) — a built block left standing in the
+  swept cells does not block it, and a cell in the bounding box outside every
+  column's own sweep is not counted
 - AND for a plain clear the criterion MUST remain the every-cell-air clause
   (`_derive_build_criteria`) unchanged
 
@@ -414,7 +425,8 @@ not block ids; do not copy it as the block set): stone, dirt, sand and the ores.
 - AND a village block in the volume was left standing
 - WHEN the subtask's completion is evaluated
 - THEN the criterion MUST be met when no natural-terrain block remains in the
-  volume
+  cells the clear swept (a synthesised mining clear: the per-column sweeps,
+  never the bounding box; otherwise the clear's box)
 - AND the built cell standing MUST NOT fail it
 
 #### Scenario: A plain clear still removes every breakable block
