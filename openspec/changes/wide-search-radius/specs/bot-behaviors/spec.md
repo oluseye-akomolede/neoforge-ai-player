@@ -3,7 +3,13 @@
 ### Requirement: Escalating Search
 Behaviors that search for blocks MUST use escalating search radii: 32 → 64 → 128 → 256 → 512 → 1024 blocks. Default starting radius is 256.
 
-A caller-supplied radius (`extra.radius`, or the directive's top-level `radius` when `extra.radius` is absent or unparseable; `extra.radius` wins) is the **starting** radius, not a ceiling: `WideSearchBehavior` MUST search first at the supplied radius itself (clamped to `[1, MAX_RADIUS]`, not rounded up to a ladder value), and thereafter MUST continue escalating through the ladder values strictly greater than it, up to the default ceiling (512 when none is supplied — `DEFAULT_RADIUS`). A supplied radius MUST NOT stop the escalation early: when it is below a ladder value the first shell is that radius and the ladder above it is still tried; when it is above a ladder value the ladder values up to and including it are skipped because the first shell already covered them. With no supplied radius, or a non-positive one, the search starts at 32 and escalates through the ladder to 512. The escalation-terminates test MUST be taken on the radii actually searched (the current shell's radius vs the next shell's radius), not on two unclamped ladder values. The searched radius of each shell is the radius actually swept; the failure reason MUST report the radius actually searched. (Reworded by `wide-search-fixes`, which supersedes the earlier "maximum distance" wording; archive `wide-search-radius` first.)
+The default starting radius of 256 belongs to `MineBehavior` (`SEARCH_RADII` 64 → 1024, unchanged by this change). For `WideSearchBehavior` the ladder is 32 → 64 → 128 → 256 → 512 → 1024 (`SHELL_RADII`) and its default ceiling is 512 (`DEFAULT_RADIUS`).
+
+For `WideSearchBehavior`, a caller-supplied radius (`extra.radius`, or the directive's top-level `radius` when `extra.radius` is absent or unparseable; `extra.radius` wins) is the **starting** radius, not a ceiling: the behaviour MUST search first at the supplied radius itself (clamped to `[1, MAX_RADIUS]`, not rounded up to a ladder value), and thereafter MUST continue escalating through the ladder values strictly greater than it, up to the default ceiling (512). A supplied radius MUST NOT stop the escalation early: when it is below a ladder value the first shell is that radius and the ladder above it is still tried; when it is above a ladder value the ladder values up to and including it are skipped because the first shell already covered them. A supplied radius at or above `MAX_RADIUS` (1024) starts at `MAX_RADIUS` and has no ladder above it.
+
+What a caller gets on `WideSearchBehavior` today: an omitted radius arrives as `extra.radius` "512" from the `wide_search` tool (its default is `DEFAULT_RADIUS`), so the first shell is 512 and the 512 ceiling ends the search after that shell; a top-level radius of 256 (the `Directive.Builder` default) is overridden by `extra.radius`; radius 16 → 16, 32, 64, … 512; radius 64 → 64, 128, 256, 512. The non-positive/absent fallback in `resolveMaxRadius` (starts at the first ladder value 32 to the 512 ceiling) is kept as an implementation fallback for direct callers; it is not the default any shipped surface produces.
+
+The escalation-terminates test MUST be taken on the radii actually searched (the current shell's radius vs the next shell's radius), not on two unclamped ladder values. The searched radius of each shell is the radius actually swept; the failure reason MUST report the radius actually searched. (Reworded by `wide-search-fixes`, which supersedes the earlier "maximum distance" wording; archive `wide-search-radius` first.)
 
 #### Scenario: Search radius escalates on failure
 - GIVEN a MineBehavior searching for diamond_ore starting at radius 256
@@ -30,11 +36,16 @@ A caller-supplied radius (`extra.radius`, or the directive's top-level `radius` 
 - THEN the first shell searches radius 16
 - AND the effective radius is not 256
 
-#### Scenario: No radius keeps the default
-- GIVEN a directive with no top-level radius and no `extra.radius`
+#### Scenario: An omitted radius from the wide_search tool is a single 512 shell
+- GIVEN a `wide_search` tool call with no `radius` parameter
+- WHEN the directive reaches `WideSearchBehavior` (the tool sends `extra.radius` "512"; `extra.radius` wins over the top-level 256 default)
+- THEN the first shell searches radius 512
+- AND there is no ladder value above 512 within the default ceiling, so the search ends after that shell and reports 512 blocks
+
+#### Scenario: A non-positive radius falls back to the first ladder value
+- GIVEN a WideSearchBehavior whose `extra.radius` is absent or non-positive and whose top-level radius is non-positive or absent
 - WHEN the search starts
-- THEN the first shell radius is 32
-- AND escalation proceeds 32 → 64 → 128 → 256 → 512, with a default ceiling of 512
+- THEN the fallback implementation value applies: the search starts at 32 and escalates 32 → 64 → 128 → 256 → 512 (not the default any shipped surface produces)
 
 #### Scenario: Failure reports the radius actually searched
 - GIVEN a search with a supplied radius of 4
@@ -46,7 +57,7 @@ A caller-supplied radius (`extra.radius`, or the directive's top-level `radius` 
 ## ADDED Requirements
 
 ### Requirement: Wide Search Radius
-`WideSearchBehavior` MUST read a search radius from the `radius` key of the directive's `extra` map, and MUST fall back to the directive's top-level `radius` field when `extra.radius` is absent or unparseable. The supplied value MUST be clamped between a floor of 1 and `MAX_RADIUS`, in the manner of `AreaLootBehavior.java:77`. When no radius is supplied at all the behavior MUST keep today's starting radius and escalation unchanged.
+`WideSearchBehavior` MUST read a search radius from the `radius` key of the directive's `extra` map, and MUST fall back to the directive's top-level `radius` field when `extra.radius` is absent or unparseable. The supplied value MUST be clamped between a floor of 1 and `MAX_RADIUS`, in the manner of `AreaLootBehavior.java:77`. When no radius is supplied on a shipped surface the supplied value is `extra.radius` "512" from the `wide_search` tool (its default is `DEFAULT_RADIUS`), so the first shell is 512 and the 512 ceiling ends the search after that shell; the non-positive/absent fallback in `resolveMaxRadius` (starts at the first ladder value 32 to the 512 ceiling) is kept unchanged for direct callers. The `MineBehavior` default starting radius of 256 (`SEARCH_RADII` 64 → 1024) is unchanged by this change.
 
 The behavior MUST report the radius it actually searched. A search stopped after a small starting radius MUST NOT report an unclamped escalation value; reporting 32 blocks after searching 4 is a false statement to the user.
 

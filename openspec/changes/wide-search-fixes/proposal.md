@@ -46,7 +46,7 @@ Two supporting facts at `32cb2ed`:
   ladder is 32 → 64 → 128 → 256 → 512 (→ 1024, `MAX_RADIUS`) when a radius is
   supplied or defaulted.
 - `SkillRegistry.java:142` (`goto_and_scan` seed) and `agent/l3_planner.py`
-  (the `WIDE_SEARCH` vocabulary block, around `:1300`) both still say radius is
+  (the `WIDE_SEARCH` vocabulary block starts `:1355`; the MAXIMUM-distance text is `:1360-1367`) both still say radius is
   a *maximum distance* — the seed literally says *"radius is the maximum
   distance to search from that location; the search stops there instead of
   walking further."* They must be reworded alongside the behaviour or the
@@ -101,15 +101,19 @@ the server thread), not just warn."
    thereafter the behaviour escalates through the ladder values strictly greater
    than it, up to the default ceiling (512 when none is supplied). Radius 16 →
    shells 16, 32, 64 (a target at ~40 blocks is found in the 64 shell); radius
-   64 → 64, 128, 256, 512; no radius → 32, 64, 128, 256, 512. The
-   `nextRadius <= prevRadius` exhausted test is taken on the radius actually
+   64 → 64, 128, 256, 512; an omitted tool radius → `extra.radius` "512" → a single
+  512 shell (the 512 ceiling ends it); a non-positive/absent fallback → 32, 64, 128,
+  256, 512 (implementation fallback only). The live default 256 is `MineBehavior`'s
+  (`SEARCH_RADII` 64 → 1024, unchanged); `WideSearchBehavior`'s ladder is 32 → 1024
+  with `DEFAULT_RADIUS` 512. The `nextRadius <= prevRadius` exhausted test is taken on the radius actually
    swept (not the unclamped ladder value), so the ladder never stops early and
    the failure reason reports the last radius actually searched.
    - Scenario: `extra.radius` 16 → first shell 16 (9 cells), then 32, then 64
      finds a target at ~40 blocks.
    - Scenario: `extra.radius` 64 → shells 64 → 128 → 256 → 512, failure reports
      512.
-   - Scenario: no radius → 32 → 64 → 128 → 256 → 512.
+   - Scenario: omitted tool radius → a single 512 shell; non-positive fallback →
+     32 → 64 → 128 → 256 → 512.
 2. **Per-tick budget for the search scan.** `MineBehavior.tickSearching` (and
    any behaviour scanning blocks on the server thread) MUST bound the work it
    does in one server tick: a scan MUST return after at most
@@ -125,9 +129,10 @@ the server thread), not just warn."
    - Scenario: the scan completes the same shells/columns over successive ticks
      (same read set as an unbudgeted scan).
 3. **Cached status poll — the api-http delta.** `GET /bot/<name>/brain` MUST
-   answer from cached state without hopping to the server thread (the brain
-   state is snapshotted on the server thread each tick, as `cachedStatus`
-   already is), so a long search tick cannot delay the poll. The agent's poll
+   answer from cached state without hopping to the server thread (whether a per-tick brain snapshot already exists is to be read in the code
+   round; `/brain` at `32cb2ed` calls `bot.getBrain().toMap()` through
+   `server.execute()` at `HttpApiServer.java:1422-1425`, while `status` reads
+   `getCachedStatus()` at `:386`), so a long search tick cannot delay the poll. The agent's poll
    answers 200 within its 5 s timeout during a scan; no `Read timed out`.
 
 **`api-http` — Adds `Cached status routes MUST NOT wait for the server thread` (items 3–4):**
