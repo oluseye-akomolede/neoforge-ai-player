@@ -61,26 +61,71 @@ class ContainerDB:
             except Exception as e:
                 print(f"[container_db] cache load error: {e}")
 
-    def register(self, x, y, z, dimension, placed_by):
-        """Insert a new container and return its ID."""
+    def register(self, x, y, z, dimension, placed_by, container_id):
+        """Record a container row under the id the mod's `register` (or a
+        discovered POST) assigned — an explicit id, never the SERIAL default.
+
+        Returns the id only when Postgres accepted the row; on any failure
+        (constraint violation, connection error, anything else) returns None
+        and records nothing in `_cache`. The caller must not cache or log on
+        None: the id stays minted in the mod, so the next tick's POST without
+        an id returns the same id and the insert is retried under it.
+
+        An id is decided once (the mod's `register`): an id already in `_cache`
+        is returned as-is without a new insert, and an id already in the DB
+        (e.g. a stale-cache row) is not overwritten. A soft-deleted row at the
+        same position (removed = TRUE) stays in the table but does not block a
+        new row: the new row is inserted under its new id and becomes the one
+        `_cache` holds for the position.
+        """
+        if container_id is None:
+            return None
+        try:
+            container_id = int(container_id)
+        except (TypeError, ValueError):
+            return None
+        if container_id <= 0:
+            return None
         with self._lock:
+            if container_id in self._cache:
+                info = self._cache[container_id]
+                if info["x"] == x and info["y"] == y and info["z"] == z and info["dimension"] == dimension:
+                    return container_id
+                return None
             try:
                 self._ensure_conn()
                 with self._conn.cursor() as cur:
+                    # Explicit id; ON CONFLICT (id) DO NOTHING so an id already
+                    # in the table is never overwritten (first id wins). A
+                    # soft-deleted row at this position (removed = TRUE) stays
+                    # in the table and does not block the new row.
                     cur.execute(
-                        "INSERT INTO container_registry (x, y, z, dimension, placed_by, created_at) "
-                        "VALUES (%s, %s, %s, %s, %s, EXTRACT(EPOCH FROM NOW())::BIGINT) RETURNING id",
-                        (x, y, z, dimension, placed_by),
+                        "INSERT INTO container_registry (id, x, y, z, dimension, placed_by, created_at) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, EXTRACT(EPOCH FROM NOW())::BIGINT) "
+                        "ON CONFLICT (id) DO NOTHING",
+                        (container_id, x, y, z, dimension, placed_by),
                     )
-                    cid = cur.fetchone()[0]
-                    self._cache[cid] = {
-                        "x": x, "y": y, "z": z,
-                        "dimension": dimension, "placed_by": placed_by,
-                    }
-                    return cid
+                    if cur.rowcount == 0:
+                        # The id already exists in the DB. Accept it only when it is
+                        # the live row at this position (first id wins); otherwise
+                        # the insert did not happen — a failure, not an id.
+                        cur.execute(
+                            "SELECT x, y, z, dimension, removed FROM container_registry WHERE id = %s",
+                            (container_id,),
+                        )
+                        row = cur.fetchone()
+                        if not row or row[0] != x or row[1] != y or row[2] != z \
+                                or row[3] != dimension or row[4]:
+                            print(f"[container_db] register conflict: id {container_id} is not the live row at this position")
+                            return None
+                self._cache[container_id] = {
+                    "x": x, "y": y, "z": z,
+                    "dimension": dimension, "placed_by": placed_by,
+                }
+                return container_id
             except Exception as e:
                 print(f"[container_db] register error: {e}")
-                return -1
+                return None
 
     def remove(self, container_id):
         """Soft-delete a container (destroyed in world)."""
@@ -140,21 +185,41 @@ class ContainerDB:
                 self._ensure_conn()
                 for c in mod_containers:
                     cid = c.get("id")
-                    if cid and cid not in self._cache:
-                        with self._conn.cursor() as cur:
+                    if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0:
+                        # A container id is a positive integer; never cache or store
+                        # a non-positive mod id (the old `-1` sentinel) or a non-id.
+                        if isinstance(cid, int) and cid <= 0:
+                            print(f"[container_db] sync_from_mod: ignoring non-positive mod id {cid!r}")
+                        continue
+                    if cid in self._cache:
+                        continue
+                    dim = c.get("dimension", "minecraft:overworld")
+                    pos = (c["x"], c["y"], c["z"], dim)
+                    with self._conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO container_registry (id, x, y, z, dimension, placed_by, created_at) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
+                            (cid, c["x"], c["y"], c["z"], dim,
+                             c.get("placed_by", "unknown"), c.get("created_at", 0)),
+                        )
+                        inserted = cur.rowcount > 0
+                        if not inserted:
+                            # The id already exists in the DB (e.g. a stale cache).
+                            # Merge into `_cache` only when that row is this position
+                            # and is not soft-deleted; a removed row never comes back.
                             cur.execute(
-                                "INSERT INTO container_registry (id, x, y, z, dimension, placed_by, created_at) "
-                                "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
-                                (cid, c["x"], c["y"], c["z"],
-                                 c.get("dimension", "minecraft:overworld"),
-                                 c.get("placed_by", "unknown"),
-                                 c.get("created_at", 0)),
+                                "SELECT x, y, z, dimension, removed FROM container_registry WHERE id = %s",
+                                (cid,),
                             )
-                        self._cache[cid] = {
-                            "x": c["x"], "y": c["y"], "z": c["z"],
-                            "dimension": c.get("dimension", "minecraft:overworld"),
-                            "placed_by": c.get("placed_by", "unknown"),
-                        }
+                            row = cur.fetchone()
+                            if not row or (row[0], row[1], row[2], row[3]) != pos or row[4]:
+                                print(f"[container_db] sync_from_mod: id {cid} is not the live row at this position; not merged")
+                                continue
+                    self._cache[cid] = {
+                        "x": c["x"], "y": c["y"], "z": c["z"],
+                        "dimension": dim,
+                        "placed_by": c.get("placed_by", "unknown"),
+                    }
             except Exception as e:
                 print(f"[container_db] sync_from_mod merge error: {e}")
 

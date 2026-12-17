@@ -35,14 +35,14 @@
 
 ## 2. Code (after the spec review PASS and the lead's code GO)
 
-- [ ] 2.1 `agent/container_db.py`: `register` takes an explicit `id` (the one
+- [x] 2.1 `agent/container_db.py`: `register` takes an explicit `id` (the one
   the mod returned) and inserts with it — never a `SERIAL` default — and
   returns `None` on any failure (never `-1`); keep `sync_from_mod`
   `ON CONFLICT (id) DO NOTHING` but only add to `_cache` when the row is the
   one at that id; no `setval` and no `SERIAL` default is used (every id is
   explicit); a `removed` row at the same position does not block a new
   register.
-- [ ] 2.2 `agent/agent.py` discovery loop (`:5471-5474`): post
+- [x] 2.2 `agent/agent.py` discovery loop (`:5471-5474`): post
   `POST /containers` **without an id**; take the id from the response (the
   mod's `register` mints it or returns the existing id at an occupied
   position); if the response has no id, skip (no `_cache` entry, no log); then
@@ -50,19 +50,19 @@
   `_cache` (the id stays minted in the mod, so the next tick's POST without an
   id returns the same id); the `Discovered ... -> #<id>` log names the
   returned id.
-- [ ] 2.3 `ContainerRegistry.java`: `register` at an occupied position returns
+- [x] 2.3 `ContainerRegistry.java`: `register` at an occupied position returns
   the existing id (no new entry); `registerWithId` stays `void` (base
   signature) and rejects `id <= 0` (no-op), keeps the first id at an occupied
   position, and at a free position rejects an id already held by another
   position (no-op, registry unchanged). The check and the put are ONE atomic
-  step inside the registry (the lead's code GO: no `get(id)` followed by a
-  separate `registerWithId` across the pool and server threads); afterwards
-  the HTTP layer reads the registry back — entry at the posted position with
-  this id → 200, id held by another position → 409 (api-http delta); keep
-  `Math.max(current, id + 1)` so the startup `sync_to_mod` raises the counter
-  past the DB max — verify `register` after `sync_to_mod` always mints above
-  `max(DB ids)`.
-- [ ] 2.4 `HttpApiServer.handleContainers`: `id <= 0` → 400; iterate the
+  step inside the registry via `registerExplicit(id, pos, dimension, placedBy)`
+  (synchronized, returns the id now at the position or `-1` for a conflicting
+  id; the lead's code GO: no `get(id)` followed by a separate
+  `registerWithId` across the pool and server threads) — the handler answers
+  200 with the returned id, 409 on `-1`; keep `Math.max(current, id + 1)` so
+  the startup `sync_to_mod` raises the counter past the DB max — verify
+  `register` after `sync_to_mod` always mints above `max(DB ids)`.
+- [x] 2.4 `HttpApiServer.handleContainers`: `id <= 0` → 400; iterate the
   idempotent branches (existing position → return existing id, 200); the
   no-`id` branch returns the id from `register` (minted or existing); with an
   `id` the read-back after the atomic `registerWithId`: at the posted position
@@ -70,7 +70,7 @@
   Tests for both 409 paths (free position with a held id; concurrent posts of
   the same id at two positions — exactly one 200, one 409) and the one-minter
   restart flow.
-- [ ] 2.5 Tests: the mod mints 3 for a placed barrel A, then a discovery of
+- [x] 2.5 Tests: the mod mints 3 for a placed barrel A, then a discovery of
   barrel B posts without an id, the mod returns 4, the row is inserted
   explicitly under 4 — no conflict; a second discovery of B returns 4 (no new
   id); a DB holding id 2 (startup sync_to_mod raises the mod's nextId to 3)

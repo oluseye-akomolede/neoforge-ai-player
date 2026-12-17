@@ -2064,7 +2064,21 @@ public class HttpApiServer {
                 int id;
                 if (body.has("id")) {
                     id = body.get("id").getAsInt();
-                    registry.registerWithId(id, pos, dimension, placedBy);
+                    if (id <= 0) {
+                        sendJson(exchange, 400, Map.of("error", "id must be a positive integer"));
+                        return;
+                    }
+                    // One atomic registry call: check-and-put plus the read-back decision
+                    // under the registry monitor (no get-then-register interleaving, no
+                    // read-back outside it). At an occupied position the first id wins:
+                    // the response names that existing id; an id held by another
+                    // position comes back as -1 -> 409.
+                    int stored = registry.registerExplicit(id, pos, dimension, placedBy);
+                    if (stored <= 0) {
+                        sendJson(exchange, 409, Map.of("error", "id already held by another position", "id", id));
+                        return;
+                    }
+                    id = stored;
                 } else {
                     id = registry.register(pos, dimension, placedBy);
                 }

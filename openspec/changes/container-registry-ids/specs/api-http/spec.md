@@ -30,11 +30,15 @@ that already has one.
   when `id` is not already held by another position — when it is, it leaves
   the registry unchanged — and on success raises `nextId` to at least
   `id + 1`. The method stays `void` (the base signature); the HTTP handler
-  reads the registry back after the call (`get(id)`): the entry is at the
-  posted position with this id → 200, otherwise an id held by another
-  position → 409. The check and the put are one atomic step inside the
-  registry, never a `get` followed by a separate `registerWithId` the caller
-  could interleave with another thread.
+  calls `registerExplicit(id, pos, dimension, placedBy)` — the same
+  check-and-put under the registry monitor, returning the id that holds the
+  posted position in the same dimension (the posted id on success, the existing
+  id when the position already had one), or `-1` when the posted id is held by
+  another position (the registry unchanged). The handler answers 200 with the
+  returned id, or 409 on `-1`; nothing is read back outside the monitor. The
+  check and the put are one atomic step inside the registry, never a `get`
+  followed by a separate `registerWithId` the caller could interleave with
+  another thread.
 - `GET /containers` continues to list the registry; `DELETE /containers` by id
   is unchanged.
 

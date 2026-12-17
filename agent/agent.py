@@ -5470,9 +5470,22 @@ Respond with ONLY a JSON array. Example:
                     for c in found:
                         x, y, z = c["x"], c["y"], c["z"]
                         if not _container_db.exists_at(x, y, z, dim):
-                            cid = _container_db.register(x, y, z, dim, f"discovered:{self.name}")
-                            api.raw_post("/containers", {"id": cid, "x": x, "y": y, "z": z, "dimension": dim, "placed_by": f"discovered:{self.name}"})
-                            print(f"[{self.name}/containers] Discovered {c.get('block', 'chest')} at {x},{y},{z} [{dim}] -> #{cid}")
+                            # One runtime minter: the mod's register mints the id (or
+                            # returns the existing id at an occupied position) for a
+                            # POST without an id; the DB row is then inserted under it.
+                            placed_by = f"discovered:{self.name}"
+                            resp = api.raw_post("/containers", {"x": x, "y": y, "z": z, "dimension": dim, "placed_by": placed_by})
+                            cid = resp.get("id") if isinstance(resp, dict) else None
+                            if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0:
+                                print(f"[{self.name}/containers] discovery of {x},{y},{z} [{dim}] got no positive id from the mod ({resp!r}); retrying next tick")
+                                continue
+                            # Explicit-id insert. None means the insert failed: no _cache
+                            # entry, no log; the id stays minted in the mod, so the next
+                            # tick's POST without an id returns the same id and retries.
+                            stored = _container_db.register(x, y, z, dim, placed_by, cid)
+                            if stored is None:
+                                continue
+                            print(f"[{self.name}/containers] Discovered {c.get('block', 'chest')} at {x},{y},{z} [{dim}] -> #{stored}")
                             shared_state.push_event({"bot": self.name, "type": "container_found", "block": c.get("block", "chest"), "x": x, "y": y, "z": z, "dimension": dim})
                 except Exception:
                     pass
