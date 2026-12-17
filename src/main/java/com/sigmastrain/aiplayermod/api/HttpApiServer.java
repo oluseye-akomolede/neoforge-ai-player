@@ -26,6 +26,7 @@ import java.io.*;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import com.sigmastrain.aiplayermod.telemetry.ScriptReportStore;
 
@@ -42,6 +43,47 @@ public class HttpApiServer {
      */
     static final Gson HEALTH_GSON = new GsonBuilder().setPrettyPrinting().serializeNulls().create();
     private HttpServer server;
+
+    /**
+     * The routes whose handlers read cached state and never hop to the server
+     * thread. They are answered on the HTTP dispatch thread itself; every other
+     * route runs on {@link #hopPool}, where a handler may wait for the server
+     * thread up to {@link #joinTimeoutMs}. The two pools do not share threads,
+     * so a stalled server thread (all four hop threads waiting) cannot delay a
+     * cached route: the dispatch thread is free, and the route never calls
+     * {@code server.execute()}.
+     */
+    private static final Set<String> CACHED_ACTIONS =
+            Set.of("status", "brain", "voxel", "entities", "blocks");
+
+    /**
+     * Threads that run handlers which may wait on the server thread. This is the
+     * four-thread pool the 2026-10-27 incident starved; it no longer serves the
+     * cached routes.
+     */
+    private final ExecutorService hopPool = Executors.newFixedThreadPool(4);
+
+    /**
+     * Threads that run the dispatch wrapper and, inline, the cached routes. They
+     * never block on the server thread.
+     */
+    private final ExecutorService cachedDispatchPool = Executors.newFixedThreadPool(4);
+
+    /**
+     * Whether a request is answered from cached state without touching the
+     * server thread: {@code GET /bot/{name}/status|brain|voxel|entities|blocks}
+     * (a bare {@code /bot/{name}} means {@code status}) and {@code GET /bots}.
+     * Pure, so it is testable without a Minecraft classpath.
+     */
+    static boolean isCachedRequest(String method, String path) {
+        if (path == null) return false;
+        if ("/bots".equals(path)) return "GET".equalsIgnoreCase(method);
+        if (!"GET".equalsIgnoreCase(method)) return false;
+        String[] parts = path.split("/");
+        if (parts.length < 3 || !"bot".equals(parts[1])) return false;
+        String action = parts.length >= 4 ? parts[3] : "status";
+        return CACHED_ACTIONS.contains(action);
+    }
 
     /**
      * How long a handler may wait for the main server thread before giving up.
@@ -75,7 +117,10 @@ public class HttpApiServer {
     public void start() {
         try {
             server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
-            server.setExecutor(Executors.newFixedThreadPool(4));
+            // The HTTP server executor only runs the short dispatch wrapper
+            // below: cached routes answer inline, everything else is handed to
+            // hopPool. It never waits on the server thread.
+            server.setExecutor(cachedDispatchPool);
 
             // /health is NOT registered here. It lives on its own listener
             // (HealthProbeListener) with its own executor: sharing this fixed
@@ -100,8 +145,31 @@ public class HttpApiServer {
      */
     private void registerBounded(HttpServer server, String path,
                                  com.sun.net.httpserver.HttpHandler handler) {
-        server.createContext(path, new BoundedHandler(handler, joinTimeoutMs, gson,
-                msg -> AIPlayerMod.LOGGER.warn("{}", msg)));
+        final com.sun.net.httpserver.HttpHandler bounded = new BoundedHandler(handler, joinTimeoutMs, gson,
+                msg -> AIPlayerMod.LOGGER.warn("{}", msg));
+        server.createContext(path, exchange -> dispatch(bounded, hopPool, exchange));
+    }
+
+    /**
+     * Sends one request to its executor: a cached route answers inline on the
+     * dispatch thread (never queued behind a server-thread hop); every other
+     * route is handed to the hop pool, where a handler may wait on the server
+     * thread. Package-private and static so a test can drive the exact wrapper.
+     */
+    static void dispatch(com.sun.net.httpserver.HttpHandler bounded,
+                         java.util.concurrent.Executor hopExecutor, HttpExchange exchange) throws IOException {
+        if (isCachedRequest(exchange.getRequestMethod(), exchange.getRequestURI().getPath())) {
+            bounded.handle(exchange);
+        } else {
+            hopExecutor.execute(() -> {
+                try {
+                    bounded.handle(exchange);
+                } catch (IOException e) {
+                    AIPlayerMod.LOGGER.debug("API handler failed: {}", e.toString());
+                    exchange.close();
+                }
+            });
+        }
     }
 
     private void registerApiRoutes(HttpServer server) {
@@ -137,6 +205,8 @@ public class HttpApiServer {
         if (server != null) {
             server.stop(0);
         }
+        hopPool.shutdownNow();
+        cachedDispatchPool.shutdownNow();
     }
 
     private boolean checkAuth(HttpExchange exchange) throws IOException {
@@ -1420,9 +1490,10 @@ public class HttpApiServer {
                 }
             }
             case "brain" -> {
-                var brainFuture = new java.util.concurrent.CompletableFuture<Map<String, Object>>();
-                BotManager.getServer().execute(() -> brainFuture.complete(bot.getBrain().toMap()));
-                sendJson(exchange, 200, boundedJoin(brainFuture));
+                // Served from the per-tick snapshot (BotPlayer.refreshCache): a
+                // cached route must not hop to the server thread, or a long
+                // block scan would stall the agent's poll.
+                sendJson(exchange, 200, bot.getCachedBrain());
             }
             case "scan_data" -> {
                 var sdFuture = new java.util.concurrent.CompletableFuture<Map<String, Object>>();

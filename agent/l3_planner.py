@@ -1357,14 +1357,14 @@ RAW DIRECTIVE REFERENCE (fallback — use ONLY when NO skill above covers the su
                      MUST be a block or mob id. It cannot find a structure:
                      "end_city" is not a block, so the scan runs forever and
                      finds nothing. For structures use LOCATE.
-                     Set "extra":{{"radius":N}} to search no further than N
-                     blocks. N is a MAXIMUM distance, not a target size: the bot
-                     sweeps one cube of that radius and then stops, so radius 4
-                     scans only the single 16-block cell it stands in. Omit
-                     radius entirely to keep the default expanding search (32,
-                     then 64, 128, 256, then 512, where it gives up) — never
-                     pass a large N "to be safe", that just overrides the
-                     default.
+                     Set "extra":{{"radius":N}} to choose where the search
+                     STARTS. N is a starting radius, not a cap: the bot covers
+                     N first, then expands through the next ladder values
+                     above it (32, 64, 128, 256, 512) until it finds the target. A radius
+                     of 512 or more is the ceiling: the bot sweeps that one
+                     shell (clamped at 1024) and stops. Omit radius to start
+                     at 512 — never pass a large N "to be safe", that just
+                     makes the first sweep bigger.
   ME_STORE         — {{ "kind":"ME_STORE", "target":"minecraft:cobblestone", "count":64 }}
                      target "all" stores everything evictable. Uses the worn
                      wireless terminal — works from ANYWHERE, no movement.

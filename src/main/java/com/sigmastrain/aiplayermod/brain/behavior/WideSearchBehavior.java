@@ -40,7 +40,11 @@ public class WideSearchBehavior implements Behavior {
     private int botIndex;
     private int botCount;
     private BlockPos center;
-    private int maxRadius;
+    /** The shell radii this search will actually sweep, in order. Built once at
+     *  start() from the caller-supplied radius: the supplied radius itself
+     *  (clamped to [1, MAX_RADIUS]) first, then every ladder value strictly
+     *  greater than it, up to the ceiling. */
+    private int[] shellRadii;
 
     private static final int[] SHELL_RADII = {32, 64, 128, 256, 512, 1024};
     private static final int CELL_SIZE = 16;
@@ -101,13 +105,17 @@ public class WideSearchBehavior implements Behavior {
         searchType = extra.getOrDefault("search_type", "block");
         botIndex = parseIntOr(extra.get("bot_index"), 0);
         botCount = parseIntOr(extra.get("bot_count"), 1);
-        // A caller-supplied radius is a maximum distance to search, not a
-        // starting shell. extra.radius wins over the top-level field because
+        // The caller-supplied radius is the STARTING shell, not a ceiling:
+        // the first shell is that radius, and escalation continues through
+        // the ladder values above it up to the default ceiling (or is a
+        // single shell when the supplied radius is at or above it). See
+        // shellSequence(). extra.radius wins over the top-level field because
         // the skill surface teaches extra for AREA_LOOT and the model reuses
         // that shape here; the top-level field stays supported for direct API
-        // callers. Absent means the directive default (256) and today's
-        // escalation, unchanged.
-        maxRadius = resolveMaxRadius(extra.get("radius"), directive.getRadius());
+        // callers. Absent means the wide_search tool's default extra.radius
+        // (512), a single 512 shell.
+        int startRadius = resolveStartRadius(extra.get("radius"), directive.getRadius());
+        shellRadii = shellSequence(startRadius);
 
         if (directive.hasLocation()) {
             center = new BlockPos((int) directive.getX(), (int) directive.getY(), (int) directive.getZ());
@@ -131,22 +139,11 @@ public class WideSearchBehavior implements Behavior {
     }
 
     private void beginShell() {
-        int radius = SHELL_RADII[Math.min(shellIndex, SHELL_RADII.length - 1)];
-        radius = Math.min(radius, maxRadius);
+        int radius = shellRadii[Math.min(shellIndex, shellRadii.length - 1)];
         currentRadius = radius;
 
-        int minX = center.getX() - radius;
-        int maxX = center.getX() + radius;
-        int minZ = center.getZ() - radius;
-        int maxZ = center.getZ() + radius;
-
         // Build cell grid and assign round-robin
-        List<int[]> allCells = new ArrayList<>();
-        for (int cx = minX; cx <= maxX; cx += CELL_SIZE) {
-            for (int cz = minZ; cz <= maxZ; cz += CELL_SIZE) {
-                allCells.add(new int[]{cx, cz});
-            }
-        }
+        List<int[]> allCells = cellsFor(center.getX(), center.getZ(), radius);
 
         myCells = new ArrayList<>();
         for (int i = botIndex; i < allCells.size(); i += botCount) {
@@ -164,6 +161,28 @@ public class WideSearchBehavior implements Behavior {
         }
 
         startNextCell();
+    }
+
+
+    /**
+     * The 16-block cell origins a shell of {@code radius} around
+     * {@code (centerX, centerZ)} sweeps: one column per cell origin along x,
+     * then along z, exactly as {@link #beginShell()} lays them out. Each cell
+     * covers {@code CELL_SIZE x CELL_SIZE} blocks from its origin; the grid
+     * spans (2*radius + 1) blocks on a side rounded up to whole cells.
+     */
+    static List<int[]> cellsFor(int centerX, int centerZ, int radius) {
+        int minX = centerX - radius;
+        int maxX = centerX + radius;
+        int minZ = centerZ - radius;
+        int maxZ = centerZ + radius;
+        List<int[]> allCells = new ArrayList<>();
+        for (int cx = minX; cx <= maxX; cx += CELL_SIZE) {
+            for (int cz = minZ; cz <= maxZ; cz += CELL_SIZE) {
+                allCells.add(new int[]{cx, cz});
+            }
+        }
+        return allCells;
     }
 
     private void startNextCell() {
@@ -357,16 +376,13 @@ public class WideSearchBehavior implements Behavior {
     }
 
     private BehaviorResult tickExpanding(BotPlayer bot) {
-        shellIndex++;
-        int nextRadius = shellIndex < SHELL_RADII.length
-                ? Math.min(SHELL_RADII[shellIndex], maxRadius)
-                : maxRadius;
-        int prevRadius = SHELL_RADII[Math.min(shellIndex - 1, SHELL_RADII.length - 1)];
-
-        if (nextRadius <= prevRadius || shellIndex >= SHELL_RADII.length) {
-            // Report what was actually searched. prevRadius is the unclamped
-            // shell value, so a search capped at 4 blocks would otherwise
-            // claim "not found within 32 blocks".
+        int nextIndex = shellIndex + 1;
+        // The escalation-terminates test is taken on the radii actually
+        // searched: the sequence is strictly increasing by construction, so
+        // we are done when there is no next entry or it is not larger.
+        if (nextIndex >= shellRadii.length || shellRadii[nextIndex] <= currentRadius) {
+            // Report what was actually searched — the radius of the last
+            // shell that ran (currentRadius), never an unsearched ladder value.
             int searchedRadius = Math.max(currentRadius, 0);
             progress.logEvent("Search exhausted at radius " + searchedRadius + " — target not found");
             progress.setFailureReason("Target '" + searchTarget + "' not found within " + searchedRadius + " blocks");
@@ -375,13 +391,74 @@ public class WideSearchBehavior implements Behavior {
             return BehaviorResult.FAILED;
         }
 
+        shellIndex = nextIndex;
+        int nextRadius = shellRadii[shellIndex];
         progress.logEvent("Expanding to shell " + (shellIndex + 1) + " radius=" + nextRadius);
         beginShell();
         return BehaviorResult.RUNNING;
     }
 
     private int currentShellRadius() {
-        return Math.min(SHELL_RADII[Math.min(shellIndex, SHELL_RADII.length - 1)], maxRadius);
+        return shellRadii[Math.min(shellIndex, shellRadii.length - 1)];
+    }
+
+    /**
+     * Resolve the caller-supplied starting radius from the two places a caller
+     * can put it. {@code extraRadius} (the skill/script surface) wins when
+     * present and parseable; {@code topLevelRadius} (the direct API field) is
+     * the fallback. The result is clamped to [1, MAX_RADIUS].
+     *
+     * <p>A zero or negative value means "unset" on both surfaces — Directive's
+     * builder default is 256 and the HTTP layer only records a radius when it
+     * is positive — so a non-positive input falls back to the first ladder
+     * value (32, {@code SHELL_RADII[0]}). That path is an implementation
+     * fallback for direct callers; no shipped surface sends a non-positive
+     * radius (the wide_search tool always sends extra.radius).
+     */
+    static int resolveStartRadius(String extraRadius, int topLevelRadius) {
+        int requested = topLevelRadius;
+        if (extraRadius != null) {
+            try {
+                int parsed = Integer.parseInt(extraRadius.trim());
+                if (parsed > 0) requested = parsed;
+            } catch (NumberFormatException ignored) {
+                // Unparseable extra falls back to the top-level field.
+            }
+        }
+        if (requested <= 0) requested = SHELL_RADII[0];
+        return Math.max(1, Math.min(requested, MAX_RADIUS));
+    }
+
+    /**
+     * The shells a search starting at {@code startRadius} will sweep, in order.
+     *
+     * <p>The supplied radius is the STARTING radius, not a ceiling. The first
+     * shell is {@code startRadius} itself (clamped to [1, MAX_RADIUS]), then
+     * every ladder value strictly greater than it up to a ceiling equal to the
+     * supplied radius when it is above the default ceiling, else the default
+     * ceiling (512):
+     * <ul>
+     *   <li>start 16  → 16, 32, 64, 128, 256, 512</li>
+     *   <li>start 64  → 64, 128, 256, 512</li>
+     *   <li>start 512 → 512 (one shell)</li>
+     *   <li>start 1024 → 1024 (one shell; at MAX_RADIUS there is no ladder above)</li>
+     * </ul>
+     * A supplied radius below 512 escalates at most to 512; a supplied radius
+     * at or above 512 is its own single shell. The sequence strictly increases
+     * so the escalation loop always terminates.
+     */
+    static int[] shellSequence(int startRadius) {
+        int start = Math.max(1, Math.min(startRadius, MAX_RADIUS));
+        int ceiling = Math.min(start >= DEFAULT_RADIUS ? start : DEFAULT_RADIUS, MAX_RADIUS);
+        int[] buf = new int[SHELL_RADII.length + 1];
+        int n = 0;
+        buf[n++] = start;
+        for (int ladder : SHELL_RADII) {
+            if (ladder > start && ladder <= ceiling) {
+                buf[n++] = ladder;
+            }
+        }
+        return Arrays.copyOf(buf, n);
     }
 
     static boolean fuzzyMatch(String candidate, String query) {
@@ -467,35 +544,6 @@ public class WideSearchBehavior implements Behavior {
 
         player.move(MoverType.SELF, new Vec3(direction.x * SPRINT_SPEED, yVelocity, direction.z * SPRINT_SPEED));
         bot.lookAt(target.x, target.y, target.z);
-    }
-
-    /** Resolve the maximum search radius from the two places a caller can put
-     *  it. {@code extraRadius} (the skill/script surface) wins when present and
-     *  parseable; {@code topLevelRadius} (the direct API field) is the fallback.
-     *  The result is clamped to [1, MAX_RADIUS].
-     *
-     *  <p>A zero or negative value means "unset" on both surfaces — Directive's
-     *  builder default is 256 and the HTTP layer only records a radius when it
-     *  is positive — so a non-positive input must fall through, not clamp to 1.
-     *  Clamping 0 to 1 would silently turn "no radius given" into a 1-block
-     *  search. */
-    static int resolveMaxRadius(String extraRadius, int topLevelRadius) {
-        int requested = topLevelRadius;
-        if (extraRadius != null) {
-            try {
-                int parsed = Integer.parseInt(extraRadius.trim());
-                if (parsed > 0) requested = parsed;
-            } catch (NumberFormatException ignored) {
-                // Unparseable extra falls back to the top-level field, which is
-                // strictly better than failing the whole directive over a typo.
-            }
-        }
-        // No radius at all means today's behaviour, and today's default is 512
-        // (3927924^:90 used `getRadius() > 0 ? getRadius() : 512`). The walk
-        // stops at the first shell that cannot grow, so 512 is also the last
-        // shell an unconfigured search ever sweeps.
-        if (requested <= 0) requested = DEFAULT_RADIUS;
-        return Math.max(1, Math.min(requested, MAX_RADIUS));
     }
 
     private static int parseIntOr(String val, int def) {

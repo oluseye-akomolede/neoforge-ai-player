@@ -2,173 +2,167 @@ package com.sigmastrain.aiplayermod.brain.behavior;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * WIDE_SEARCH must honour a supplied radius.
+ * A caller-supplied radius on WIDE_SEARCH is the STARTING radius, not a
+ * ceiling: the first shell is that radius itself and escalation continues
+ * through the ladder values above it up to the default ceiling (512).
  *
- * <p>The live case: "find X within 4 blocks, do not walk". Before this, the
- * radius was read only from the directive's top-level field and never from
- * {@code extra.radius}, so the request walked a 25-cell, 32-block sweep. The
- * cell arithmetic below is the whole point: radius 4 is one cell, the default
- * first shell of 32 is twenty-five.
- *
- * <p>These drive {@code resolveMaxRadius}, the same function {@code start()}
+ * <p>These drive {@link WideSearchBehavior#resolveStartRadius} and
+ * {@link WideSearchBehavior#shellSequence}, the same functions {@code start()}
  * calls, rather than re-deriving the rule here.
  */
 class WideSearchRadiusTest {
 
-    private static final int DEFAULT_FIRST_SHELL = 32;
-    private static final int CELL_SIZE = 16;
-    private static final int[] SHELL_RADII = {32, 64, 128, 256, 512, 1024};
-
-    /** Cells in a square cube of the given radius at the behaviour's cell size. */
-    private static int cells(int radius) {
-        int perSide = 2 * (radius / CELL_SIZE) + 1;
-        return perSide * perSide;
-    }
+    private static final int DEFAULT_CEILING = 512;
+    private static final int MAX_RADIUS = 1024;
 
     @Test
     void extra_radius_wins_over_the_top_level_field() {
         // The script surface teaches "extra", so it must not be shadowed by a
         // builder default that says 256.
-        assertEquals(16, WideSearchBehavior.resolveMaxRadius("16", 256));
+        assertEquals(16, WideSearchBehavior.resolveStartRadius("16", 256));
     }
 
     @Test
     void the_top_level_field_is_used_when_extra_is_absent() {
-        assertEquals(64, WideSearchBehavior.resolveMaxRadius(null, 64));
+        assertEquals(64, WideSearchBehavior.resolveStartRadius(null, 64));
     }
 
     @Test
     void an_unparseable_extra_falls_back_to_the_top_level_field() {
-        assertEquals(64, WideSearchBehavior.resolveMaxRadius("wide", 64));
-    }
-
-    /**
-     * The live case. A radius of 4 must search one cell, not the 25-cell
-     * 32-block sweep — and the sweep is 25 only because the default first shell
-     * is 32, so both numbers are asserted to keep this honest.
-     */
-    @Test
-    void a_four_block_radius_searches_one_cell_not_the_twenty_five_cell_sweep() {
-        int maxRadius = WideSearchBehavior.resolveMaxRadius("4", 256);
-        int firstShell = Math.min(DEFAULT_FIRST_SHELL, maxRadius);
-
-        assertEquals(4, firstShell, "first shell must be clamped to the request");
-        assertEquals(1, cells(firstShell), "radius 4 must scan exactly one cell");
-        assertEquals(25, cells(DEFAULT_FIRST_SHELL),
-                "the default first shell is the 25-cell sweep this fixes");
-    }
-
-    @Test
-    void no_radius_keeps_the_default_first_shell_of_thirty_two() {
-        int maxRadius = WideSearchBehavior.resolveMaxRadius(null, 256);
-        assertEquals(DEFAULT_FIRST_SHELL, Math.min(DEFAULT_FIRST_SHELL, maxRadius));
-    }
-
-    @Test
-    void a_zero_radius_is_treated_as_unset_not_clamped_to_one() {
-        // Directive's builder only records positive radii, so 0 means "not
-        // supplied". Clamping it to 1 would silently turn the default search
-        // into a single cell.
-        assertEquals(WideSearchBehavior.DEFAULT_RADIUS,
-                WideSearchBehavior.resolveMaxRadius(null, 0));
-        assertEquals(WideSearchBehavior.DEFAULT_RADIUS,
-                WideSearchBehavior.resolveMaxRadius("0", 512));
-    }
-
-    @Test
-    void a_negative_radius_is_treated_as_unset() {
-        assertEquals(WideSearchBehavior.DEFAULT_RADIUS,
-                WideSearchBehavior.resolveMaxRadius("-5", 512));
-    }
-
-    /**
-     * The regression this guards: f7c5ef4 made the fallback 256, halving the
-     * reach of an unconfigured search. Before radius handling existed the
-     * default was 512 (3927924^:90), and "no radius = today unchanged" is the
-     * ruling.
-     */
-    @Test
-    void no_radius_gives_a_maximum_of_512_and_sweeps_up_to_that_shell() {
-        assertEquals(512, WideSearchBehavior.resolveMaxRadius(null, 512),
-                "no supplied radius must default to 512, not 256");
-
-        int maxRadius = WideSearchBehavior.resolveMaxRadius(null, 512);
-        int[] swept = new int[SHELL_RADII.length];
-        int shells = 0;
-        int totalCells = 0;
-        for (int i = 0; i < SHELL_RADII.length; i++) {
-            int r = Math.min(SHELL_RADII[i], maxRadius);
-            if (i > 0 && r <= swept[i - 1]) {
-                break;   // tickExpanding stops here: the shell could not grow
-            }
-            swept[i] = r;
-            shells++;
-            totalCells += cells(r);
-        }
-
-        assertEquals(5, shells, "the walk visits exactly five shells");
-        assertEquals(32, swept[0]);
-        assertEquals(64, swept[1]);
-        assertEquals(128, swept[2]);
-        assertEquals(256, swept[3]);
-        assertEquals(512, swept[4], "the last shell an unconfigured search sweeps is 512");
-        assertEquals(5709, totalCells,
-                "25 + 81 + 289 + 1089 + 4225 cells, unchanged from before the change");
-    }
-
-    /**
-     * The ceiling must not be AreaLoot's 64: WIDE_SEARCH exists to reach the
-     * far shells up to 1024.
-     */
-    @Test
-    void a_large_radius_is_capped_at_the_last_shell_not_sixty_four() {
-        assertEquals(1024, WideSearchBehavior.resolveMaxRadius("5000", 256));
-        assertEquals(512, WideSearchBehavior.resolveMaxRadius("512", 256));
+        assertEquals(64, WideSearchBehavior.resolveStartRadius("wide", 64));
     }
 
     @Test
     void whitespace_in_the_extra_value_is_tolerated() {
-        assertEquals(8, WideSearchBehavior.resolveMaxRadius("  8  ", 256));
+        assertEquals(8, WideSearchBehavior.resolveStartRadius("  8  ", 256));
     }
 
-    /**
-     * The failure message must name the radius that was swept. tickExpanding
-     * used to report {@code SHELL_RADII[shellIndex - 1]}, the unclamped shell
-     * value, so a search capped at 4 said "not found within 32 blocks" after
-     * sweeping 4. It now reports the shell's clamped radius.
-     */
     @Test
-    void the_failure_message_reports_the_searched_radius_not_the_unclamped_shell() {
-        // The old, wrong figure: SHELL_RADII[shellIndex - 1], always the bare
-        // shell value regardless of the cap.
-        int maxRadius = WideSearchBehavior.resolveMaxRadius("4", 256);
-        assertEquals(4, searchedRadius(DEFAULT_FIRST_SHELL, maxRadius),
-                "a radius-4 search must say 4, not 32");
+    void a_non_positive_radius_falls_back_to_the_first_ladder_value() {
+        // No shipped surface sends this; direct callers that do get the
+        // ladder starting at 32.
+        assertArrayEquals(new int[]{32, 64, 128, 256, 512},
+                WideSearchBehavior.shellSequence(
+                        WideSearchBehavior.resolveStartRadius(null, 0)));
+        assertArrayEquals(new int[]{32, 64, 128, 256, 512},
+                WideSearchBehavior.shellSequence(
+                        WideSearchBehavior.resolveStartRadius("0", 0)));
+        assertArrayEquals(new int[]{32, 64, 128, 256, 512},
+                WideSearchBehavior.shellSequence(
+                        WideSearchBehavior.resolveStartRadius("-5", 0)));
+    }
 
-        // No radius: the walk starts at the first shell and reports each shell
-        // it really reached, all the way to the default maximum of 512.
-        int defaultMax = WideSearchBehavior.resolveMaxRadius(null, 512);
-        assertEquals(32, searchedRadius(SHELL_RADII[0], defaultMax));
-        assertEquals(64, searchedRadius(SHELL_RADII[1], defaultMax));
-        assertEquals(128, searchedRadius(SHELL_RADII[2], defaultMax));
-        assertEquals(256, searchedRadius(SHELL_RADII[3], defaultMax));
-        assertEquals(512, searchedRadius(SHELL_RADII[4], defaultMax));
+    // --- (a) the r18 regression: the supplied radius is the STARTING radius ---
 
-        // A cap below a far shell reports the cap. Shell 3 is 128; a cap of
-        // 100 means that sweep covered 100 blocks, so it must say 100.
-        int capped = WideSearchBehavior.resolveMaxRadius("100", 256);
-        assertEquals(100, searchedRadius(SHELL_RADII[2], capped),
-                "a 128 shell clamped to a cap of 100 has swept 100, so it must say 100");
+    @Test
+    void radius_16_starts_at_16_and_escalates_through_the_ladder_to_the_512_ceiling() {
+        int start = WideSearchBehavior.resolveStartRadius("16", 256);
+        assertArrayEquals(new int[]{16, 32, 64, 128, 256, 512},
+                WideSearchBehavior.shellSequence(start),
+                "radius 16 must start at 16 and continue through the ladder to the 512 ceiling");
+    }
+
+    @Test
+    void a_target_beyond_the_supplied_radius_is_found_once_escalation_covers_it() {
+        // The r18 failure: the planner emitted radius 16 on every WIDE_SEARCH,
+        // the acacia was ~40 blocks away, and the search stopped at 16 and
+        // never found it. With radius as the starting radius the shells are
+        // 16, 32, 64 ... and a target outside the 16-block grid is reached by
+        // a later shell.
+        int start = WideSearchBehavior.resolveStartRadius("16", 256);
+        int[] shells = WideSearchBehavior.shellSequence(start);
+        assertEquals(16, shells[0], "first shell is the supplied radius itself");
+        assertEquals(32, shells[1]);
+        assertEquals(64, shells[2], "the 64 shell is reached after 16 and 32");
+
+        // Cell origins run centre-r .. centre+r step CELL_SIZE=16 and each
+        // cell covers [origin, origin+15], so the grid spans centre-r to
+        // centre+r+15: radius 16 covers -16..31, radius 32 covers -32..47,
+        // radius 64 covers -64..79.
+        assertTrue(coveredByShell(0, 0, shells[0]),
+                "a target at the centre is inside the radius-16 first shell");
+        assertTrue(coveredByShell(30, 0, shells[0]),
+                "a target 30 blocks east is inside the radius-16 grid");
+        assertTrue(!coveredByShell(40, 0, shells[0]),
+                "a target 40 blocks east is outside the radius-16 grid");
+        assertTrue(coveredByShell(40, 0, shells[1]),
+                "the radius-32 grid covers a target 40 blocks east (spans to 47)");
+        assertTrue(!coveredByShell(50, 0, shells[1]),
+                "a target 50 blocks east is outside the radius-32 grid");
+        assertTrue(coveredByShell(50, 0, shells[2]),
+                "the radius-64 shell's cell grid covers a target 50 blocks east (spans to 79)");
+    }
+
+    @Test
+    void a_supplied_radius_at_a_ladder_value_continues_up_the_ladder() {
+        int start = WideSearchBehavior.resolveStartRadius("64", 256);
+        assertArrayEquals(new int[]{64, 128, 256, 512},
+                WideSearchBehavior.shellSequence(start),
+                "radius 64 expands 128 -> 256 -> 512 and stops at the default ceiling");
+        assertEquals(512, lastSearched(WideSearchBehavior.shellSequence(start)),
+                "a radius-64 search that finds nothing reports the last radius actually searched");
+    }
+
+    @Test
+    void the_wide_search_tool_default_radius_is_a_single_512_shell() {
+        // The wide_search tool always sends extra.radius, default "512"; the
+        // top-level 256 default is overridden by it.
+        int start = WideSearchBehavior.resolveStartRadius("512", 256);
+        assertArrayEquals(new int[]{512}, WideSearchBehavior.shellSequence(start),
+                "512 is the default ceiling, so there is no ladder above it");
+    }
+
+    @Test
+    void a_radius_above_the_default_ceiling_is_its_own_single_shell() {
+        // The lead's ruling: supplied >= 512 is its own single shell, clamped
+        // to MAX_RADIUS.
+        assertArrayEquals(new int[]{768},
+                WideSearchBehavior.shellSequence(WideSearchBehavior.resolveStartRadius("768", 256)));
+        assertArrayEquals(new int[]{1024},
+                WideSearchBehavior.shellSequence(
+                        WideSearchBehavior.resolveStartRadius("4096", 256)));
+        assertArrayEquals(new int[]{1024},
+                WideSearchBehavior.shellSequence(
+                        WideSearchBehavior.resolveStartRadius("1024", 256)));
+    }
+
+    @Test
+    void the_ceiling_is_the_default_512_not_the_ladder_top_1024() {
+        // The ladder holds 1024 for completeness, but an escalation from below
+        // the default ceiling stops at 512 and never reports 1024.
+        int[] shells = WideSearchBehavior.shellSequence(
+                WideSearchBehavior.resolveStartRadius("64", 256));
+        assertEquals(DEFAULT_CEILING, shells[shells.length - 1]);
+        assertTrue(shells[shells.length - 1] < MAX_RADIUS,
+                "an escalation from below the default ceiling must not reach the 1024 ladder top");
     }
 
     /**
-     * tickExpanding's report: the shell's clamped radius, floored at 0 so an
-     * unset field cannot print a negative distance.
+     * Does a radius-{@code r} shell's cell grid cover a block at the given
+     * offset from the centre? The grid lays origins at centre-r, centre-r+16,
+     * ..., up to centre+r, and each cell covers 16x16 blocks from its origin.
      */
-    private static int searchedRadius(int shellRadius, int maxRadius) {
-        return Math.max(Math.min(shellRadius, maxRadius), 0);
+    private static boolean coveredByShell(int offX, int offZ, int r) {
+        List<int[]> cells = WideSearchBehavior.cellsFor(0, 0, r);
+        for (int[] c : cells) {
+            int x = c[0], z = c[1];
+            if (offX >= x && offX < x + 16 && offZ >= z && offZ < z + 16) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final int CELL_SIZE = 16;
+
+    private static int lastSearched(int[] shells) {
+        return shells[shells.length - 1];
     }
 }

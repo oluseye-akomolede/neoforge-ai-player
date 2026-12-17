@@ -51,6 +51,15 @@ public class MineBehavior implements Behavior {
     private boolean useColumnScan;
     private final List<BlockPos> columnScanResults = new ArrayList<>();
 
+    // Budgeted scan state: a scan runs across ticks, reading at most this many
+    // block states per tick. The cursor keeps the position so the next tick
+    // resumes where this one stopped.
+    public static final int BUDGET_BLOCK_READS_PER_TICK = 4096;
+    private BlockScanCursor scanCursor;
+    private boolean scanIsColumn;
+    private BlockPos scanNearest;
+    private double scanNearestDist;
+
     // Channeling state
     private int channelTicks;
     private int channelTotal;
@@ -163,120 +172,87 @@ public class MineBehavior implements Behavior {
         String oreResolved = resolveItemToOre(stripped);
         if (oreResolved != null) search = oreResolved;
 
-        int radius = SEARCH_RADII[Math.min(radiusIndex, SEARCH_RADII.length - 1)];
-        radius = Math.min(radius, maxRadius);
-
-        // Alternate between shell-based and column scan each tick
-        useColumnScan = !useColumnScan;
-
-        BlockPos nearest;
-        if (useColumnScan) {
-            nearest = columnScan(level, center, search, COLUMN_SCAN_RADIUS);
-        } else {
-            nearest = findBlock(level, center, search, radius);
+        // The search is split across ticks: each tick reads at most
+        // BUDGET_BLOCK_READS_PER_TICK block states and keeps the cursor so the
+        // next tick resumes at the same position. A scan that finishes without
+        // a match alternates to the other scan kind and escalates exactly as the
+        // unbudgeted search did.
+        if (scanCursor == null) {
+            scanIsColumn = !useColumnScan;
+            useColumnScan = scanIsColumn;
+            scanNearest = null;
+            scanNearestDist = Double.MAX_VALUE;
+            int radius = SEARCH_RADII[Math.min(radiusIndex, SEARCH_RADII.length - 1)];
+            radius = Math.min(radius, maxRadius);
+            scanCursor = scanIsColumn
+                    ? BlockScanCursor.column(center.getX(), center.getY(), center.getZ(),
+                            COLUMN_SCAN_RADIUS, level.getMinBuildHeight())
+                    : BlockScanCursor.shell(center.getX(), center.getY(), center.getZ(),
+                            radius, level.getMinBuildHeight(), level.getMaxBuildHeight());
         }
 
-        if (nearest == null) {
-            if (!useColumnScan) {
-                // Only escalate radius on shell scan misses
-                radiusIndex++;
-                int nextRadius = radiusIndex < SEARCH_RADII.length
-                        ? Math.min(SEARCH_RADII[radiusIndex], maxRadius)
-                        : maxRadius;
-
-                if (radiusIndex >= SEARCH_RADII.length || nextRadius <= radius) {
-                    progress.logEvent("Could not find " + targetBlock + " within " + radius + " blocks, channeling");
-                    bot.systemChat("Channeling " + targetBlock + " (not found in " + radius + "b)", "light_purple");
-                    return startChanneling(bot);
-                }
-
-                progress.logEvent("Expanding search to " + nextRadius + " blocks");
+        final String baseFinal = search.contains(":") ? search.substring(search.indexOf(':') + 1) : search;
+        final String oreBase = baseFinal.endsWith("_ore") ? baseFinal.substring(0, baseFinal.length() - 4) : null;
+        BlockScanCursor cursor = scanCursor;
+        cursor.step(BUDGET_BLOCK_READS_PER_TICK, (x, y, z) -> {
+            BlockPos pos = new BlockPos(x, y, z);
+            BlockState state = level.getBlockState(pos);
+            if (state.isAir()) return false;
+            String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+            if (!matchesBlock(id, baseFinal, oreBase)) return false;
+            if (scanIsColumn) {
+                columnScanResults.add(pos);
             }
+            double dist = center.distSqr(pos);
+            if (dist < scanNearestDist) {
+                scanNearestDist = dist;
+                scanNearest = pos;
+            }
+            return true;
+        });
+
+        if (scanNearest != null) {
+            BlockPos nearest = scanNearest;
+            scanCursor = null;
+            scanNearest = null;
+            radiusIndex = 0;
+            targetPos = nearest;
+            progress.logEvent("Found " + targetBlock + " at " + nearest.toShortString());
+            enterPhase(Phase.EQUIPPING);
             return BehaviorResult.RUNNING;
         }
 
-        radiusIndex = 0;
-        targetPos = nearest;
-        progress.logEvent("Found " + targetBlock + " at " + nearest.toShortString());
-        enterPhase(Phase.EQUIPPING);
+        if (!cursor.isExhausted()) {
+            // Budget spent, scan incomplete: the next tick resumes here.
+            return BehaviorResult.RUNNING;
+        }
+
+        scanCursor = null;
+        if (scanIsColumn) {
+            if (!columnScanResults.isEmpty()) {
+                progress.logEvent("Column scan found " + columnScanResults.size() + " " + targetBlock
+                        + " blocks below (r=" + COLUMN_SCAN_RADIUS + ")");
+            }
+            return BehaviorResult.RUNNING; // alternate to the shell scan next tick
+        }
+
+        // Shell scan finished with no match: escalate the radius, as the
+        // unbudgeted search did on a shell miss.
+        int radius = SEARCH_RADII[Math.min(radiusIndex, SEARCH_RADII.length - 1)];
+        radius = Math.min(radius, maxRadius);
+        radiusIndex++;
+        int nextRadius = radiusIndex < SEARCH_RADII.length
+                ? Math.min(SEARCH_RADII[radiusIndex], maxRadius)
+                : maxRadius;
+
+        if (radiusIndex >= SEARCH_RADII.length || nextRadius <= radius) {
+            progress.logEvent("Could not find " + targetBlock + " within " + radius + " blocks, channeling");
+            bot.systemChat("Channeling " + targetBlock + " (not found in " + radius + "b)", "light_purple");
+            return startChanneling(bot);
+        }
+
+        progress.logEvent("Expanding search to " + nextRadius + " blocks");
         return BehaviorResult.RUNNING;
-    }
-
-    /**
-     * Shell-based search: expanding cubic shells at the bot's Y level.
-     */
-    private BlockPos findBlock(ServerLevel level, BlockPos center, String search, int radius) {
-        BlockPos nearest = null;
-        double nearestDist = Double.MAX_VALUE;
-
-        String searchBase = search.contains(":") ? search.substring(search.indexOf(':') + 1) : search;
-        String oreBase = null;
-        if (searchBase.endsWith("_ore")) {
-            oreBase = searchBase.substring(0, searchBase.length() - 4);
-        }
-
-        for (int r = 1; r <= radius; r += (r < 64 ? 1 : 2)) {
-            for (int x = -r; x <= r; x++) {
-                for (int y = -r; y <= r; y++) {
-                    for (int z = -r; z <= r; z++) {
-                        if (Math.abs(x) != r && Math.abs(y) != r && Math.abs(z) != r) continue;
-                        BlockPos pos = center.offset(x, y, z);
-                        if (pos.getY() < level.getMinBuildHeight() || pos.getY() > level.getMaxBuildHeight())
-                            continue;
-                        BlockState state = level.getBlockState(pos);
-                        if (state.isAir()) continue;
-                        String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
-                        if (matchesBlock(id, searchBase, oreBase)) {
-                            double dist = center.distSqr(pos);
-                            if (dist < nearestDist) {
-                                nearestDist = dist;
-                                nearest = pos;
-                            }
-                        }
-                    }
-                }
-            }
-            if (nearest != null) break;
-        }
-        return nearest;
-    }
-
-    /**
-     * Column scan: checks all blocks from bot Y down to bedrock within an XZ radius.
-     * Records all ore positions found for future reference.
-     */
-    private BlockPos columnScan(ServerLevel level, BlockPos center, String search, int xzRadius) {
-        String searchBase = search.contains(":") ? search.substring(search.indexOf(':') + 1) : search;
-        String oreBase = searchBase.endsWith("_ore") ? searchBase.substring(0, searchBase.length() - 4) : null;
-
-        BlockPos nearest = null;
-        double nearestDist = Double.MAX_VALUE;
-        int minY = level.getMinBuildHeight();
-
-        for (int x = -xzRadius; x <= xzRadius; x++) {
-            for (int z = -xzRadius; z <= xzRadius; z++) {
-                for (int y = center.getY(); y >= minY; y--) {
-                    BlockPos pos = new BlockPos(center.getX() + x, y, center.getZ() + z);
-                    BlockState state = level.getBlockState(pos);
-                    if (state.isAir()) continue;
-                    String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
-                    if (matchesBlock(id, searchBase, oreBase)) {
-                        double dist = center.distSqr(pos);
-                        if (dist < nearestDist) {
-                            nearestDist = dist;
-                            nearest = pos;
-                        }
-                        columnScanResults.add(pos);
-                    }
-                }
-            }
-        }
-
-        if (!columnScanResults.isEmpty()) {
-            progress.logEvent("Column scan found " + columnScanResults.size() + " " + search + " blocks below (r=" + xzRadius + ")");
-        }
-
-        return nearest;
     }
 
     public List<BlockPos> drainColumnScanResults() {
@@ -532,10 +508,11 @@ public class MineBehavior implements Behavior {
                 return BehaviorResult.SUCCESS;
             }
 
-            // Search for next block inline for batch mining
+            // Search for the next block inline for batch mining, spending at
+            // most one tick's budget. If the scan is not finished (or found
+            // nothing) the SEARCHING phase resumes the same cursor next tick.
             String search = targetBlock.toLowerCase();
-            BlockPos next = findBlock(level, player.blockPosition(), search,
-                    SEARCH_RADII[Math.min(radiusIndex, SEARCH_RADII.length - 1)]);
+            BlockPos next = searchBudgeted(level, player.blockPosition(), search);
             if (next == null) {
                 enterPhase(Phase.SEARCHING);
                 return BehaviorResult.RUNNING;
@@ -549,6 +526,56 @@ public class MineBehavior implements Behavior {
             }
         }
         return BehaviorResult.RUNNING;
+    }
+
+    /**
+     * One tick-budgeted shell-scan step for the inline batch-mining search.
+     * Returns the nearest match found within this step, or null when the
+     * budget ran out or no match was found (caller moves to SEARCHING, which
+     * resumes the same cursor).
+     */
+    private BlockPos searchBudgeted(ServerLevel level, BlockPos center, String search) {
+        String stripped = search.contains(":") ? search.substring(search.indexOf(':') + 1) : search;
+        String oreResolved = resolveItemToOre(stripped);
+        if (oreResolved != null) search = oreResolved;
+
+        if (scanCursor == null || scanIsColumn) {
+            int radius = SEARCH_RADII[Math.min(radiusIndex, SEARCH_RADII.length - 1)];
+            radius = Math.min(radius, maxRadius);
+            scanCursor = BlockScanCursor.shell(center.getX(), center.getY(), center.getZ(),
+                    radius, level.getMinBuildHeight(), level.getMaxBuildHeight());
+            scanIsColumn = false;
+            scanNearest = null;
+            scanNearestDist = Double.MAX_VALUE;
+        }
+
+        final String searchBase = search.contains(":") ? search.substring(search.indexOf(':') + 1) : search;
+        final String oreBase = searchBase.endsWith("_ore") ? searchBase.substring(0, searchBase.length() - 4) : null;
+        final BlockPos centerPos = center;
+        BlockScanCursor cursor = scanCursor;
+        cursor.step(BUDGET_BLOCK_READS_PER_TICK, (x, y, z) -> {
+            BlockPos pos = new BlockPos(x, y, z);
+            BlockState state = level.getBlockState(pos);
+            if (state.isAir()) return false;
+            String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+            if (!matchesBlock(id, searchBase, oreBase)) return false;
+            double dist = centerPos.distSqr(pos);
+            if (dist < scanNearestDist) {
+                scanNearestDist = dist;
+                scanNearest = pos;
+            }
+            return true;
+        });
+
+        BlockPos found = scanNearest;
+        scanNearest = null;
+        if (found != null || cursor.isExhausted()) {
+            // Found, or the whole shell was swept with no match: the next
+            // step starts a fresh scan. Otherwise keep the cursor so the
+            // SEARCHING phase resumes at the same position next tick.
+            scanCursor = null;
+        }
+        return found;
     }
 
     private int countInInventory(ServerPlayer player, Item item) {

@@ -65,6 +65,8 @@ public class BotPlayer {
 
     private volatile Map<String, Object> cachedStatus = new LinkedHashMap<>();
     private volatile Map<String, Object> cachedVoxel = new LinkedHashMap<>();
+    /** Brain snapshot for GET /bot/{name}/brain; refreshed on the server tick. */
+    private volatile Map<String, Object> cachedBrain = new LinkedHashMap<>();
     private volatile List<Map<String, Object>> cachedInventory = new ArrayList<>();
     private volatile List<Map<String, Object>> cachedEntities = new ArrayList<>();
     private volatile List<Map<String, Object>> cachedBlocks = new ArrayList<>();
@@ -619,6 +621,12 @@ public class BotPlayer {
         cachedEntities = getNearbyEntities(16.0);
         cachedBlocks = getNearbyBlocks(5);
         cachedVoxel = sampleLocalVoxel(VOXEL_HR, VOXEL_DOWN, VOXEL_UP);
+        try {
+            cachedBrain = brain.toMap();
+        } catch (Exception e) {
+            AIPlayerMod.LOGGER.debug("brain snapshot failed for {}: {}",
+                    player.getName().getString(), e.toString());
+        }
     }
 
     // ── local voxel occupancy grid (for the neural compressor / L1 features) ──
@@ -665,6 +673,7 @@ public class BotPlayer {
     }
 
     public Map<String, Object> getCachedVoxel() { return cachedVoxel; }
+    public Map<String, Object> getCachedBrain() { return cachedBrain; }
 
     public Map<String, Object> getCachedStatus() { return cachedStatus; }
     public List<Map<String, Object>> getCachedInventory() { return cachedInventory; }

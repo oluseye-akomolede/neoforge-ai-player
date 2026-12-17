@@ -5691,6 +5691,9 @@ Respond with ONLY a JSON array. Example:
                 sx = p.get("x", pos.get("x", 0))
                 sy = p.get("y", pos.get("y", 64))
                 sz = p.get("z", pos.get("z", 0))
+                # radius is the STARTING radius (not a cap): the search covers
+                # it first, then escalates up the ladder to the 512 ceiling.
+                # Omitting it starts at 512, which is a single 512 shell.
                 extra = {
                     "search_type": p.get("search_type", "block"),
                     "bot_index": str(p.get("bot_index", 0)),

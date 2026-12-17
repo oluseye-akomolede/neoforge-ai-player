@@ -100,7 +100,7 @@ the server thread), not just warn."
    shell searches the supplied radius itself (clamped to `[1, MAX_RADIUS]`);
    thereafter the behaviour escalates through the ladder values strictly greater
    than it, up to the default ceiling (512 when none is supplied). Radius 16 →
-   shells 16, 32, 64 (a target at ~40 blocks is found in the 64 shell); radius
+   shells 16, 32, 64 (a target at ~40 blocks, outside the radius-16 grid, is covered by the radius-32 grid which spans to 47; ~50 blocks by the radius-64 grid); radius
    64 → 64, 128, 256, 512; an omitted tool radius → `extra.radius` "512" → a single
   512 shell (the 512 ceiling ends it); a non-positive/absent fallback → 32, 64, 128,
   256, 512 (implementation fallback only). The live default 256 is `MineBehavior`'s
@@ -109,7 +109,7 @@ the server thread), not just warn."
    swept (not the unclamped ladder value), so the ladder never stops early and
    the failure reason reports the last radius actually searched.
    - Scenario: `extra.radius` 16 → first shell 16 (9 cells), then 32, then 64
-     finds a target at ~40 blocks.
+     finds a target beyond the radius-16 cell grid.
    - Scenario: `extra.radius` 64 → shells 64 → 128 → 256 → 512, failure reports
      512.
    - Scenario: omitted tool radius → a single 512 shell; non-positive fallback →

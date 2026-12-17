@@ -139,7 +139,7 @@ public final class SkillRegistry {
                 """,
                 "target:item_id", "count:int");
 
-        seed("goto_and_scan", "Teleport to a location, then wide-search for a target. radius is the maximum distance to search from that location; the search stops there instead of walking further.",
+        seed("goto_and_scan", "Teleport to a location, then wide-search for a target. radius is the starting radius: the search covers that radius first, then expands through the next ladder steps (64, 128, 256, and 512 when radius is below 512) until it finds the target.",
                 """
                 { "type": "sequence", "children": [
                     { "type": "directive", "kind": "TELEPORT", "x": "${x}", "y": "${y}", "z": "${z}" },

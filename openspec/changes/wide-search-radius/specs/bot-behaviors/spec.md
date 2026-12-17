@@ -27,7 +27,7 @@ The escalation-terminates test MUST be taken on the radii actually searched (the
 - GIVEN a WideSearchBehavior given `extra.radius` 16
 - WHEN the radius-16 shell (9 cells) completes without a match
 - THEN the search expands to 32, then 64
-- AND a target at ~40 blocks from the centre is found during the radius-64 shell
+- AND a target at ~40 blocks from the centre is not in the radius-16 shell and is found once the escalation reaches a shell whose cell grid covers it (radius 32: its grid spans to 47; radius 64: to 79, so a target at ~50 blocks is found in the radius-64 shell)
 - AND a target within 4 blocks with `extra: {"radius": "4"}` is found in the single radius-4 shell (1 cell) without the 25-cell sweep
 
 #### Scenario: extra.radius overrides the top-level field
