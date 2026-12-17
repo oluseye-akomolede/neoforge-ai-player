@@ -228,6 +228,24 @@ class TickHeartbeatTest {
         assertTrue(elapsedMillis < 100, "two probes took " + elapsedMillis + " ms");
     }
 
+    /**
+     * The two request pools HttpApiServer owns, by declaring type and field
+     * name. They are the only executor fields the API server may hold: the
+     * dispatch pool runs the short wrapper and the cached (never-hopping)
+     * routes, the hop pool runs routes that may wait on the server thread. The
+     * allowlist is by identity, not by type, so a new executor field on
+     * HttpApiServer or on any nested class it owns still fails the walk.
+     */
+    private static boolean isKnownRequestPool(Class<?> owner, java.lang.reflect.Field field) {
+        if (owner != HttpApiServer.class) return false;
+        return field.getName().equals("requestPools")
+                && field.getType().getName().equals("com.sigmastrain.aiplayermod.api.HttpApiServer$RequestPools");
+    }
+
+    /** Field names on RequestPools that must be the two pools, and nothing else executor-typed. */
+    private static final java.util.Set<String> KNOWN_POOL_FIELDS =
+            java.util.Set.of("hopPool", "dispatchPool");
+
     @Test
     void theHealthPathCannotReachTheServerThreadEvenIfSomebodyTries() {
         // Permanent guard, so the no-hop property outlives the temporary stall
@@ -235,16 +253,23 @@ class TickHeartbeatTest {
         // or an executor handed in from outside. Partial by construction: it sees
         // signatures, not bodies, so a static server accessor inside a method would
         // pass it. The wire-level test above covers the other half.
+        //
+        // The walk follows nested types recursively (2026-12-17 review): it used
+        // to scan only HttpApiServer's own declared fields, so moving an executor
+        // into a nested holder made it invisible. The two request pools are in a
+        // nested RequestPools holder because HttpApiServer needs two pools; they
+        // are allowed by identity (isKnownRequestPool) and nothing else is.
+        // The /health listener is asserted separately to own its own executor.
         for (var ctor : HttpApiServer.class.getDeclaredConstructors()) {
             for (var param : ctor.getParameterTypes()) {
                 assertFalse(isServerOrExecutor(param),
                         "constructor parameter " + param.getName() + " can reach the server thread");
             }
         }
-        for (var field : HttpApiServer.class.getDeclaredFields()) {
-            assertFalse(isServerOrExecutor(field.getType()),
-                    "field " + field.getName() + " can reach the server thread");
-        }
+        java.util.Set<String> poolFieldsSeen = new java.util.HashSet<>();
+        walkForServerOrExecutors(HttpApiServer.class, new java.util.HashSet<>(), poolFieldsSeen);
+        assertEquals(KNOWN_POOL_FIELDS, poolFieldsSeen,
+                "the only executor fields HttpApiServer may own are its two request pools");
         assertTrue(java.lang.reflect.Modifier.isStatic(method(HttpApiServer.class, "healthBody").getModifiers()),
                 "healthBody must be a static function of its arguments");
         for (var m : TickHeartbeat.class.getDeclaredMethods()) {
@@ -255,6 +280,65 @@ class TickHeartbeatTest {
                 }
             }
         }
+        // The /health listener owns its executor and takes no executor or server
+        // from outside: its constructor has only (int, HealthHandler).
+        for (var ctor : HealthProbeListener.class.getDeclaredConstructors()) {
+            for (var param : ctor.getParameterTypes()) {
+                assertFalse(isServerOrExecutor(param),
+                        "HealthProbeListener constructor parameter " + param.getName() + " can reach the server thread");
+            }
+        }
+        boolean listenerHasOwnExecutor = false;
+        for (var field : HealthProbeListener.class.getDeclaredFields()) {
+            if (java.util.concurrent.Executor.class.isAssignableFrom(field.getType())) {
+                listenerHasOwnExecutor = true;
+            }
+        }
+        assertTrue(listenerHasOwnExecutor, "HealthProbeListener must own its own executor field");
+    }
+
+    /**
+     * Walk {@code type} and every type it can reach through declared fields and
+     * nested classes (within the API package plus the JDK executor types):
+     * fail on any executor/server field that is not one of the two known
+     * request pools, and record the known pool fields seen.
+     */
+    private static void walkForServerOrExecutors(Class<?> type, java.util.Set<Class<?>> seen,
+                                                 java.util.Set<String> poolFieldsSeen) {
+        if (type == null || !seen.add(type)) return;
+        if (!type.getName().startsWith("com.sigmastrain.aiplayermod.api.")) return;
+        for (var field : type.getDeclaredFields()) {
+            Class<?> ft = field.getType();
+            if (isServerOrExecutor(ft)) {
+                if (isKnownRequestPool(type, field)) {
+                    // Enter the holder so its own fields are checked too.
+                    walkForServerOrExecutors(ft, seen, poolFieldsSeen);
+                    continue;
+                }
+                if (type.getName().equals("com.sigmastrain.aiplayermod.api.HttpApiServer$RequestPools")) {
+                    // Only the two named pool fields may be executor-typed.
+                    if (KNOWN_POOL_FIELDS.contains(field.getName())) {
+                        poolFieldsSeen.add(field.getName());
+                    } else {
+                        fail("RequestPools has an executor field that is not one of the two known pools: "
+                                + field.getName());
+                    }
+                    continue;
+                }
+                fail("field " + type.getSimpleName() + "." + field.getName()
+                        + " (" + ft.getName() + ") can reach the server thread");
+            }
+            if (ft.getName().startsWith("com.sigmastrain.aiplayermod.api.")) {
+                walkForServerOrExecutors(ft, seen, poolFieldsSeen);
+            }
+        }
+        for (var nested : type.getDeclaredClasses()) {
+            walkForServerOrExecutors(nested, seen, poolFieldsSeen);
+        }
+    }
+
+    private static void fail(String msg) {
+        throw new AssertionError(msg);
     }
 
     private static boolean isServerOrExecutor(Class<?> type) {

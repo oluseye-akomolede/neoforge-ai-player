@@ -64,15 +64,12 @@ public class HttpApiServer {
     private final RequestPools requestPools = new RequestPools();
 
     /**
-     * The two fixed pools this server hands requests to. They live in their own
-     * object rather than as Executor-typed fields of HttpApiServer because
-     * TickHeartbeatTest's guard forbids an executor-typed field on this class:
-     * the health path must not be able to reach the server thread through a
-     * field it can see. The property the guard protects (the health listener
-     * owns its own thread and never borrows these pools) is unchanged - this
-     * holder just keeps the pools out of the guarded view. Threads in the hop
+     * The two fixed pools this server hands requests to. Threads in the hop
      * pool may wait on the server thread; threads in the dispatch pool run the
-     * wrapper and the cached routes, which never do.
+     * wrapper and the cached routes, which never do. TickHeartbeatTest's guard
+     * walks nested types too and allows these two fields by identity (the only
+     * executor fields HttpApiServer may own); the /health listener owns its own
+     * executor and borrows neither pool.
      */
     private static final class RequestPools {
         final ExecutorService hopPool = Executors.newFixedThreadPool(4);

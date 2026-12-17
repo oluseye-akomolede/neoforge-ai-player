@@ -234,12 +234,13 @@ class MineBehaviorBudgetTest {
     }
 
     /**
-     * The budget the behaviour actually spends per tick is pinned at the call
-     * site: {@link MineBehavior#stepScan} is the single place both
-     * {@code tickSearching} and {@code searchBudgeted} read through, and it must
-     * pass {@link MineBehavior#BUDGET_BLOCK_READS_PER_TICK} to the cursor. A
-     * mutation that swaps the constant for {@code Integer.MAX_VALUE} at the call
-     * site turns this red (the step reads far past the budget).
+     * The budget the behaviour actually spends per tick: {@link MineBehavior#stepScan}
+     * is the single place the production code reads the cursor through, and it
+     * passes {@link MineBehavior#BUDGET_BLOCK_READS_PER_TICK} to the cursor. A
+     * mutation inside {@code stepScan} that swaps the constant for
+     * {@code Integer.MAX_VALUE} turns this red (the step reads far past the
+     * budget). The call sites themselves are pinned by the source-text test
+     * {@link #bothScanCallSitesGoThroughTheBudgetedSeam()} below.
      */
     @Test
     void the_behaviour_spends_exactly_the_budget_per_tick() {
@@ -263,5 +264,66 @@ class MineBehaviorBudgetTest {
         assertTrue(ticks > 1, "the radius-64 shell must span more than one tick");
         List<Position> unbudgeted = unbudgetedShell(0, 64, 0, 64, -64, 320);
         assertEquals(unbudgeted.size(), total, "the seam-budgeted scan must read the same number of cells as the unbudgeted one");
+    }
+
+    /**
+     * The production call sites must go through the budgeted seam. A test that
+     * only calls {@link MineBehavior#stepScan} directly cannot see a call site
+     * that reverts to {@code cursor.step(Integer.MAX_VALUE, ...)} (review round
+     * 2, M-callsite), so read MineBehavior.java and assert:
+     * <ul>
+     *   <li>{@code cursor.step(} appears exactly once, inside {@code stepScan};</li>
+     *   <li>the {@code stepScan(} seam is called from both {@code tickSearching}
+     *       and {@code searchBudgeted};</li>
+     *   <li>no production code passes {@code Integer.MAX_VALUE} as a step budget.</li>
+     * </ul>
+     */
+    @Test
+    void bothScanCallSitesGoThroughTheBudgetedSeam() throws Exception {
+        java.nio.file.Path src = java.nio.file.Path.of(
+                "src/main/java/com/sigmastrain/aiplayermod/brain/behavior/MineBehavior.java");
+        String text = java.nio.file.Files.readString(src);
+
+        int directSteps = countOccurrences(text, "cursor.step(");
+        assertEquals(1, directSteps, "cursor.step( must appear exactly once (inside stepScan), found " + directSteps);
+
+        // Every `stepScan(` occurrence other than the definition itself must be
+        // one of the two production call sites.
+        int seamCalls = countOccurrences(text, "stepScan(") - 1 /* the definition `int stepScan(` */;
+        assertEquals(2, seamCalls, "stepScan( must be called from exactly the two scan sites, found " + seamCalls);
+
+        // Both method bodies call the seam.
+        assertTrue(methodBody(text, "private BehaviorResult tickSearching(", "private int countInInventory(")
+                        .contains("stepScan("),
+                "tickSearching must call stepScan");
+        assertTrue(methodBody(text, "private BlockPos searchBudgeted(", "private int countInInventory(")
+                        .contains("stepScan("),
+                "searchBudgeted must call stepScan");
+
+        // No unbounded budget anywhere in the production source.
+        assertFalse(text.contains("Integer.MAX_VALUE"),
+                "MineBehavior must not pass an unbounded step budget");
+        // Only stepScan may call cursor.step, and it must pass the constant.
+        String stepScanBody = methodBody(text, "static int stepScan(", "private static String resolveItemToOre");
+        assertTrue(stepScanBody.contains("cursor.step(BUDGET_BLOCK_READS_PER_TICK"),
+                "stepScan must pass BUDGET_BLOCK_READS_PER_TICK to cursor.step");
+    }
+
+    private static int countOccurrences(String text, String needle) {
+        int count = 0;
+        int idx = 0;
+        while ((idx = text.indexOf(needle, idx)) >= 0) {
+            count++;
+            idx += needle.length();
+        }
+        return count;
+    }
+
+    private static String methodBody(String text, String startMarker, String endMarker) {
+        int start = text.indexOf(startMarker);
+        assertTrue(start >= 0, "missing method marker: " + startMarker);
+        int end = text.indexOf(endMarker, start + startMarker.length());
+        assertTrue(end > start, "missing end marker after " + startMarker + ": " + endMarker);
+        return text.substring(start, end);
     }
 }
