@@ -33,7 +33,8 @@ out of step for the rest of the run. Both are answered by the code read at
 So the log rendering is the registry state: `#-1` is an entry in the mod's
 `ConcurrentHashMap` and in Python's `_cache`, and every `ContainerEntry` id is
 served to the store/withdraw search order (`ContainerStoreBehavior.java:121-137`
-walks entries in id order, the negative id first).
+puts the plan's entry first, then sorts the rest by `distSqr(botPos)` —
+nearest-first, not id order; the negative id is simply an ordinary entry).
 
 **Why the insert collided.** The DB row for id 2 already existed. A row exists
 before a container is discovered: `StoreAllBehavior`/`ContainerPlaceBehavior`/

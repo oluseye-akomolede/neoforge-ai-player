@@ -87,8 +87,10 @@ replaced by a second discovery, a restart or a re-sync.
 
 #### Scenario: A DB insert failure is not turned into a negative id
 
-- GIVEN the DB has rows at ids 1 and 2, the mod's `nextId` is 3, and the
-  discovery loop finds a barrel at (0, 117, 12)
+- GIVEN the DB holds rows at ids 1 and 2 (loaded into `_cache` by `connect`,
+  which selects `WHERE NOT removed`), the mod's `nextId` is 3, and the
+  discovery loop finds a barrel at a NEW position (0, 117, 12) the DB does
+  not hold
 - WHEN the discovery posts `POST /containers` without an id (the mod mints 3
   and returns it) and the explicit-id DB insert then fails for any reason
   (connection error, constraint violation, anything else)
@@ -103,7 +105,9 @@ replaced by a second discovery, a restart or a re-sync.
 
 #### Scenario: A second discovery of the same barrel keeps the first id
 
-- GIVEN the barrel at (0, 117, 12) was registered as id 3
+- GIVEN the barrel at (0, 117, 12) was registered as id 3 (so `_cache` and
+  the mod's registry both hold it; `exists_at` reads `_cache` and returns
+  true)
 - WHEN the discovery loop sees the same position again, or a `POST /containers`
   for that position+dimension arrives with that id
 - THEN the registry still holds exactly one entry for that position+dimension
@@ -113,9 +117,9 @@ replaced by a second discovery, a restart or a re-sync.
 
 #### Scenario: The mod mints, the discovery follows — a placed barrel and a discovered barrel never share an id
 
-- GIVEN the DB holds container rows at ids 1 and 2 (startup `sync_to_mod`
-  posted them into the mod, so the mod's `nextId` is 3) and the mod's registry
-  holds both at their DB ids
+- GIVEN the DB holds container rows at ids 1 and 2 (loaded into `_cache` by
+  `connect`; startup `sync_to_mod` posted them into the mod, so the mod's
+  `nextId` is 3) and the mod's registry holds both at their DB ids
 - WHEN a bot places a barrel A (not in the DB yet) and `register` mints 3 for
   it, and then the discovery loop finds a different barrel B at (0, 117, 12)
 - THEN the discovery posts `POST /containers` **without** an `id`; the mod's
@@ -133,7 +137,8 @@ replaced by a second discovery, a restart or a re-sync.
 
 - GIVEN the DB holds a container row with id 2 that arrived through
   `sync_from_mod`'s explicit-id insert (so the `SERIAL` sequence still points
-  at 1), and the mod's registry holds that row at id 2
+  at 1; the row is loaded into `_cache` by `connect`), and the mod's registry
+  holds that row at id 2
 - WHEN a fresh agent process starts (`connect` → `sync_to_mod` →
   `sync_from_mod`) and the discovery loop then finds a new barrel at
   (0, 117, 12)
@@ -147,7 +152,10 @@ replaced by a second discovery, a restart or a re-sync.
 
 #### Scenario: A soft-deleted row does not shadow a new container
 
-- GIVEN the DB holds a row at (0, 117, 12) with `removed = TRUE`, id 3
+- GIVEN the DB holds a row at (0, 117, 12) with `removed = TRUE`, id 3 (a
+  fresh `connect`'s `_load_cache` selects `WHERE NOT removed`, so `_cache`
+  does not hold it and `exists_at` returns false for that position), and the
+  mod's registry does not hold it either
 - WHEN a container is discovered at (0, 117, 12)
 - THEN the discovery registers a new row with a new positive id and the mod's
   registry holds that new id, not the removed one

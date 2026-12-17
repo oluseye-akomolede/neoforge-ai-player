@@ -56,7 +56,9 @@
   returned id.
 - [ ] 2.3 `ContainerRegistry.java`: `register` at an occupied position returns
   the existing id (no new entry); `registerWithId` rejects `id <= 0`
-  (returns false / no-op) and at an occupied position keeps the first id;
+  (returns false / no-op), at an occupied position keeps the first id, and
+  at a free position rejects an id already held by another position (leaves
+  the registry unchanged, the HTTP layer answers 409 — api-http delta);
   keep `Math.max(current, id + 1)` so the startup `sync_to_mod` raises the
   counter past the DB max — verify `register` after `sync_to_mod` always
   mints above `max(DB ids)`.

@@ -15,13 +15,20 @@ that already has one.
 - `POST /containers` with `id` for a position (x, y, z, dimension) that already
   has an entry: it is idempotent — the existing entry and its id are kept, the
   response is HTTP 200 with the existing id, and no second entry is created.
+- `POST /containers` with `id` for a free position whose `id` is **already
+  held by a different position**: it MUST be rejected with HTTP 409
+  (`{"error": ...}`) and MUST NOT change the registry — the existing entry
+  keeps its id and position, no entry is created at the new position. An id
+  never moves to a second container.
 - `POST /containers` without `id` (`register`): at an occupied position it MUST
   return the existing entry's id instead of minting a new one; at a free
   position it mints `nextId++` as today.
 - `registerWithId(id, pos, dimension, placedBy)` for an occupied position keeps
   the existing entry (the first id wins) and still raises `nextId` to at least
-  `id + 1`; for a free position it stores the entry under `id` and raises
-  `nextId` to at least `id + 1`.
+  `id + 1`; for a free position it stores the entry under `id` only when `id`
+  is not already held by another position — when it is, `registerWithId`
+  leaves the registry unchanged and returns false (the caller rejects with
+  409); on success it raises `nextId` to at least `id + 1`.
 - `GET /containers` continues to list the registry; `DELETE /containers` by id
   is unchanged.
 
@@ -42,11 +49,18 @@ that already has one.
 - AND `GET /containers` lists exactly one entry at that position, with id 3,
   and the registry size did not grow
 
+#### Scenario: A POST with an id already held by another position is rejected
+
+- GIVEN the registry holds the barrel at (0, 117, 12) under id 4 and an empty
+  position (0, 117, 14)
+- WHEN `POST /containers` arrives with `{"id": 4, "x": 0, "y": 117, "z": 14}`
+- THEN the response is HTTP 409 and the registry is unchanged: id 4 is still
+  at (0, 117, 12), (0, 117, 14) has no entry, and the registry size did not grow
+
 #### Scenario: A POST without id at a free position mints above the synced maximum
 
 - GIVEN the startup sync posted entries with ids 1, 2 and 3, so `nextId` is 4
 - WHEN `POST /containers` without `id` arrives for a free position
 - THEN the response carries id 4 and the registry holds it
 - AND a later `POST /containers` with `id: 4` for a different position is
-  rejected or keeps the id-4 entry at its original position — id 4 does not
-  move to a second container
+  rejected with HTTP 409 — id 4 does not move to a second container
