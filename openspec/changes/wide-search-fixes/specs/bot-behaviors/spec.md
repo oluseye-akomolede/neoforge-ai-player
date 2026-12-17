@@ -1,7 +1,9 @@
 ## MODIFIED Requirements
 
 ### Requirement: Escalating Search
-Behaviors that search for blocks MUST use escalating search radii: 32 → 64 → 128 → 256 → 512 → 1024 blocks. Default starting radius is 256. A caller-supplied radius is a **ceiling**, not a floor: the search starts at the first shell clamped to the ceiling (`min(32, maxRadius)`) and MUST continue escalating through the shell list until the ceiling is reached, comparing the **clamped** shell radii so a cap below the next shell terminates cleanly. A search MUST NOT stop after the first shell because the next shell's unclamped value exceeded the cap.
+Behaviors that search for blocks MUST use escalating search radii: 32 → 64 → 128 → 256 → 512 → 1024 blocks. Default starting radius is 256.
+
+A caller-supplied radius (`extra.radius`, or the directive's top-level `radius` when `extra.radius` is absent or unparseable; `extra.radius` wins) is the **starting** radius, not a ceiling: `WideSearchBehavior` MUST search first at the supplied radius itself (clamped to `[1, MAX_RADIUS]`, not rounded up to a ladder value), and thereafter MUST continue escalating through the ladder values strictly greater than it, up to the default ceiling (512 when none is supplied — `DEFAULT_RADIUS`). A supplied radius MUST NOT stop the escalation early: when it is below a ladder value the first shell is that radius and the ladder above it is still tried; when it is above a ladder value the ladder values up to and including it are skipped because the first shell already covered them; a supplied radius at or above `MAX_RADIUS` (1024) starts at `MAX_RADIUS` and has no ladder above it. With no supplied radius, or a non-positive one, the search starts at 32 and escalates through the ladder to 512. The escalation-terminates test MUST be taken on the radii actually searched (the current shell's radius vs the next shell's radius), not on two unclamped ladder values. The searched radius of each shell is the radius actually swept; the failure reason MUST report the radius actually searched.
 
 #### Scenario: Search radius escalates on failure
 - GIVEN a MineBehavior searching for diamond_ore starting at radius 256
@@ -9,57 +11,61 @@ Behaviors that search for blocks MUST use escalating search radii: 32 → 64 →
 - THEN the search radius MUST escalate to 512 blocks
 - AND if still not found, escalate to 1024 blocks before falling back
 
-#### Scenario: A supplied radius below the first shell still escalates to the ceiling
-- GIVEN a WideSearchBehavior given `extra.radius` 16 (below the first shell of 32)
-- WHEN the first shell completes without a match
-- THEN the first shell searched radius 16 (the 33×33 grid of 16-block cells, 9 cells)
-- AND the search does NOT expand past 16 (the ceiling is reached after the first shell)
-- AND the failure reason reports the radius actually searched (16 blocks)
+#### Scenario: A supplied radius below the first shell is the starting shell, then the ladder continues
+- GIVEN a WideSearchBehavior given `extra.radius` 16 (below the first ladder value of 32)
+- WHEN the radius-16 shell completes without a match
+- THEN the first shell searched radius 16 (a 3×3 grid of 16-block cells = 9 cells, covering 33×33 blocks)
+- AND the search expands to the next ladder value above it: 32, then 64
+- AND a target at ~40 blocks from the centre is found during the radius-64 shell
+- AND a target within 16 blocks of the centre is found during the radius-16 shell (the first shell is not deferred to the ladder)
 
-#### Scenario: A supplied radius above the first shell expands to the ceiling
+#### Scenario: A supplied radius at a ladder value continues up the ladder
 - GIVEN a WideSearchBehavior given `extra.radius` 64
-- WHEN the first shell (radius 32) completes without a match
-- THEN it expands to radius 64
-- AND after radius 64 completes without a match the search stops and reports 64 blocks
+- WHEN the radius-64 shell completes without a match
+- THEN the search expands through 128 → 256 → 512 (the default ceiling) and stops there
+- AND the failure reason reports the last radius actually searched (512 blocks)
 
 #### Scenario: No supplied radius keeps the default
-- GIVEN a WideSearchBehavior with no `extra.radius` and no top-level radius
+- GIVEN a WideSearchBehavior with no `extra.radius` and a non-positive top-level radius
 - WHEN the search runs
 - THEN the first shell radius is 32
 - AND escalation proceeds 32 → 64 → 128 → 256 → 512 with the default ceiling
 
+#### Scenario: Failure reports the radius actually searched
+- GIVEN a WideSearchBehavior given `extra.radius` 64 searching for a target that is nowhere within range
+- WHEN the ladder above 64 is exhausted (128 → 256 → 512)
+- THEN the failure reason states the last radius actually searched (512 blocks)
+- AND it does NOT state the unclamped ladder value 1024
+
+#### Scenario: A supplied radius above MAX_RADIUS is clamped
+- GIVEN a WideSearchBehavior given `extra.radius` 4096
+- WHEN the search starts
+- THEN the first shell radius is 1024 (`MAX_RADIUS`)
+- AND there is no ladder above it, so the search stops after that shell
+
 ## ADDED Requirements
 
 ### Requirement: Search scans MUST be budgeted per server tick
-`MineBehavior.tickSearching` (and any block-scanning behaviour that runs on the server thread) MUST bound the amount of world reading it does in one server tick. A scan MUST return after at most a fixed number of block reads per tick (a budget constant) and resume from where it left off on the next tick; it MUST NOT run an unbounded cubic shell nest or a full column sweep inside one tick. The scan MUST keep its position across ticks so the union of the resumed scans equals the unbudgeted scan.
+`MineBehavior.tickSearching` (and any block-scanning behaviour that runs on the server thread) MUST bound the amount of world reading it does in one server tick. A scan MUST return after at most `MineBehavior.BUDGET_BLOCK_READS_PER_TICK` block-state reads (default 4096) and resume from where it left off on the next tick; it MUST NOT run an unbounded cubic shell nest or a full column sweep inside one tick. The scan MUST keep its position across ticks so the union of the resumed scans equals the unbudgeted scan. A resumed scan MUST NOT count the same block twice, and a target found within the budgeted prefix MUST be returned without waiting for later ticks.
+
+Tests: `MineBehaviorBudgetTest` (each tick reads at most the budget; resumed scan reads the same set as the unbudgeted scan; a radius-128 search spans more than one tick); the budget constant is named in the scenario and in the code so a mutation to the budget reddens the test.
 
 #### Scenario: A radius-128 search does not stall the server tick
 - GIVEN a MineBehavior searching for acacia_log at radius 128
 - WHEN the search runs over successive ticks
-- THEN each tick reads at most the per-tick budget of blocks and returns
+- THEN each tick performs at most `MineBehavior.BUDGET_BLOCK_READS_PER_TICK` (4096) block-state reads and returns
 - AND the search continues on the next tick from its saved position
+- AND the whole radius-128 search completes over more than one tick
 
 #### Scenario: The resumed scan visits the same cells as the unbudgeted one
 - GIVEN a search scan split across ticks by the budget
 - WHEN all its ticks complete
 - THEN the set of blocks read is the same as the unbudgeted scan's set (same shells, same columns, same order)
 
-### Requirement: The cached status poll MUST answer while a scan runs
-`GET /bot/<name>/brain` and the other cached status routes MUST answer from cache without waiting for the server thread. A long-running server-thread search scan MUST NOT prevent the agent's poll from getting an answer.
-
-#### Scenario: The poll answers during an in-progress scan
-- GIVEN a MINE search scanning at radius 128 on the server thread
-- WHEN the agent polls `GET /bot/<name>/brain` every poll interval
-- THEN each poll answers 200 within the poll timeout
+#### Scenario: The search does not block a status poll
+- GIVEN a MineBehavior searching for acacia_log at radius 128
+- WHEN the agent polls `GET /bot/<name>/brain` during the search
+- THEN the poll is answered within its 5 s timeout (the cached-route rule lives in the api-http delta: "Cached status routes MUST NOT wait for the server thread")
 - AND no poll reports `Read timed out`
 
-## ADDED Requirements
-
-### Requirement: The HTTP server thread pool MUST NOT be starved by server-thread hops
-Routes that hop to the server thread MUST NOT be able to take every pool thread: at least one pool thread MUST remain available for the cached routes (status, brain, chat inbox) while a server-thread hop is waiting. A route that needs the server thread MUST answer within its bounded wait.
-
-#### Scenario: Cached routes stay answerable while a hop is blocked
-- GIVEN the HTTP server's fixed thread pool and a route blocked in a server-thread wait
-- WHEN a cached route (status / brain) is requested
-- THEN it gets a pool thread and answers within its timeout
-- AND it does not queue behind the blocked hop until the hop's bound expires
+Tests: `MineBehaviorBudgetTest` (the budget constant `BUDGET_BLOCK_READS_PER_TICK`, each tick's read count, resumed-scan parity, the search spanning more than one tick).

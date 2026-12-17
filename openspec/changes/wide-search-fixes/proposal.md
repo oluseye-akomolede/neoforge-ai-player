@@ -1,41 +1,56 @@
-# WIDE_SEARCH fixes — a small supplied radius still escalates, and a big search does not starve the agent's poll
+# WIDE_SEARCH fixes — a small supplied radius is the starting shell and the ladder continues, and a big search does not starve the agent's poll
 
 ## Why
 
-Two defects the r18 x5 trials showed (row `qitem-20261216202736-c5a733d6a62e5c22`
-and the lead's note on it). Both are read from the code at `32cb2ed`.
+Two defects the r18 x5 trials showed (row `qitem-20261216202736-c5a733d6a62e5c22`,
+`qitem-20261217101118-0b959f7a` — owner option A, last item). Both are read from the
+code at `32cb2ed`.
 
 ### (a) A supplied radius below the first shell never expands
 
 `r18o2 agent.log:213` — the planner sent `WIDE_SEARCH {'target':
 'minecraft:acacia_log', 'extra': {'radius': 16}}`; `:215` shows `scanning cell 1
 (shell 1, radius 16)`. The 9 cells of the radius-16 shell were all it ever
-searched (`cells_completed': 8` at `:328`, then `moving to cell 9/9` forever);
-there is no `Expanding to shell` line in the whole log (0 hits, 3 trials). The
-lead's note: "caller radius below the first shell (32) clamps every shell to 16
-and never expands".
+searched (`'cells_completed': 8` at `:328`, then `moving to cell 9/9` forever);
+there is no `Expanding to shell` line in any of the r18/r18o/r18o2/r18o3 logs
+(0 hits). The acacia was farther than 16 blocks away.
 
 `WideSearchBehavior.java` at `32cb2ed`:
 
-- `resolveMaxRadius` (`:384,498`) clamps the caller's radius to `[1, MAX_RADIUS]`
+- `resolveMaxRadius` (`:482-498`) clamps the caller's radius to `[1, MAX_RADIUS]`
   — 16 is kept as 16.
 - `beginShell` (`:133-134`) sets `currentRadius = min(SHELL_RADII[0] = 32, 16) =
-  16`: the shell grid is `33 x 33` of 16-block cells → 3×3 = 9 cells, which
-  matches the log.
-- `tickExpanding` (`:361-366`) computes `nextRadius = min(SHELL_RADII[shellIndex]
+  16`: the shell grid spans `(2·16+1)/16 → 33/16` — i.e. a 3×3 grid of 16-block
+  cells = 9 cells, which matches the log.
+- `tickExpanding` (`:359-380`) computes `nextRadius = min(SHELL_RADII[shellIndex]
   = 64, 16) = 16` and `prevRadius = SHELL_RADII[shellIndex - 1] = 32`
   **unclamped** → `nextRadius <= prevRadius` is true → "Search exhausted at
   radius 16" / `FAILED`.
 
-So a caller radius of 16 is treated as a *maximum* and the search is
-allowed to stop there — but the public `wide_search` tool's `radius` is a
-*distance to search from the centre* (the earlier `wide-search-radius` change
-made it a maximum). A caller who says 16 wants the area within 16 blocks
-searched, and the behaviour scanned that once and stopped, silently — which
-reads as "search exhausted" although 32/64/128… were never tried. The row asks:
-"if supplied radius is below the first shell, first shell is that radius (clamped,
-still scans the cells inside it) then escalation continues from there up to the
-default ceiling."
+So the supplied radius is treated as a *maximum* the search stops at. The row
+asks the opposite: the supplied radius is the **starting** radius; when it is
+below the first ladder value (32) the first shell is that radius and escalation
+then continues through the ladder (32, 64, 128 …) up to the default ceiling. A
+hard cap, if ever wanted, would be a separate explicit field — `radius` is not
+one.
+
+Two supporting facts at `32cb2ed`:
+
+- `Directive.Builder` (`Directive.java:84`) defaults `radius` to **256** and
+  `Directive.toMap` (`:70`) writes it whenever it is `> 0`, so every directive
+  carries a positive radius. The HTTP route (`api/HttpApiServer.java:1406`) only
+  overwrites it when the body has `radius`. `wide_search` (`agent/agent.py:5673-5701`)
+  sends `extra.radius = str(p.get("radius", 512))`, i.e. even an omitted tool
+  radius is recorded as 512. So "no radius supplied" is only observable as
+  `extra.radius` absent/non-positive; the default is `DEFAULT_RADIUS` 512 and the
+  ladder is 32 → 64 → 128 → 256 → 512 (→ 1024, `MAX_RADIUS`) when a radius is
+  supplied or defaulted.
+- `SkillRegistry.java:142` (`goto_and_scan` seed) and `agent/l3_planner.py`
+  (the `WIDE_SEARCH` vocabulary block, around `:1300`) both still say radius is
+  a *maximum distance* — the seed literally says *"radius is the maximum
+  distance to search from that location; the search stops there instead of
+  walking further."* They must be reworded alongside the behaviour or the
+  planner will keep sending small radii believing they cap the search.
 
 ### (b) A big search starves the agent's poll
 
@@ -59,14 +74,17 @@ budgets it per tick.
 
 Every HTTP route that needs a world read hops to the server thread through
 `BotManager.getServer().execute(...)` and `boundedJoin(...)` (wait bounded to the
-`joinTimeoutMs` default, 10 s — `HttpApiServer.java:70-76`). The server has
-`newFixedThreadPool(4)` (`HttpApiServer.java:60-61`) and `BoundedWait`'s own
-note (`BoundedWait.java:1-25`) records the 2026-10-27 incident: four stalled
-hops take the whole pool and "every other route queues"; the agent poll
-(timeout 5 s) fires before the 10 s bound. So during a radius-128 scan the
-4-thread pool fills with `boundedJoin` waiters, the agent's `GET
-/bot/<name>/brain` cannot get a thread, and the L1 loop reports `Read timed
-out` 41–44 times in a trial.
+`joinTimeoutMs` default, 10 s — `api/HttpApiServer.java:70-72`, `BoundedWait.DEFAULT_TIMEOUT_MS`).
+The server has `newFixedThreadPool(4)` (`api/HttpApiServer.java:78`) shared by every
+route; `api/BoundedWait.java:11-25,34` records the 2026-10-27 incident: four stalled
+hops take the whole pool and "every other route queues". The agent poll
+(`api.py` `_get` timeout 5 s) fires before the 10 s bound. The poll is
+`GET /bot/{name}/brain` (`agent.py:3618`), whose handler (`api/HttpApiServer.java:1422-1425`)
+hops to the server thread, and `GET /bot/{name}/status` reads `getCachedStatus()`
+without a hop (`:386`). So during a radius-128 scan the 4-thread pool fills with
+`boundedJoin` waiters, the `/brain` poll queues behind them and, when it does get
+a thread, its `server.execute` hop waits behind the same busy tick; the L1 loop
+reports `Read timed out` 41–44 times in a trial.
 
 The row: "(b) a big search (MINE radius 128+ in r18o4/o5) wedges the server
 thread so the agent's own HTTP poll times out (5s) — the server logs 'Can't keep
@@ -78,49 +96,73 @@ the server thread), not just warn."
 
 **`bot-behaviors` — Modifies `Escalating Search`:**
 
-1. A caller-supplied maximum radius is a **ceiling**, not a floor: the first
-   shell is `min(32, maxRadius)` and the behaviour **continues escalating**
-   through the shell list up to the ceiling until the ceiling is reached. With
-   `maxRadius = 16`, shell 1 is 16 (9 cells, 33×33), then the ceiling is
-   reached and the search stops — after the *first* shell, with the failure
-   reason reporting the radius actually searched. With `maxRadius = 64`, shell 1
-   is 32, shell 2 is 64; with `maxRadius = 16` the first shell is the only
-   shell; with no radius, the default is unchanged (32 → 64 → 128 → 256 → 512).
-   The `nextRadius <= prevRadius` exhausted test is taken on **clamped**
-   radii so a cap below the next shell terminates cleanly instead of on the
-   unclamped previous shell.
-   - New scenario: `extra.radius` 16 → shell 1 radius 16, 9 cells; no shell 2;
-     failure reason says "within 16 blocks".
-   - New scenario: `extra.radius` 64 → shell 1 radius 32, shell 2 radius 64,
-     then exhausted, failure reason "64 blocks".
-
+1. A caller-supplied radius is the **starting** radius, not a ceiling. The first
+   shell searches the supplied radius itself (clamped to `[1, MAX_RADIUS]`);
+   thereafter the behaviour escalates through the ladder values strictly greater
+   than it, up to the default ceiling (512 when none is supplied). Radius 16 →
+   shells 16, 32, 64 (a target at ~40 blocks is found in the 64 shell); radius
+   64 → 64, 128, 256, 512; no radius → 32, 64, 128, 256, 512. The
+   `nextRadius <= prevRadius` exhausted test is taken on the radius actually
+   swept (not the unclamped ladder value), so the ladder never stops early and
+   the failure reason reports the last radius actually searched.
+   - Scenario: `extra.radius` 16 → first shell 16 (9 cells), then 32, then 64
+     finds a target at ~40 blocks.
+   - Scenario: `extra.radius` 64 → shells 64 → 128 → 256 → 512, failure reports
+     512.
+   - Scenario: no radius → 32 → 64 → 128 → 256 → 512.
 2. **Per-tick budget for the search scan.** `MineBehavior.tickSearching` (and
    any behaviour scanning blocks on the server thread) MUST bound the work it
-   does in one server tick: a scan MUST return after at most **X block reads**
-   (a constant budget, e.g. 4096) and resume where it left off on the next
-   tick; it MUST NOT run an unbounded `(2r+1)^3` nest or a full column sweep in
-   one tick. The scan keeps its place (radius index, position in the shell /
-   column) and continues across ticks. The agent's `GET /bot/<name>/brain` (and
-   the other cached status routes) MUST answer from cache and MUST NOT need the
-   server thread; a poll MUST NOT time out because a search tick is long.
-   - New scenario: a `MINE` search at radius 128 does not block a `/brain` poll
-     — the poll answers within its normal time while the scan is in progress,
-     and the server tick never exceeds the budget.
-   - New scenario: the scan completes the same shells/columns over successive
-     ticks (the cells visited by the resumed scan are the same as an
-     unbudgeted one).
+   does in one server tick: a scan MUST return after at most
+   `BUDGET_BLOCK_READS_PER_TICK` block-state reads (default 4096) and resume
+   from the saved position on the next tick; it MUST NOT run an unbounded
+   `(2r+1)^3` nest or a full column sweep in one tick. The scan keeps its place
+   (phase, shell r, x/y/z or column x/z/y) and continues across ticks. The
+   resumed scan reads the same set of blocks, in the same order, as the
+   unbudgeted one.
+   - Scenario: a `MINE` search at radius 128 does not block a `/brain` poll — each
+     tick reads at most the budget, the scan spans more than one tick, and the
+     poll answers within its normal time while the scan is in progress.
+   - Scenario: the scan completes the same shells/columns over successive ticks
+     (same read set as an unbudgeted scan).
+3. **Cached status poll — the api-http delta.** `GET /bot/<name>/brain` MUST
+   answer from cached state without hopping to the server thread (the brain
+   state is snapshotted on the server thread each tick, as `cachedStatus`
+   already is), so a long search tick cannot delay the poll. The agent's poll
+   answers 200 within its 5 s timeout during a scan; no `Read timed out`.
 
-3. **`api-http` — Modifies `Timeouts MUST be bounded and reported` (or adds a
-   Thread Safety bullet):** the HTTP routes that hop to the server thread MUST
-   NOT occupy all pool threads; a route that needs the server thread MUST
-   answer within the bounded wait, and a server-thread hop MUST never leave the
-   pool with no free thread for the cached routes (status / brain). Add a
-   scenario: with a scan running, a status poll answers 200 within the timeout
-   and the pool is not saturated.
+**`api-http` — Adds `Cached status routes MUST NOT wait for the server thread` (items 3–4):**
+
+4. Cached routes MUST NOT share the executor with routes that block on the
+   server thread, so a handler waiting in `boundedJoin` cannot delay a cached
+   route. The requirement is phrased by outcome (a cached route requested while
+   four hops wait on a stalled server thread is answered within its timeout);
+   the mechanism is the implementer's choice. The existing bounded-wait rule
+   (< 10 s bound, 503 on expiry) and the four-thread hop pool are unchanged.
+   This is the one home for the starvation requirement (the bot-behaviors delta
+   only names the budgeted scan and its "does not block a status poll" outcome).
+
+**Tests named by the requirements:** `WideSearchRadiusTest` (rewritten for the
+starting-radius rule; `WideSearchBehavior` exposes the shell sequence), `MineBehaviorBudgetTest`
+(per-tick budget, resumed-scan parity), `HttpApiServerCachedPollTest` (cached route
+answers while four handlers are blocked on the server thread). Mutants red then
+restored byte-identical.
+
+## Supersession of `wide-search-radius`
+
+`openspec/changes/wide-search-radius/` (unarchived, from earlier work) is the
+change that introduced `extra.radius` reading, the `[1, MAX_RADIUS]` clamp and
+the failure-message fix. Its delta is **rewritten by this change** to the
+starting-radius wording (this change owns the wording; it supersedes the
+"maximum distance / MUST stop there" text and its "A supplied radius caps
+escalation" scenario). Both changes are archived together when this one ships:
+`wide-search-radius` first (ADDS `Wide Search Radius`; its `Escalating Search`
+delta is now the same text as this one's), then `wide-search-fixes` (MODIFIES
+`Escalating Search`; must be validated after the first archive).
 
 ## Out of scope
 
-- The `wide-search-radius` change (unarchived) — it introduced `extra.radius`
-  and the clamp; this change fixes the clamp semantics (1) and the starvation
-  (2, 3). The two deltas are compatible; archive both together.
-- The `x2/x5` CI and the lead's jar/image build.
+- The lead's jar/image build and the x5 trial (`eval` on the reviewed sha).
+- `Directive.Builder`'s 256 default for other behaviours (only `wide_search`
+  omitting its radius, which sends 512, is in scope via the surfaces' wording).
+- Raising the 10 s `boundedJoin` or the agent's 5 s poll timeout (the row: no
+  raised timeouts).

@@ -4,7 +4,7 @@
 - [x] 1.3 Confirm the MODIFIED delta carries every live scenario
 
 ## 2. Behavior
-- [x] 2.1 Read `extra.radius`, falling back to the top-level radius, clamped [1, ceiling]
+- [x] 2.1 Read `extra.radius`, falling back to the top-level radius, clamped [1, MAX_RADIUS]; the supplied radius is the starting shell and the ladder continues above it to the default ceiling 512
 - [x] 2.2 Keep the default path unchanged: no radius means 32 first shell, escalating 32/64/128/256/512
 - [x] 2.3 Report the radius actually searched on the failure path
 

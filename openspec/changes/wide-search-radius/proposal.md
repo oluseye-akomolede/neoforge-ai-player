@@ -24,15 +24,16 @@ supported way to express the constraint and invents the parameter.
 
 - `WideSearchBehavior` reads a search radius from `extra.radius`, falling back
   to the directive's top-level `radius`, clamped to a floor of 1 and a ceiling
-  that preserves the existing long-range escalation.
-- The ceiling must NOT be copied from `AreaLootBehavior`'s `MAX_RADIUS=64`:
-  WIDE_SEARCH exists to sweep up to 1024 blocks, and a 64 cap would delete that
-  capability. The cap is applied only as the search's stopping distance.
+  (`MAX_RADIUS`, the last ladder shell).
+- The supplied radius is the **starting** radius, not a ceiling: the first
+  shell searches that radius and the ladder continues above it to the default
+  ceiling (`DEFAULT_RADIUS` 512); the ceiling must NOT be copied from
+  `AreaLootBehavior`'s `MAX_RADIUS=64`. (`wide-search-fixes` rewrites this text
+  and its delta to the starting-radius rule — archived after this change.)
 - The failure path reports the radius actually searched, not the unclamped
-  shell-table value. With `maxRadius=4` the current code searches 4 blocks and
-  then claims "not found within 32 blocks".
+  shell-table value.
 - The `goto_and_scan` seed and the L3 directive vocabulary advertise the radius
-  so the model can express it.
+  as the starting distance so the model can express it.
 
 ## Impact
 
