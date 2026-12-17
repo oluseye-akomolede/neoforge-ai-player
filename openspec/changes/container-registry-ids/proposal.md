@@ -71,34 +71,26 @@ DB, so the mod cannot be the place that enforces "one id per container".
   `None`), and the discovery loop MUST NOT post the container to the mod and
   MUST NOT log `Discovered ... -> #<id>` when the DB did not accept the row.
   `-1` MUST NEVER be a container id in the mod's registry or in `_cache`.
+- **Who mints an id: exactly one runtime minter — the mod's `register`.** Two
+  minters with overlapping ranges cannot be reconciled from either side's view
+  (DB max 3, the mod mints 4 for a placed barrel, the discovery's `SERIAL`
+  nextval is also 4 for a different barrel, and the client cannot see the
+  mod's `nextId`). So the discovery loop posts `POST /containers` **without**
+  an id: the mod's `register` mints `nextId++` at a free position or returns
+  the existing id at an occupied one; the agent inserts the returned id into
+  the DB explicitly and runs the setval. The `SERIAL` default is never used at
+  runtime; the DB stays the durable store and a restart's `sync_to_mod`
+  raises the mod's `nextId` to `max(DB)+1`. A placed barrel and a discovered
+  barrel come from the same counter, so they can never share an id.
 - **The DB sequence is raised past max(id) after every explicit-id insert.**
-  `sync_from_mod` inserts the mod's rows with explicit ids; PostgreSQL's
-  `SERIAL` sequence does not advance on an explicit-id insert, so the next
-  `nextval` re-issues an id that is already a row and the discovery insert
-  collides on every tick until `nextval` happens to pass the max. After any
+  `sync_from_mod` and the discovery's explicit insert write ids explicitly;
+  PostgreSQL's `SERIAL` sequence does not advance on an explicit-id insert, so
+  the next default `nextval` would re-issue an id already in a row. After any
   explicit-id insert (in `sync_from_mod`, on startup and after any sync) the
   agent MUST run `SELECT setval(pg_get_serial_sequence('container_registry','id'),
-  COALESCE(max(id), 1), max(id) IS NOT NULL) FROM container_registry` (or an
-  equivalent that leaves a sequence already ahead of max(id) untouched), so
-  the first `INSERT` after a stale restart takes a free positive id on the
-  **first** attempt. A table with no rows leaves the sequence at its default.
-- **Who mints an id: the mod mints provisional ids in-process for a placed
-  container; the DB mints durable ids for a discovered one; the DB is the
-  durable authority and the mod follows it.** A placed container gets a mod
-  `nextId` id; `sync_to_mod` on startup posts the DB ids into the mod with
-  `registerWithId` (which raises `nextId` to at least `id + 1`), so a mod-side
-  mint is always above any id the DB knows and is inserted by the next
-  `sync_from_mod` under that id (after the setval). The mod's `register` at a
-  position the DB already holds an id for MUST return the existing id (the
-  DB id — the startup sync put it there). Both sides can still mint in
-  process, but only the DB sequence's `nextval` and a sync_from_mod insert
-  survive, and the mod's `nextId` never hands out an id the DB already has.
-- **`nextId` starts above the DB's max.** After the startup `sync_to_mod`
-  posts every `_cache` row through `POST /containers` with its id, the mod's
-  `nextId` MUST be at least `max(DB ids) + 1` (`registerWithId` already does
-  `Math.max(current, id + 1)`), so a fresh process whose DB holds id `2` MUST
-  NOT hand out `2` (nor `1`). The test for this needs a DB already holding
-  container rows.
+  COALESCE(max(id), 1), max(id) IS NOT NULL) FROM container_registry` (never
+  lowering a sequence already ahead of max(id)). A table with no rows leaves
+  the sequence at its default (first id 1).
 - **One physical container = one id.** `registerWithId` for a position
   (x, y, z, dimension) that already has an id MUST keep the existing id and
   MUST NOT create a second entry: the map has at most one entry per
@@ -106,11 +98,15 @@ DB, so the mod cannot be the place that enforces "one id per container".
   resolves to the id the container already has. A repeated `/containers` POST
   for the same position is idempotent — it returns the existing id, not a new
   one.
-- **The mod's `POST /containers` no longer mints an id nobody can know.** A
-  POST without `id` has no DB knowledge; a POST that does carry `id` must not
-  accept a negative id (400). The DB-insert failure path in the agent is the
-  place the id is decided; the mod path stays a registration of an id that the
-  DB has accepted.
+- **The mod's `POST /containers` without `id` is the mint.** A POST without
+  `id` mints via `register` (or returns the existing id at an occupied
+  position); a POST that carries `id` must not accept a negative id (400) and
+  is the idempotent reconciliation path for an id the DB already holds. The
+  agent's `ContainerDB.register` takes the mod's returned id and inserts the
+  row explicitly with it (the DB never mints a runtime id), then runs the
+  setval; a failed insert on the agent side leaves the id minted in the mod
+  and unregistered in the DB — the next tick's POST without an id returns the
+  existing id (no new mint) and the insert retries under it.
 - **Placed and discovered containers share one rule.** A container placed by a
   bot (mod-side `register()`) is synced into the DB by `sync_from_mod` under
   the mod's id; a container discovered by the agent (`nearby_containers`) is
