@@ -20,7 +20,7 @@ The escalation-terminates test MUST be taken on the radii actually searched (the
 #### Scenario: A supplied radius below the first shell is the starting shell, then the ladder continues
 - GIVEN a WideSearchBehavior given `extra.radius` 16 (below the first ladder value of 32)
 - WHEN the radius-16 shell completes without a match
-- THEN the first shell searched radius 16 (a 3×3 grid of 16-block cells = 9 cells, covering 33×33 blocks)
+- THEN the first shell searched radius 16 (a 3×3 grid of 16-block cells = 9 cells, cell origins at center-16, center, center+16, so the cells span blocks center-16 .. center+31 on each axis: asymmetric, reaching 31 blocks in +X/+Z)
 - AND the search expands to the next ladder value above it: 32, then 64
 - AND a target at ~40 blocks from the centre is not in the radius-16 shell and is found once the escalation reaches a shell whose cell grid covers it (radius 32: its grid spans to 47; radius 64: to 79, so a target at ~50 blocks is found in the radius-64 shell)
 - AND a target within 16 blocks of the centre is found during the radius-16 shell (the first shell is not deferred to the ladder)

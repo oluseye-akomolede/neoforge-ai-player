@@ -148,6 +148,17 @@ public class MineBehavior implements Behavior {
         };
     }
 
+    /**
+     * One tick's slice of a search scan: reads at most
+     * {@link #BUDGET_BLOCK_READS_PER_TICK} positions from {@code cursor} and
+     * returns how many it read. Both search call sites (the SEARCHING phase and
+     * the inline batch-mining search) go through here, so the per-tick budget
+     * is wired in one place and a test can pin it without a Minecraft world.
+     */
+    static int stepScan(BlockScanCursor cursor, BlockScanCursor.BlockVisitor visitor) {
+        return cursor.step(BUDGET_BLOCK_READS_PER_TICK, visitor);
+    }
+
     private static String resolveItemToOre(String search) {
         return switch (search) {
             case "lapis_lazuli" -> "lapis_ore";
@@ -194,7 +205,7 @@ public class MineBehavior implements Behavior {
         final String baseFinal = search.contains(":") ? search.substring(search.indexOf(':') + 1) : search;
         final String oreBase = baseFinal.endsWith("_ore") ? baseFinal.substring(0, baseFinal.length() - 4) : null;
         BlockScanCursor cursor = scanCursor;
-        cursor.step(BUDGET_BLOCK_READS_PER_TICK, (x, y, z) -> {
+        stepScan(cursor, (x, y, z) -> {
             BlockPos pos = new BlockPos(x, y, z);
             BlockState state = level.getBlockState(pos);
             if (state.isAir()) return false;
@@ -553,7 +564,7 @@ public class MineBehavior implements Behavior {
         final String oreBase = searchBase.endsWith("_ore") ? searchBase.substring(0, searchBase.length() - 4) : null;
         final BlockPos centerPos = center;
         BlockScanCursor cursor = scanCursor;
-        cursor.step(BUDGET_BLOCK_READS_PER_TICK, (x, y, z) -> {
+        stepScan(cursor, (x, y, z) -> {
             BlockPos pos = new BlockPos(x, y, z);
             BlockState state = level.getBlockState(pos);
             if (state.isAir()) return false;

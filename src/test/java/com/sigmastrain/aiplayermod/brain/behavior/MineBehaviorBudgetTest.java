@@ -232,4 +232,36 @@ class MineBehaviorBudgetTest {
         assertTrue(steps > 1, "the column scan must span more than one tick at budget 16");
         assertEquals(5 * 5 * 5, expected.size(), "a radius-2 column scan reads 5x5 columns of (64-60+1)=5 blocks");
     }
+
+    /**
+     * The budget the behaviour actually spends per tick is pinned at the call
+     * site: {@link MineBehavior#stepScan} is the single place both
+     * {@code tickSearching} and {@code searchBudgeted} read through, and it must
+     * pass {@link MineBehavior#BUDGET_BLOCK_READS_PER_TICK} to the cursor. A
+     * mutation that swaps the constant for {@code Integer.MAX_VALUE} at the call
+     * site turns this red (the step reads far past the budget).
+     */
+    @Test
+    void the_behaviour_spends_exactly_the_budget_per_tick() {
+        assertEquals(4096, BUDGET, "BUDGET_BLOCK_READS_PER_TICK is the value the spec names");
+        BlockScanCursor cursor = BlockScanCursor.shell(0, 64, 0, 64, -64, 320);
+        int firstTick = MineBehavior.stepScan(cursor, (x, y, z) -> false);
+        assertEquals(BUDGET, firstTick, "the first tick must spend exactly the per-tick budget");
+        assertFalse(cursor.isExhausted(), "a radius-64 shell is larger than one tick's budget");
+
+        // Resume through the same seam: the whole scan is the same set the
+        // unbudgeted enumeration reads, and no tick exceeds the budget.
+        int total = firstTick;
+        int ticks = 1;
+        while (!cursor.isExhausted()) {
+            int r = MineBehavior.stepScan(cursor, (x, y, z) -> false);
+            assertTrue(r <= BUDGET, "tick read " + r + " > budget " + BUDGET);
+            assertTrue(r > 0, "a non-exhausted scan must keep advancing");
+            total += r;
+            ticks++;
+        }
+        assertTrue(ticks > 1, "the radius-64 shell must span more than one tick");
+        List<Position> unbudgeted = unbudgetedShell(0, 64, 0, 64, -64, 320);
+        assertEquals(unbudgeted.size(), total, "the seam-budgeted scan must read the same number of cells as the unbudgeted one");
+    }
 }

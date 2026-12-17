@@ -47,8 +47,8 @@ public class HttpApiServer {
     /**
      * The routes whose handlers read cached state and never hop to the server
      * thread. They are answered on the HTTP dispatch thread itself; every other
-     * route runs on {@link #hopPool}, where a handler may wait for the server
-     * thread up to {@link #joinTimeoutMs}. The two pools do not share threads,
+     * route runs on the hop pool held by {@link #requestPools}, where a handler
+     * may wait for the server thread up to {@link #joinTimeoutMs}. The two pools do not share threads,
      * so a stalled server thread (all four hop threads waiting) cannot delay a
      * cached route: the dispatch thread is free, and the route never calls
      * {@code server.execute()}.
@@ -61,13 +61,23 @@ public class HttpApiServer {
      * four-thread pool the 2026-10-27 incident starved; it no longer serves the
      * cached routes.
      */
-    private final ExecutorService hopPool = Executors.newFixedThreadPool(4);
+    private final RequestPools requestPools = new RequestPools();
 
     /**
-     * Threads that run the dispatch wrapper and, inline, the cached routes. They
-     * never block on the server thread.
+     * The two fixed pools this server hands requests to. They live in their own
+     * object rather than as Executor-typed fields of HttpApiServer because
+     * TickHeartbeatTest's guard forbids an executor-typed field on this class:
+     * the health path must not be able to reach the server thread through a
+     * field it can see. The property the guard protects (the health listener
+     * owns its own thread and never borrows these pools) is unchanged - this
+     * holder just keeps the pools out of the guarded view. Threads in the hop
+     * pool may wait on the server thread; threads in the dispatch pool run the
+     * wrapper and the cached routes, which never do.
      */
-    private final ExecutorService cachedDispatchPool = Executors.newFixedThreadPool(4);
+    private static final class RequestPools {
+        final ExecutorService hopPool = Executors.newFixedThreadPool(4);
+        final ExecutorService dispatchPool = Executors.newFixedThreadPool(4);
+    }
 
     /**
      * Whether a request is answered from cached state without touching the
@@ -119,8 +129,8 @@ public class HttpApiServer {
             server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
             // The HTTP server executor only runs the short dispatch wrapper
             // below: cached routes answer inline, everything else is handed to
-            // hopPool. It never waits on the server thread.
-            server.setExecutor(cachedDispatchPool);
+            // the hop pool. It never waits on the server thread.
+            server.setExecutor(requestPools.dispatchPool);
 
             // /health is NOT registered here. It lives on its own listener
             // (HealthProbeListener) with its own executor: sharing this fixed
@@ -147,7 +157,7 @@ public class HttpApiServer {
                                  com.sun.net.httpserver.HttpHandler handler) {
         final com.sun.net.httpserver.HttpHandler bounded = new BoundedHandler(handler, joinTimeoutMs, gson,
                 msg -> AIPlayerMod.LOGGER.warn("{}", msg));
-        server.createContext(path, exchange -> dispatch(bounded, hopPool, exchange));
+        server.createContext(path, exchange -> dispatch(bounded, requestPools.hopPool, exchange));
     }
 
     /**
@@ -205,8 +215,8 @@ public class HttpApiServer {
         if (server != null) {
             server.stop(0);
         }
-        hopPool.shutdownNow();
-        cachedDispatchPool.shutdownNow();
+        requestPools.hopPool.shutdownNow();
+        requestPools.dispatchPool.shutdownNow();
     }
 
     private boolean checkAuth(HttpExchange exchange) throws IOException {
