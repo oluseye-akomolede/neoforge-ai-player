@@ -168,4 +168,11 @@
   strategy moved after result_text); Java 6/6 bit (findColumnSurface direction,
   columnSweep +1, countTerrainLeft top cell, anchorSpans cap, orderBox=false,
   usesSurfaceAnchor ignores orderBox); every file restored byte-identical.
-- [ ] 3.10 Affected suites (bounded), then `rig send` the reviewed sha.
+- [x] 3.10 Affected suites (bounded), then `rig send` the reviewed sha.
+  Done: code review PASS on 29a30c7 (row qitem-20261216232748-0dcac68a3ca70821,
+  REVIEW-29a30c7.md at 11af21d). At 29a30c7 with PYTHONDONTWRITEBYTECODE=1
+  (ulimit -v 4194304; nice -n 19): test_clear_area_mining_terrain,
+  test_clear_area_collect, test_clear_area_exec_time, test_clear_volume —
+  75 tests OK (0.2s); openspec validate --strict rc=0; HEAD == origin.
+  Reviewed sha 29a30c75579dc8ec4c969ad80c17fbfdf2652754 sent to
+  minecraft-lead@minecraft with this tick's commit.
