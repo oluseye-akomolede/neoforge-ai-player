@@ -65,8 +65,8 @@
 - [x] 2.4 `HttpApiServer.handleContainers`: `id <= 0` → 400; iterate the
   idempotent branches (existing position → return existing id, 200); the
   no-`id` branch returns the id from `register` (minted or existing); with an
-  `id` the read-back after the atomic `registerWithId`: at the posted position
-  with this id → 200, an id held by another position → 409 `{"error": ...}`.
+  `id` the read-back after the atomic `registerExplicit`: the id at the posted
+  position → 200, an id held by another position → 409 `{"error": ...}`.
   Tests for both 409 paths (free position with a held id; concurrent posts of
   the same id at two positions — exactly one 200, one 409) and the one-minter
   restart flow.
