@@ -7,8 +7,9 @@
 The container registry (`ContainerRegistry`, the mod's in-memory map, and
 `ContainerDB`, the Python-side Postgres store) MUST hold at most one entry per
 **position and dimension**, and every id handed out MUST be a positive integer.
-A container's id is decided once — when the DB row is created — and never
-replaced by a second discovery, a restart or a re-sync.
+A container's id is decided once — by the mod's `register` — and never
+replaced by a second discovery, a restart or a re-sync; the DB row records
+that id.
 
 - **A failed insert is a failure, not an id.** `ContainerDB.register` MUST
   return a positive id only when Postgres accepted the row. On any failure

@@ -18,20 +18,20 @@
   sync keeps the DB id in the mod; a negative/zero id is rejected; a repeated
   POST is idempotent; a POST without id at a free position mints above the
   synced maximum.
-- [x] 1.7 Record who mints ids: **one** runtime minter — the mod's `register`
+- [x] 1.4 Record who mints ids: **one** runtime minter — the mod's `register`
   mints `nextId++` (placement and discovery both go through it; discovery
   posts `POST /containers` without an id and inserts the returned id into the
   DB explicitly); the DB stores durably and never mints (the `SERIAL` default
   is unused at runtime, no setval); the startup `sync_to_mod` raises `nextId`
   to `max(DB)+1`; `register` at an occupied position returns the existing id.
-- [x] 1.4 Evidence in `proposal.md`: r3a5 agent.log:169 (duplicate key), :172
+- [x] 1.5 Evidence in `proposal.md`: r3a5 agent.log:169 (duplicate key), :172
   `-> #-1`, :188 `-> #3` — read at `372eacd`: `ContainerDB.register` returns
   `-1` on any exception (`container_db.py:81-83`), the discovery loop posts it
   unchecked (`agent.py:5471-5477`), `HttpApiServer.handleContainers` accepts
   any id (`:2064-2067`), `registerWithId` is an unconditional `put`
   (`ContainerRegistry.java:30-33`); the DB `SERIAL` sequence was not advanced
   by the explicit-id inserts from `sync_from_mod`, so it handed out `2` again.
-- [x] 1.5 `openspec validate container-registry-ids --strict` passes (rc 0).
+- [x] 1.6 `openspec validate container-registry-ids --strict` passes (rc 0).
 
 ## 2. Code (after the spec review PASS and the lead's code GO)
 

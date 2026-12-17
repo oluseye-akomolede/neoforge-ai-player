@@ -27,8 +27,9 @@ that already has one.
   the existing entry (the first id wins) and still raises `nextId` to at least
   `id + 1`; for a free position it stores the entry under `id` only when `id`
   is not already held by another position — when it is, `registerWithId`
-  leaves the registry unchanged and returns false (the caller rejects with
-  409); on success it raises `nextId` to at least `id + 1`.
+  leaves the registry unchanged (still `void`, the base signature; the HTTP
+  handler checks `get(id)` and rejects with 409); on success it raises
+  `nextId` to at least `id + 1`.
 - `GET /containers` continues to list the registry; `DELETE /containers` by id
   is unchanged.
 
