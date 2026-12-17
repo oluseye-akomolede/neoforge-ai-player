@@ -23,13 +23,18 @@ that already has one.
 - `POST /containers` without `id` (`register`): at an occupied position it MUST
   return the existing entry's id instead of minting a new one; at a free
   position it mints `nextId++` as today.
-- `registerWithId(id, pos, dimension, placedBy)` for an occupied position keeps
-  the existing entry (the first id wins) and still raises `nextId` to at least
-  `id + 1`; for a free position it stores the entry under `id` only when `id`
-  is not already held by another position — when it is, `registerWithId`
-  leaves the registry unchanged (still `void`, the base signature; the HTTP
-  handler checks `get(id)` and rejects with 409); on success it raises
-  `nextId` to at least `id + 1`.
+- `registerWithId(id, pos, dimension, placedBy)` is the atomic check-and-put
+  for an explicit id: a non-positive `id` is a no-op; at an occupied position
+  it keeps the existing entry (the first id wins) and still raises `nextId` to
+  at least `id + 1`; for a free position it stores the entry under `id` only
+  when `id` is not already held by another position — when it is, it leaves
+  the registry unchanged — and on success raises `nextId` to at least
+  `id + 1`. The method stays `void` (the base signature); the HTTP handler
+  reads the registry back after the call (`get(id)`): the entry is at the
+  posted position with this id → 200, otherwise an id held by another
+  position → 409. The check and the put are one atomic step inside the
+  registry, never a `get` followed by a separate `registerWithId` the caller
+  could interleave with another thread.
 - `GET /containers` continues to list the registry; `DELETE /containers` by id
   is unchanged.
 

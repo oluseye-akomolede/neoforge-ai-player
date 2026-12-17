@@ -54,13 +54,22 @@
   the existing id (no new entry); `registerWithId` stays `void` (base
   signature) and rejects `id <= 0` (no-op), keeps the first id at an occupied
   position, and at a free position rejects an id already held by another
-  position (no-op, registry unchanged; the HTTP layer checks `get(id)` and
-  answers 409 — api-http delta); keep `Math.max(current, id + 1)` so the
-  startup `sync_to_mod` raises the counter past the DB max — verify `register`
-  after `sync_to_mod` always mints above `max(DB ids)`.
+  position (no-op, registry unchanged). The check and the put are ONE atomic
+  step inside the registry (the lead's code GO: no `get(id)` followed by a
+  separate `registerWithId` across the pool and server threads); afterwards
+  the HTTP layer reads the registry back — entry at the posted position with
+  this id → 200, id held by another position → 409 (api-http delta); keep
+  `Math.max(current, id + 1)` so the startup `sync_to_mod` raises the counter
+  past the DB max — verify `register` after `sync_to_mod` always mints above
+  `max(DB ids)`.
 - [ ] 2.4 `HttpApiServer.handleContainers`: `id <= 0` → 400; iterate the
   idempotent branches (existing position → return existing id, 200); the
-  no-`id` branch returns the id from `register` (minted or existing).
+  no-`id` branch returns the id from `register` (minted or existing); with an
+  `id` the read-back after the atomic `registerWithId`: at the posted position
+  with this id → 200, an id held by another position → 409 `{"error": ...}`.
+  Tests for both 409 paths (free position with a held id; concurrent posts of
+  the same id at two positions — exactly one 200, one 409) and the one-minter
+  restart flow.
 - [ ] 2.5 Tests: the mod mints 3 for a placed barrel A, then a discovery of
   barrel B posts without an id, the mod returns 4, the row is inserted
   explicitly under 4 — no conflict; a second discovery of B returns 4 (no new

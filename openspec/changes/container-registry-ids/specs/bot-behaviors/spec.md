@@ -104,12 +104,15 @@ that id.
 - GIVEN the barrel at (0, 117, 12) was registered as id 3 (so `_cache` and
   the mod's registry both hold it; `exists_at` reads `_cache` and returns
   true)
-- WHEN the discovery loop sees the same position again, or a `POST /containers`
-  for that position+dimension arrives with that id
+- WHEN the discovery loop sees the same position again (a `POST /containers`
+  without an id) — and separately a `POST /containers` for that
+  position+dimension arrives with that id
 - THEN the registry still holds exactly one entry for that position+dimension
   and its id is 3
-- AND the response carries id 3 and the log's `Discovered ... -> #3` is the
-  only id named for it; no second entry `#4` exists
+- AND the no-id response carries id 3; the discovery loop skips the POST, the
+  DB insert and the log entirely (`_cache` already holds the position), so no
+  `Discovered ... -> #4` is ever logged and no second entry `#4` exists; the
+  id-carrying POST answers 200 with id 3
 
 #### Scenario: The mod mints, the discovery follows — a placed barrel and a discovered barrel never share an id
 
@@ -170,11 +173,13 @@ without an id) rather than minting a local one.
 #### Scenario: A placed chest and a re-discovered chest are one entry
 
 - GIVEN the mod's registry holds a chest at (5, 118, 0) registered locally as
-  id 1, and the DB row for it is id 1
+  id 1, the DB row for it is id 1 (a `sync_from_mod` ran after the placement
+  directive, so `_cache` holds the chest at id 1)
 - WHEN the agent's discovery loop sees the same chest
-- THEN no second entry and no second row is created; the chest is still id 1
-  in both places
-- AND when a second world process would have minted id 1 again, the startup
+- THEN `exists_at` is true, so the loop posts nothing, inserts nothing and
+  logs nothing; no second entry and no second row is created; the chest is
+  still id 1 in both places
+- AND when a second world process starts with the DB row id 1, the startup
   `sync_to_mod` has raised `nextId` to at least 2, so its next `register`
   mints 2 (or higher) and never collides with the existing row
 
