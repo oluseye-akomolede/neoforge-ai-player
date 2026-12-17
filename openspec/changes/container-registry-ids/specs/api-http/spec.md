@@ -5,8 +5,8 @@
 ### Requirement: Container registry endpoint accepts only positive ids and is idempotent per position
 
 `POST /containers` is the single entry point through which the Python agent
-syncs and registers containers. The id it carries is the DB's decided id
-(`ContainerDB.register` or a DB row synced at startup); the endpoint MUST NOT
+syncs and registers containers. The id it carries is the mod-minted id a DB
+row carries (or a DB row's id synced at startup); the endpoint MUST NOT
 accept a non-positive id and MUST NOT create a second identity for a position
 that already has one.
 

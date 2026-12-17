@@ -69,8 +69,9 @@ DB, so the mod cannot be the place that enforces "one id per container".
 
 - **A failed DB insert is a failure, not an id.** `ContainerDB.register`
   MUST NOT return a negative id. On a failed insert it MUST raise (or return
-  `None`), and the discovery loop MUST NOT post the container to the mod and
-  MUST NOT log `Discovered ... -> #<id>` when the DB did not accept the row.
+  `None`), and the discovery loop MUST NOT record it in `_cache` and MUST NOT
+  log `Discovered ... -> #<id>` when the DB did not accept the row (the id was
+  already minted by the mod in the POST before the insert).
   `-1` MUST NEVER be a container id in the mod's registry or in `_cache`.
 - **Who mints an id: exactly one runtime minter — the mod's `register`.** Two
   minters with overlapping ranges cannot be reconciled from either side's view
@@ -79,19 +80,11 @@ DB, so the mod cannot be the place that enforces "one id per container".
   mod's `nextId`). So the discovery loop posts `POST /containers` **without**
   an id: the mod's `register` mints `nextId++` at a free position or returns
   the existing id at an occupied one; the agent inserts the returned id into
-  the DB explicitly and runs the setval. The `SERIAL` default is never used at
-  runtime; the DB stays the durable store and a restart's `sync_to_mod`
+  the DB explicitly. The `SERIAL` default is never used at runtime and the DB
+  never mints (the table keeps `SERIAL PRIMARY KEY` only as schema, no
+  setval); the DB stays the durable store and a restart's `sync_to_mod`
   raises the mod's `nextId` to `max(DB)+1`. A placed barrel and a discovered
   barrel come from the same counter, so they can never share an id.
-- **The DB sequence is raised past max(id) after every explicit-id insert.**
-  `sync_from_mod` and the discovery's explicit insert write ids explicitly;
-  PostgreSQL's `SERIAL` sequence does not advance on an explicit-id insert, so
-  the next default `nextval` would re-issue an id already in a row. After any
-  explicit-id insert (in `sync_from_mod`, on startup and after any sync) the
-  agent MUST run `SELECT setval(pg_get_serial_sequence('container_registry','id'),
-  COALESCE(max(id), 1), max(id) IS NOT NULL) FROM container_registry` (never
-  lowering a sequence already ahead of max(id)). A table with no rows leaves
-  the sequence at its default (first id 1).
 - **One physical container = one id.** `registerWithId` for a position
   (x, y, z, dimension) that already has an id MUST keep the existing id and
   MUST NOT create a second entry: the map has at most one entry per
@@ -104,8 +97,8 @@ DB, so the mod cannot be the place that enforces "one id per container".
   position); a POST that carries `id` must not accept a negative id (400) and
   is the idempotent reconciliation path for an id the DB already holds. The
   agent's `ContainerDB.register` takes the mod's returned id and inserts the
-  row explicitly with it (the DB never mints a runtime id), then runs the
-  setval; a failed insert on the agent side leaves the id minted in the mod
+  row explicitly with it (the DB never mints a runtime id); a failed insert
+  on the agent side leaves the id minted in the mod
   and unregistered in the DB — the next tick's POST without an id returns the
   existing id (no new mint) and the insert retries under it.
 - **Placed and discovered containers share one rule.** A container placed by a
@@ -134,8 +127,10 @@ DB, so the mod cannot be the place that enforces "one id per container".
 
 ## Impact
 
-- Affected specs: `bot-behaviors` (ADDED: Container Registry Identity) and
-  `api-http` (ADDED: Container Registry Endpoint Rejects Invalid Ids).
+- Affected specs: `bot-behaviors` (ADDED: One physical container holds one
+  immutable positive id; Placed and discovered containers share one id rule)
+  and `api-http` (ADDED: Container registry endpoint accepts only positive ids
+  and is idempotent per position).
   `container_registry` table schema (`SERIAL PRIMARY KEY`) stays; no migration
   is required by the requirement itself.
 - Affected code: `agent/container_db.py`, `agent/agent.py` (discovery loop),

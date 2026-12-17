@@ -11,9 +11,9 @@
   `nextId++` (the only runtime mint).
 - [x] 1.3 Scenarios: failed insert leaves no `#-1` anywhere and retries on the
   first tick; the mod mints 3 for a placed barrel A then 4 for a discovered
-  barrel B with no conflict, and a second discovery of B returns 4; the DB
-  sequence is raised past the explicit-id inserts so the first insert after a
-  stale restart succeeds (id 2 in the DB → nextval 3, no collision); a
+  barrel B with no conflict, and a second discovery of B returns 4; after a
+  stale restart with id 2 in the DB the startup sync_to_mod raises the mod's
+  nextId to 3 and the first discovery gets 3 (no collision, no setval); a
   soft-deleted row; a placed and re-discovered chest are one entry; a restart
   sync keeps the DB id in the mod; a negative/zero id is rejected; a repeated
   POST is idempotent; a POST without id at a free position mints above the
@@ -21,10 +21,9 @@
 - [x] 1.7 Record who mints ids: **one** runtime minter — the mod's `register`
   mints `nextId++` (placement and discovery both go through it; discovery
   posts `POST /containers` without an id and inserts the returned id into the
-  DB explicitly); the DB stores durably and runs
-  `setval(pg_get_serial_sequence('container_registry','id'), max(id))` after
-  its explicit-id inserts; the startup `sync_to_mod` raises `nextId` to
-  `max(DB)+1`; `register` at an occupied position returns the existing id.
+  DB explicitly); the DB stores durably and never mints (the `SERIAL` default
+  is unused at runtime, no setval); the startup `sync_to_mod` raises `nextId`
+  to `max(DB)+1`; `register` at an occupied position returns the existing id.
 - [x] 1.4 Evidence in `proposal.md`: r3a5 agent.log:169 (duplicate key), :172
   `-> #-1`, :188 `-> #3` — read at `372eacd`: `ContainerDB.register` returns
   `-1` on any exception (`container_db.py:81-83`), the discovery loop posts it
@@ -40,37 +39,34 @@
   the mod returned) and inserts with it — never a `SERIAL` default — and
   returns `None` on any failure (never `-1`); keep `sync_from_mod`
   `ON CONFLICT (id) DO NOTHING` but only add to `_cache` when the row is the
-  one at that id; **after every explicit-id insert (this register,
-  `sync_from_mod`, startup) run
-  `SELECT setval(pg_get_serial_sequence('container_registry','id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM container_registry`**
-  (never lower a sequence already ahead of max(id)); a `removed` row at the
-  same position does not block a new register.
+  one at that id; no `setval` and no `SERIAL` default is used (every id is
+  explicit); a `removed` row at the same position does not block a new
+  register.
 - [ ] 2.2 `agent/agent.py` discovery loop (`:5471-5474`): post
   `POST /containers` **without an id**; take the id from the response (the
   mod's `register` mints it or returns the existing id at an occupied
   position); if the response has no id, skip (no `_cache` entry, no log); then
   `ContainerDB.register(..., id=returned_id)` — on `None` skip the log and
   `_cache` (the id stays minted in the mod, so the next tick's POST without an
-  id returns the same id); `sync_from_mod` (`agent.py:3843`) and startup
-  (`:6882-6884`) run the setval; the `Discovered ... -> #<id>` log names the
+  id returns the same id); the `Discovered ... -> #<id>` log names the
   returned id.
 - [ ] 2.3 `ContainerRegistry.java`: `register` at an occupied position returns
-  the existing id (no new entry); `registerWithId` rejects `id <= 0`
-  (returns false / no-op), at an occupied position keeps the first id, and
-  at a free position rejects an id already held by another position (leaves
-  the registry unchanged, the HTTP layer answers 409 — api-http delta);
-  keep `Math.max(current, id + 1)` so the startup `sync_to_mod` raises the
-  counter past the DB max — verify `register` after `sync_to_mod` always
-  mints above `max(DB ids)`.
+  the existing id (no new entry); `registerWithId` stays `void` (base
+  signature) and rejects `id <= 0` (no-op), keeps the first id at an occupied
+  position, and at a free position rejects an id already held by another
+  position (no-op, registry unchanged; the HTTP layer checks `get(id)` and
+  answers 409 — api-http delta); keep `Math.max(current, id + 1)` so the
+  startup `sync_to_mod` raises the counter past the DB max — verify `register`
+  after `sync_to_mod` always mints above `max(DB ids)`.
 - [ ] 2.4 `HttpApiServer.handleContainers`: `id <= 0` → 400; iterate the
   idempotent branches (existing position → return existing id, 200); the
   no-`id` branch returns the id from `register` (minted or existing).
 - [ ] 2.5 Tests: the mod mints 3 for a placed barrel A, then a discovery of
   barrel B posts without an id, the mod returns 4, the row is inserted
-  explicitly under 4 and the sequence is raised to 4 — no conflict; a second
-  discovery of B returns 4 (no new id); a DB holding id 2 via `sync_from_mod`
-  → the sequence is raised and the first explicit insert gets 3, never a
-  collision; a failed insert returns `None`, no `_cache` entry, no log, and
+  explicitly under 4 — no conflict; a second discovery of B returns 4 (no new
+  id); a DB holding id 2 (startup sync_to_mod raises the mod's nextId to 3)
+  → the first discovery's POST without an id gets 3, no collision and no
+  setval; a failed insert returns `None`, no `_cache` entry, no log, and
   the next tick's POST without an id returns the existing id and the insert
   retries under it; `ContainerRegistry` unit tests for `register`/`registerWithId`
   at an occupied position, for a negative/zero id, and for `nextId` above the

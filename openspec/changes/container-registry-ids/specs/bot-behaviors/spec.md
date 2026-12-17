@@ -14,10 +14,11 @@ replaced by a second discovery, a restart or a re-sync.
   return a positive id only when Postgres accepted the row. On any failure
   (constraint violation, connection error, anything else) it MUST return
   `None` (or raise) and MUST NOT return a negative sentinel such as `-1`.
-  The caller (the discovery loop) MUST NOT post the container to the mod, MUST
-  NOT record it in `_cache` and MUST NOT log `Discovered ... -> #<id>` when the
-  insert returned no id; the barrel stays unregistered this tick and the next
-  discovery tick retries. A negative id MUST NEVER be a key in the mod's
+  The caller (the discovery loop) MUST NOT record it in `_cache` and MUST NOT
+  log `Discovered ... -> #<id>` when the insert returned no id (the id was
+  already minted by the mod in the POST before the insert); the barrel stays
+  unregistered in the DB this tick and the next discovery tick retries under
+  the same id. A negative id MUST NEVER be a key in the mod's
   registry, in `_cache`, or appear as a `Discovered` id in the log.
 - **A second discovery of the same position resolves to the existing id.** If
   the position+dimension already has an id (in `_cache` or in the mod's
@@ -28,7 +29,8 @@ replaced by a second discovery, a restart or a re-sync.
 - **The mod accepts an id only as written and only positive.**
   `POST /containers` carrying `id` MUST reject a non-positive id (`0` or
   negative) with HTTP 400 and MUST NOT insert it into the registry. `id` is
-  the DB's decided id; `registerWithId` stores the entry under that id and
+  the mod-minted id a DB row carries; `registerWithId` stores the entry under
+  that id and
   raises `nextId` to at least `id + 1`; `register` mints `nextId++` as today.
   Two containers at the same position+dimension MUST NOT both exist in the
   registry: `registerWithId` at an occupied position keeps the existing id
@@ -52,10 +54,8 @@ replaced by a second discovery, a restart or a re-sync.
     `id` calls `register`: it mints `nextId++` at a free position and
     returns the **existing id** at an occupied one. The agent takes the id
     from the response and inserts the row into the DB **explicitly** under
-    that id (`INSERT ... VALUES (id, ...)`, not the `SERIAL` default), then
-    raises the DB sequence past every explicit-id insert (below). The
-    `SERIAL` default is never used at runtime; the sequence exists only so a
-    restart's first explicit insert is above the DB max.
+    that id (`INSERT ... VALUES (id, ...)`, not the `SERIAL` default). The
+    `SERIAL` default is never used at runtime and the DB never mints (below).
   - **The DB stays the durable store.** The mod's `nextId` is in-process and
     its ids are known to the DB by `sync_from_mod`; a fresh process restores
     `nextId` from the DB through the startup `sync_to_mod`
@@ -63,25 +63,20 @@ replaced by a second discovery, a restart or a re-sync.
     first mod-side mint is `max(DB) + 1`. Because the mod is the only minter,
     the discovery's id and a placed container's id come from the same counter
     and cannot coincide.
-  - **The DB sequence is raised past max(id) after every explicit-id insert.**
-    `sync_from_mod` (on startup and after a CONTAINER_* directive completes,
-    `agent.py:3841-3843` / `:6882-6884`) and the discovery's explicit insert
-    write ids explicitly; PostgreSQL's `SERIAL` sequence does not advance on
-    an explicit-id INSERT, so the next default `nextval` would re-issue an id
-    already in a row. After ANY explicit-id insert the agent MUST run
-    `SELECT setval(pg_get_serial_sequence('container_registry','id'),
-    COALESCE(max(id), 1), max(id) IS NOT NULL) FROM container_registry`
-    (set `is_called` true only when a row exists; never lower a sequence
-    already ahead of max(id)). A table with no rows leaves the sequence at
-    its default (first id 1). Since runtime ids are always explicit, the
-    first default insert after a stale restart now only occurs in a fresh
-    table and gets a free positive id on the **first** attempt.
+  - **The DB table is the durable store; the `SERIAL` default is never a
+    source of ids.** Every runtime id is explicit (from the mod's `register`,
+    passed to `ContainerDB.register` or written by `sync_from_mod`), so the
+    `SERIAL` sequence is not used at runtime and no `setval` is required: the
+    DB does not mint, and its sequence is irrelevant to id assignment. The
+    table keeps `SERIAL PRIMARY KEY` only as schema (out of scope to change).
+    A primary-key collision therefore cannot arise (only one minter exists);
+    if one is seen anyway, it is a bug to report, not a case to swallow.
   - **A `register` call MUST NOT mint at a position the DB already holds an
     id for** — it returns the existing id (and that id is the DB row's id,
     because the startup `sync_to_mod` posted DB ids into the mod with
     `registerWithId`, and the mod keeps the first id at an occupied
     position). A mod entry whose position the DB does not hold is inserted
-    by `sync_from_mod` under the mod's id (after the setval). A primary-key
+    by `sync_from_mod` under the mod's id. A primary-key
     conflict can therefore no longer arise from two minters; if one is seen,
     it is a bug to report, not a case to swallow.
 
@@ -124,31 +119,30 @@ replaced by a second discovery, a restart or a re-sync.
   it, and then the discovery loop finds a different barrel B at (0, 117, 12)
 - THEN the discovery posts `POST /containers` **without** an `id`; the mod's
   `register` mints 4 for B (never 3) and returns it; the agent inserts B's row
-  explicitly under 4 and raises the DB sequence to `max(id) = 4`
+  explicitly under 4 (no `SERIAL` default, no setval)
 - AND no two containers hold the same id: A is 3, B is 4; no `duplicate key`
   and no conflict report occurs
 - AND a later discovery of a third barrel posts without an id and gets 5, and
-  `sync_from_mod` inserts A under its mod id 3 after the setval
+  `sync_from_mod` inserts A under its mod id 3
 - AND a second discovery of B at (0, 117, 12) posts without an id, the mod's
   `register` returns the existing id 4 (no new entry, no new id), and no row
   is inserted for it
 
-#### Scenario: The DB sequence is raised past the explicit-id inserts so the first insert after a stale restart succeeds
+#### Scenario: After a stale restart the first discovery gets an id above the DB max on the first try
 
-- GIVEN the DB holds a container row with id 2 that arrived through
-  `sync_from_mod`'s explicit-id insert (so the `SERIAL` sequence still points
-  at 1; the row is loaded into `_cache` by `connect`), and the mod's registry
-  holds that row at id 2
-- WHEN a fresh agent process starts (`connect` → `sync_to_mod` →
-  `sync_from_mod`) and the discovery loop then finds a new barrel at
-  (0, 117, 12)
-- THEN `sync_from_mod` has raised the DB sequence to `max(id) = 2` (nextval
-  returns 3), and the discovery's FIRST explicit-id insert gets a free positive
-  id (3), not a collision
-- AND the barrel is inserted and posted with that id on the first attempt; no
-  `duplicate key` error and no retry tick occurs
-- AND a table with no rows leaves the sequence such that the first minted id
-  is 1
+- GIVEN the DB holds a container row with id 2 (loaded into `_cache` by
+  `connect`, so `sync_from_mod` inserts nothing for it on a warm cache), and
+  the mod's registry holds that row at id 2
+- WHEN a fresh agent process starts (`connect` → `sync_to_mod`) and the
+  discovery loop then finds a new barrel at (0, 117, 12)
+- THEN the startup `sync_to_mod` posted the DB id 2 with `registerWithId`,
+  which raised the mod's `nextId` to 3, and the discovery's `POST /containers`
+  without an id gets the mod-minted id 3
+- AND the agent inserts the row explicitly under 3 and posts it; no
+  `duplicate key` error, no `SERIAL` default and no setval is involved, and
+  no retry tick occurs
+- AND with an empty DB (`connect` → `sync_to_mod` with nothing to post) the
+  mod's `nextId` starts at 1 and the first discovery gets id 1
 
 #### Scenario: A soft-deleted row does not shadow a new container
 
@@ -169,8 +163,8 @@ the same registry and the same DB table. Both MUST satisfy the one-id rule in
 "One physical container holds one immutable positive id" and the HTTP rule in
 the `api-http` delta: the mod's own `register` at an occupied position returns
 the existing id, a `registerWithId` at an occupied position keeps the existing
-id, and the discovered path takes its id from the DB rather than minting a
-local one.
+id, and the discovered path takes its id from the mod's `register` (POST
+without an id) rather than minting a local one.
 
 #### Scenario: A placed chest and a re-discovered chest are one entry
 
