@@ -152,14 +152,17 @@ The response MUST NOT contain secrets, tokens, API keys or internal hostnames
 
 #### Scenario: Inventory failure is not an empty list
 - **WHEN** the observe tick's inventory read for a bot fails
-- **THEN** the tick pushes the last good list with `inventory_ok` false, and
-  the endpoint serves that list, never `[]`
+- **THEN** when the tick has a last good list, it pushes that list with
+  `inventory_ok` false, and the endpoint serves it, never replacing it with
+  `[]`
 - **AND** the endpoint's `age_s` keeps counting from the last successful
   read: once that is more than the TTL ago it is greater than the TTL
 - **AND** the failure is not cached as a value; the next observe tick reads
   again
-- **AND** before any read has succeeded, `inventory` is `[]`, `inventory_ok`
-  is false and `age_s` is `null`
+- **AND** when the tick has no last good list (before any read has succeeded,
+  including a failed first read after a restart), it pushes `[]` with
+  `inventory_ok` false, and the endpoint serves `[]` with `inventory_ok`
+  false; before any read has succeeded `age_s` is `null`
 
 #### Scenario: The screen order is glance, view, inventory first
 - **WHEN** the phase 1 payload is assembled
