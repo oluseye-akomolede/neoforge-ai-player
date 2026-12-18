@@ -80,23 +80,31 @@ alongside the glance (`server`) and `view_text` data; `containers[]`,
 stripped list, and `inventory_ok`:
 
 - when the tick's `api.inventory` read succeeds, `inventory` is that read's
-  carried stock and `inventory_ok` is `true`;
-- when it fails, the tick publishes the last good list (the one from its last
-  successful read) and `inventory_ok` is `false`; those two values are pushed
-  together and in order, so the endpoint never sees the new flag with the old
-  list. Before the tick's first successful read, `inventory` is `[]` with
-  `inventory_ok` false, and `[]` is the only value there is.
+  carried stock, `inventory_ok` is `true` and `inventory_ts` is the read time;
+- when it fails, the tick pushes its last good list (`inventory`, the one from
+  its last successful read) or `[]` when no read has succeeded yet (in memory
+  only: the tick keeps no last good list across a process restart), with
+  `inventory_ok` `false` and `inventory_ts` unchanged (`null` before the first
+  success). The three values are carried in one immutable dict — a new
+  `{"inventory": ..., "inventory_ok": ..., "inventory_ts": ...}` mapping is
+  built per push and swapped into the bot's snapshot entry in one assignment,
+  never mutated in place — so one response shows either the whole old triple
+  or the whole new one, never the new flag with the old list.
 
 The endpoint takes the pushed triple as it is — it never publishes an empty
-placeholder, keeps no inventory list of its own, and makes no inventory read
-(the snapshot value has no TTL of its own; it is as fresh as the last observe
-tick). The time is the push's: the snapshot carries `inventory_ts` per bot
-(epoch seconds of that bot's last successful tick read, `null` before one),
-and the top-level `age_s` is this call's `time.time()` minus the older of the
-two read times: the oldest `inventory_ts` among the bots' entries (bots with a
-null `inventory_ts` count as never successful), or the call time minus the
-server read time when there are no bots; `null` when no read has ever
-succeeded. The top-level `inventory_ok` is the aggregate of the pushed per-bot
+placeholder (a `[]` it shows is the tick's `[]` with `inventory_ok` false),
+keeps no inventory list of its own, and makes no inventory read (the snapshot
+value has no TTL of its own; it is as fresh as the last observe tick). The
+time is the push's: the snapshot carries `inventory_ts` per bot (epoch seconds
+of that bot's last successful tick read, `null` before one), and the top-level
+`age_s` is this call's `time.time()` minus the older of the two read times:
+the oldest `inventory_ts` among the bots' entries (bots with a null
+`inventory_ts` count as never successful), or the call time minus the server
+read time when there are no bots; `null` when no read has ever succeeded. Both
+read times are `time.time()` epoch seconds taken in the same process (the
+observe tick and the glasses listener run in one Python process), so before
+any tick success the older read time is the glance read time. The top-level
+`inventory_ok` is the aggregate of the pushed per-bot
 `inventory_ok` flags: `false` when any bot's newest tick push has it false,
 `true` otherwise. A failed tick read is not cached as a value: the next tick
 reads again.
