@@ -542,5 +542,126 @@ class NoForbiddenFieldsTest(_GlassesTestBase):
         self.assertNotIn("containers", body)
 
 
+# ── 4.9 observe-tick push (owner A): drives the real BotRunner._observe ─────
+class ObserveTickPushTest(_GlassesTestBase):
+    """A failed inventory read pushes inventory_ok False, never [] over last good.
+
+    The glasses suite otherwise tests the helpers; this drives the real
+    BotRunner._observe so the tick->push wiring is pinned (reviewer M4)."""
+
+    def _runner(self):
+        # agent.py imports psycopg2 at module scope; stub it (same pattern as
+        # test_code_time.py) so the real agent module loads on this box.
+        for m in ("psycopg2", "psycopg2.extras"):
+            if m not in sys.modules:
+                sys.modules[m] = _StubModule(m)
+        sys.modules["psycopg2"].extras = sys.modules["psycopg2.extras"]
+        import agent as agent_mod
+        self._agent_mod = agent_mod
+        self._saved_api = agent_mod.api
+        self._saved_shared = agent_mod.shared_state
+        runner = agent_mod.BotRunner({"name": "TickBot", "model": "m", "specializations": []})
+        self._runner_obj = runner
+        return agent_mod, runner
+
+    def setUp(self):
+        super().setUp()
+        self._agent_mod = None
+        self._saved_api = None
+        self._saved_shared = None
+
+    def tearDown(self):
+        if self._agent_mod is not None:
+            self._agent_mod.api = self._saved_api
+            self._agent_mod.shared_state = self._saved_shared
+        super().tearDown()
+
+    def _fake_agent_api(self, fail_inventory=None):
+        state = {"inv_fail": fail_inventory is not None, "inv_calls": 0}
+
+        class _A:
+            @staticmethod
+            def status(name):
+                return {"position": {"x": 1.0, "y": 64.0, "z": 2.0},
+                        "dimension": "minecraft:overworld", "day_time": 15000}
+
+            @staticmethod
+            def inventory(name):
+                state["inv_calls"] += 1
+                if state["inv_fail"]:
+                    raise RuntimeError("mod read failed")
+                return {"inventory": [
+                    {"slot": 1, "item": "minecraft:stone", "count": 3, "display_name": "Stone"},
+                    {"slot": 2, "item": "minecraft:cobblestone", "count": 10, "display_name": "Cobblestone"},
+                ]}
+
+            @staticmethod
+            def entities(name, radius=24.0):
+                return {"entities": []}
+
+            @staticmethod
+            def blocks(name, radius=8):
+                return {"blocks": [{"block": "Oak Log", "id": "minecraft:oak_log",
+                                    "position": {"x": 2.0, "y": 64.0, "z": 2.0}}]}
+
+            @staticmethod
+            def actions(name):
+                return {"current": None}
+
+            @staticmethod
+            def surface_scan(name, radius=12):
+                return {}
+        return _A, state
+
+    def test_failed_inventory_tick_pushes_ok_false_and_keeps_last_good(self):
+        agent_mod, runner = self._runner()
+        fake, state = self._fake_agent_api(fail_inventory=True)
+        agent_mod.api = fake
+        # Use the real shared state so snapshot() is the pushed entry.
+        runner._observe()
+        snap = self._agent_mod.shared_state.snapshot()["bots"]["TickBot"]
+        g = snap["glasses_inventory"]
+        # first tick: read failed, nothing good yet -> [] ok False ts None
+        self.assertFalse(g["inventory_ok"])
+        self.assertEqual(g["inventory"], [])
+        self.assertIsNone(g["inventory_ts"])
+
+        # second tick: read succeeds -> stripped list, ok True, ts set
+        state["inv_fail"] = False
+        runner._observe()
+        snap = self._agent_mod.shared_state.snapshot()["bots"]["TickBot"]
+        g = snap["glasses_inventory"]
+        self.assertTrue(g["inventory_ok"])
+        self.assertEqual(g["inventory"], [
+            {"item": "minecraft:cobblestone", "count": 10},
+            {"item": "minecraft:stone", "count": 3},
+        ])
+        self.assertIsNotNone(g["inventory_ts"])
+        good_ts = g["inventory_ts"]
+
+        # third tick: read fails again -> last good list kept, ok False, ts same
+        state["inv_fail"] = True
+        runner._observe()
+        snap = self._agent_mod.shared_state.snapshot()["bots"]["TickBot"]
+        g = snap["glasses_inventory"]
+        self.assertFalse(g["inventory_ok"])
+        self.assertEqual(g["inventory"], [
+            {"item": "minecraft:cobblestone", "count": 10},
+            {"item": "minecraft:stone", "count": 3},
+        ])
+        self.assertEqual(g["inventory_ts"], good_ts)
+
+        # the endpoint serves the pushed triple without calling api.inventory
+        before = state["inv_calls"]
+        out = glasses.build_payload(fake, self._agent_mod.shared_state.snapshot(), time.time())
+        b = out["bots"][0]
+        self.assertFalse(b["inventory_ok"])
+        self.assertEqual(b["inventory"], [
+            {"item": "minecraft:cobblestone", "count": 10},
+            {"item": "minecraft:stone", "count": 3},
+        ])
+        self.assertEqual(state["inv_calls"], before)
+
+
 if __name__ == "__main__":
     unittest.main()
