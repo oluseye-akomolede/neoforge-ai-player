@@ -98,8 +98,9 @@ call; push_server_snapshot NOT wired; benchmark dropped; no actions[].
 ## 5. Hand-off
 
 - [x] 5.1 Reviewer PASS on the diff against this delta (review row to the lead).
-- [ ] 5.2 Tell the lead the build is ready; they build and deploy. No pods,
-      no deploys, no image builds by me.
+- [x] 5.2 Tell the lead the build is ready; they build and deploy. No pods,
+      no deploys, no image builds by me. (Lead deployed 355d117 on TEST at
+      18:42Z; prod held until the payload bound, section 6.)
 
 ## 6. Bound the payload (lead row qitem-g2-payload-bound-1812a)
 
@@ -115,7 +116,7 @@ was the unbounded per-entity list. Spec first, then code.
       (`_mobs` grouping, players cap, inventory cap, task cap) — no new mod
       call, no change to the 0.8 s bound or cache.
 - [ ] 6.3 Test: crowded snapshot (50+ mobs of one type, 200 blocks, 40
-      players, 30 items, 1000-char task) for 5 bots -> compact JSON body <=
+      players, 40 items, 1000-char task) for 5 bots -> compact JSON body <=
       16,384 bytes and every cap asserted.
 - [ ] 6.4 Mutants: mobs ungrouped / cap raised / task uncapped each redden
       the bound test, then restored.

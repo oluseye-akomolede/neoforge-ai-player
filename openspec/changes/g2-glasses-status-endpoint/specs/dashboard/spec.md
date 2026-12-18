@@ -38,15 +38,16 @@ manifest edit, applying it is the lead's.
 - `status_line` — a one-line human summary (server state, players, bots).
 - `server` — `{up: bool, players: [name, ...]}`. `up` is whether the mod
   status call succeeded in this cache window; `players` comes from
-  `api.players()` and is capped to the first 5 names (sorted) — see
+  `api.players()` as the sorted list of names, at most 5 — see
   "Response Size Is Bounded".
 - `bots` — one entry per running bot: `name`, `task` (plan instruction,
   empty when none, capped at 200 characters), `state` (`busy` when a plan
   is active, else `idle`), `since` (when `task` last changed),
   `pos{x,y,z,dim}`, `time_of_day`,
-  `sees{blocks,mobs,players}` (each capped to 5 entries: blocks by count,
-  mobs grouped by type with a count, players a copy of the capped server
-  list), `view_text` (at most 300 characters), `inventory[{item,count}]`
+  `sees{blocks,mobs,players}` (each capped to 5 entries: blocks are
+  `[{block, count}]`, mobs grouped by type, players a copy of the capped
+  server list), `view_text` (at most 300 characters),
+  `inventory[{item,count}]`
   (at most 16 items),
   `inventory_ok` (the pushed per-bot flag: the newest observe tick's
   inventory read succeeded), `inventory_ts` (epoch seconds of that bot's
@@ -291,13 +292,18 @@ cap so no snapshot can grow the body without bound.
 
 `sees.mobs` MUST be grouped by entity type with a count — `[{type, count}]`
 sorted count descending then type ascending, at most 5 entries — NOT the
-unbounded per-entity list. `sees.blocks` MUST be at most 5 entries (by count,
-sorted count descending then block id ascending). `sees.players` and
+unbounded per-entity list. This is a behaviour change from the per-entity
+`{type, name}` rows the feed emitted before this bound: the per-entity `name`
+is dropped and only the type and its count remain (noted in the proposal).
+`sees.blocks` MUST be `[{block, count}]`, at most 5 entries, sorted count
+descending then block id ascending. `sees.players` and
 `server.players` MUST be at most 5 names, sorted. `inventory` MUST be at most
 16 items (sorted count descending then item ascending, as above). `task` MUST
 be capped at 200 characters. `view_text` is capped at 300 (see "View Text
-Answers First"). `alerts` is a list that is empty in phase 1. There MUST NOT
-be any other variable-length list in the payload.
+Answers First"). `alerts` is a list that is empty in phase 1. No other
+variable-length list may appear in the payload beyond `bots[]` (one entry per
+running bot), `server.players`, and the three capped `sees` lists and the
+capped `inventory`.
 
 #### Scenario: Mobs are grouped by type with a count
 - **WHEN** the observe tick's entity list holds 50 zombies and 3 skeletons
@@ -316,6 +322,6 @@ be any other variable-length list in the payload.
   for every bot
 
 #### Scenario: Unbounded lists are capped, not truncated silently
-- **WHEN** a bot sees 40 distinct mob types or carries 30 distinct items
+- **WHEN** a bot sees 40 distinct mob types or carries 40 distinct items
 - **THEN** only the top 5 (mobs, blocks) or top 16 (inventory) are listed
 - **AND** the same inputs produce the same order on every call

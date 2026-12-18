@@ -112,3 +112,10 @@ is spec'd and acceptable.
 `server.up` / `server.players`: `shared_state.server` stays unwired
 (`push_server_snapshot` still has no callers). `up` is whether the status call
 in the current cache window succeeded; `players` comes from `api.players()`.
+
+## Behaviour changes
+
+- `sees.mobs` is grouped by entity type with a count (`[{type, count}]`, at
+  most 5 entries); the previous per-entity `{type, name}` rows are replaced
+  and the per-entity mob name is dropped for the screen, so the payload stays
+  bounded before it reaches prod.
