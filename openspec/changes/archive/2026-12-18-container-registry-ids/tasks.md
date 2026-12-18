@@ -83,8 +83,9 @@
   no-id mint. Java + Python suites bounded (`-Xmx2g`, `--max-workers=2`,
   `nice -n 19`; Python `ulimit -v 4194304`), one mutant per new guard red then
   restored byte-identical.
-- [ ] 2.6 Code review row; block the main row on it; on PASS `rig send the lead
-  the reviewed sha.
+- [x] 2.6 Code review row; block the main row on it; on PASS `rig send the lead
+  the reviewed sha. Done: reviewer PASS `REVIEW-9442401.md` (reviewer branch
+  `06ba968`); trial eval-9442401 5/5; live on prod b24817a 12-18 16:23:54Z.
 
 ## 3. Out of scope
 
