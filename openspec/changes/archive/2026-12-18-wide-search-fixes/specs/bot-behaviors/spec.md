@@ -31,6 +31,12 @@ The escalation-terminates test MUST be taken on the radii actually searched (the
 - THEN the search expands through 128 → 256 → 512 (the default ceiling) and stops there
 - AND the failure reason reports the last radius actually searched (512 blocks)
 
+#### Scenario: extra.radius overrides the top-level field
+- GIVEN a directive with a top-level radius of 256 and `extra: {"radius": "16"}`
+- WHEN the search starts
+- THEN the first shell searches radius 16
+- AND the effective radius is not 256
+
 #### Scenario: An omitted radius from the wide_search tool is a single 512 shell
 - GIVEN a `wide_search` tool call with no `radius` parameter
 - WHEN the directive reaches `WideSearchBehavior` (the tool sends `extra.radius` "512"; `extra.radius` wins over the top-level 256 default)
