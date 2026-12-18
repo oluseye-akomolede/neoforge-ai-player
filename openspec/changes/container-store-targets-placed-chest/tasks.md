@@ -24,7 +24,7 @@
 - [ ] 4.3 Note on row `qitem-20261209045052-f82d8ac1ae898038`.
 
 ## 5. The place half, in scope after the r3a x5 (2026-12-12)
-- [ ] 5.1 Spec: `bot-behaviors` ADDED "CONTAINER_PLACE honours its named position" and "A skill's failure reason names the failing child's reason"; `l3-spec-driven-planning` ADDED "A place step names where its chest goes", and Normalization passes a place's `x`/`y`/`z` through unchanged.
+- [ ] 5.1 Spec: `bot-behaviors` ADDED "A skill's failure reason names the failing child's reason" (the "CONTAINER_PLACE honours its named position" requirement now lives in the archived store-in-chest-followups change, live on prod b24817a); `l3-spec-driven-planning` ADDED "A place step names where its chest goes", and Normalization passes a place's `x`/`y`/`z` through unchanged.
 - [ ] 5.2 `ContainerPlaceBehavior.start()`: with all three of `x`/`y`/`z`, place exactly there; if that block is not air or out of reach, fail with a reason naming the position. No fallback to front/above/feet. Partial or absent set keeps today's path, logged.
 - [ ] 5.3 `ContainerPlaceBehavior` MUST NOT report `containers_placed` unless the level accepted the chest placement at `placePos` (`setBlock` returned true), checked before XP is spent or the container is registered.
 - [ ] 5.4 `SkillBehavior.finish()`: when the child failed with a failure reason, carry that reason into the skill's progress instead of `skill failed`. The eval log then shows it.
