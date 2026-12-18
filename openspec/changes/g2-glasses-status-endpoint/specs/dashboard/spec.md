@@ -44,16 +44,27 @@ manifest edit, applying it is the lead's.
   `since` (when `task` last changed), `pos{x,y,z,dim}`, `time_of_day`,
   `sees{blocks,mobs,players}`, `view_text`, `inventory[{item,count}]`.
 - `alerts` — a list, empty in phase 1.
+- `age_s` — seconds since the data in this response was last read
+  successfully (`0` or a few seconds on a normal call; > the TTL when the
+  last read failed). `null` when no read has ever succeeded.
 
-`inventory` MUST list every item the bot holds, sorted by `count` descending
-then `item` ascending (so the order is deterministic), with `item` the item id
-the mod reports and `count` its stack total across slots. It MUST be the bot's
-live inventory read (the same read the agent already uses), cached per bot
-under the TTL in "Live Reads Are Cached And Reuse Observe Data" — never an
-empty placeholder, and a failed read keeps the last good value rather than
-publishing an empty list. `inventory` is required alongside the glance
-(`server`) and `view_text` data; `containers[]`, `map_png_url` and `actions`
-belong to a later phase and are absent in phase 1.
+`inventory` MUST list the items the bot **carries** (the `api.inventory(bot)`
+read, NOT `effective_inventory` — vault stock is not included), sorted by
+`count` descending then `item` ascending (so the order is deterministic),
+with `item` the namespaced item id the mod reports
+(`minecraft:cobblestone`) and `count` the carried stack total across slots for
+that item (stacks of the same item merged into one row). The source is the
+value `_observe` already pushes into the dashboard snapshot each observe tick
+(`inventory` field of `shared_state.snapshot()["bots"][name]`); the endpoint
+adds no mod call for it and reuses that pushed value while it is fresh under
+the TTL in "Live Reads Are Cached And Reuse Observe Data". Rules for the
+value: once a read has succeeded it is never an empty placeholder (a failed
+read or a stale pass keeps the last good list rather than publishing `[]`);
+before the first successful read `[]` is the only value there is. The keys are
+`item` and `count` — the snapshot row's other fields (`slot`, `display_name`,
+`max_stack_size`, `durability`) are stripped. `inventory` is required
+alongside the glance (`server`) and `view_text` data; `containers[]`,
+`map_png_url` and `actions` belong to a later phase and are absent in phase 1.
 
 There MUST be no `actions[]` in phase 1 (actions go through the lead), and no
 `benchmark` field.
@@ -84,17 +95,27 @@ The response MUST NOT contain secrets, tokens, API keys or internal hostnames
   string
 
 #### Scenario: Inventory lists the bot's items, most first
-- **WHEN** a bot holds 64 cobblestone and 14 iron ingots
+- **WHEN** a bot's pushed snapshot holds 64 cobblestone (one stack of 40 and
+  one of 24) and 14 iron ingots
 - **THEN** its `inventory` is
-  `[{"item": "cobblestone", "count": 64}, {"item": "iron_ingot", "count": 14}]`
+  `[{"item": "minecraft:cobblestone", "count": 64}, {"item": "minecraft:iron_ingot", "count": 14}]`
+- **AND** the rows carry only `item` and `count`
 - **AND** the same held items render in the same order on every call
 
+#### Scenario: Inventory is carried stock, not effective holdings
+- **WHEN** a bot carries 10 cobblestone and holds 32 more in its vault
+- **THEN** its `inventory` shows `minecraft:cobblestone` with `count` 10
+- **AND** no vault stock appears in `inventory`
+
 #### Scenario: Inventory failure is not an empty list
-- **WHEN** the live inventory read for a bot fails
-- **THEN** the bot's `inventory` carries its last good list (or `[]` if no
-  read has ever succeeded)
+- **WHEN** the inventory read for a bot fails, or the pushed snapshot is
+  stale past the TTL
+- **THEN** the bot's `inventory` carries its last good list
+- **AND** `age_s` is present and greater than the TTL
 - **AND** the failure is not cached as a value; the next call after the TTL
   reads again
+- **AND** before any read has succeeded, `inventory` is `[]` and `age_s` is
+  `null`
 
 #### Scenario: The screen order is glance, view, inventory first
 - **WHEN** the phase 1 payload is assembled
@@ -142,16 +163,17 @@ Every request to the glasses endpoint MUST be answered in under 1 s, always.
 The handler MUST serve the last cached per-bot snapshot and MUST NOT block on
 a live refresh: any refresh it performs MUST be bounded (0.8 s per mod call)
 and MUST run concurrently or off the request path. When a refresh times out or
-fails, the response MUST carry the stale value **with its age** and
-`server.up` false, and MUST still answer in under 1 s. The bridge's own client
-timeout is 3 s and caches 30 s, so a slow response is a failure the glasses
-show.
+fails, the response MUST carry the stale value **with its age** in the
+top-level `age_s` field (seconds since the last successful read; see "Glasses
+Status Body") and `server.up` false, and MUST still answer in under 1 s. The
+bridge's own client timeout is 3 s and caches 30 s, so a slow response is a
+failure the glasses show.
 
 #### Scenario: A hanging mod still answers fast
 - **WHEN** the mod status call hangs past the 0.8 s bound
 - **THEN** the response is 200 in under 1 s
 - **AND** it carries the stale snapshot with `server.up == false`
-- **AND** the payload states the age of the stale data
+- **AND** `age_s` is a number giving the age of the stale data
 
 #### Scenario: A cold cache answers fast too
 - **WHEN** the endpoint is called with no cached snapshot at all and the mod
@@ -168,8 +190,10 @@ show.
 Live reads the endpoint needs MUST be cached per bot with a short TTL (30 s),
 so a glasses refresh loop cannot multiply mod calls. `sees.blocks` MUST reuse
 the blocks the observe loop already fetches (top few by count) and MUST NOT
-add a new mod call for blocks. `shared_state`'s server snapshot MUST NOT be
-wired.
+add a new mod call for blocks. `inventory` MUST reuse the `api.inventory`
+value `_observe` already pushes into the dashboard snapshot each tick and
+MUST NOT add a new mod call for inventory (and MUST NOT use
+`effective_inventory`). `shared_state`'s server snapshot MUST NOT be wired.
 
 #### Scenario: Repeated refresh inside the TTL makes one read
 - **WHEN** the endpoint is called twice within the TTL for the same bot
@@ -189,6 +213,12 @@ wired.
 - **THEN** the values come from the blocks the observe loop already fetched
   on this bot's last tick (retained, top few by count)
 - **AND** no blocks request, `find_blocks` call or new observe tick is issued
+
+#### Scenario: Inventory adds no new mod call
+- **WHEN** the endpoint assembles `bots[].inventory`
+- **THEN** the values come from the `api.inventory` value `_observe` pushed
+  into the dashboard snapshot on this bot's last tick
+- **AND** no `inventory` or `effective_inventory` request is issued
 
 #### Scenario: The newest observe tick wins
 - **WHEN** the observe loop has fetched a fresh block list since the endpoint

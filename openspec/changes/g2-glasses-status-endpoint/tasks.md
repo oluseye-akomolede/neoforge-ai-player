@@ -28,11 +28,18 @@ call; push_server_snapshot NOT wired; benchmark dropped; no actions[].
       `server.players` from `api.players()`. Do NOT wire
       `push_server_snapshot`.
 - [ ] 2.5 `benchmark` dropped; no `actions[]`.
-- [ ] 2.6 `inventory`: per bot, the live inventory read the agent already uses
-      (`effective_inventory`), sorted by count descending then item ascending,
-      cached under the 30 s TTL; a failed read keeps the last good list, never
-      an empty placeholder. Required in phase 1 next to glance and `view_text`;
-      `containers[]`, `map_png_url`, `actions[]` stay out of phase 1.
+- [ ] 2.6 `inventory`: carried stock only, read from the value `_observe`
+      already pushes into the dashboard snapshot each tick (the snapshot's
+      `inventory` field = `api.inventory(bot)`, NOT `effective_inventory`
+      which merges vault). The endpoint adds NO mod call for inventory; it
+      strips the snapshot rows to `{item, count}` (namespaced id), merges
+      stacks of the same item, sorts by count descending then item ascending,
+      and reuses the pushed value while it is fresh under the 30 s TTL. Once a
+      read has succeeded the list is never empty on failure (last good list,
+      `age_s` > TTL); before the first success `[]` and `age_s` null. Add
+      top-level `age_s` = seconds since the last successful read. Required in
+      phase 1 next to glance and `view_text`; `containers[]`, `map_png_url`,
+      `actions[]` stay out of phase 1.
 
 ## 3. The glasses listener
 
@@ -42,7 +49,7 @@ call; push_server_snapshot NOT wired; benchmark dropped; no actions[].
 - [ ] 3.2 Serve the last cached per-bot snapshot and never block on a
       refresh: bounded 0.8 s per mod call, run concurrently or off-request;
       on timeout answer < 1 s with the stale snapshot, `server.up=false`, and
-      the data's age in the payload.
+      `age_s` (the data's age) in the payload.
 - [ ] 3.3 `view_text` builder: answer first, deterministic 300-char cap.
 - [ ] 3.4 30 s per-bot TTL cache for live reads; failures not cached as values.
 - [ ] 3.5 No secrets/hostnames in the payload.
@@ -54,16 +61,21 @@ call; push_server_snapshot NOT wired; benchmark dropped; no actions[].
 - [ ] 4.1 Dashboard path on 5001 -> 404; glasses path absent from 5000.
 - [ ] 4.2 No `Authorization` header -> 200 with the body (no token in
       phase 1).
-- [ ] 4.3 Hanging mod -> 200 in < 1 s with stale data, `up=false`, and an
-      age; cold cache with a slow mod also < 1 s. Wall-clock assertion.
+- [ ] 4.3 Hanging mod -> 200 in < 1 s with stale data, `up=false`, and
+      `age_s` a number; cold cache with a slow mod also < 1 s. Wall-clock
+      assertion.
 - [ ] 4.4 300-char cap: exactly <= 300, identical across two calls; answer
       preserved whole.
 - [ ] 4.5 `state` busy/idle derived from plan; no new runner field.
 - [ ] 4.6 `since` null after restart.
 - [ ] 4.7 Empty bot list -> 200, `bots: []`.
 - [ ] 4.8 Mod unreachable -> 200, `server.up == false` (no 500).
-- [ ] 4.9 Cache: two calls inside TTL -> one read; after TTL -> re-read;
-      failure not cached as a value.
+- [ ] 4.9 Cache: the only reads the endpoint itself makes are the mod
+      status/players calls; inventory is the pushed snapshot value (assert
+      `api.inventory` / `api.effective_inventory` call count does not rise).
+      Two calls inside TTL -> one status read; after TTL -> re-read; failure
+      not cached as a value; inventory failure/staleness keeps the last good
+      list with `age_s` > TTL.
 - [ ] 4.10 `sees.blocks` serve retained observe data; no blocks request issued
       (assert the api module's block call count does not rise).
 - [ ] 4.11 No `benchmark`, no `actions` in the body.

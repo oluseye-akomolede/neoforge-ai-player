@@ -91,6 +91,7 @@ pushed from `agent/agent.py:5128`.
 | `server{up,players[]}` | `snapshot.server` is **never populated** — `push_server_snapshot` has no callers outside its definition | **fill**: `up` from `api.health()`, `players` from `api.players()` (both live, cheap, cached) |
 | `benchmark{score,total,date}` | **nothing in the tree**: no `benchmark` in `agent/`, none in `agent/dashboard/` | **cannot fill from agent data**. Options: a config file read at startup, an env var set by whoever runs evals, or drop the field. Recommend config with an explicit "not configured" value.\* |
 | `alerts[]` | no alert source in phase 1 | empty, and the response says `"alerts": []` |
+| `age_s` | new: seconds since the last successful live read (top level) | **new**, filled by the endpoint's cache (null before any success) |
 | `status_line` | new | build from `server.up`, player count, bot count |
 
 \* Ruling: `benchmark` is **dropped from phase 1**. The eval suite's
