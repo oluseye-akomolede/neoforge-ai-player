@@ -4,6 +4,11 @@
 - [x] 1.1 Proposal + delta: `l3-spec-driven-planning` MODIFIED "Clarify or Refuse Instead of Inventing" (bounded interpretation of an undelineable place; all live scenarios carried).
 - [x] 1.2 `openspec validate bounded-interpretation-of-vague-orders --strict` passes.
 
+> 2026-12-18: the delta (`Clarify or Refuse Instead of Inventing`) moved into
+> `clear-area-exec-time-rewrite`'s delta and archived with it (live on prod
+> b24817a). This change is now `skip_specs: true` and stays open for the tasks
+> below.
+
 ## 2. Prompt rule
 - [ ] 2.1 In the plan prompt (`l3_planner.py`), extend the answerable-order rule: a place the bot cannot delineate is read as a bounded neighbourhood of its own position, with the radius stated to the player. General wording only.
 - [ ] 2.2 Confirm by grep that the rendered prompt contains no eval task name, no `task_suite.py` order text, and no `island`. Record the command and its output in the tick.

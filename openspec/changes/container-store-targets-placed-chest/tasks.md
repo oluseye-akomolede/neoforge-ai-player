@@ -4,6 +4,10 @@
 - [x] 1.1 Proposal + deltas: `bot-behaviors` ADDED "CONTAINER_STORE honours its named position"; `l3-spec-driven-planning` MODIFIED "Directive Normalization" with a scenario for a store naming the placed chest (all live scenarios carried verbatim).
 - [x] 1.2 `openspec validate container-store-targets-placed-chest --strict` passes.
 
+> 2026-12-18: the ADDED delta `CONTAINER_PLACE honours its named position` moved
+> into `store-in-chest-followups`'s delta and archived with it (live on prod
+> b24817a). This change stays open for the rest.
+
 ## 2. Planner carries the coordinates
 - [x] 2.1 Document `x`/`y`/`z` as optional on `CONTAINER_STORE` in the directive vocabulary (`l3_planner.py`), beside `target` and `count`.
 - [x] 2.2 Planner prompt rule: when a step stores into a chest the plan itself placed or named, the directive MUST carry that chest's coordinates.

@@ -35,13 +35,15 @@
   because the feet-cell upward box is the spawn village and cherry grove, not
   the ground; the world is `level-type: normal`, seed `20261130`, structures
   and NPCs on.
-- [ ] 1.7 Follow-up (not this change): change the prompt example at
+- [ ] 1.7 Follow-up (not this change; moved to change `prompt-example-defaults`, backlog 2026-12-18): change the prompt example at
   `agent/l3_planner.py:740` (`"size": 16, "height": 4`) so the model stops copying
   it verbatim and `CLEAR_AREA_DEFAULT_HEIGHT = 3` is exercised.
 - [x] 1.8 `openspec validate mining-clear-terrain-only-below-feet --strict`
   passes (rc 0). Archive order: `bounded-interpretation-of-vague-orders` →
   `clear-area-exec-time-rewrite` → `clear-collects-drops-for-mining-order` →
   this change.
+  Archived 2026-12-18 after `clear-collects-drops-for-mining-order` (the bounded
+  requirement had moved into `clear-area-exec-time-rewrite`'s delta).
 
 ## 2. Code (after the spec review PASS)
 

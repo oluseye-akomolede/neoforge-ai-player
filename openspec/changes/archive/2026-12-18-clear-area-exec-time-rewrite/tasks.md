@@ -19,6 +19,8 @@
   planner emitted, materialised to a `RUNNER` execution.
 - [x] 1.5 Record the archive order: `bounded-interpretation-of-vague-orders`
   archives before this change. `openspec validate --strict` passes (rc 0).
+  (2026-12-18: the requirement moved out of `bounded-interpretation-of-vague-orders`
+  into this change's delta and archived with this change.)
 
 ## 2. Code (after the spec review PASS)
 

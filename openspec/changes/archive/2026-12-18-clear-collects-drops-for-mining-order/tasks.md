@@ -26,12 +26,14 @@
   `"size": 16, "height": 4` in the `default_reading` example and the model
   copies it verbatim; `CLEAR_AREA_DEFAULT_HEIGHT = 3` was not exercised by o1
   x5.
-- [ ] 1.7 Follow-up (not this change): change the prompt example at
+- [ ] 1.7 Follow-up (not this change; moved to change `prompt-example-defaults`, backlog 2026-12-18): change the prompt example at
   `agent/l3_planner.py:740` to omit an explicit `height` and re-measure o1 x5 on
   the `CLEAR_AREA_DEFAULT_HEIGHT = 3` branch.
 - [x] 1.8 `openspec validate clear-collects-drops-for-mining-order --strict`
   passes (rc 0). Archive order: `bounded-interpretation-of-vague-orders`, then
   `clear-area-exec-time-rewrite`, then this change.
+  Archived 2026-12-18 after `clear-area-exec-time-rewrite` (the bounded requirement
+  had moved into that change's delta).
 
 ## 2. Code (after the spec review PASS)
 

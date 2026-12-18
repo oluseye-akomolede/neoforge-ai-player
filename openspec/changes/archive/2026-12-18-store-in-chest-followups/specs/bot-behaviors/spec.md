@@ -74,8 +74,6 @@ precedence whenever the directive carries `x`, `y`, `z`.
 - THEN it binds to a usable container in the dimension, as today
 - AND this requirement does not turn a working generic store into a failure
 
-## MODIFIED Requirements
-
 ### Requirement: CONTAINER_PLACE honours its named position
 
 A `CONTAINER_PLACE` directive MAY carry coordinates. When all three of `x`, `y`,
