@@ -28,6 +28,11 @@ call; push_server_snapshot NOT wired; benchmark dropped; no actions[].
       `server.players` from `api.players()`. Do NOT wire
       `push_server_snapshot`.
 - [ ] 2.5 `benchmark` dropped; no `actions[]`.
+- [ ] 2.6 `inventory`: per bot, the live inventory read the agent already uses
+      (`effective_inventory`), sorted by count descending then item ascending,
+      cached under the 30 s TTL; a failed read keeps the last good list, never
+      an empty placeholder. Required in phase 1 next to glance and `view_text`;
+      `containers[]`, `map_png_url`, `actions[]` stay out of phase 1.
 
 ## 3. The glasses listener
 

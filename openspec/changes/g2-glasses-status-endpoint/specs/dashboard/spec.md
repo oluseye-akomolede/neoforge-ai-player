@@ -45,6 +45,16 @@ manifest edit, applying it is the lead's.
   `sees{blocks,mobs,players}`, `view_text`, `inventory[{item,count}]`.
 - `alerts` — a list, empty in phase 1.
 
+`inventory` MUST list every item the bot holds, sorted by `count` descending
+then `item` ascending (so the order is deterministic), with `item` the item id
+the mod reports and `count` its stack total across slots. It MUST be the bot's
+live inventory read (the same read the agent already uses), cached per bot
+under the TTL in "Live Reads Are Cached And Reuse Observe Data" — never an
+empty placeholder, and a failed read keeps the last good value rather than
+publishing an empty list. `inventory` is required alongside the glance
+(`server`) and `view_text` data; `containers[]`, `map_png_url` and `actions`
+belong to a later phase and are absent in phase 1.
+
 There MUST be no `actions[]` in phase 1 (actions go through the lead), and no
 `benchmark` field.
 
@@ -72,6 +82,26 @@ The response MUST NOT contain secrets, tokens, API keys or internal hostnames
 - **WHEN** the endpoint is called
 - **THEN** the serialised body contains no token, key or `.svc.cluster.local`
   string
+
+#### Scenario: Inventory lists the bot's items, most first
+- **WHEN** a bot holds 64 cobblestone and 14 iron ingots
+- **THEN** its `inventory` is
+  `[{"item": "cobblestone", "count": 64}, {"item": "iron_ingot", "count": 14}]`
+- **AND** the same held items render in the same order on every call
+
+#### Scenario: Inventory failure is not an empty list
+- **WHEN** the live inventory read for a bot fails
+- **THEN** the bot's `inventory` carries its last good list (or `[]` if no
+  read has ever succeeded)
+- **AND** the failure is not cached as a value; the next call after the TTL
+  reads again
+
+#### Scenario: The screen order is glance, view, inventory first
+- **WHEN** the phase 1 payload is assembled
+- **THEN** `status_line` and `server` (glance), each bot's `view_text`, and
+  each bot's `inventory` are all present
+- **AND** `bots[]` carry no `map_png_url`, there is no top-level
+  `containers[]`, and there is no `actions[]` or `benchmark` field
 
 ### Requirement: View Text Answers First
 
