@@ -42,14 +42,22 @@ manifest edit, applying it is the lead's.
 - `bots` — one entry per running bot: `name`, `task` (plan instruction,
   empty when none), `state` (`busy` when a plan is active, else `idle`),
   `since` (when `task` last changed), `pos{x,y,z,dim}`, `time_of_day`,
-  `sees{blocks,mobs,players}`, `view_text`, `inventory[{item,count}]`.
+  `sees{blocks,mobs,players}`, `view_text`, `inventory[{item,count}]`,
+  `inventory_ok` (the pushed per-bot flag: the newest observe tick's
+  inventory read succeeded), `inventory_ts` (epoch seconds of that bot's
+  last successful tick read, `null` before one) — read from the pushed
+  snapshot `shared_state.snapshot()["bots"][name]` (`inventory`,
+  `inventory_ok`, `inventory_ts`).
 - `alerts` — a list, empty in phase 1.
-- `age_s` — seconds since the bot data in this response (glance and
-  inventory) was last read successfully: this call's time minus the last
-  successful read time (`0` or a few seconds on a normal call; > the TTL when
-  the last read failed). `null` when no read has ever succeeded.
-- `inventory_ok` — whether the newest observe tick's inventory read
-  succeeded (see below).
+- `age_s` — seconds since the bot data in this response was last read
+  successfully: this call's time minus the older of the glance read time and
+  the last successful inventory read time (`0` or a few seconds on a normal
+  call; > the TTL when the last read failed). With no bots the inventory read
+  time is the server read time, so `age_s` is the glance age. `null` when no
+  read has ever succeeded.
+- `inventory_ok` — the aggregate of the pushed per-bot `inventory_ok`
+  flags: `false` when any bot's newest push has it false, `true` otherwise
+  (see below).
 
 `inventory` MUST list the items the bot **carries** (the `api.inventory(bot)`
 read, NOT `effective_inventory` — vault stock is not included), sorted by
@@ -82,15 +90,16 @@ stripped list, and `inventory_ok`:
 The endpoint takes the pushed triple as it is — it never publishes an empty
 placeholder, keeps no inventory list of its own, and makes no inventory read
 (the snapshot value has no TTL of its own; it is as fresh as the last observe
-tick). The time is the push's: the snapshot carries `inventory_ts` (epoch
-seconds of the last successful tick read, `null` before one) and the top-level
-`age_s` is this call's `time.time()` minus that last successful read time:
-the oldest `inventory_ts` among the bots' entries (bots with a null
-`inventory_ts` count as never successful), or the call time minus the server
-read time when there are no bots; `null` when no read has ever succeeded. On
-a response whose newest tick push has `inventory_ok` false the endpoint also
-sets top-level `inventory_ok: false` (true otherwise). A failed tick read is
-not cached as a value: the next tick reads again.
+tick). The time is the push's: the snapshot carries `inventory_ts` per bot
+(epoch seconds of that bot's last successful tick read, `null` before one),
+and the top-level `age_s` is this call's `time.time()` minus the older of the
+two read times: the oldest `inventory_ts` among the bots' entries (bots with a
+null `inventory_ts` count as never successful), or the call time minus the
+server read time when there are no bots; `null` when no read has ever
+succeeded. The top-level `inventory_ok` is the aggregate of the pushed per-bot
+`inventory_ok` flags: `false` when any bot's newest tick push has it false,
+`true` otherwise. A failed tick read is not cached as a value: the next tick
+reads again.
 
 There MUST be no `actions[]` in phase 1 (actions go through the lead), and no
 `benchmark` field.
