@@ -28,7 +28,7 @@ Phase 2 (chest read-back, known-chests memory, map PNG) is a separate row.
 | glasses can write | n/a | nothing — GET only, one path, no token |
 | glasses reach dashboard routes | every route, via port 5000 | none — 5001 answers 404 for them |
 | per-bot view text | none assembled | `view_text`, <= 300 chars, answer first |
-| inventory cost | `/api/bots/{name}/holdings` reads the vault and the mod per request | live read cached 30 s |
+| inventory cost | `/api/bots/{name}/holdings` reads the vault and the mod per request | carried stock taken from the snapshot the observe tick already pushes; no endpoint read |
 | response time under a slow mod | unbounded | always < 1 s, serving stale data with its age |
 
 Lead rulings at 17:57Z (row 67bbc002), amended 18:07Z (row ee9f8004, tested on
@@ -87,7 +87,7 @@ pushed from `agent/agent.py:5128`.
 | `bots[].sees.mobs` | `snapshot.entities` | have (filter to mobs) |
 | `bots[].sees.players` | `/api/players` -> `api.players()` | have (live) |
 | `bots[].view_text` | nothing exists (`view_text` grep: no hits) | **new**: assemble from the same snapshot, deterministic truncation at 300 |
-| `bots[].inventory` | `snapshot.inventory` | have (pushed every observe tick, so no extra mod call) |
+| `bots[].inventory` | `snapshot.inventory` + `snapshot.inventory_ok` + `snapshot.inventory_ts` (pushed every observe tick; the tick carries the last good list on a failed read, so no extra mod call) | have (fill the tick's push with the ok flag and time) |
 | `server{up,players[]}` | `snapshot.server` is **never populated** — `push_server_snapshot` has no callers outside its definition | **fill**: `up` from `api.health()`, `players` from `api.players()` (both live, cheap, cached) |
 | `benchmark{score,total,date}` | **nothing in the tree**: no `benchmark` in `agent/`, none in `agent/dashboard/` | **cannot fill from agent data**. Options: a config file read at startup, an env var set by whoever runs evals, or drop the field. Recommend config with an explicit "not configured" value.\* |
 | `alerts[]` | no alert source in phase 1 | empty, and the response says `"alerts": []` |

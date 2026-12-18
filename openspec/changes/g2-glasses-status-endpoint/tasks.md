@@ -33,13 +33,21 @@ call; push_server_snapshot NOT wired; benchmark dropped; no actions[].
       `inventory` field = `api.inventory(bot)`, NOT `effective_inventory`
       which merges vault). The endpoint adds NO mod call for inventory; it
       strips the snapshot rows to `{item, count}` (namespaced id), merges
-      stacks of the same item, sorts by count descending then item ascending,
-      and reuses the pushed value while it is fresh under the 30 s TTL. Once a
-      read has succeeded the list is never empty on failure (last good list,
-      `age_s` > TTL); before the first success `[]` and `age_s` null. Add
-      top-level `age_s` = seconds since the last successful read. Required in
-      phase 1 next to glance and `view_text`; `containers[]`, `map_png_url`,
-      `actions[]` stay out of phase 1.
+      stacks of the same item, sorts by count descending then item ascending.
+      Owner of the last-good list and the clock is the **observe tick**: the
+      tick keeps its last good stripped list and pushes, in one snapshot,
+      `inventory` (that list; `[]` before the first success),
+      `inventory_ok` (whether this tick's read succeeded) and `inventory_ts`
+      (epoch seconds of the last successful read, null before one). On a
+      failed tick read the last good list is pushed with `inventory_ok` false,
+      never `[]`. The endpoint serves the pushed values as they are and adds
+      top-level `age_s` = this call's `time.time()` minus the last successful
+      read time (oldest `inventory_ts` across bots for inventory, server read
+      time for glance; null before any success) and top-level `inventory_ok`.
+      No inventory TTL in the endpoint: its 30 s TTL is for its own live
+      reads (status, players) only. Required in phase 1 next to glance and
+      `view_text`; `containers[]`, `map_png_url`, `actions[]` stay out of
+      phase 1.
 
 ## 3. The glasses listener
 
@@ -72,10 +80,16 @@ call; push_server_snapshot NOT wired; benchmark dropped; no actions[].
 - [ ] 4.8 Mod unreachable -> 200, `server.up == false` (no 500).
 - [ ] 4.9 Cache: the only reads the endpoint itself makes are the mod
       status/players calls; inventory is the pushed snapshot value (assert
-      `api.inventory` / `api.effective_inventory` call count does not rise).
-      Two calls inside TTL -> one status read; after TTL -> re-read; failure
-      not cached as a value; inventory failure/staleness keeps the last good
-      list with `age_s` > TTL.
+      `api.inventory` / `api.effective_inventory` call count does not rise —
+      the call-count guard lives in the spec scenario "Inventory adds no new
+      mod call" and is asserted here). Two calls inside TTL -> one status
+      read; after TTL -> re-read; failure not cached as a value. Observe-tick
+      push (owner A): a successful tick pushes the stripped list,
+      `inventory_ok` true and `inventory_ts`; a failed tick pushes the last
+      good list with `inventory_ok` false (never `[]`), the endpoint serves
+      it with `inventory_ok` false and `age_s` > TTL once the last success is
+      older than the TTL; before any success `[]`, `inventory_ok` false,
+      `age_s` null.
 - [ ] 4.10 `sees.blocks` serve retained observe data; no blocks request issued
       (assert the api module's block call count does not rise).
 - [ ] 4.11 No `benchmark`, no `actions` in the body.

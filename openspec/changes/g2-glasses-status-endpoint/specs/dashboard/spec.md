@@ -44,9 +44,12 @@ manifest edit, applying it is the lead's.
   `since` (when `task` last changed), `pos{x,y,z,dim}`, `time_of_day`,
   `sees{blocks,mobs,players}`, `view_text`, `inventory[{item,count}]`.
 - `alerts` — a list, empty in phase 1.
-- `age_s` — seconds since the data in this response was last read
-  successfully (`0` or a few seconds on a normal call; > the TTL when the
-  last read failed). `null` when no read has ever succeeded.
+- `age_s` — seconds since the bot data in this response (glance and
+  inventory) was last read successfully: this call's time minus the last
+  successful read time (`0` or a few seconds on a normal call; > the TTL when
+  the last read failed). `null` when no read has ever succeeded.
+- `inventory_ok` — whether the newest observe tick's inventory read
+  succeeded (see below).
 
 `inventory` MUST list the items the bot **carries** (the `api.inventory(bot)`
 read, NOT `effective_inventory` — vault stock is not included), sorted by
@@ -56,15 +59,38 @@ with `item` the namespaced item id the mod reports
 that item (stacks of the same item merged into one row). The source is the
 value `_observe` already pushes into the dashboard snapshot each observe tick
 (`inventory` field of `shared_state.snapshot()["bots"][name]`); the endpoint
-adds no mod call for it and reuses that pushed value while it is fresh under
-the TTL in "Live Reads Are Cached And Reuse Observe Data". Rules for the
-value: once a read has succeeded it is never an empty placeholder (a failed
-read or a stale pass keeps the last good list rather than publishing `[]`);
-before the first successful read `[]` is the only value there is. The keys are
-`item` and `count` — the snapshot row's other fields (`slot`, `display_name`,
-`max_stack_size`, `durability`) are stripped. `inventory` is required
+adds no mod call for it and reuses that pushed value; the endpoint's 30 s TTL
+("Live Reads Are Cached And Reuse Observe Data") applies to its own live
+reads, not to this pushed value. The keys are `item` and `count` — the
+snapshot row's other fields (`slot`, `display_name`, `max_stack_size`,
+`durability`) are stripped by the observe tick when it builds the push. `inventory` is required
 alongside the glance (`server`) and `view_text` data; `containers[]`,
 `map_png_url` and `actions` belong to a later phase and are absent in phase 1.
+
+**Who owns the last good inventory and the time stamp.** The observe tick
+(owner), not the endpoint. The pushed snapshot carries `inventory`, the
+stripped list, and `inventory_ok`:
+
+- when the tick's `api.inventory` read succeeds, `inventory` is that read's
+  carried stock and `inventory_ok` is `true`;
+- when it fails, the tick publishes the last good list (the one from its last
+  successful read) and `inventory_ok` is `false`; those two values are pushed
+  together and in order, so the endpoint never sees the new flag with the old
+  list. Before the tick's first successful read, `inventory` is `[]` with
+  `inventory_ok` false, and `[]` is the only value there is.
+
+The endpoint takes the pushed triple as it is — it never publishes an empty
+placeholder, keeps no inventory list of its own, and makes no inventory read
+(the snapshot value has no TTL of its own; it is as fresh as the last observe
+tick). The time is the push's: the snapshot carries `inventory_ts` (epoch
+seconds of the last successful tick read, `null` before one) and the top-level
+`age_s` is this call's `time.time()` minus that last successful read time:
+the oldest `inventory_ts` among the bots' entries (bots with a null
+`inventory_ts` count as never successful), or the call time minus the server
+read time when there are no bots; `null` when no read has ever succeeded. On
+a response whose newest tick push has `inventory_ok` false the endpoint also
+sets top-level `inventory_ok: false` (true otherwise). A failed tick read is
+not cached as a value: the next tick reads again.
 
 There MUST be no `actions[]` in phase 1 (actions go through the lead), and no
 `benchmark` field.
@@ -108,14 +134,15 @@ The response MUST NOT contain secrets, tokens, API keys or internal hostnames
 - **AND** no vault stock appears in `inventory`
 
 #### Scenario: Inventory failure is not an empty list
-- **WHEN** the inventory read for a bot fails, or the pushed snapshot is
-  stale past the TTL
-- **THEN** the bot's `inventory` carries its last good list
-- **AND** `age_s` is present and greater than the TTL
-- **AND** the failure is not cached as a value; the next call after the TTL
-  reads again
-- **AND** before any read has succeeded, `inventory` is `[]` and `age_s` is
-  `null`
+- **WHEN** the observe tick's inventory read for a bot fails
+- **THEN** the tick pushes the last good list with `inventory_ok` false, and
+  the endpoint serves that list, never `[]`
+- **AND** the endpoint's `age_s` keeps counting from the last successful
+  read: once that is more than the TTL ago it is greater than the TTL
+- **AND** the failure is not cached as a value; the next observe tick reads
+  again
+- **AND** before any read has succeeded, `inventory` is `[]`, `inventory_ok`
+  is false and `age_s` is `null`
 
 #### Scenario: The screen order is glance, view, inventory first
 - **WHEN** the phase 1 payload is assembled
@@ -190,10 +217,13 @@ failure the glasses show.
 Live reads the endpoint needs MUST be cached per bot with a short TTL (30 s),
 so a glasses refresh loop cannot multiply mod calls. `sees.blocks` MUST reuse
 the blocks the observe loop already fetches (top few by count) and MUST NOT
-add a new mod call for blocks. `inventory` MUST reuse the `api.inventory`
-value `_observe` already pushes into the dashboard snapshot each tick and
-MUST NOT add a new mod call for inventory (and MUST NOT use
-`effective_inventory`). `shared_state`'s server snapshot MUST NOT be wired.
+add a new mod call for blocks. The inventory list, its last-good carry and
+its time stamp are owned by the observe tick (see "Glasses Status Body"): the
+endpoint reuses the `api.inventory` value `_observe` already pushes into the
+dashboard snapshot each tick and MUST NOT add a new mod call for inventory
+(and MUST NOT use `effective_inventory`); the endpoint's own 30 s TTL applies
+to its live reads only (status and players). `shared_state`'s server snapshot
+MUST NOT be wired.
 
 #### Scenario: Repeated refresh inside the TTL makes one read
 - **WHEN** the endpoint is called twice within the TTL for the same bot
@@ -217,8 +247,10 @@ MUST NOT add a new mod call for inventory (and MUST NOT use
 #### Scenario: Inventory adds no new mod call
 - **WHEN** the endpoint assembles `bots[].inventory`
 - **THEN** the values come from the `api.inventory` value `_observe` pushed
-  into the dashboard snapshot on this bot's last tick
-- **AND** no `inventory` or `effective_inventory` request is issued
+  into the dashboard snapshot on this bot's last tick (its carried stock, not
+  `effective_inventory`)
+- **AND** the `api.inventory` and `api.effective_inventory` call counts do
+  not rise (task 4.9)
 
 #### Scenario: The newest observe tick wins
 - **WHEN** the observe loop has fetched a fresh block list since the endpoint
