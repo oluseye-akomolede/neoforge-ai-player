@@ -164,6 +164,10 @@ PG_DSN = os.getenv("PG_DSN", "")
 
 DASHBOARD_ENABLED = os.getenv("DASHBOARD_ENABLED", "true").lower() in ("true", "1", "yes")
 DASHBOARD_PORT = int(os.getenv("DASHBOARD_PORT", "5000"))
+# G2 phase 1: glasses status listener, a second app in the same process.
+# Serves only GET /api/glasses/status; no token in phase 1.
+GLASSES_ENABLED = os.getenv("GLASSES_ENABLED", "true").lower() in ("true", "1", "yes")
+GLASSES_PORT = int(os.getenv("GLASSES_PORT", "5001"))
 
 # Opt-in: route new tasks through the L3 spec-driven planning layer
 # (plan_orchestrator.execute_task) instead of the legacy decompose path.

@@ -1,0 +1,546 @@
+"""Tests for agent/dashboard/glasses.py — G2 phase 1, glasses status endpoint.
+
+The machine running this suite has no fastapi / uvicorn installed, so the
+FastAPI surface is stubbed the same way test_code_time.py stubs it for
+agent.py: a tiny ``FastAPI`` stand-in records the routes registered on it and
+lets the test call the route function directly. That exercises the REAL
+``create_app`` / ``build_payload`` code; the only thing faked is the web
+framework.
+
+Run bounded:
+  (ulimit -v 4194304; nice -n 19 python3 -m unittest test_glasses_status -v)
+"""
+
+import json
+import os
+import sys
+import threading
+import time
+import types
+import unittest
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+
+# ── fastapi stub ─────────────────────────────────────────────────────────────
+class _FakeResponse:
+    def __init__(self, body, status_code=200):
+        self.body = body
+        self.status_code = status_code
+
+
+class _FakeApp:
+    def __init__(self, title=""):
+        self.title = title
+        self.routes = []          # (path, methods, fn)
+        self.get_routes = {}
+
+    def get(self, path, **kw):
+        def deco(fn):
+            self.get_routes[path] = fn
+            self.routes.append((path, ("GET",), fn))
+            return fn
+        return deco
+
+    def post(self, path, **kw):
+        def deco(fn):
+            self.routes.append((path, ("POST",), fn))
+            return fn
+        return deco
+
+    def api_route(self, path, methods=None, **kw):
+        def deco(fn):
+            self.routes.append((path, tuple(methods or ()), fn))
+            return fn
+        return deco
+
+    def __getattr__(self, name):
+        # Any other decorator the module may use (websocket, etc.) is a no-op
+        # registration. Keeps the stub forgiving without hiding real routes.
+        def deco(*a, **k):
+            if a and callable(a[0]) and not k:
+                return a[0]
+            return lambda fn: fn
+        return deco
+
+
+class _FakeJSONResponse(_FakeResponse):
+    pass
+
+
+class _Any:
+    """Generic attribute object for stubbed framework names we never call."""
+    def __init__(self, *a, **k):
+        pass
+
+    def __getattr__(self, n):
+        return _Any()
+
+    def __call__(self, *a, **k):
+        return _Any()
+
+    def __init_subclass__(cls, **k):
+        pass
+
+
+class _StubModule(types.ModuleType):
+    def __getattr__(self, n):
+        if n.startswith("__"):
+            raise AttributeError(n)
+        return _Any
+
+
+def _install_stubs():
+    fa = _StubModule("fastapi")
+    fa.FastAPI = _FakeApp
+    fa.WebSocket = _Any
+    fa.WebSocketDisconnect = _Any
+    fa.Query = _Any
+    fa.Request = _Any
+    fa.UploadFile = _Any
+    fa.File = _Any
+    fa.Form = _Any
+
+    fresp = _StubModule("fastapi.responses")
+    fresp.JSONResponse = _FakeJSONResponse
+    fresp.HTMLResponse = _Any
+
+    uvicorn = _StubModule("uvicorn")
+    uvicorn.run = lambda *a, **k: None
+
+    for name in ("fastapi.staticfiles", "fastapi.middleware",
+                 "fastapi.middleware.cors", "pydantic",
+                 "starlette.responses", "python_multipart"):
+        sys.modules[name] = _StubModule(name)
+
+    sys.modules["fastapi"] = fa
+    sys.modules["fastapi.responses"] = fresp
+    sys.modules["uvicorn"] = uvicorn
+
+
+_install_stubs()
+
+from dashboard import glasses  # noqa: E402
+from dashboard.state import shared_state  # noqa: E402
+
+
+# ── fake mod api ─────────────────────────────────────────────────────────────
+class _FakeApi:
+    """Records every call; returns canned data; can hang or fail per call."""
+
+    def __init__(self):
+        self.calls = []
+        self.fail = set()          # method names that raise
+        self.hang = {}             # method name -> seconds to sleep
+        self._lock = threading.Lock()
+        self._players = ["Alice"]
+
+    def _record(self, name):
+        with self._lock:
+            self.calls.append(name)
+
+    def _maybe(self, name):
+        if name in self.hang:
+            time.sleep(self.hang[name])
+        if name in self.fail:
+            raise RuntimeError(f"{name} unavailable")
+
+    def status(self, bot):
+        self._record("status")
+        self._maybe("status")
+        return {"position": {"x": 1.0, "y": 64.0, "z": 2.0},
+                "dimension": "minecraft:overworld", "day_time": 15000}
+
+    def players(self):
+        self._record("players")
+        self._maybe("players")
+        return {"players": list(self._players)}
+
+    def inventory(self, bot):
+        self._record("inventory")
+        self._maybe("inventory")
+        return {"inventory": []}
+
+    def effective_inventory(self, bot):
+        self._record("effective_inventory")
+        self._maybe("effective_inventory")
+        return {"inventory": []}
+
+    def blocks(self, bot, radius=8):
+        self._record("blocks")
+        self._maybe("blocks")
+        return {"blocks": []}
+
+    def entities(self, bot, radius=24.0):
+        self._record("entities")
+        self._maybe("entities")
+        return {"entities": []}
+
+    def count(self, name):
+        with self._lock:
+            return sum(1 for c in self.calls if c == name)
+
+
+def _seed_bot(name="Bot", **extra):
+    """Push a bot snapshot shaped like agent.py's push."""
+    snap = {
+        "name": name,
+        "model": "m",
+        "specializations": [],
+        "status": {"position": {"x": 1.0, "y": 64.0, "z": 2.0},
+                   "dimension": "minecraft:overworld", "day_time": 15000},
+        "inventory": [],
+        "glasses_inventory": {
+            "inventory": [{"item": "minecraft:cobblestone", "count": 12}],
+            "inventory_ok": True,
+            "inventory_ts": time.time(),
+        },
+        "sees_blocks": [
+            {"id": "minecraft:stone"}, {"id": "minecraft:stone"},
+            {"id": "minecraft:oak_log"},
+        ],
+        "since": 1000.0,
+        "entities": [],
+        "plan": {"instruction": "Mine stone", "steps": ["MINE stone"], "step_idx": 0},
+        "awaiting_taskboard": False,
+        "current_task_id": None,
+        "l3_retries": 0,
+        "l4_escalations": 0,
+    }
+    snap.update(extra)
+    shared_state.push_bot_snapshot(name, snap)
+    return snap
+
+
+def _clear_state():
+    shared_state._bots.clear()
+    glasses.reset_for_tests()
+
+
+class _GlassesTestBase(unittest.TestCase):
+    def setUp(self):
+        _clear_state()
+        glasses.reset_for_tests()
+
+    def tearDown(self):
+        _clear_state()
+        glasses.reset_for_tests()
+
+
+# ── 4.1 route surface ────────────────────────────────────────────────────────
+class RouteSurfaceTest(_GlassesTestBase):
+    def test_glasses_path_only_get_and_other_paths_404(self):
+        app = glasses.create_app()
+        # exactly one named GET route; the catch-all is a different path
+        self.assertIn("/api/glasses/status", app.get_routes)
+        status_fn = app.get_routes["/api/glasses/status"]
+        # a non-status path hits the catch-all and answers 404
+        catcher = [fn for (p, m, fn) in app.routes if p == "/{rest:path}"]
+        self.assertEqual(len(catcher), 1)
+        resp = catcher[0]("api/bots")
+        self.assertEqual(resp.status_code, 404)
+
+    def test_glasses_route_not_on_the_dashboard_app(self):
+        """The 5000 app (server.py) must not gain a glasses route."""
+        src_path = os.path.join(_HERE, "dashboard", "server.py")
+        with open(src_path, encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("/api/glasses/status", src)
+
+
+# ── 4.2 no token ─────────────────────────────────────────────────────────────
+class NoTokenTest(_GlassesTestBase):
+    def test_status_route_returns_200_without_authorization(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        _seed_bot()
+        app = glasses.create_app()
+        fn = app.get_routes["/api/glasses/status"]
+        resp = fn()          # no request object, no auth header
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("bots", resp.body)
+
+
+# ── 4.3 bounded wall-clock ───────────────────────────────────────────────────
+class BoundedWallClockTest(_GlassesTestBase):
+    def test_hanging_mod_answers_under_one_second_with_stale_and_up_false(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        _seed_bot()
+        # Warm the cache: one good call makes a "last good" value exist.
+        glasses._clock = lambda: 1000.0
+        first = glasses.build_payload(api, shared_state.snapshot(), 1000.0)
+        self.assertTrue(first["server"]["up"])
+        # Now the mod hangs; the TTL has expired (31 s later).
+        api.hang["status"] = 5.0
+        api.hang["players"] = 5.0
+        glasses._clock = lambda: 1031.0
+        t0 = time.monotonic()
+        second = glasses.build_payload(api, shared_state.snapshot(), 1031.0)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0, f"took {elapsed:.2f}s")
+        self.assertFalse(second["server"]["up"])
+        self.assertIsInstance(second["age_s"], (int, float))
+
+    def test_cold_cache_with_slow_mod_also_under_one_second(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        _seed_bot(glasses_inventory={"inventory": [], "inventory_ok": False,
+                                     "inventory_ts": None})
+        api.hang["status"] = 5.0
+        api.hang["players"] = 5.0
+        glasses._clock = lambda: 2000.0
+        t0 = time.monotonic()
+        out = glasses.build_payload(api, shared_state.snapshot(), 2000.0)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0, f"took {elapsed:.2f}s")
+        self.assertFalse(out["server"]["up"])
+        self.assertIsNone(out["age_s"])   # no read has ever succeeded
+
+
+# ── 4.4 view_text cap ────────────────────────────────────────────────────────
+class ViewTextCappedTest(_GlassesTestBase):
+    def test_view_text_at_most_300_and_identical_twice(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        long_task = "Walk to the far hill and dig. " + ("x" * 500)
+        _seed_bot(plan={"instruction": long_task, "steps": ["a"], "step_idx": 0})
+        glasses._clock = lambda: 3000.0
+        a = glasses.build_payload(api, shared_state.snapshot(), 3000.0)
+        b = glasses.build_payload(api, shared_state.snapshot(), 3000.0)
+        va = a["bots"][0]["view_text"]
+        vb = b["bots"][0]["view_text"]
+        self.assertLessEqual(len(va), 300)
+        self.assertEqual(va, vb)
+        self.assertTrue(va.startswith("Walk to the far hill and dig."))
+
+    def test_answer_preserved_whole(self):
+        bot = {"task": "Mine three stone blocks . Then return home",
+               "inventory": [], "sees": {}}
+        text = glasses._view_text(bot, "server up, 0 player(s), 1 bot(s)", "")
+        self.assertTrue(text.startswith("Mine three stone blocks . Then return home"))
+
+
+# ── 4.5 state derived ────────────────────────────────────────────────────────
+class StateDerivedTest(_GlassesTestBase):
+    def test_busy_when_plan_active_idle_otherwise(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        glasses._clock = lambda: 4000.0
+        _seed_bot("Busy", plan={"instruction": "Mine", "steps": ["MINE"], "step_idx": 0})
+        _seed_bot("Idle", plan={"instruction": "", "steps": [], "step_idx": 0})
+        out = glasses.build_payload(api, shared_state.snapshot(), 4000.0)
+        states = {b["name"]: b["state"] for b in out["bots"]}
+        self.assertEqual(states["Busy"], "busy")
+        self.assertEqual(states["Idle"], "idle")
+
+
+# ── 4.6 since survives until restart only ────────────────────────────────────
+class SinceTest(_GlassesTestBase):
+    def test_since_null_after_restart(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        glasses._clock = lambda: 5000.0
+        # snapshot written without a since (fresh process)
+        _seed_bot(since=None)
+        out = glasses.build_payload(api, shared_state.snapshot(), 5000.0)
+        self.assertIsNone(out["bots"][0]["since"])
+
+    def test_since_update_stamps_only_on_change(self):
+        s, prev = glasses.since_update(None, "", "Mine stone", 100.0)
+        self.assertEqual(s, 100.0)
+        self.assertEqual(prev, "Mine stone")
+        s2, prev2 = glasses.since_update(s, prev, "Mine stone", 200.0)
+        self.assertEqual(s2, 100.0)    # unchanged
+        s3, _ = glasses.since_update(s2, prev2, "Dig dirt", 300.0)
+        self.assertEqual(s3, 300.0)   # changed
+
+
+# ── 4.7 empty bot list ───────────────────────────────────────────────────────
+class EmptyBotsTest(_GlassesTestBase):
+    def test_no_bots_returns_200_with_empty_bots(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        glasses._clock = lambda: 6000.0
+        out = glasses.build_payload(api, shared_state.snapshot(), 6000.0)
+        self.assertEqual(out["bots"], [])
+        self.assertIn("status_line", out)
+        # with no bots, no status read is issued; only players
+        self.assertEqual(api.count("status"), 0)
+
+
+# ── 4.8 mod unreachable ──────────────────────────────────────────────────────
+class ModUnreachableTest(_GlassesTestBase):
+    def test_unreachable_mod_gives_up_false_not_500(self):
+        api = _FakeApi()
+        api.fail = {"status", "players"}
+        glasses.reset_for_tests(api)
+        glasses._clock = lambda: 7000.0
+        _seed_bot(glasses_inventory={"inventory": [], "inventory_ok": False,
+                                     "inventory_ts": None})
+        out = glasses.build_payload(api, shared_state.snapshot(), 7000.0)
+        self.assertFalse(out["server"]["up"])
+        self.assertIsNone(out["age_s"])
+
+
+# ── 4.9 cache + inventory ownership ──────────────────────────────────────────
+class CacheAndInventoryTest(_GlassesTestBase):
+    def test_two_calls_inside_ttl_share_one_status_read(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        now = [10000.0]
+        glasses._clock = lambda: now[0]
+        _seed_bot()
+        glasses.build_payload(api, shared_state.snapshot(), now[0])
+        self.assertEqual(api.count("status"), 1)
+        now[0] += 10.0
+        glasses.build_payload(api, shared_state.snapshot(), now[0])
+        self.assertEqual(api.count("status"), 1)   # cached
+
+    def test_after_ttl_status_is_read_again(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        now = [11000.0]
+        glasses._clock = lambda: now[0]
+        _seed_bot()
+        glasses.build_payload(api, shared_state.snapshot(), now[0])
+        now[0] += 31.0
+        glasses.build_payload(api, shared_state.snapshot(), now[0])
+        self.assertEqual(api.count("status"), 2)
+
+    def test_failure_not_cached_as_value(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        now = [12000.0]
+        glasses._clock = lambda: now[0]
+        _seed_bot()
+        glasses.build_payload(api, shared_state.snapshot(), now[0])  # success
+        now[0] += 31.0
+        api.fail = {"status"}
+        out = glasses.build_payload(api, shared_state.snapshot(), now[0])
+        self.assertFalse(out["server"]["up"])
+        # next call outside TTL retries -> status called again
+        now[0] += 1.0
+        glasses.build_payload(api, shared_state.snapshot(), now[0])
+        self.assertEqual(api.count("status"), 3)
+
+    def test_endpoint_makes_no_inventory_or_blocks_reads(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        glasses._clock = lambda: 13000.0
+        _seed_bot()
+        out = glasses.build_payload(api, shared_state.snapshot(), 13000.0)
+        self.assertEqual(api.count("inventory"), 0)
+        self.assertEqual(api.count("effective_inventory"), 0)
+        self.assertEqual(api.count("blocks"), 0)
+        # the pushed snapshot value is served
+        inv = out["bots"][0]["inventory"]
+        self.assertEqual(inv, [{"item": "minecraft:cobblestone", "count": 12}])
+        self.assertTrue(out["bots"][0]["inventory_ok"])
+
+    def test_failed_tick_push_keeps_last_good_list_flag_false(self):
+        """Owner A: tick pushes last good list with inventory_ok false."""
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        glasses._clock = lambda: 14000.0
+        _seed_bot("Bot", glasses_inventory={
+            "inventory": [{"item": "minecraft:stone", "count": 5}],
+            "inventory_ok": False,
+            "inventory_ts": 10000.0,          # last success 4000 s ago
+        })
+        out = glasses.build_payload(api, shared_state.snapshot(), 14000.0)
+        bot = out["bots"][0]
+        self.assertEqual(bot["inventory"], [{"item": "minecraft:stone", "count": 5}])
+        self.assertFalse(bot["inventory_ok"])
+        self.assertFalse(out["inventory_ok"])
+        self.assertGreater(out["age_s"], glasses.TTL_S)
+
+    def test_no_success_yet_is_empty_inventory_ok_false_age_null(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        glasses._clock = lambda: 15000.0
+        _seed_bot("Bot", glasses_inventory={
+            "inventory": [], "inventory_ok": False, "inventory_ts": None})
+        # server read fails too -> nothing has ever succeeded
+        api.fail = {"status", "players"}
+        out = glasses.build_payload(api, shared_state.snapshot(), 15000.0)
+        bot = out["bots"][0]
+        self.assertEqual(bot["inventory"], [])
+        self.assertFalse(bot["inventory_ok"])
+        self.assertIsNone(out["age_s"])
+
+    def test_inventory_aggregate_false_when_any_bot_false(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        glasses._clock = lambda: 16000.0
+        _seed_bot("Good")
+        _seed_bot("Bad", glasses_inventory={
+            "inventory": [{"item": "minecraft:dirt", "count": 1}],
+            "inventory_ok": False, "inventory_ts": 15500.0})
+        out = glasses.build_payload(api, shared_state.snapshot(), 16000.0)
+        self.assertFalse(out["inventory_ok"])
+        flags = {b["name"]: b["inventory_ok"] for b in out["bots"]}
+        self.assertTrue(flags["Good"])
+        self.assertFalse(flags["Bad"])
+
+    def test_strip_inventory_merges_sorts_and_namespaces(self):
+        rows = [{"item": "minecraft:dirt", "count": 3, "slot": 1},
+                {"item": "minecraft:stone", "count": 2, "slot": 2},
+                {"item": "minecraft:dirt", "count": 4, "slot": 3}]
+        out = glasses.strip_inventory(rows)
+        self.assertEqual(out, [{"item": "minecraft:dirt", "count": 7},
+                               {"item": "minecraft:stone", "count": 2}])
+
+    def test_inventory_push_success_and_failure_keep_last_good(self):
+        # success: stripped list, ok True, ts now
+        lst, ok, ts = glasses.inventory_push(None, None, True,
+                                             [{"item": "minecraft:stone", "count": 3}],
+                                             1000.0)
+        self.assertEqual(lst, [{"item": "minecraft:stone", "count": 3}])
+        self.assertTrue(ok)
+        self.assertEqual(ts, 1000.0)
+        # failure after a success: last good list, ok False, ts unchanged
+        lst2, ok2, ts2 = glasses.inventory_push(lst, ts, False, [], 1030.0)
+        self.assertEqual(lst2, lst)
+        self.assertFalse(ok2)
+        self.assertEqual(ts2, 1000.0)
+        # failure with no last good: [], ok False, ts None
+        lst3, ok3, ts3 = glasses.inventory_push(None, None, False, [], 1060.0)
+        self.assertEqual(lst3, [])
+        self.assertFalse(ok3)
+        self.assertIsNone(ts3)
+
+
+# ── 4.10 sees.blocks from observe data ──────────────────────────────────────
+class SeesBlocksTest(_GlassesTestBase):
+    def test_blocks_come_from_observe_without_a_blocks_call(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        glasses._clock = lambda: 17000.0
+        _seed_bot()
+        out = glasses.build_payload(api, shared_state.snapshot(), 17000.0)
+        self.assertEqual(api.count("blocks"), 0)
+        blocks = out["bots"][0]["sees"]["blocks"]
+        self.assertEqual(blocks[0], {"block": "minecraft:stone", "count": 2})
+        self.assertEqual(blocks[1], {"block": "minecraft:oak_log", "count": 1})
+
+
+# ── 4.11 no benchmark, no actions ────────────────────────────────────────────
+class NoForbiddenFieldsTest(_GlassesTestBase):
+    def test_no_benchmark_no_actions(self):
+        api = _FakeApi()
+        glasses.reset_for_tests(api)
+        glasses._clock = lambda: 18000.0
+        _seed_bot()
+        out = glasses.build_payload(api, shared_state.snapshot(), 18000.0)
+        body = json.dumps(out)
+        self.assertNotIn("benchmark", body)
+        self.assertNotIn("actions", body)
+        self.assertNotIn("map_png_url", body)
+        self.assertNotIn("containers", body)
+
+
+if __name__ == "__main__":
+    unittest.main()

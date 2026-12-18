@@ -6,3 +6,4 @@ namespace: mindcraft
 resources:
   - agent-deployment.yaml
   - agent-service.yaml
+  - agent-glasses-service.yaml

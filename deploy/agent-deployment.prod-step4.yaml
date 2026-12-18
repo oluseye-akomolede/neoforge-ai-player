@@ -88,6 +88,9 @@ spec:
         - containerPort: 5000
           name: dashboard
           protocol: TCP
+        - containerPort: 5001
+          name: glasses
+          protocol: TCP
         resources:
           limits:
             cpu: '1'

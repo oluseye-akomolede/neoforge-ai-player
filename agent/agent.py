@@ -50,6 +50,7 @@ from config import (
     OBSERVE_ENTITY_RADIUS, OBSERVE_BLOCK_RADIUS,
     MAX_CHAT_HISTORY, MAX_CONVERSATION, OLLAMA_URL, PG_DSN,
     DASHBOARD_ENABLED, DASHBOARD_PORT,
+    GLASSES_ENABLED, GLASSES_PORT,
     USE_L3_PLAN_LAYER,
 )
 import logging as _logging
@@ -583,6 +584,17 @@ class BotRunner:
         self._plan_steps = []
         self._plan_step_idx = 0
         self._plan_instruction = ""
+        # Glasses status (G2 phase 1): the observe tick owns the last-good
+        # carried inventory, its flag and time stamp, the retained observe
+        # block list, and when the task last changed. In memory only; a
+        # process restart clears them (spec: "Since survives until restart
+        # only"). No new runner bookkeeping beyond these four fields.
+        self._glasses_inventory = None
+        self._glasses_inventory_ok = True
+        self._glasses_inventory_ts = None
+        self._glasses_blocks = []
+        self._glasses_since = None
+        self._glasses_prev_instruction = ""
         self._l1_failed_steps = set()
         self._all_failed_steps = set()
         self._l3_retries = 0
@@ -5414,7 +5426,15 @@ Respond with ONLY a JSON array. Example:
 
     def _observe(self):
         status = api.status(self.name)
-        inv = api.inventory(self.name)
+        # The tick reads inventory one way, and an unreadable read is a state:
+        # a failure is not cached as a value, the next tick reads again.
+        inv_ok = True
+        inv = {}
+        try:
+            inv = api.inventory(self.name)
+        except Exception as e:
+            inv_ok = False
+            print(f"[{self.name}/glasses] inventory read failed: {e}")
         ents = api.entities(self.name, OBSERVE_ENTITY_RADIUS)
         blks = api.blocks(self.name, OBSERVE_BLOCK_RADIUS)
         action_state = api.actions(self.name)
@@ -5432,15 +5452,40 @@ Respond with ONLY a JSON array. Example:
             status, inv, ents, blks, action_state, chat_snapshot, new_messages, action_results
         )
 
+        # ── Glasses status (G2 phase 1) ─────────────────────────────────
+        # The observe tick owns the last-good carried inventory, its flag and
+        # its time stamp, the retained observe block list, and when the task
+        # last changed. The push carries the whole new triple as one value so
+        # the endpoint sees the whole old state or the whole new one.
+        from dashboard import glasses as _glasses
+        now = time.time()
+        instruction = self._plan_instruction or (f"Following {self._following_player}" if self._following_player else "")
+        self._glasses_since, self._glasses_prev_instruction = _glasses.since_update(
+            self._glasses_since, self._glasses_prev_instruction, instruction, now)
+        inv_list, inv_ok_pushed, inv_ts = _glasses.inventory_push(
+            self._glasses_inventory, self._glasses_inventory_ts,
+            inv_ok, inv.get("inventory", []), now)
+        self._glasses_inventory = inv_list
+        self._glasses_inventory_ok = inv_ok_pushed
+        self._glasses_inventory_ts = inv_ts
+        self._glasses_blocks = list(blks.get("blocks", []) or [])
+
         shared_state.push_bot_snapshot(self.name, {
             "name": self.name,
             "model": self.model,
             "specializations": self.specializations,
             "status": status,
             "inventory": inv.get("inventory", []),
+            "glasses_inventory": {
+                "inventory": list(self._glasses_inventory or []),
+                "inventory_ok": self._glasses_inventory_ok,
+                "inventory_ts": self._glasses_inventory_ts,
+            },
+            "sees_blocks": self._glasses_blocks,
+            "since": self._glasses_since,
             "entities": ents.get("entities", []),
             "plan": {
-                "instruction": self._plan_instruction or (f"Following {self._following_player}" if self._following_player else ""),
+                "instruction": instruction,
                 "steps": list(self._plan_steps),
                 "step_idx": self._plan_step_idx,
             },
@@ -6934,6 +6979,11 @@ def run():
             DASHBOARD_PORT, api, sys.modules[__name__],
             _task_board, _transmute, _container_db, waypoints, _terrain,
         )
+        # G2 phase 1: the glasses listener is a second app in the same
+        # process on its own port; it shares only shared_state.
+        if GLASSES_ENABLED:
+            from dashboard.glasses import start_glasses
+            start_glasses(GLASSES_PORT, api)
 
     profiles = load_profiles()
     print(f"[agent] Found {len(profiles)} bot profile(s): {[p['name'] for p in profiles]}")
