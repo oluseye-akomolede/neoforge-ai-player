@@ -38,11 +38,16 @@ manifest edit, applying it is the lead's.
 - `status_line` — a one-line human summary (server state, players, bots).
 - `server` — `{up: bool, players: [name, ...]}`. `up` is whether the mod
   status call succeeded in this cache window; `players` comes from
-  `api.players()`.
+  `api.players()` and is capped to the first 5 names (sorted) — see
+  "Response Size Is Bounded".
 - `bots` — one entry per running bot: `name`, `task` (plan instruction,
-  empty when none), `state` (`busy` when a plan is active, else `idle`),
-  `since` (when `task` last changed), `pos{x,y,z,dim}`, `time_of_day`,
-  `sees{blocks,mobs,players}`, `view_text`, `inventory[{item,count}]`,
+  empty when none, capped at 200 characters), `state` (`busy` when a plan
+  is active, else `idle`), `since` (when `task` last changed),
+  `pos{x,y,z,dim}`, `time_of_day`,
+  `sees{blocks,mobs,players}` (each capped to 5 entries: blocks by count,
+  mobs grouped by type with a count, players a copy of the capped server
+  list), `view_text` (at most 300 characters), `inventory[{item,count}]`
+  (at most 16 items),
   `inventory_ok` (the pushed per-bot flag: the newest observe tick's
   inventory read succeeded), `inventory_ts` (epoch seconds of that bot's
   last successful tick read, `null` before one) — read from the pushed
@@ -276,3 +281,41 @@ MUST NOT be wired.
 - **WHEN** the observe loop has fetched a fresh block list since the endpoint
   last read it
 - **THEN** the endpoint serves the newest retained list, not a stale copy
+
+### Requirement: Response Size Is Bounded
+
+A glasses screen on a phone link polls this endpoint, so the whole response
+MUST stay small: the serialised JSON body (compact, UTF-8) MUST be at most
+16,384 bytes for 5 bots, and every list or string field MUST have a fixed
+cap so no snapshot can grow the body without bound.
+
+`sees.mobs` MUST be grouped by entity type with a count — `[{type, count}]`
+sorted count descending then type ascending, at most 5 entries — NOT the
+unbounded per-entity list. `sees.blocks` MUST be at most 5 entries (by count,
+sorted count descending then block id ascending). `sees.players` and
+`server.players` MUST be at most 5 names, sorted. `inventory` MUST be at most
+16 items (sorted count descending then item ascending, as above). `task` MUST
+be capped at 200 characters. `view_text` is capped at 300 (see "View Text
+Answers First"). `alerts` is a list that is empty in phase 1. There MUST NOT
+be any other variable-length list in the payload.
+
+#### Scenario: Mobs are grouped by type with a count
+- **WHEN** the observe tick's entity list holds 50 zombies and 3 skeletons
+- **THEN** `sees.mobs` is `[{"type": "zombie", "count": 50}, {"type": "skeleton", "count": 3}]`
+- **AND** the entries carry only `type` and `count`, sorted count descending
+  then type ascending
+
+#### Scenario: A crowded snapshot stays under the size bound
+- **WHEN** 5 bots each hold a snapshot with 60+ mobs (50 of one type), 200
+  retained blocks, 40 online players, a 40-item inventory and a 1000-char
+  task
+- **THEN** the compact JSON body is at most 16,384 bytes
+- **AND** `len(sees.mobs) <= 5`, `len(sees.blocks) <= 5`,
+  `len(sees.players) <= 5`, `len(server.players) <= 5`,
+  `len(inventory) <= 16`, `len(task) <= 200` and `len(view_text) <= 300`
+  for every bot
+
+#### Scenario: Unbounded lists are capped, not truncated silently
+- **WHEN** a bot sees 40 distinct mob types or carries 30 distinct items
+- **THEN** only the top 5 (mobs, blocks) or top 16 (inventory) are listed
+- **AND** the same inputs produce the same order on every call

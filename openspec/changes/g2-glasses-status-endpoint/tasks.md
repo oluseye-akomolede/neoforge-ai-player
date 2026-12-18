@@ -100,3 +100,24 @@ call; push_server_snapshot NOT wired; benchmark dropped; no actions[].
 - [x] 5.1 Reviewer PASS on the diff against this delta (review row to the lead).
 - [ ] 5.2 Tell the lead the build is ready; they build and deploy. No pods,
       no deploys, no image builds by me.
+
+## 6. Bound the payload (lead row qitem-g2-payload-bound-1812a)
+
+Test measured 265,853 bytes for 5 bots (355d117 on test) because `sees.mobs`
+was the unbounded per-entity list. Spec first, then code.
+
+- [ ] 6.1 Spec: `sees.mobs` grouped by type with a count (`[{type,count}]`,
+      sorted count desc then type asc, top 5); `sees.blocks` top 5;
+      `sees.players` / `server.players` top 5 names sorted; `inventory` top
+      16 items; `task` capped 200 chars; new requirement "Response Size Is
+      Bounded" with scenario: 5-bot crowded snapshot <= 16,384 bytes.
+- [ ] 6.2 Code: implement the caps in `agent/dashboard/glasses.py`
+      (`_mobs` grouping, players cap, inventory cap, task cap) — no new mod
+      call, no change to the 0.8 s bound or cache.
+- [ ] 6.3 Test: crowded snapshot (50+ mobs of one type, 200 blocks, 40
+      players, 30 items, 1000-char task) for 5 bots -> compact JSON body <=
+      16,384 bytes and every cap asserted.
+- [ ] 6.4 Mutants: mobs ungrouped / cap raised / task uncapped each redden
+      the bound test, then restored.
+- [ ] 6.5 Reviewer PASS on spec, then code; send lead the reviewed sha on
+      row qitem-g2-payload-bound-1812a.
