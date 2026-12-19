@@ -238,13 +238,29 @@ def lod_apply(ids, size, k):
     return out
 
 
+def _palette_bytes(ids):
+    """Palette index stream over the ids: 1 byte per cell when <=256 ids.
+
+    Same shape as the rle column's palette (not a Python repr of block names),
+    so the LOD columns are comparable to the rle column."""
+    pal = sorted(set(ids))
+    idx = {b: i for i, b in enumerate(pal)}
+    if len(pal) <= 256:
+        return bytes(idx[b] for b in ids)
+    return None
+
+
 def enc_lod(ids, size, k):
     lod = lod_apply(ids, size, k)
-    return len(zlib.compress(bytes(str(lod), "utf-8"), 6))
+    stream = _palette_bytes(lod)
+    return None if stream is None else len(zlib.compress(stream, 6))
 
 
 def enc_lod_rle(ids, size, k):
     lod = lod_apply(ids, size, k)
+    stream = _palette_bytes(lod)
+    if stream is None:
+        return None
     runs = rle_encode(lod)
     return len(zlib.compress(bytes(str(runs), "utf-8"), 6))
 
@@ -345,8 +361,9 @@ def measure(ids, size):
         "u16_raw": enc_raw_u16(ids),
         "palette_raw": enc_raw_palette(ids),
         "rle": rle,
-        "lod8": enc_lod(ids, size, 2) if size >= 32 else None,
-        "lod8_rle": enc_lod_rle(ids, size, 2) if size >= 32 else None,
+        # LOD is k^3 -> 1 cell: lod8 means k=8 (8^3 -> 1), lod4 means k=4.
+        "lod8": enc_lod(ids, size, 8) if size >= 64 else None,
+        "lod8_rle": enc_lod_rle(ids, size, 8) if size >= 64 else None,
         "lod4": enc_lod(ids, size, 4) if size >= 64 else None,
         "lod4_rle": enc_lod_rle(ids, size, 4) if size >= 64 else None,
         "distinct": len(set(ids)),
@@ -401,6 +418,13 @@ def main(paths):
             if vals:
                 print("size=%d %-12s min=%d median=%d max=%d" % (
                     size, key, min(vals), sorted(vals)[len(vals) // 2], max(vals)))
+    for size in (16, 32, 64):
+        rows = [r for r in results if r["size"] == size]
+        d = sorted(r["distinct"] for r in rows)
+        g = sorted(r["distinct"] for r in rows if r["nonair"] > 0)
+        print("size=%d distinct all: min=%d sorted[n//2]=%d statistics.median=%.1f max=%d (n=%d); ground-only: min=%d statistics.median=%.1f max=%d (n=%d)" % (
+            size, d[0], d[len(d) // 2], __import__("statistics").median(d), d[-1], len(d),
+            g[0] if g else -1, __import__("statistics").median(g) if g else -1, g[-1] if g else -1, len(g)))
     for key in ("rle_ms",):
         vals = [r.get(key) for r in results if r.get(key) is not None]
         if vals:

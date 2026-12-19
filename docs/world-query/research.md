@@ -40,10 +40,13 @@ different clothes?
 
 A 16³ chunk section in this world has **6–86 distinct block ids** depending on
 which section you look at; across the sampled cubes (two regions, 8 cubes per
-size; the `1`s are all-air cubes) the 16³ cube has **6–43 distinct ids**
-(median 17), the 32³ cube **12–90** (median 26), the 64³ cube **22–173**
-(median 44) — the distinct count grows with the volume, so a single cube
-really does contain a long tail. It is *sparse*: most of the volume is a
+size; **two** of them are 100% air, one per region, distinct = 1) the 16³ cube
+has **6–43 distinct ids** (ground-only `statistics.median` 17.0; all-cubes
+sorted[n//2] 16), the 32³ cube **12–90** (median 29.5; 26), the 64³ cube
+**22–173** (median 43.0; 40) — the distinct count grows with the volume, so a
+single cube really does contain a long tail. (The harness prints both
+conventions in its distinct-id line: `statistics.median` over the 6 ground cubes
+is the figure quoted.) It is *sparse*: most of the volume is a
 handful of ids (air, stone, dirt, a surface block), with scattered logs,
 leaves, planks. This sparse, run-heavy structure is exactly what RLE exploits,
 and what a raw per-block array wastes.
@@ -58,23 +61,30 @@ medians over the sampled cubes across two regions):
 | `raw_u16` (one uint16 id per voxel) | 8,260 | 65,644 | 524,452 | 2 B/voxel x N³ |
 | `palette_raw` (12-bit index per voxel) | 8,256 | 65,640 | 524,448 | ~2 B/voxel (palette cost negligible) |
 | `rle` (palette-index + RLE, zlib) | **693** | **3,630** | **10,066** | runs, not voxels |
-| `lod8` (8³→1, zlib) | — | 1,345 | 6,373 | (N/8)³ cells |
-| `lod8_rle` | — | 1,294 | 3,156 | runs over the LOD grid |
-| `lod4` (4³→1, zlib) | — | — | 974 | (N/4)³ cells |
-| `lod4_rle` | — | — | 719 | runs at 4× resolution |
+| `lod8` (8³→1, k=8, palette-index + zlib) | — | — | **83** | (N/8)³ cells |
+| `lod8_rle` (k=8, RLE over LOD ids + zlib) | — | — | **232** | runs over the LOD grid |
+| `lod4` (4³→1, k=4, palette-index + zlib) | — | — | **325** | (N/4)³ cells |
+| `lod4_rle` (k=4, RLE over LOD ids + zlib) | — | — | **719** | runs at 4× resolution |
 
-(The 16³ medians are inflated by one cube that is 100% air, where RLE is 23 B;
-the 693 median is the realistic ground-band case with a long run-lengthed
-column. The worst ground-band 64³ was 37,947 B, still 14× smaller than raw.)
+(The 16³ medians are inflated by two all-air cubes, one per region, where RLE
+is 23 B; the 693 median is the realistic ground-band case with a long
+run-lengthed column. The worst ground-band 64³ was 37,947 B, still 14× smaller
+than raw. LOD columns are palette-index streams over the LOD ids, same shape as
+the `rle` column, so they are comparable to it; `lod8`/`lod4` are given only for
+64³ because a 32³ cube has no full 8³ cell — `k=8` needs `size >= 64`.)
 
-**Takeaway 1 — compression is the whole win, LOD is a second-order win.** RLE
-is **~50× smaller than raw** at 64³ (10 KB vs 524 KB). Adding a LOD on top
-saves another **~3–4×** (6.3 KB → 3.2 KB at lod8, 1.0 KB at lod4) *before* any
-run-length coding. So the owner's phrase is right in this narrow sense: **you
-cannot afford to carry the world at full resolution, and the only way to carry
-it is to compress it.** But note what the LOD actually is: it is the *same*
-policy as the current player-level answer (drop detail outward), just
-enforced by a data structure instead of by three hand-written summary calls.
+**Takeaway 1 — compression is the whole win; LOD is a second-order win and is
+not comparable to RLE in what it throws away.** RLE is **~50× smaller than raw**
+at 64³ (10 KB vs 524 KB). A true k=8 LOD (8³→1) is **~83 B** raw-zlib and
+**~232 B** with RLE — ~40× smaller than the RLE cube, because it keeps only the
+dominant id per 8³ cell (a 512-cell grid where most cells are a single block).
+But that is lossy: each 8³ cell keeps one id, so the LOD answer
+"contains X" is not the same as the RLE cube's list of ids. So the owner's
+phrase holds in this narrow sense: **you cannot afford to carry the world at
+full resolution, and the only way to carry it is to compress it.** And note
+what the LOD actually is: it is the *same* policy as the current player-level
+answer (drop detail outward), just enforced by a data structure instead of by
+three hand-written summary calls.
 
 ## 3. What the current read path costs (what the cube would replace)
 
@@ -86,7 +96,7 @@ All from source at this rev; counts, not estimates:
 | `entities` | `BotPlayer.getNearbyEntities(16.0)` | `level.getEntities` in a box **radius 16** around the bot, cached 40 ticks (`BotPlayer.java:621`) |
 | `voxel` | `BotPlayer.sampleLocalVoxel(VOXEL_HR=6, VOXEL_DOWN=1, VOXEL_UP=3)` | **13 × 5 × 13 = 845 cells**, 1-bit `blocksMotion()` flags, i.e. radius 6 horizontally and 5 layers tall, centred 1 below the feet — a *small, local* occupancy grid, cached 40 ticks (`BotPlayer.java:638-640`, `:642-668`) |
 | `surface_scan(r)` | `BotPlayer.surfaceScan` | (2r+1)² columns × up to **31** block reads each (r ≤ 16 → 1,089 columns, ~33 k reads worst case); keeps one surface y per (x,z) — it throws away everything above the top non-air block (`BotPlayer.java:973-1010`) |
-| `nearby_containers(r)` | block scan | (2r+1)³ reads |
+| `nearby_containers(r)` | block scan | (2r+1)³ reads, result **capped at 16** (`HttpApiServer.java:1541-1543`) |
 | L3 planner terrain line | `agent.py` `LOCAL_TERRAIN_RADIUS = 8`, `_local_terrain_summary` | 1 `blocks` cache read, **8 names + count**, one line, ~150 chars |
 
 Two corrections to the earlier draft: the voxel grid is **13×5×13 (845 cells),
@@ -107,7 +117,9 @@ near_blocks(r=8)=Acacia Woodx2, Cherry Leavesx2, ..., Oak Slabx2 (of 29 sampled)
 r=8 there are 17³ = 4,913 candidate positions, the bot's cache list holds 29,
 and the planner sees 8 *names*. The prompt that carries this line is
 **median 5,690 tokens** per L3 call (p95 6,114, n=2,157 real `prompt_eval_count`
-calls across `/tmp/eval-trial-logs`; plan calls ~3,550, exec calls ~5,700–6,100);
+calls across `/tmp/eval-trial-logs`; plan calls ~3,550, exec calls
+~5,700–6,100). These prompt statistics are **kept from the earlier count, not
+re-measured this round**;
 the terrain line is ~40 tokens of that. So the world-state line is
 **not** the prompt-cost driver — the prompt is mostly the skill/tool catalogue
 and history.
@@ -147,15 +159,16 @@ unless indexed. This is the design the owner's phrase names directly. It is
 cheap in bytes and *fits* — but it pays for the whole cube to answer a
 "find nearest X" question that touches a few hundred positions.
 
-**(B) Coarse-to-fine search over LOD levels (the octree idea, flat).** Keep a
-coarse LOD (e.g. `lod8`, 6.3 KB) and a full RLE cube (10 KB); search the coarse
-level for candidate cells that contain the target, then refine only those
-fine cells. For a **search** the coarse level is already a filter: "does this
-8³ cell contain any of X". Bytes: ~6.3 KB coarse + ~10 KB fine = ~16 KB worst
-case if both are carried, but a search **needs the fine bytes only for the
-cells that hit**. This is the design that matches the measured case (see
-section 6): when the hit is sparse the coarse pass finds a handful of cells
-and the fine pass decodes only those.
+**(B) Coarse-to-fine search over LOD levels (the octree idea, flat).** A
+true k=8 coarse map (8³→1) is 83 B raw-zlib / 232 B with RLE, and a full RLE
+cube is 10 KB; search the coarse level for candidate cells that contain the
+target, then refine only those fine cells. For a **search** the coarse level
+is already a filter: "does this 8³ cell contain any of X" — a per-target
+occupancy bitmap (512 bits, 12 B zlib) that is **not** the dominant-id LOD: a
+minority block in a cell is invisible to a dominant-id grid. Bytes: the coarse
+occupancy map is 12 B per target; the fine bytes are only the hit cells
+(1–11 of 512 coarse cells). This is the design that matches the measured case
+(see section 6). 
 
 **(C) Search-by-reading-the-encoding (no full decode).** The answer the
 current read path already gives (`surface_scan`: one surface y per column) is
@@ -175,21 +188,22 @@ cube" (3-D Chebyshev distance), done the coarse-to-fine way — a coarse 8³
 pass at lod8 that returns only the cells containing the target, then a full
 RLE decode of just the hit cells — against the full `rle` cube:
 
-| search | coarse zlib | fine bytes (hit cells) | total | full cube `rle` |
-|---|---:|---:|---:|---:|
-| `coal_ore`, region r.0.0, d = 8 | 65 B | 419 B (3 cells) | **484 B** | 37,947 B |
-| `oak_log`, region r.0.0, d = 3 | 55 B | 1,134 B (10 cells) | 1,189 B | 37,947 B |
-| `coal_ore`, region r.0.0, d = 3 | 70 B | 99 B (1 cell) | 169 B | 26,759 B |
-| `coal_ore`, region r.1.1, d = 29 | 23 B | 1,564 B (11 cells) | 1,587 B | 7,234 B |
-| `oak_log`, region r.1.1, d = 26 | 16 B | 368 B (3 cells) | 384 B | 10,066 B |
+Harness summary, per target (over the 8 sampled 64³ cubes, 6 with ground):
 
-Medians over the 9 nonzero hits in the two regions: **coarse 37 B, fine
-419 B, total 384 B** vs **full cube `rle` median 16,201 B** — the
-coarse-to-fine search costs **~42× fewer bytes** than carrying the full cube,
-because it
-decodes only the cells that can hold the target (1–11 of 512 coarse cells).
-The one 64³ cube where the target is absent (`diamond_ore` in three cubes)
-costs 0 fine bytes — the coarse pass alone answers "not here".
+| target | hits (cubes) | coarse zlib median | fine (RLE of hit cells) median | total median | vs full cube `rle` median 16,201 B |
+|---|---:|---:|---:|---:|---:|
+| `coal_ore` | 6 | 41 B | 419 B | **484 B** | ~33× |
+| `oak_log` | 3 | 37 B | 368 B | **384 B** | ~42× |
+
+The harness prints the per-target summary; pooling all 9 nonzero hits gives
+coarse median **41 B**, fine median **419 B**, total median **484 B** — vs the full cube
+`rle` median **16,201 B**, i.e. **~33× fewer bytes** on the pooled median, and
+only the cells that can hold the target are decoded (1–11 of 512 coarse
+cells). The hit cube of the harness summary: `oak_log` in r.1.1 [32,48,32]
+coarse 16 / fine 368 / total 384 against that cube's full RLE 10,066; the
+worst hit is `coal_ore` 1,587 B against its cube's RLE 7,234 B. **`diamond_ore`
+has no hit in any of the 8 sampled cubes** (the coarse pass answers "not here"
+and costs only the coarse map — 12 B — with 0 fine bytes).
 
 Caveat, honestly: the fine-byte column counts the RLE bytes of the decoded
 *hit cells* in the same encoding as the full cube's payload, so it is a
@@ -213,24 +227,29 @@ What the measurements support and what they do not:
   845 cells of 1-bit motion flags, 13×5×13). If a behaviour is going to carry
   "what is around" as data rather than as a text line, RLE is the only encoding
   that fits in a few KB.
-- A coarse-to-fine **search** is cheaper still: **384 B median** for the
-  nearest-target search in section 6 vs the 16 KB median full cube, and ~0 B
-  when the target is absent (the coarse pass says so).
-- LOD is cheap: lod8_rle is **3.2 KB for a 64³ cube** and lod4_rle is **719 B**.
-  A multi-resolution payload **in one response** would cost ~10 KB worst case
-  — under the 16,384-byte glasses body bound already in the spec (`g2 payload
-  bound`, live 12-19Z), for a *real capability* (a 64-block sphere instead of
-  a 29-block sample).
+- A coarse-to-fine **search** is cheaper still: **484 B pooled median**
+  (per target: `coal_ore` 484 B, `oak_log` 384 B) for the nearest-target search
+  in section 6 vs the 16 KB median full cube, and only ~12 B when the target is
+  absent (the coarse map says so).
+- LOD is cheap: true k=8 `lod8_rle` is **232 B** (k=8, 8³→1) and k=4
+  `lod4_rle` is **719 B**, for a 64³ cube (the earlier draft's 3.2 KB was k=2,
+  a 32³ grid, mislabelled lod8). A multi-resolution payload **in one response**
+  would cost ~10 KB worst case — under the 16,384-byte glasses body bound
+  already in the spec (`g2 payload bound`, live 12-19Z), for a *real
+  capability* (a 64-block sphere instead of a 29-block sample). The worst
+  ground 64³ cube RLE is 37,947 B, which does **not** fit the 16 KB payload
+  bound — so a single-cube response would need the 32³ cube (median 3.6 KB,
+  max 8.1 KB) or a coarse map, not the 64³ RLE.
 - The current alternative — `raw_u16`/`palette_raw` at 64³ — **does not fit**:
   524 KB is 32× the bound. Any world-cube feature in this product **must** be
   compressed before it is sent.
 
 **Not supported (why the idea is not a free win):**
-- **Compression is not resolution by itself.** The LOD saves 3–4× on top of
-  RLE; resolution is a *second* knob. The thing that makes a cube useful to
-  search code is **RLE + a known extent** (what does a cell mean, at what
-  resolution, compared to the bot's position). That is the design work, not the
-  compression.
+- **Compression is not resolution by itself.** A true k=8 LOD (8³→1) is
+  ~232 B with RLE, ~40× smaller than the RLE cube — but it is lossy: each 8³
+  cell keeps one id, so it cannot answer "which cells contain X" for a minority
+  block. The answer to that is a per-target occupancy map, not the dominant-id
+  LOD. Resolution is a *second* knob whose loss must be paid for per target.
 - **The consumer must be bot code, not the LLM.** The planner reads text. A
   10 KB binary cube in the prompt is ~2,500 tokens of opaque numbers; the
   current 8-name line is ~40 tokens and is *legible*. For the planner as it
@@ -257,8 +276,9 @@ cost/benefit does not pay there, and the planner reads text. The measurements
 *do* support following the owner's idea where **bot code is the consumer**:
 
 1. **Coarse-to-fine search is the shape to build (design B).** A coarse LOD
-   pass answers "which cells contain X" in ~40 B; only the hit cells are
-   decoded (~0.1–1.6 KB) — a 42× byte win over carrying the full cube. The
+   pass answers "which cells contain X" in ~12–40 B; only the hit cells are
+   decoded (~0.1–1.6 KB) — a ~33× byte win over carrying the full cube on the
+   pooled median. The
    natural first consumer is a behaviour that searches a wide region for a
    block id (the same question `WideSearch` answers with per-block radar
    probes, now answered from one compressed cube).
@@ -287,8 +307,9 @@ Encoding definitions are in the harness docstring; the `lod_*` encoders take
 the **dominant non-air id per cell** (mode), not a histogram — a histogram LOD
 is a different trade (more detail, more bytes) and is not measured here. The
 search case is the harness's `search` mode (targets: `coal_ore`, `oak_log`,
-`diamond_ore`; coarse pass = lod8 cells containing the target, fine bytes = the
-RLE decode of those cells).
+`diamond_ore`; coarse pass = a per-target occupancy bitmap at k=8 cells that
+contain the target, 12 B zlib when the target is absent, fine bytes = the RLE
+decode of the hit k=8 cells' full-res voxels).
 
 ## Production numbers, for the 2–4 week budget
 
