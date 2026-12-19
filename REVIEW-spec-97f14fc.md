@@ -29,69 +29,56 @@ The route now answers the **full search extent in one call**: `R` 1..1024
 or above 512 is that radius alone), the answer is per shell (nearest hit,
 bytes, time, unloaded cube count), the budgets are advertised as `bytes.plain`
 and `ms`, `MineBehavior` is named as the first consumer, the mask map is a
-separate opt-in resource, and there is a rare-target scenario and a 64 MB
-transient build ceiling with a 50 ms server-thread budget and a 400 ms hard
-cap.
+separate opt-in resource, and there is a rare-target scenario with a 64 MB
+transient build ceiling, a 50 ms server-thread budget and a 400 ms hard cap.
 
-## Blocker 1 — the nested-box cube counts are wrong, in the requirement and in the design table
+## Blocker 1 — the budget table's cube counts contradict its own column formula
 
-`spec.md:19-23` states "coarse mask bytes over the nested boxes
-32/64/128/256/512 = 1/1/8/64/512 cubes" and prices the rows at 164 B (32) +
-164 B (64) + 1.3 KB (128) + 10.5 KB (256) + 84 KB (512). The cube counts do
-not come from any box arithmetic:
+`design.md:107` heads the cube column `ceil(2s/64)^2` and the rows are
+1 / 1 / 8 / 64 / 512 at half-sides 32 / 64 / 128 / 256 / 512, with the
+whole-box row `:114` "512 cubes" and `spec.md:19-23` repeating
+"1/1/8/64/512 cubes". By that column's own formula the counts are
+**1 / 4 / 16 / 64 / 256** (the builder's corrected list), and by the exact
+floor((2s+1)/64)^2 form — the box is 2s+1 wide, so the origin's cube is
+included — they are **1 / 4 / 16 / 81 / 289** at s = 64/128/256/512
+(s=32 is 1 in every form: 65² is one 64-cube). No form gives 512. At s=128
+the table's 8 is 2× the formula's 4; s=256 4×; s=512 2× the whole-box 256.
+The 12 KB sparse figure also lands at 512 x 12 = 6,144 B and at 256 x 4 x 12
+= 12,288 B = 12 KB — the row itself quotes the 256 count. The worst case for
+the whole box is then 256 x 4 x 41 = 41,984 B = 41 KB on the headline, or
+289 x 4 x 41 = 47,396 B = 46 KB on the exact form, not 84 KB; and the
+`design.md:116` "12–84 KB honest range" moves with it.
 
-- A 64-block half-side square is (2·64+1)² = 129² blocks → ⌈129/64⌉² = 3 × 3 = **9**
-  64³ cubes, not 1.
-- The nested boxes at half-sides 32/64/128/256/512 (2s+1 wide, so the origin
-  cell is included) are **4 / 9 / 25 / 81 / 289** cubes by ⌈(2s+1)/64⌉²,
-  or **1 / 4 / 16 / 64 / 256** by the design's own ⌈2s/64⌉² headline (which
-  drops the +1 block). Neither is 1/1/8/64/512.
-- 512 is what a square of half-side 1024 (2s for s=512, 2048 wide) would give
-  at 16 × 16 = 256 cubes at the 512 row's own 1024-wide box; the 512 row is
-  16 × 16 = 256 cubes by the headline and 17 × 17 = 289 by the exact form —
-  never 512.
-- The pricing is consistent with the wrong counts: 8 × 4 × 41 = 1,312 B (1.3 KB),
-  64 × 4 × 41 = 10,496 B (10.5 KB), 512 × 4 × 41 = 83,968 B (84 KB) — all
-  "4 × the cube count × 41 B". With the right counts the same arithmetic gives
-  4 → 656 B, 9 → 1,476 B, 25 → 4,100 B, 81 → 13,284 B, 289 → 47,396 B (all
-  hit, zlib worst) or 1/4/16/64/256 → 164/656/2,624/10,496/41,984 B. "So
-  164 B (32) + 164 B (64) + …" then also needs the rows relabelled: 164 B is
-  the one-cube figure; it is right only for the headline's 1-cube 32 box.
+The requirement (`spec.md:19-23`), the table (`design.md:107-114`) and task
+2.8 must all use one formula and one set of counts; the 1/1/8/64/512 in all
+three is the stale count the builder's own note says was corrected, but the
+corrected list never landed.
 
-The same 1/1/8/64/512 appears in `design.md:107-114` and in the
-"budget table" bullet, so the fix is one formula everywhere: state the box
-formula, the cube counts it yields, and the pricing as count × 4 × rate.
+## Blocker 2 — the build-memory and time ceilings have no arithmetic behind them
 
-The 64 MB transient ceiling and the 50 ms / 400 ms numbers are not derived in
-the same paragraph; `design.md` §6/§7 must carry the arithmetic behind
-whichever figure it keeps (the exact-form 289-cube instance is 289 × 4 × 64 B
-= 74,000 B of plain bitmasks, still well under 64 MB; say where the ceiling
-comes from or lower it).
-
-## Blocker 2 — "512 cubes" is sized in the same unit the answer stores (a 64³ cube), and the ring sentences are written in the other unit (blocks)
-
-The requirement's ring wording ("the whole ring 128, 256 or 512 is covered, not
-just the first 64") and the new `design.md` §5 step 2 ("512-block ring") talk
-in block-radius while the per-cube counts count 64³ cubes. The two units must
-be named in the same sentence: a "ring of half-side 512" covers 17 × 17 = 289
-(≈16 × 16 = 256) 64³ cubes, and its mask bytes are 289 × 4 × rate, not
-"512 64³ cubes". The spec's own per-shell terms and the design's step-2
-"shell ring cube count" then agree with the formula in Blocker 1; a code
-reader who takes "512 cubes for the 512 ring" will size the cache at the
-block count.
+`design.md:117-123`: "≤ 64 MB transient for the 512 coarse cubes + fine hit
+cells at radius 512", "≤ 50 ms per call on the server thread ... 400 ms hard
+cap", "per-shell build ≤ 10 ms". The paragraph's per-cube figures top out at
+84 KB of zlib masks; the uncompressed form of the same count is 256 x 4 x
+64 B = 65,536 B (131,072 B on the stale 512 count), and the fine hit cells
+are handfuls of blocks — two orders under 64 MB. Nothing in the design derives
+64 MB, 50 ms or 10 ms; the research has no measured coarse-mask build time
+(only the 64³ search figures). Either derive the three numbers from the
+measured per-cube bytes and a stated read rate, or lower the ceilings to a
+derived value and mark the unmeasured one as a task-2.8 measurement.
 
 ## Blocker 3 — `MineBehavior` has no single "current `SEARCH_RADII` radius" to send
 
 `spec.md:78-79`: the caller issues one `world_query` "for its search extent —
 `MineBehavior` for the current `SEARCH_RADII` radius". At the rev
 `MineBehavior.java` has `SEARCH_RADII` as the distance ladder the async
-`BlockScanCursor` walks (64 → 1024), not one radius a caller holds at a
-given tick. The scenario (or the requirement) needs the quoted field and the
-rule: which ladder entry is the radius sent (the one reached now, the top, or
-only at a full-shell point), so "the hit position and escalation match the
-existing scan" can be checked against the async scan.
+`BlockScanCursor` walks (64 → 1024), not one radius a caller holds at a given
+tick. The scenario (or the requirement) needs the quoted field and the rule:
+which ladder entry is the radius sent (the one reached now, the top, or only
+at a full-shell point), so "the hit position and escalation match the existing
+scan" can be checked against the async scan.
 
-## Minor (non-blocking)
+## Non-blocking
 
 - `spec.md:12-13`: with an off-ladder supplied radius (`R=100`) the shells are
   32, 64, 100; `design.md` §5 step 2 lists only the ladder. One sentence with
@@ -99,16 +86,13 @@ existing scan" can be checked against the async scan.
 - `spec.md:26-31`: the mask-map response cap is not stated (the 16,384 B bound
   applies to the query answer); name the cap, and align the `truncated: true`
   wording with the query answer's 16,384 B bound.
-- `spec.md:19-24` "≤ 50 ms per call on the server thread (400 ms hard cap)":
-  duplicate the two numbers in `design.md` §6/§7 and give their derivation.
-- `spec.md:33-38`/tasks: "0 WIDE_SEARCH plans over 12–17 trials" is not
-  recorded in `docs/world-query/research.md` or anywhere in the tree at the
-  rev (`grep -rn WIDE_SEARCH` = 0 in docs); cite the trial log or drop the
-  count.
+- "0 WIDE_SEARCH plans over 12–17 trials" is not recorded in
+  `docs/world-query/research.md` or anywhere in the tree at the rev
+  (`grep -rn WIDE_SEARCH docs` = 0); cite the trial log or drop the count.
 - The `/egm-review` request is a process ask, not a change; the two-lens pass
   does not gate this delta.
 - Task 2.8's budget computation must derive the cube counts from the formula
-  above so 1/1/8/64/512 cannot survive into the table.
+  above so the table cannot disagree with the requirement again.
 
 ## Verified sound at the rev
 
