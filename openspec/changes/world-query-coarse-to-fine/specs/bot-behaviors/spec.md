@@ -16,15 +16,17 @@ each shell in the extent the nearest hit and the shell's own bytes, time and
 unloaded cube count — the whole ring 128, 256 or 512 is covered, not just the
 first 64. The work a call may do is fixed and advertised in the answer as
 `bytes.plain` and `ms` with the budgets over all 6 shells at 4 targets:
-coarse mask bytes 255 B (32) + 1.7 KB (64) + 12 KB (128) + 94 KB (256) +
-375 KB (512) of plain zlib masks — 12–41 B per 8³ cube measured, 12 B for an
-absent cube — with a ≤ 64 MB transient build memory ceiling and ≤ 50 ms per
-call on the server thread (400 ms hard cap). Two bounds apply: the
+coarse mask bytes over the nested boxes 32/64/128/256/512 = 1/1/8/64/512
+cubes — at most 4 × 41 B = 164 B per hit cube and 4 × 12 B = 48 B per cube
+without the target (12–41 B per 8³ cube measured), so 164 B (32) + 164 B
+(64) + 1.3 KB (128) + 10.5 KB (256) + 84 KB (512) worst case zlib, with a
+≤ 64 MB transient build memory ceiling and ≤ 50 ms per call on the server
+thread (400 ms hard cap). Two bounds apply: the
 **machine-readable query answer** (positions, distances, per-shell counters)
 is a compact JSON body of at most 16,384 bytes, and the **mask map** (the
 per-cube cache as a re-zipped, single-entry cache file, `/api/world_query/index`
 for a bounding box) is served as a separate opt-in resource whose size is the
-sum of the coarse cubes in the box (the 375 KB figure above); when a mask map
+sum of the coarse cubes in the box (the 84 KB figure above); when a mask map
 answer for a box exceeds the route's response cap it is reduced to the next
 coarser level and the answer says `truncated: true`. At most 8 target ids per
 call (more are rejected with 400). The route is an **observation** endpoint

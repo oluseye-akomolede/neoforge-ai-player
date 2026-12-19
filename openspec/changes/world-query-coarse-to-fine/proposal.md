@@ -57,11 +57,15 @@ by block, one tick at a time, for a long time.
   every 15 ticks within radius 12 of each bot. It is 2.5-D, surface only, and
   sparse; it is not the multi-level store.
 
-So the first consumer is **`WideSearchBehavior`'s block search**: the
-coarse-to-fine world query becomes the engine that answers "nearest block of
-id X from here, within radius R", and `WideSearchBehavior` calls it instead
-of sweeping cells. `MineBehavior`'s column search is **not** touched by this
-change (its deep-below-feet use is a different query; listed as a non-goal).
+So the first consumer is **`MineBehavior`'s block search** — the one the
+trials show actually searches: the 12-17 trial batch on `eval-b24817a`
+(craft_pickaxe ×5, mine_iron ×3, o1 ×2) contains **0 `WIDE_SEARCH`** plans;
+the `MINE` directives (`{"kind": "MINE", "target": "minecraft:stone",
+"count": "3"}`, then crafts) searched through `MineBehavior`'s budgeted
+`BlockScanCursor` loop. `MineBehavior` calls the query first for its current
+`SEARCH_RADII` radius and keeps the existing budgeted, resumable scan as
+its fallback; **`WideSearchBehavior`** is the second caller (shell ladder),
+same fallback. The planner and `terrain_blocks` are untouched.
 
 ## What the change does (this change: spec only, no code)
 
@@ -75,17 +79,17 @@ never sent to the planner. It fixes, in `design.md`:
 - the wire format and levels (coarse k=8 per-id occupancy bitmaps, optional
   k=4, fine RLE only of coarse-hit cells, zlib);
 - the query API (`world_query` on the mod HTTP API, synchronous, bounded);
-- byte and latency budgets per query, with the measured 64³ medians as the
-  reference;
+- byte and latency budgets for the whole search extent (128/256/512 as well
+  as 32/64), with the measured 64³ medians as the reference;
 - how a missing or unloaded chunk is answered (honest partial answer, never
-  a false "absent");
+  a false "absent"), including the rare-but-present target;
 - a rough estimate in days split by part (in `design.md` §9).
 
 ## Behaviour changes
 
 | | today | after |
 |---|---|---|
-| nearest-block search | cell-by-cell full-column sweep, 2,048 reads/tick, tens of thousands of ticks at radius 512 | a coarse map query + RLE of the coarse-hit cells: median 384 B, a few ms |
+| nearest-block search | cell-by-cell full-column sweep, 2,048 reads/tick, tens of thousands of ticks at radius 512 | one `world_query` over the full radius (all shells of `shellSequence` in one call): coarse mask + fine RLE of the hit cells; measured 384 B median / 1,587 B worst hit; radius 512 with 4 targets ≤ 84 KB of coarse masks and ≤ 50 ms |
 | answer when the chunk is not loaded | scans loaded chunks only, cannot tell "absent" from "unloaded" | the answer names the cells that were **not loaded**; an absence claim covers only loaded cells |
 | `WideSearchBehavior` path | the bot paths to each cell before scanning it | unchanged for the *found* block: the bot still paths to the reported position; the movement between cells is gone unless the query finds nothing and the behaviour falls back (design.md §8) |
 | planner prompt | no change | no change — the query returns an answer string, not a world summary |
@@ -96,8 +100,8 @@ never sent to the planner. It fixes, in `design.md`:
   top-down map.** Later consumers; the format is kept usable for them (the
   same coarse map and RLE cell payload can be rendered), but no rendering,
   no endpoint, no UI in this change.
-- **`MineBehavior`'s deep-column search** (below the feet) and
-  `terrain_blocks` — untouched.
+- **`terrain_blocks`** and the planner's `blocks`/`entities`/`voxel` refresh
+  — untouched. (`MineBehavior`'s block search IS a consumer, step 1 above.)
 - **Entities.** `WideSearchBehavior` entity scans (`search_type=entity`) stay
   on the existing code path; the query is block-id only.
 - **The planner.** No prompt change, no world summary anywhere.
