@@ -44,8 +44,9 @@ size; **two** of them are 100% air, one per region, distinct = 1) the 16³ cube
 has **6–43 distinct ids** (ground-only `statistics.median` 17.0; all-cubes
 sorted[n//2] 16), the 32³ cube **12–90** (median 29.5; 26), the 64³ cube
 **22–173** (median 43.0; 40) — the distinct count grows with the volume, so a
-single cube really does contain a long tail. (The harness prints both
-conventions in its distinct-id line: `statistics.median` over the 6 ground cubes
+single cube really does contain a long tail. (The harness prints the
+`sorted[n//2]` and `statistics.median` values for the all-cubes set and the
+ground-only `statistics.median`; the `statistics.median` over the 6 ground cubes
 is the figure quoted.) It is *sparse*: most of the volume is a
 handful of ids (air, stone, dirt, a surface block), with scattered logs,
 leaves, planks. This sparse, run-heavy structure is exactly what RLE exploits,
@@ -133,9 +134,9 @@ new; three well-trodden families:
   voxel engines like Goxel): a cube is subdivided into octants, empty octants
   collapse into one "empty" node, and a query descends only into occupied
   octants. This is the coarse-to-fine idea in tree form — the LOD is implicit
-  in the depth you stop at. A 64³ cube is a few KB because the empty and
-  uniform octants vanish; a "nearest X" search descends only the branches that
-  can contain X.
+  in the depth you stop at. Empty and uniform octants vanish (measured for
+  RLE: median 10 KB, worst 37,947 B at 64³ — see §5); a "nearest X" search
+  descends only the branches that can contain X.
 - **Sparse voxel DAGs (SVDAG, Kämpe et al. 2013)**: the same octree with
   identical sub-trees merged, which is the strongest compression (a 1024³
   scene in bytes) but needs a build step and is overkill for a 64³ chunk.
@@ -195,11 +196,11 @@ Harness summary, per target (over the 8 sampled 64³ cubes, 6 with ground):
 | `coal_ore` | 6 | 41 B | 419 B | **484 B** | ~33× |
 | `oak_log` | 3 | 37 B | 368 B | **384 B** | ~42× |
 
-The harness prints the per-target summary; pooling all 9 nonzero hits gives
-coarse median **41 B**, fine median **419 B**, total median **484 B** — vs the full cube
-`rle` median **16,201 B**, i.e. **~33× fewer bytes** on the pooled median, and
-only the cells that can hold the target are decoded (1–11 of 512 coarse
-cells). The hit cube of the harness summary: `oak_log` in r.1.1 [32,48,32]
+The harness prints the per-target summary; the pooled 9-hit median (method:
+`statistics.median` over the 9 nonzero hits) is coarse **37 B**, fine
+**368 B**, total **384 B** — vs the full cube `rle` median **16,201 B**, i.e.
+**~42× fewer bytes**, and only the cells that can hold the target are decoded
+(1–11 of 512 coarse cells). The hit cube of the harness summary: `oak_log` in r.1.1 [32,48,32]
 coarse 16 / fine 368 / total 384 against that cube's full RLE 10,066; the
 worst hit is `coal_ore` 1,587 B against its cube's RLE 7,234 B. **`diamond_ore`
 has no hit in any of the 8 sampled cubes** (the coarse pass answers "not here"
@@ -227,7 +228,7 @@ What the measurements support and what they do not:
   845 cells of 1-bit motion flags, 13×5×13). If a behaviour is going to carry
   "what is around" as data rather than as a text line, RLE is the only encoding
   that fits in a few KB.
-- A coarse-to-fine **search** is cheaper still: **484 B pooled median**
+- A coarse-to-fine **search** is cheaper still: **384 B pooled median**
   (per target: `coal_ore` 484 B, `oak_log` 384 B) for the nearest-target search
   in section 6 vs the 16 KB median full cube, and only ~12 B when the target is
   absent (the coarse map says so).
@@ -277,8 +278,8 @@ cost/benefit does not pay there, and the planner reads text. The measurements
 
 1. **Coarse-to-fine search is the shape to build (design B).** A coarse LOD
    pass answers "which cells contain X" in ~12–40 B; only the hit cells are
-   decoded (~0.1–1.6 KB) — a ~33× byte win over carrying the full cube on the
-   pooled median. The
+   decoded (0.2–1.6 KB across the 9 hits, median 368 B) — a ~42× byte win
+   over carrying the full cube on the pooled median (384 B vs 16,201 B). The
    natural first consumer is a behaviour that searches a wide region for a
    block id (the same question `WideSearch` answers with per-block radar
    probes, now answered from one compressed cube).
