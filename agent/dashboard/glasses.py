@@ -10,6 +10,11 @@ refresh. Its own live reads (mod status, players) run concurrently in worker
 threads, each bounded to 0.8 s, and are cached 30 s. Inventory and blocks are
 not read here at all: they are the observe tick's carried stock and retained
 block list, pushed into the snapshot each tick.
+
+Payload bound: every variable-length list or string is capped (sees.mobs
+grouped by type [{type,count}] top 5, sees.blocks top 5, players top 5 names
+sorted, inventory top 16 items, task 200 chars, view_text 300 chars), so the
+compact JSON body stays under 16,384 bytes for 5 bots.
 """
 
 from __future__ import annotations
@@ -22,6 +27,10 @@ TTL_S = 30.0           # live-read cache TTL (status, players)
 CALL_BOUND_S = 0.8     # per mod-call bound
 VIEW_CAP = 300         # view_text character cap
 BLOCKS_TOP_N = 5       # top few blocks by count in sees.blocks
+MOBS_TOP_N = 5         # top few mob types by count in sees.mobs
+PLAYERS_TOP_N = 5      # server.players / sees.players name cap
+INVENTORY_TOP_N = 16   # inventory item cap
+TASK_CAP = 200         # task character cap
 
 _app = None            # create_app() result (the glasses FastAPI app)
 _api_module = None     # the agent's `api` module
@@ -52,6 +61,7 @@ def _strip_inventory(rows):
 
     item is the namespaced id the mod reports; counts sum across stacks of
     the same item; sorted count descending then item ascending.
+    Capped at INVENTORY_TOP_N items (count descending then item ascending).
     """
     merged = {}
     for r in rows or []:
@@ -67,7 +77,7 @@ def _strip_inventory(rows):
         merged[item] = merged.get(item, 0) + count
     out = [{"item": k, "count": v} for k, v in merged.items()]
     out.sort(key=lambda r: (-r["count"], r["item"]))
-    return out
+    return out[:INVENTORY_TOP_N]
 
 
 # Public name for the observe tick (agent.py) to build the pushed glasses list.
@@ -94,21 +104,36 @@ def _top_blocks(blocks):
 
 
 def _mobs(entities):
-    """Hostile/neutral mob entities from the observe entity list.
+    """Mob entities from the observe entity list, grouped by type with a count.
 
     The mod reports {type, name, position, distance, health}; type is the
-    short id (e.g. "zombie"). Only living-type entities are listed as mobs;
-    players and items are not.
+    short id (e.g. "zombie"). Only living-type entities are counted as mobs;
+    items, orbs, arrows and players are not. Returns [{type, count}], at most
+    MOBS_TOP_N entries, sorted count descending then type ascending; the
+    per-entity name is dropped (payload bound).
     """
-    out = []
+    counts = {}
     for e in entities or []:
         if not isinstance(e, dict):
             continue
         t = str(e.get("type", ""))
         if not t or t in ("item", "experience_orb", "arrow", "player"):
             continue
-        out.append({"type": t, "name": e.get("name", "")})
-    return out
+        counts[t] = counts.get(t, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:MOBS_TOP_N]
+    return [{"type": k, "count": v} for k, v in ranked]
+
+
+def _cap_players(players):
+    """At most PLAYERS_TOP_N player names: sort, then take the first few."""
+    if not players:
+        return []
+    return sorted(str(p) for p in players)[:PLAYERS_TOP_N]
+
+
+def _cap_task(text):
+    """The plan instruction, capped at TASK_CAP characters."""
+    return str(text or "")[:TASK_CAP]
 
 
 def _pos(status, snapshot_pos=None):
@@ -250,8 +275,8 @@ def build_payload(api_mod, snap, now):
     # succeeded (a healthy mod answers every call in the window).
     status_ok = any(results.get("status:" + n + "_ok") for n in names)
     server_up = bool(status_ok) if names else False
-    players = _players_from(results.get("players"))
-    server = {"up": server_up, "players": players or []}
+    players = _cap_players(_players_from(results.get("players")))
+    server = {"up": server_up, "players": players}
 
     bots_out = []
     inventory_ts = []
@@ -260,7 +285,7 @@ def build_payload(api_mod, snap, now):
         b = bots_snap.get(name) or {}
         st = results.get("status:" + name) if server_up and results.get("status:" + name) else (b.get("status") or {})
         plan = b.get("plan") or {}
-        instr = plan.get("instruction") or ""
+        instr = _cap_task(plan.get("instruction"))
         steps = plan.get("steps") or []
         state = "busy" if (instr or steps) else "idle"
         # The tick pushes the glasses inventory as one triple under
@@ -286,7 +311,7 @@ def build_payload(api_mod, snap, now):
             "sees": {
                 "blocks": _top_blocks(b.get("sees_blocks") or b.get("blocks")),
                 "mobs": _mobs(b.get("entities") or []),
-                "players": players or [],
+                "players": list(players),
             },
             "inventory": _strip_inventory(inv),
             "inventory_ok": inv_ok,
@@ -318,7 +343,7 @@ def build_payload(api_mod, snap, now):
     status_line = _status_line(server_up, players, bots_out)
     players_line = ""
     if players:
-        players_line = "players: " + ", ".join(str(p) for p in players[:8])
+        players_line = "players: " + ", ".join(players)
     for bot in bots_out:
         bot["view_text"] = _view_text(bot, status_line, players_line)
 

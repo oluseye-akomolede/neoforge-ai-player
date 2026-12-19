@@ -514,6 +514,125 @@ class CacheAndInventoryTest(_GlassesTestBase):
 
 
 # ── 4.10 sees.blocks from observe data ──────────────────────────────────────
+# ── 6. payload bound ─────────────────────────────────────────────────────────
+class PayloadBoundTest(_GlassesTestBase):
+    def _crowded_bot(self, i):
+        """60+ mobs (50 of one type), 200 retained blocks, 40 players,
+        40 carried items, a 1000-char task."""
+        entities = [{"type": "zombie", "name": "Zombie"} for _ in range(50)]
+        entities += [{"type": "skeleton", "name": "Skeleton"} for _ in range(6)]
+        entities += [{"type": t, "name": t.title()} for t in (
+            "creeper", "spider", "enderman", "witch", "slime", "drowned",
+            "husk", "phantom")]
+        blocks = ([{"id": f"minecraft:stone", "block": "Stone"}] * 120
+                  + [{"id": f"minecraft:block_{j}", "block": f"Block {j}"}
+                     for j in range(80) for _ in range(1)])
+        inv = [{"item": f"minecraft:item_{j:02d}", "count": 40 - j}
+               for j in range(40)]
+        return {"entities": entities, "blocks": blocks,
+                "glasses_inventory": {"inventory": inv, "inventory_ok": True,
+                                      "inventory_ts": 3000.0},
+                "plan": {"instruction": ("Dig a very long tunnel " * 50)[:1000],
+                         "steps": ["a"], "step_idx": 0}}
+
+    def test_crowded_snapshot_stays_under_the_size_bound(self):
+        import json
+        api = _FakeApi()
+        api._players = [f"Player{i:02d}" for i in range(40)]
+        glasses.reset_for_tests(api)
+        for i in range(5):
+            bot = self._crowded_bot(i)
+            _seed_bot(f"Bot{i}", entities=bot["entities"],
+                      sees_blocks=bot["blocks"],
+                      glasses_inventory=bot["glasses_inventory"],
+                      plan=bot["plan"])
+        glasses._clock = lambda: 3000.0
+        out = glasses.build_payload(api, shared_state.snapshot(), 3000.0)
+        body = json.dumps(out, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self.assertLessEqual(len(body), 16384)
+        self.assertEqual(len(out["bots"]), 5)
+        self.assertLessEqual(len(out["server"]["players"]), 5)
+        self.assertEqual(out["server"]["players"],
+                         sorted(out["server"]["players"]))
+        self.assertEqual(out["server"]["players"],
+                         [f"Player{i:02d}" for i in range(5)])
+        for b in out["bots"]:
+            self.assertLessEqual(len(b["sees"]["mobs"]), 5)
+            self.assertLessEqual(len(b["sees"]["blocks"]), 5)
+            self.assertLessEqual(len(b["sees"]["players"]), 5)
+            self.assertEqual(b["sees"]["players"], out["server"]["players"])
+            self.assertLessEqual(len(b["inventory"]), 16)
+            self.assertLessEqual(len(b["task"]), 200)
+            self.assertLessEqual(len(b["view_text"]), 300)
+            self.assertTrue(b["task"].startswith("Dig a very long tunnel"))
+            # top of the caps: mobs by count then type, blocks by count,
+            # inventory by count then item
+            self.assertEqual(b["sees"]["mobs"][0], {"type": "zombie", "count": 50})
+            self.assertEqual(b["sees"]["mobs"][1], {"type": "skeleton", "count": 6})
+            self.assertEqual(len(b["sees"]["mobs"]), 5)
+            self.assertEqual(b["sees"]["blocks"][0],
+                             {"block": "minecraft:stone", "count": 120})
+            self.assertEqual(b["inventory"][0],
+                             {"item": "minecraft:item_00", "count": 40})
+            self.assertEqual(b["inventory"][-1],
+                             {"item": "minecraft:item_15", "count": 25})
+
+    def test_mobs_grouped_by_type_with_count_top_5_sorted(self):
+        entities = ([{"type": "zombie", "name": f"Z{i}"} for i in range(50)]
+                    + [{"type": "skeleton", "name": "Sk"} for _ in range(3)]
+                    + [{"type": "creeper", "name": "Cr"} for _ in range(3)]
+                    + [{"type": "spider", "name": "Sp"}, {"type": "witch", "name": "Wi"},
+                       {"type": "slime", "name": "Sl"}, {"type": "husk", "name": "Hu"}]
+                    + [{"type": "item", "name": "Stick"}, {"type": "player", "name": "Ann"}])
+        out = glasses._mobs(entities)
+        self.assertEqual(out, [
+            {"type": "zombie", "count": 50},
+            {"type": "creeper", "count": 3},
+            {"type": "skeleton", "count": 3},
+            {"type": "husk", "count": 1},
+            {"type": "slime", "count": 1},
+        ])
+        for row in out:
+            self.assertEqual(sorted(row), ["count", "type"])
+        self.assertEqual(out, glasses._mobs(entities))   # deterministic
+        self.assertEqual(glasses._mobs(
+            [{"type": "zombie", "name": "Z"} for _ in range(50)]
+            + [{"type": "skeleton", "name": "Sk"} for _ in range(3)]), [
+            {"type": "zombie", "count": 50}, {"type": "skeleton", "count": 3}])
+
+    def test_unbounded_lists_are_capped_not_truncated_silently(self):
+        # 40 distinct mob types, 40 distinct items, 40 players -> top caps,
+        # stable order, and the caps are global maxima (nothing lifts them).
+        api = _FakeApi()
+        api._players = [f"P{i:02d}" for i in range(40)]
+        glasses.reset_for_tests(api)
+        _seed_bot("Bot", entities=[{"type": f"mob{i:02d}", "name": "x"}
+                                   for i in range(40)],
+                  glasses_inventory={"inventory": [
+                      {"item": f"minecraft:i{j:02d}", "count": 40 - j}
+                      for j in range(40)], "inventory_ok": True,
+                      "inventory_ts": 3000.0},
+                  plan={"instruction": "t" * 500, "steps": ["a"], "step_idx": 0})
+        glasses._clock = lambda: 3000.0
+        out = glasses.build_payload(api, shared_state.snapshot(), 3000.0)
+        self.assertEqual(glasses.MOBS_TOP_N, 5)
+        self.assertEqual(glasses.BLOCKS_TOP_N, 5)
+        self.assertEqual(glasses.PLAYERS_TOP_N, 5)
+        self.assertEqual(glasses.INVENTORY_TOP_N, 16)
+        self.assertEqual(glasses.TASK_CAP, 200)
+        bot = out["bots"][0]
+        self.assertEqual(len(bot["sees"]["mobs"]), 5)
+        self.assertEqual([m["type"] for m in bot["sees"]["mobs"]],
+                         [f"mob{i:02d}" for i in range(5)])
+        self.assertEqual(len(bot["inventory"]), 16)
+        self.assertEqual(bot["inventory"][0]["item"], "minecraft:i00")
+        self.assertEqual(len(out["server"]["players"]), 5)
+        self.assertEqual(len(bot["task"]), 200)
+        again = glasses.build_payload(api, shared_state.snapshot(), 3000.0)
+        self.assertEqual(json.dumps(out, sort_keys=True),
+                         json.dumps(again, sort_keys=True))
+
+
 class SeesBlocksTest(_GlassesTestBase):
     def test_blocks_come_from_observe_without_a_blocks_call(self):
         api = _FakeApi()
