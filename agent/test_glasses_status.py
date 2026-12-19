@@ -784,3 +784,25 @@ class ObserveTickPushTest(_GlassesTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlayersSortThenCapTest(_GlassesTestBase):
+    """Unsorted player names: the cap keeps the first 5 of the SORTED list.
+
+    Both fixtures above feed pre-sorted names, so dropping sorted() from
+    _cap_players survived them (reviewer M6). This fixture is unsorted.
+    """
+
+    def test_unsorted_players_are_sorted_before_the_cap(self):
+        api = _FakeApi()
+        api._players = ["Zed", "Alice", "Mallory", "Bob", "Eve", "Trudy"]
+        glasses.reset_for_tests(api)
+        _seed_bot("Bot", plan={"instruction": "idle", "steps": ["idle"],
+                               "step_idx": 0})
+        glasses._clock = lambda: 3000.0
+        out = glasses.build_payload(api, shared_state.snapshot(), 3000.0)
+        self.assertEqual(out["server"]["players"],
+                         ["Alice", "Bob", "Eve", "Mallory", "Trudy"])
+        self.assertEqual(out["bots"][0]["sees"]["players"],
+                         ["Alice", "Bob", "Eve", "Mallory", "Trudy"])
+        self.assertNotIn("Zed", out["server"]["players"])
