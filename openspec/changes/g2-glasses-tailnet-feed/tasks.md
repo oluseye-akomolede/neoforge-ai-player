@@ -13,14 +13,15 @@ manifests or touch pods.
 
 ## 2. Manifest annotation (after spec PASS)
 
-- [ ] 2.1 Expose the `aibot-glasses` Service on the tailnet per namespace:
+- [x] 2.1 Expose the `aibot-glasses` Service on the tailnet per namespace:
       prod `tailscale.com/expose: "true"` + `tailscale.com/hostname:
       aibot-glasses`; test `tailscale.com/expose: "true"` +
       `tailscale.com/hostname: aibot-glasses-test`. Ports/selector unchanged
       (5001 only).
-- [ ] 2.2 Hostnames carried per namespace so applying one cannot rename the
+- [x] 2.2 Hostnames carried per namespace so applying one cannot rename the
       other.
-- [ ] 2.3 Manifest reviewed and PASSed; reviewed sha sent to the lead.
+- [x] 2.3 Manifest reviewed and PASSed; reviewed sha sent to the lead
+      (REVIEW-manifest-aed35f5.md at 176b126; sent 12-19 17:02Z).
 
 ## 3. Lead applies and verifies (not the builder)
 
