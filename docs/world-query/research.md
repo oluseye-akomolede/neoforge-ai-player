@@ -177,10 +177,14 @@ a *lossy* compression to 2.5-D; the cube idea is its 3-D upgrade. A third
 design is to keep the current 2.5-D column store and add a 3-D slab only where
 a search needs it: query the column store for candidate (x,z) columns, read
 the surface block, and only on a miss read the slab below. Bytes: the column
-row is ~10 B; the slab is the current-range cube. This is the cheapest design
-when the target is a *surface* block, which most mined blocks are; it is the
-upgrade path from the `(x, z, dimension)` terrain table rather than a new
-structure.
+row is ~10 B; the slab is the current-range cube. Its limit is stated plainly:
+the column store holds **one surface y per column**, so this design answers
+surface-block targets only. Two of the three targets in our own search case
+(`coal_ore`, `diamond_ore`) are **underground**, and it misses them until it
+reads a slab — at which point it costs what design B costs. The doc makes no
+claim about what fraction of mined blocks are surface blocks; the harness
+measures no mining. What C does buy is an upgrade path from the `(x, z,
+dimension)` terrain table rather than a new structure.
 
 ## 6. Measured bytes for a search case
 
@@ -191,20 +195,43 @@ RLE decode of just the hit cells — against the full `rle` cube:
 
 Harness summary, per target (over the 8 sampled 64³ cubes, 6 with ground):
 
-| target | hits (cubes) | coarse zlib median | fine (RLE of hit cells) median | total median | vs full cube `rle` median 16,201 B |
+| target | hits (cubes) | coarse zlib median | fine (RLE of hit cells) median | total median |
+|---|---:|---:|---:|---:|
+| `coal_ore` | 6 | 41 B | 419 B | **484 B** |
+| `oak_log` | 3 | 37 B | 368 B | **384 B** |
+
+Per-cube ratios (each hit's search total against **that cube's own** `rle`,
+the honest comparison; a ratio against the pooled 16,201 B cube median
+would mix cubes):
+
+| cube | target | hit cells | search total | cube `rle` | ratio |
 |---|---:|---:|---:|---:|---:|
-| `coal_ore` | 6 | 41 B | 419 B | **484 B** | ~33× |
-| `oak_log` | 3 | 37 B | 368 B | **384 B** | ~42× |
+| r.0.0 [192,48,192] | `coal_ore` | 1 | 169 B | 26,759 B | 158.3× |
+| r.0.0 [368,48,368] | `oak_log` | 1 | 188 B | 16,201 B | 86.2× |
+| r.0.0 [32,48,32] | `coal_ore` | 3 | 484 B | 37,947 B | 78.4× |
+| r.0.0 [368,48,368] | `coal_ore` | 1 | 223 B | 16,201 B | 72.7× |
+| r.1.1 [32,48,32] | `coal_ore` | 1 | 257 B | 10,066 B | 39.2× |
+| r.0.0 [32,48,32] | `oak_log` | 10 | 1,189 B | 37,947 B | 31.9× |
+| r.1.1 [32,48,32] | `oak_log` | 3 | 384 B | 10,066 B | 26.2× |
+| r.1.1 [368,48,368] | `coal_ore` | 5 | 677 B | 4,684 B | 6.9× |
+| r.1.1 [192,48,192] | `coal_ore` | 11 | 1,587 B | 7,234 B | 4.6× |
+
+Median **39.2×**, worst **4.6×** (r.1.1 [192,48,192] `coal_ore`, 11 hit
+cells: 1,587 B against a 7,234 B cube). The search total (coarse plus
+fine) is what the search sends; an absent target pays only the 12 B coarse
+map.
 
 The harness prints the per-target summary; the pooled 9-hit median (method:
 `statistics.median` over the 9 nonzero hits) is coarse **37 B**, fine
-**368 B**, total **384 B** — vs the full cube `rle` median **16,201 B**, i.e.
-**~42× fewer bytes**, and only the cells that can hold the target are decoded
-(1–11 of 512 coarse cells). The hit cube of the harness summary: `oak_log` in r.1.1 [32,48,32]
-coarse 16 / fine 368 / total 384 against that cube's full RLE 10,066; the
-worst hit is `coal_ore` 1,587 B against its cube's RLE 7,234 B. **`diamond_ore`
-has no hit in any of the 8 sampled cubes** (the coarse pass answers "not here"
-and costs only the coarse map — 12 B — with 0 fine bytes).
+**368 B**, total **384 B**, and only the cells that can hold the target are
+decoded (1–11 of 512 coarse cells). The byte win is the per-cube table's:
+median **39.2×**, worst **4.6×**. The hit cube of the harness summary:
+`oak_log` in r.1.1 [32,48,32] coarse 16 / fine 368 / total 384 against that
+cube's full RLE 10,066 (26.2×); the worst hit is `coal_ore` 1,587 B against
+its cube's RLE 7,234 B. **`diamond_ore` has no hit in any of the 8 sampled
+cubes** (the coarse pass answers "not here" and costs only the coarse map —
+12 B — with 0 fine bytes). Pairing the pooled search median with the
+median full cube would mix cubes; the per-cube table does not.
 
 Caveat, honestly: the fine-byte column counts the RLE bytes of the decoded
 *hit cells* in the same encoding as the full cube's payload, so it is a
@@ -223,15 +250,20 @@ The owner's idea, translated into this codebase:
 What the measurements support and what they do not:
 
 **Supported (the win is real, for code that searches):**
-- A compressed cube is **~50× smaller than raw** and **~5–50× smaller than
-  the voxel grid** the bot already computes each 40 ticks (`cachedVoxel`,
-  845 cells of 1-bit motion flags, 13×5×13). If a behaviour is going to carry
-  "what is around" as data rather than as a text line, RLE is the only encoding
-  that fits in a few KB.
+- A compressed cube is **~50× smaller than raw** (`rle` 64³ median 10,066 B vs
+  `u16_raw` 524,452 B). It is *not* smaller than the local voxel grid the bot
+  already computes each 40 ticks (`cachedVoxel`, `BotPlayer.java:642-668`):
+  that grid is 13×5×13 = 845 **bits**, about 106 B — far smaller than any cube
+  encoding — because it holds motion flags only (can the bot step there or
+  not), no block ids. It cannot answer "where is block X", so it is not the
+  same query; the cube's win is block ids over a region, measured against raw.
+  If a behaviour is going to carry "what is around" as **ids** rather than as
+  a text line, RLE is the only measured encoding that fits in a few KB.
 - A coarse-to-fine **search** is cheaper still: **384 B pooled median**
   (per target: `coal_ore` 484 B, `oak_log` 384 B) for the nearest-target search
-  in section 6 vs the 16 KB median full cube, and only ~12 B when the target is
-  absent (the coarse map says so).
+  in section 6, **39.2×** the cube's own RLE at the median and still **4.6×**
+  at the worst hit, and only ~12 B when the target is absent (the coarse map
+  says so).
 - LOD is cheap: true k=8 `lod8_rle` is **232 B** (k=8, 8³→1) and k=4
   `lod4_rle` is **719 B**, for a 64³ cube (the earlier draft's 3.2 KB was k=2,
   a 32³ grid, mislabelled lod8). A multi-resolution payload **in one response**
@@ -277,16 +309,18 @@ cost/benefit does not pay there, and the planner reads text. The measurements
 *do* support following the owner's idea where **bot code is the consumer**:
 
 1. **Coarse-to-fine search is the shape to build (design B).** A coarse LOD
-   pass answers "which cells contain X" in ~12–40 B; only the hit cells are
-   decoded (0.2–1.6 KB across the 9 hits, median 368 B) — a ~42× byte win
-   over carrying the full cube on the pooled median (384 B vs 16,201 B). The
+   pass answers "which cells contain X" in ~16–70 B on the 9 hit cubes (~12 B when absent); only the hit cells are
+   decoded (0.1–1.6 KB across the 9 hits, median 368 B) — **4.6× to 158×**
+   fewer bytes than carrying the same cube (median **39.2×**). The
    natural first consumer is a behaviour that searches a wide region for a
    block id (the same question `WideSearch` answers with per-block radar
    probes, now answered from one compressed cube).
-2. **Start from the 2.5-D column store, not a new cube (design C).** The
-   terrain DB already keeps one surface y per column; most mined blocks are
-   surface blocks. A behaviour search that queries the column store first and
-   reads a 3-D slab only on a miss is the smallest step that uses the owner's
+2. **Start from the 2.5-D column store only where the target is a surface
+   block (design C).** The terrain DB keeps one surface y per column, so it
+   answers surface targets only: `coal_ore` and `diamond_ore` in our own case
+   are underground and are missed until a slab is read. Where the target
+   *is* a surface block, querying the column store first and reading a 3-D
+   slab only on a miss is the smallest step that uses the owner's
    compression-as-resolution idea without a new world-cube format.
 3. **If a cube is built, it is a behaviour-side artefact, not a prompt
    artefact.** The binary payload (RLE+LOD, ~1–10 KB, or ~0.5 KB per search)
