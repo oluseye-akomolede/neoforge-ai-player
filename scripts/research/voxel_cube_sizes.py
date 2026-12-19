@@ -23,6 +23,7 @@ Prints one JSON object per cube and a summary.
 import json
 import struct
 import sys
+import time
 import zlib
 from collections import Counter
 
@@ -248,19 +249,111 @@ def enc_lod_rle(ids, size, k):
     return len(zlib.compress(bytes(str(runs), "utf-8"), 6))
 
 
+def nearest_hit(ids, size, target):
+    """Chebyshev-nearest hit of `target` (exact id) from the cube's centre.
+
+    Returns None when the cube holds no hit. A hit is a point; the search
+    case is "the nearest one" because that is what a bot asks ("where is the
+    nearest X")."""
+    c = size // 2
+    best = None
+    for dx in range(size):
+        for dz in range(size):
+            for dy in range(size):
+                i = (dx * size + dz) * size + dy
+                if ids[i] != target:
+                    continue
+                d = max(abs(dx - c), abs(dy - c), abs(dz - c))
+                if best is None or d < best[0]:
+                    best = (d, (dx, dy, dz))
+    return best
+
+
+def search_sizes(ids, size, target, k=8):
+    """Design B vs the full 64^3 RLE cube for "nearest `target` within 64".
+
+    Coarse pass: the k^3 LOD (k^3 -> 1 cell, dominant non-air id) as a
+    presence map over one id — the cells whose coarse cell equals target
+    PLUS the cells of any other id? No: a coarse cell is a single dominant
+    id, so a target that is a minority block in a cell is NOT found by it.
+    The honest coarse map is "cells whose k^3 block set CONTAINS target",
+    i.e. a per-id occupancy bit at the coarse resolution. That is what is
+    measured here: a coarse bool map (size/k)^3, bit-packed, zlib.
+    Then the fine pass is the full RLE of ONLY the hit coarse cells (k^3
+    cells at full resolution) until the nearest is found: the hit cell of
+    the coarse map at the nearest coarse distance, plus the ring of coarse
+    cells at <= that distance (ties), because a coarse hit may be at the far
+    corner of its cell and a nearer fine hit may sit in the next ring.
+    Returns dict with coarse bytes, hit-cell count, fine bytes, total."""
+    cells = size // k
+    bit = bytearray((cells ** 3 + 7) // 8)
+    for cx in range(cells):
+        for cz in range(cells):
+            for cy in range(cells):
+                found = False
+                for dx in range(k):
+                    if found:
+                        break
+                    for dz in range(k):
+                        if found:
+                            break
+                        for dy in range(k):
+                            if ids[((cx * k + dx) * size + cz * k + dz) * size + (cy * k + dy)] == target:
+                                found = True
+                                break
+                if found:
+                    n = (cx * cells + cz) * cells + cy
+                    bit[n >> 3] |= 1 << (n & 7)
+    coarse_plain = bytes(bit)
+    coarse_z = len(zlib.compress(coarse_plain, 6))
+    c = cells // 2
+    hits = [n for n in range(cells ** 3) if coarse_plain[n >> 3] >> (n & 7) & 1]
+    if not hits:
+        return {"coarse_plain": len(coarse_plain), "coarse_z": coarse_z,
+                "hit_cells": 0, "fine_cells": 0, "fine_rle": 0,
+                "total": coarse_z}
+    def coarse_cheb(n):
+        cx, rest = divmod(n, cells * cells)
+        cz, cy = divmod(rest, cells)
+        return max(abs(cx - c), abs(cz - c), abs(cy - c))
+    dmin = min(coarse_cheb(n) for n in hits)
+    # the ring(s) at <= dmin: a coarse hit can be at its cell's far corner,
+    # so a finer hit one ring farther in could be nearer. Take ring dmin only
+    # (design B step 1), and the fine bytes of those cells' full-res RLE.
+    ring = [n for n in hits if coarse_cheb(n) == dmin]
+    fine = []
+    for n in ring:
+        cx, rest = divmod(n, cells * cells)
+        cz, cy = divmod(rest, cells)
+        for dx in range(k):
+            for dz in range(k):
+                for dy in range(k):
+                    fine.append(ids[((cx * k + dx) * size + cz * k + dz) * size + (cy * k + dy)])
+    fine_rle = enc_rle(fine) if fine else 0
+    return {"coarse_plain": len(coarse_plain), "coarse_z": coarse_z,
+            "hit_cells": len(ring), "fine_cells": len(ring) * k ** 3,
+            "fine_rle": fine_rle, "total": coarse_z + fine_rle,
+            "dmin_coarse": dmin}
+
+
 def measure(ids, size):
-    return {
+    t0 = time.perf_counter()
+    rle = enc_rle(ids)
+    rle_ms = round((time.perf_counter() - t0) * 1000, 1)
+    r = {
         "size": size,
         "u16_raw": enc_raw_u16(ids),
         "palette_raw": enc_raw_palette(ids),
-        "rle": enc_rle(ids),
+        "rle": rle,
         "lod8": enc_lod(ids, size, 2) if size >= 32 else None,
         "lod8_rle": enc_lod_rle(ids, size, 2) if size >= 32 else None,
         "lod4": enc_lod(ids, size, 4) if size >= 64 else None,
         "lod4_rle": enc_lod_rle(ids, size, 4) if size >= 64 else None,
         "distinct": len(set(ids)),
         "nonair": sum(1 for x in ids if x not in AIR),
+        "rle_ms": rle_ms,   # enc_rle only (palette build + RLE + zlib)
     }
+    return r
 
 
 def main(paths):
@@ -285,6 +378,18 @@ def main(paths):
                 r = measure(ids, size)
                 r["region"] = p.split("/")[-1]
                 r["origin"] = [x0, 48, z0]
+                if size == 64:
+                    # the search case: nearest diamond_ore / oak_log in the cube
+                    # (exact ids; a name the logs name; "oak_log" covers the
+                    # natural trunk block). Measured, not estimated.
+                    for target in ("minecraft:diamond_ore", "minecraft:coal_ore",
+                                   "minecraft:oak_log"):
+                        hit = nearest_hit(ids, size, target)
+                        r["search:" + target.split(":")[1]] = (
+                            {"hit": bool(hit),
+                             "cheb_dist": hit[0] if hit else None,
+                             **search_sizes(ids, size, target)}
+                        )
                 results.append(r)
     for r in results:
         print(json.dumps(r))
@@ -296,6 +401,27 @@ def main(paths):
             if vals:
                 print("size=%d %-12s min=%d median=%d max=%d" % (
                     size, key, min(vals), sorted(vals)[len(vals) // 2], max(vals)))
+    for key in ("rle_ms",):
+        vals = [r.get(key) for r in results if r.get(key) is not None]
+        if vals:
+            print("%-12s min=%.1f median=%.1f max=%.1f (ms, enc_rle only, per cube)" % (
+                key, min(vals), sorted(vals)[len(vals) // 2], max(vals)))
+    for target in ("diamond_ore", "coal_ore", "oak_log"):
+        rows = [r["search:" + target] for r in results
+                if r["size"] == 64 and r.get("search:" + target, {}).get("hit")]
+        if not rows:
+            print("search %-12s no hits in any sampled cube" % target)
+            continue
+        tots = sorted(r["total"] for r in rows)
+        coarse = sorted(r["coarse_z"] for r in rows)
+        fine = sorted(r["fine_rle"] for r in rows)
+        full = sorted(r["rle"] for r in results if r["size"] == 64 and
+                      r.get("search:" + target, {}).get("hit"))
+        print("search %-12s n=%d coarse_z median=%d fine_rle median=%d total median=%d"
+              " vs full cube rle median=%d" % (
+                  target, len(rows), coarse[len(coarse) // 2],
+                  fine[len(fine) // 2], tots[len(tots) // 2],
+                  full[len(full) // 2] if full else -1))
 
 
 if __name__ == "__main__":
