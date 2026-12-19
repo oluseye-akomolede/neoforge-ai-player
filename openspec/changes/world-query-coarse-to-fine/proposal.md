@@ -3,7 +3,8 @@
 ## Why
 
 The owner picked **design 1 (coarse-to-fine)** on 17:36Z 12-19 from
-`docs/world-query/research.md` (reviewer PASS at 4cf991d, errata 61ef02a).
+`docs/world-query/research.md` (reviewer PASS at 49612a2, review 2aeb80b;
+post-PASS errata at 4cf991d and 61ef02a).
 The bots' own code should search a compressed, multi-level view of the world:
 coarse levels first, fine detail fetched only where a coarse cell can hold
 the target. The planner is not the consumer — it never gets a world summary;
@@ -35,9 +36,11 @@ by block, one tick at a time, for a long time.
   XZ cells, each assigned round-robin to a bot (`bot (i % bot_count)`), and in
   each cell a **full Y column scan**, one block-state read per position, budget
   **2,048 reads per tick** (`BLOCKS_PER_TICK`, `:85`, loop `:277`). At radius
-  512 a cell is 16 × 16 × 384 = 98,304 reads ≈ 48 ticks per cell; the whole
-  radius-512 disc is 4,096 cells ≈ 2.8 million ticks of server work (coarse
-  estimate; the behaviour also paths the bot between cells). Shells escalate
+  512 a cell is 16 × 16 × 384 = 98,304 reads ≈ 48 ticks per cell. `cellsFor`
+  (`:174-184`) lays out a **square** of 16×16 cells, not a disc: (2·512 + 1)
+  / 16 rounded up = 65 per side → **65 × 65 = 4,225 cells** ≈ 202,800 ticks
+  ≈ 0.2 million ticks of scan work (coarse estimate; the behaviour also paths
+  the bot between cells). Shells escalate
   `32 → 64 → 128 → 256 → 512` (supplied radius is the starting shell, 512
   ceiling). Blocks are matched by `fuzzyMatch` (substring, ore-variant, edit
   distance); notable blocks are recorded into `ProgressReport` scan data.
@@ -107,7 +110,7 @@ never sent to the planner. It fixes, in `design.md`:
   `while (blocksThisTick < BLOCKS_PER_TICK && !cellScanDone)`;
   `:280-282` `level.getBlockState(pos)` (called twice per position) and
   `BuiltInRegistries.BLOCK.getKey(...)` per non-air position;
-  `fuzzyMatch` `:469`.
+  `fuzzyMatch` `:464`.
 - `WideSearchBehavior.java:49` `SHELL_RADII = {32, 64, 128, 256, 512, 1024}`;
   `:50` `CELL_SIZE = 16`; `shellSequence` `:450-463` (supplied radius first,
   then ladder values up to the ceiling).

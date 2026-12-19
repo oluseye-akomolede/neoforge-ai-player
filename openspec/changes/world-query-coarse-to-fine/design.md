@@ -20,15 +20,24 @@ Server side, mod side (Minecraft process). No new database, no new service.
 
 **Per chunk, built lazily the first time a radius covers part of it:**
 
-| layer | resolution | contents | bytes / chunk (16×16×384) |
-|---|---|---|---|
-| `coarse8` | 8×8×8 cells (2×2×2 per chunk) | one 64-bit occupancy mask **per target id** | 8 B per target id |
-| `coarse4` (optional) | 4×4×4 cells (4×4×4 per chunk) | one 64-bit occupancy mask per target id | 64 B per target id |
-| `rle` | 1×1×1 | palette ids + RLE (existing measured encoding) | ~10 KB median per 64³ cube, worst 37,947 |
+A chunk is 16×16×384 = 98,304 positions = 12 sections of 16³. The coarse
+layers are per **cube**, not per chunk — a chunk is cut into 2×2×24 =
+48 cubes of 8³ (by `coarse8`) or 4×4×96 = 384 cubes of 4³; the per-chunk
+figure below is the sum over those cubes. One cube of 8³ is one 512-bit
+mask (64 B plain, 12–41 B zlib — the measured range), one cube of 4³ is one
+64-bit mask (8 B plain).
+
+| layer | resolution | cube | mask per cube per target id | bytes per **cube** | bytes per chunk (all 12 sections), per target id |
+|---|---|---|---|---|---|
+| `coarse8` | 8×8×8 cells | 8³ | 512 bits | 64 B plain, **12–41 B zlib** | 48 cubes × 12–41 B zlib (plain upper bound 48 × 64 = 3,072 B) |
+| `coarse4` (optional) | 4×4×4 cells | 4³ | 64 bits | 8 B plain | 384 cubes × 8 B = 3,072 B plain |
+| `rle` | 1×1×1 | on demand | — | ~10 KB median, worst 37,947 B per 64³ cube | not stored per chunk |
+
+The 64³ cube the measurements use is 8×8×8 `coarse8` cubes = one 8³ bitmap
+of 512 bits = **64 B plain** (zlib 12–41 B) — the same size as §5 step 1.
 
 - Coarse masks are computed from the chunk's palette + block states at build
-  time (a chunk has ~5 sections × 4,096 positions; built once, off the
-  scan path).
+  time (a chunk has 12 sections of 16³; built once, off the scan path).
 - The fine `rle` is **not stored per chunk**. It is encoded on demand for the
   coarse cells a query actually touched (the "coarse-hit cells" of
   `search_sizes`): a 64³ cube's hit cells cost 368 B median (fine) for the
@@ -39,10 +48,11 @@ Server side, mod side (Minecraft process). No new database, no new service.
 
 ## 3. How far we build
 
-Only the cubes a bot's radius covers. The query's box is the origin's radius,
-clamped to 64 blocks per axis around the origin (rings: the coarse ring is
-64 blocks; a larger radius is answered as "extend the radius up to 512" by
-escalation on the search side — see §7). No world-wide index is built; a
+Only the cubes a bot's radius covers. The query's box is the origin's radius
+per ring, **clamped to 64 blocks per axis around the origin**; a larger
+radius is covered by the caller's escalation over `shellSequence` (the 64
+rings of the ladder up to the 512 ceiling — §7) and the route reports
+`radius_clamped: true` when it clamped. No world-wide index is built; a
 chunk is built once and kept while loaded (bounded LRU, §6).
 
 ## 4. Freshness
@@ -61,7 +71,8 @@ layer is read fresh; the coarse mask only selects which cells to read.
 
 1. **Coarse ring, k=8.** Bit-pack the `(size/8)³` occupancy of the first
    coarse ring around the origin (one bitmap per target, zlib). 64³ cube →
-   8³ = 512 bits → **~12–41 B** measured (median 37 B pooled). The ring
+   8³ = 512 bits → **12–41 B** measured for a hit cube (median 37 B pooled);
+  an absent ring packs to a flat **12 B** in all 8 sampled cubes. The ring
    radius is the bot's search radius; for radii > 64 the ring is tiled in
    64-block squares.
 2. **Nearest coarse hit per target.** The ring index gives the candidate
@@ -98,17 +109,40 @@ POST /api/world_query
         "ms": 3}
 ```
 
-- **Bounded**: at most 16 target ids per call; radius clamped to 64 (the ring
-  unit) — larger radii are the caller's escalation loop, 8 rings at most
-  (512 ceiling, same as the search ladder); the response body is at most
-  **16,384 bytes** (the existing G2 payload bound; the measured coarse+fine
-  is 384 B, the worst single hit 1,587 B).
-- **Latency**: the query runs on the server thread in a *bounded* slice
-  (≤ 5 ms per call, the same bound discipline as the snapshot refresh), and a
-  call that would exceed it returns `"partial": {"ring_done_until": n}` so
-  the caller resumes; no long task occupies a tick.
+- **Bounded**: at most 8 target ids per call (extra ids are **rejected**
+  with 400, not clamped); ring radius above 64 is **clamped to 64** and the
+  answer reports `"radius_clamped": true` (larger radii are the caller's
+  escalation loop over `shellSequence`, which yields at most 6 shells:
+  32, 64, 128, 256, 512 and the supplied radius if it is not on the ladder —
+  512 ceiling). The response body is at most **16,384 bytes**, the same
+  number as the dashboard's payload bound but enforced here by the route's
+  own serializer with a hard **8-target limit per call**: 8 × 1,587 B worst
+  hit + coarse + envelope < 16,384 B (measured coarse+fine is 384 B median,
+  1,587 B worst single hit). A body over the bound is cut to the first
+  8 targets and the response says `"truncated": true`; the client passes
+  ≤ 8 targets, so this never fires in normal use.
+- **Latency — the existing api-http contract, not a slice**: the query runs
+  inside `server.execute()` on the main thread and the handler blocks with
+  `CompletableFuture.join()` under the shared configured timeout, like every
+  other world-state observation (`api-http` Thread Safety, Timeouts). When
+  that bound expires the client gets the documented **503 error body** —
+  never a 200 `partial` — and the caller (the behaviour) treats it as "query
+  unavailable" and falls back to the existing scan (§8). No inline 5 ms slice
+  and no resume protocol: the ring work is small (the measured coarse pack is
+  a few hundred bytes) and is completed within one server-thread task like
+  the other observation handlers.
 - **Payload for a renderer (later)**: `?cells=1` adds the RLE of the
-  coarse-hit cells; same 16 KB bound; not consumed by this change.
+  coarse-hit cells; same bound; not consumed by this change.
+- **Spec naming**: the 16,384-byte bound and the 5 ms slice this design
+  references earlier were the G2 dashboard bound; the numbers here are the
+  route's own, stated in the bot-behaviors delta (8 targets, 16,384 B,
+  503 on expiry).
+- **Contract with api-http**: the route is one more **observation** endpoint
+  (reads world state): it is added to the Observation row of the Mod API
+  Endpoint Categories table and obeys the live Thread Safety and Timeouts
+  requirements unchanged (server-thread task, bounded join, 503 on expiry).
+  No api-http requirement is modified by this change, so the change carries
+  no api-http delta; the route is registered under the existing contract.
 - **No planner**: the world_query route is a bot-code API. The planner's
   `BotPlayer.getNearbyBlocks` terrain line and the 40-tick refresh are
   unchanged.
@@ -155,9 +189,11 @@ they reuse the format and add their own rendering work.
   fine layer is always live, so the worst case is a missed coarse candidate,
   never a false hit. The re-verify stamp bounds the staleness.
 - **The data is built in the server process** with the existing memory; the
-  per-chunk masks are 8 B per target id, the fine layer is transient.
-- **Radius > 64** is tiled, so the query's answer is still the 64-ring unit;
-  the behaviour's escalation is the loop.
+  per-chunk masks are 48 cubes × 12–41 B zlib per target id for `coarse8`
+  (3,072 B plain upper bound), the optional `coarse4` 3,072 B plain, the
+  fine layer transient. Only the cubes inside loaded, queried chunks exist.
+- **Radius > 64** is clamped per call and covered by the caller's shell
+  escalation, so the query's answer is still the 64-ring unit.
 
 ## 11. Alternatives considered
 
