@@ -21,7 +21,7 @@ manifests or touch pods.
 - [x] 2.2 Hostnames carried per namespace so applying one cannot rename the
       other.
 - [x] 2.3 Manifest reviewed and PASSed; reviewed sha sent to the lead
-      (REVIEW-manifest-aed35f5.md at 176b126; sent 12-19 17:02Z).
+      (REVIEW-manifest-aed35f5.md at 1d85fd4; sent 12-19 17:02Z).
 
 ## 3. Lead applies and verifies (not the builder)
 
