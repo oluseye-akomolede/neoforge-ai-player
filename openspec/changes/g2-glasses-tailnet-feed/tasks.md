@@ -25,8 +25,8 @@ manifests or touch pods.
 
 ## 3. Lead applies and verifies (not the builder)
 
-- [ ] 3.1 Lead applies; `http://aibot-glasses:5001/api/glasses/status` and
+- [x] 3.1 Lead applies; `http://aibot-glasses:5001/api/glasses/status` and
       `http://aibot-glasses-test:5001/api/glasses/status` answer from the
       tailnet; any other path is 404; the device exposes only 5001.
-- [ ] 3.2 Archive this change when it ships to production (after the owner
+- [x] 3.2 Archive this change when it ships to production (after the owner
       OKs; not before).
