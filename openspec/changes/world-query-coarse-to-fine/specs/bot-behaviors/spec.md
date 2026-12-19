@@ -21,8 +21,8 @@ the box of half-side `s` is `2s+1` wide (a square, `cellsFor`) and full height
 54 (64), 150 (128), 486 (256), 1,734 (512) — and the shells are nested rings
 over that one box (ring = box minus the inner box: 24, 30, 96, 336, 1,248).
 At most 4 × 41 B = 164 B per hit cube and 4 × 12 B = 48 B per cube without
-the target (12–41 B per 8³ cube measured), so the whole 512 box is at most
-278.0 KB of zlib masks (every cube a hit for all 4 ids), 58.5 KB when all
+the target (12–41 B per 8³ cube measured), so the whole 512 box (1,734 cubes) is at most
+278.0 KB of zlib masks (every cube a hit for all 4 ids), 81.3 KiB when all
 absent, and 433.5 KB uncompressed; the 512 ring alone is ≤ 199.9 KB (all
 hit); 256 is ≤ 53.8 KB; 64 is ≤ 4.8 KB. The mask build is never on the call
 path: it is a bounded background task (≤ 2 ms per server tick), a call
@@ -35,8 +35,9 @@ is a compact JSON body of at most 16,384 bytes, and the **mask map** (the
 per-cube cache as a re-zipped, single-entry cache file, `/api/world_query/index`
 for a bounding box) is served as a separate opt-in resource whose size is the
 sum of the coarse cubes in the box (the 278 KB whole-512-box figure above);
-when a mask map answer for a box exceeds the route's response cap it is
-reduced to the next coarser level and the answer says `truncated: true`. At most 8 target ids per
+when a mask map answer for a box exceeds the route's response cap (after
+re-zipping as one blob) it is refused with HTTP 413 — k=8 is the coarse level
+already, so the caller narrows the box or asks fewer targets. At most 8 target ids per
 call (more are rejected with 400). The route is an **observation** endpoint
 under the existing `api-http` Thread Safety and Timeouts requirements: the
 query runs inside `server.execute()` on the main server thread, the handler
@@ -69,8 +70,9 @@ median (worst 37,947 B).
   measured per-cube zlib of a hit cube is 12–41 B, an absent cube 12 B),
   the hit cubes narrow the fine read to the few 8³ cells that hold the target,
   the answer returns the nearest hit in the first shell that holds one, and
-  the reported `bytes.plain` and `ms` stay within the design.md §6 and §7
-  budgets for the extent, and no full-cube RLE is sent for an absent cube
+  the reported `bytes.plain` and `ms` stay within the design.md §5
+  budgets for the extent (whole 512 box ≤ 278 KB worst case, 81.3 KiB all
+  absent), and no full-cube RLE is sent for an absent cube
 
 #### Scenario: Unloaded cells are never reported as absent
 

@@ -23,23 +23,27 @@ Server side, mod side (Minecraft process). No new database, no new service.
 part of those cubes that falls inside it)
 
 A chunk is 16×16×384 = 98,304 positions = 12 sections of 16³. The coarse
-layers are per **8³ cube**, not per chunk — a cube holds 512 fine 8³ cells,
-one bit each, and a chunk holds 48 such cubes (2×2×24) for the full column,
-of which only the cubes the query box covers are ever built. One 8³ cube is
-one 512-bit mask (64 B plain, 12–41 B zlib — the measured range); the
-optional `coarse4` cube is one 64-bit mask (8 B plain).
+layer is per **64³ query cube**, not per chunk — a 64³ cube holds 8×8×8 =
+512 coarse cells (an 8³ block cell is one coarse cell), one bit each, so the
+`coarse8` mask of one 64³ cube is 512 bits (64 B plain, 12–41 B zlib — the
+measured range); the optional `coarse4` mask is 16³ = 4,096 bits (512 B
+plain). A 64³ cube spans 4×4 chunk columns (2² per axis) so a chunk
+contributes 2×2×8 = 32 of its 16³ sections to the 8 cubes of the y-band it
+touches; a chunk column (12 sections) holds 16³ blocks and is built only
+where the query box covers it.
 
 | layer | resolution | cube | mask per cube per target id | bytes per **cube** | bytes per chunk (all 12 sections), per target id |
 |---|---|---|---|---|---|
-| `coarse8` | k=8: a 64³ query cube is 8×8×8 coarse cells | 64³ query cube (= 512 fine 8³ cells) | 512 bits | 64 B plain, **12–41 B zlib** | per 64³ query cube; a chunk holds 48 of its own 8³ cubes (full column) |
+| `coarse8` | k=8: a 64³ query cube is 8×8×8 coarse cells (8³ blocks each) | 64³ query cube | 512 bits | 64 B plain, **12–41 B zlib** | per 64³ query cube (16 chunk sections: 4×4 columns × 1 section) |
 | `coarse4` (optional) | k=4: a 64³ query cube is 16×16×16 coarse cells | 64³ query cube | 4,096 bits | 512 B plain | per 64³ query cube |
 | `rle` | 1×1×1 | on demand | — | ~10 KB median, worst 37,947 B per 64³ cube | not stored per chunk |
 
-The **64³ query cube** the measurements use is 8×8×8 = 512 fine 8³ cells,
+The **64³ query cube** the measurements use is 8×8×8 = 512 coarse cells,
 i.e. one k=8 bitmap of 512 bits = **64 B plain** (zlib 12–41 B for a hit,
-12 B absent) — §5 step 1. A 64³ query cube therefore comes from 8×8 = 64
-chunk-column pieces (one per chunk row and column of the cube) at the cube's
-y-band; the 48-per-chunk figure above is the whole chunk column.
+12 B absent) — §5 step 1. It comes from 16 chunk sections (4×4 chunk columns
+× one 16-tall section at the cube's y-band): reading the 64³ cube reads
+16 × 16³ = 65,536 blocks, and the chunk column of 12 sections is
+16×16×384 blocks.
 
 - Coarse masks are computed from the chunk's palette + block states at build
   time (a chunk has 12 sections of 16³; built once, off the scan path).
@@ -131,13 +135,14 @@ inner box is not counted again.
 | 128 | 5²×6 = 150 | 96 | ≤ 15,744 B (15.4 KB) | ≤ 4,608 B (4.5 KB) | ≤ 24.6 KB |
 | 256 | 9²×6 = 486 | 336 | ≤ 55,104 B (53.8 KB) | ≤ 16,128 B (15.8 KB) | ≤ 86.0 KB |
 | 512 | 17²×6 = 1,734 | 1,248 | ≤ 204,672 B (199.9 KB) | ≤ 59,904 B (58.5 KB) | ≤ 319.5 KB |
-| **whole box 512** | **1,734 cubes** (nested; counted once) | | **≤ 278.0 KB zlib worst case** (every cube a hit for all 4 ids) | **≤ 58.5 KB** (no hit for any id) | **≤ 433.5 KB plain** |
+| **whole box 512** | **1,734 cubes** (nested; counted once) | | **≤ 278.0 KB zlib worst case** (every cube a hit for all 4 ids) | **≤ 83,232 B (81.3 KiB)** (no hit for any id: 4×12×1,734) | **≤ 433.5 KB plain** |
 
 - A cube that holds the target for none of the 4 ids is 4 × 12 = 48 B (12 B
   per id); a hit cube is up to 4 × 41 = 164 B. The measured region files had
   at most 1 hit cube per 64³ cube (11 hit cubes over 8 × 24 = 192, median
-  37 B), so **58.5 KB (all absent) to 278 KB (all hit) at radius 512 with 4
-  targets** is the honest range; radius ≤ 256 is ≤ 86 KB plain / 54 KB zlib
+  37 B), so **81.3 KiB (all absent) to 278.0 KB (all hit) at radius 512 with 4
+  targets** is the honest range (the 512 ring alone: 58.5 KB all absent,
+  199.9 KB all hit); radius ≤ 256 is ≤ 86 KB plain / 54 KB zlib
   all-hit; radius 64 is ≤ 5 KB all-hit. The 32 shell and the 512 shell in
   *one* call cost the whole box (1,734 cubes), not 512 cubes: an earlier
   budget row of this design (1/1/8/64/512 cubes, 84 KB, 64 MB) was wrong,
@@ -191,10 +196,10 @@ POST /api/world_query
              "shells": [
                {"radius": 32,  "nearest": null, "hits": 0, "unloaded": 0, "bytes": 64,    "ms": 1},
                {"radius": 64,  "nearest": {"x": 3, "y": 64, "z": 11, "dist": 11.4}, "hits": 3, "unloaded": 0, "bytes": 419, "ms": 2},
-               {"radius": 128, "nearest": {...}, "hits": 3, "unloaded": 0, "bytes": 12100, "ms": 9},
-               {"radius": 256, "nearest": {...}, "hits": 3, "unloaded": 0, "bytes": 94000, "ms": 30},
-               {"radius": 512, "nearest": {...}, "hits": 3, "unloaded": 12, "bytes": 84000, "ms": 50}]}},
-        "bytes": {"plain": 108000}, "ms": 50, "radius_clamped": false}
+               {"radius": 128, "nearest": {...}, "hits": 3, "unloaded": 0, "bytes": 15400, "ms": 9},
+               {"radius": 256, "nearest": {...}, "hits": 3, "unloaded": 0, "bytes": 53800, "ms": 30},
+               {"radius": 512, "nearest": {...}, "hits": 3, "unloaded": 12, "bytes": 199900, "ms": 50}]}},
+        "bytes": {"plain": 278000}, "ms": 50, "radius_clamped": false}
 ```
 
 - **Bounded**: at most 8 target ids per call (extra ids are **rejected**
@@ -209,8 +214,10 @@ POST /api/world_query
   record < 16,384 B. The **mask map** is not in this body: the per-cube masks
   live in the cache file (`/api/world_query/index`, §2) and the route only
   reports their bytes; a box whose mask map would exceed the route's
-  response cap is re-zipped as a single-entry blob and, over the cap,
-  reduced to the next coarser level with `"truncated": true`.
+  response cap is re-zipped as a single-entry blob, and a blob still over
+  the cap is refused with HTTP 413 (there is no coarser layer to drop to:
+  k=8 is the coarse level; the caller narrows the box or asks fewer
+  targets).
 - **Latency — the existing api-http contract, not a slice**: the query runs
   inside `server.execute()` on the main thread and the handler blocks with
   `CompletableFuture.join()` under the shared configured timeout, like every
