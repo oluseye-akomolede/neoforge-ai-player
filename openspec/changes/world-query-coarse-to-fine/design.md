@@ -255,9 +255,9 @@ they reuse the format and add their own rendering work.
   fine layer is always live, so the worst case is a missed coarse candidate,
   never a false hit. The re-verify stamp bounds the staleness.
 - **The data is built in the server process** with the existing memory; the
-  per-chunk masks are 48 cubes × 12–41 B zlib per target id for `coarse8`
-  (3,072 B plain upper bound), the optional `coarse4` 3,072 B plain, the
-  fine layer transient. Only the cubes inside loaded, queried chunks exist.
+  a 64³ query cube's `coarse8` mask is 12–41 B zlib per target id (12 B
+  absent; 64 B plain), the optional `coarse4` mask 512 B plain; the fine
+  layer is transient. Only the cubes inside loaded, queried chunks exist.
 - **The 512 shell is the expensive one** (≤ 84 KB of coarse masks at 4
   targets worst case, ~50 ms at the cube means): the answer reports its bytes and ms
   next to the cheap shells, the budgets in §5 are per extent so the cost
