@@ -136,6 +136,89 @@ def find_blocks(bot, block, radius=32, max_count=10):
 def block_at(bot, x, y, z):
     return _post(f"/bot/{bot}/block_at", {"x": x, "y": y, "z": z})
 
+def world_query(targets, origin, radius=512, dimension="minecraft:overworld", timeout=5):
+    """Coarse-to-fine world query (POST /api/world_query, design §6).
+
+    `targets` is a list of block ids (at most 8 per call; more is a 400),
+    `origin` an {x, y, z} dict, `radius` the start radius (clamped to 1024,
+    the answer says radius_clamped). Returns the compact answer object:
+    targets[<id>].nearest plus per-shell records (radius, nearest, hits,
+    unloaded, bytes, ms, built, pending). An unavailable route (503 timeout)
+    returns its error body; callers fall back to the block scan.
+    """
+    body = {
+        "targets": list(targets),
+        "origin": {"x": int(origin["x"]), "y": int(origin.get("y", 64)),
+                   "z": int(origin["z"])},
+        "radius": int(radius),
+        "dimension": dimension,
+    }
+    return _post("/api/world_query", body, timeout=timeout)
+
+
+def usable_answer(body):
+    """The answer when ``body`` is a world_query answer, else None.
+
+    An error body ({"error": ...} from 400/413/503), a non-dict or a body
+    without the targets map is not an answer: callers use their existing
+    block scan (design §7: unavailable → BlockScanCursor fallback).
+    """
+    if not isinstance(body, dict) or not isinstance(body.get("targets"), dict):
+        return None
+    return body
+
+
+def query_or_null(targets, origin, radius=512, dimension="minecraft:overworld",
+                  timeout=5):
+    """api.world_query with the fallback contract: the answer, or None when
+    the route is unavailable (transport error, timeout, 503, 400, 413)."""
+    try:
+        return usable_answer(world_query(targets, origin, radius=radius,
+                                         dimension=dimension, timeout=timeout))
+    except Exception:
+        return None
+
+
+def nearest_from_answer(answer, target):
+    """The nearest hit of ``target`` in a world_query answer, or None.
+
+    None means "no hit among the answer's shells"; check ``answer_complete``
+    before reading None as absent (a pending shell or unloaded cubes mean
+    unknown, never absent).
+    """
+    ans = usable_answer(answer)
+    if ans is None:
+        return None
+    tr = ans["targets"].get(target)
+    if not isinstance(tr, dict):
+        return None
+    return tr.get("nearest")
+
+
+def answer_complete(answer, target):
+    """Whether every shell of ``target`` was built and fully loaded, so a
+    null nearest is proven absent over the answer's extent."""
+    ans = usable_answer(answer)
+    if ans is None:
+        return False
+    tr = ans["targets"].get(target)
+    if not isinstance(tr, dict):
+        return False
+    for sh in tr.get("shells", []):
+        if sh.get("pending") or not sh.get("built"):
+            return False
+        if sh.get("unloaded", 0) or sh.get("unloaded_mixed", 0):
+            return False
+    return True
+
+
+def proven_absent(answer, target):
+    """No hit for ``target`` AND every shell built and fully loaded."""
+    ans = usable_answer(answer)
+    if ans is None:
+        return False
+    return ans["targets"].get(target, {}).get("nearest") is None and answer_complete(ans, target)
+
 # ── Vault: unbounded per-bot storage behind the 36 carried slots ──────────
 
 def server_items(namespace=None, query=None):

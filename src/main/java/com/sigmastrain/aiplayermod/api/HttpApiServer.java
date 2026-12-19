@@ -202,6 +202,8 @@ public class HttpApiServer {
         registerBounded(server, "/server/players", this::handlePlayers);
         registerBounded(server, "/skills", this::handleSkills);
         registerBounded(server, "/skills/resolve", this::handleSkillResolve);
+        registerBounded(server, "/api/world_query", this::handleWorldQuery);
+        registerBounded(server, "/api/world_query/index", this::handleWorldQueryIndex);
 
         for (ApiExtensions.Route r : ApiExtensions.routes()) {
             registerBounded(server, r.path(), r.handler());
@@ -2230,6 +2232,132 @@ public class HttpApiServer {
             return;
         }
         sendJson(exchange, 200, com.sigmastrain.aiplayermod.telemetry.MarkStore.toMap());
+    }
+
+    /**
+     * Coarse-to-fine world query (design §6).
+     *
+     * <p>POST body: {@code {"targets":["minecraft:oak_log"], "origin":{"x":0,
+     * "y":64,"z":0}, "radius":512, "dimension":"minecraft:overworld"}}. Runs on
+     * the server thread through {@link #boundedJoin} like every other world
+     * observation; an expired bound is the documented 503. At most 8 target
+     * ids (more are rejected with 400); radius above 1024 is clamped to 1024
+     * and the answer says {@code radius_clamped:true}. The compact 200 body is
+     * at most 16,384 bytes through {@link WorldQueryJson}.
+     */
+    private void handleWorldQuery(HttpExchange exchange) throws IOException {
+        if (!checkAuth(exchange)) return;
+        if (!"POST".equals(exchange.getRequestMethod())) {
+            sendJson(exchange, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        JsonObject body = readBody(exchange);
+        List<String> targets = new ArrayList<>();
+        if (body.has("targets") && body.get("targets").isJsonArray()) {
+            for (var el : body.getAsJsonArray("targets")) {
+                if (el.isJsonPrimitive()) targets.add(el.getAsString());
+            }
+        }
+        if (targets.isEmpty()) {
+            sendJson(exchange, 400, Map.of("error", "targets is required (a non-empty array of block ids)"));
+            return;
+        }
+        if (targets.size() > com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.MAX_TARGETS) {
+            Map<String, Object> err = new java.util.LinkedHashMap<>();
+            err.put("error", "too_many_targets");
+            err.put("message", "at most " + com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.MAX_TARGETS
+                    + " target ids per call (got " + targets.size() + ")");
+            sendJson(exchange, 400, err);
+            return;
+        }
+        JsonObject origin = body.has("origin") && body.get("origin").isJsonObject()
+                ? body.getAsJsonObject("origin") : null;
+        if (origin == null || !origin.has("x") || !origin.has("z")) {
+            sendJson(exchange, 400, Map.of("error", "origin {x,y,z} is required"));
+            return;
+        }
+        int ox, oy = 64, oz;
+        try {
+            ox = origin.get("x").getAsInt();
+            oz = origin.get("z").getAsInt();
+            if (origin.has("y")) oy = origin.get("y").getAsInt();
+        } catch (Exception e) {
+            sendJson(exchange, 400, Map.of("error", "origin coordinates must be integers"));
+            return;
+        }
+        int requestedRadius = 512;
+        if (body.has("radius")) {
+            try { requestedRadius = body.get("radius").getAsInt(); }
+            catch (Exception e) {
+                sendJson(exchange, 400, Map.of("error", "radius must be an integer"));
+                return;
+            }
+        }
+        // CoarseQuery clamps the radius itself (shellSequence -> clampRadius)
+        // and reports radius_clamped from the requested value; pass the
+        // requested radius through so a clamped request is reported as such.
+        String dimension = body.has("dimension") && body.get("dimension").isJsonPrimitive()
+                ? body.getAsString() : "minecraft:overworld";
+
+        var server = BotManager.getServer();
+        if (server == null) {
+            sendJson(exchange, 503, Map.of("error", "Server not ready"));
+            return;
+        }
+        var levelKey = net.minecraft.resources.ResourceKey.create(
+                net.minecraft.core.registries.Registries.DIMENSION,
+                net.minecraft.resources.ResourceLocation.tryParse(dimension));
+        var level = levelKey == null ? null : server.getLevel(levelKey);
+        if (level == null) {
+            sendJson(exchange, 404, Map.of("error", "Unknown dimension: " + dimension));
+            return;
+        }
+        final int fRadius = requestedRadius;
+        final int fOx = ox, fOz = oz;
+        final String[] fTargets = targets.toArray(new String[0]);
+        var future = new java.util.concurrent.CompletableFuture<com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer>();
+        server.execute(() -> {
+            try {
+                future.complete(com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
+                        .query(level, fOx, fOz, fRadius, fTargets));
+            } catch (Exception e) {
+                future.completeExceptionally(e);
+            }
+        });
+        var answer = boundedJoin(future);
+        JsonObject out = com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.answer(answer);
+        String compact = com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.toCompactJson(out);
+        int n = com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.bodyBytes(out);
+        if (n > com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.MAX_BODY) {
+            sendJson(exchange, 413, Map.of("error", "Answer exceeds the 16,384-byte response cap; narrow the box or ask fewer targets"));
+            return;
+        }
+        byte[] bytes = compact.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json");
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+
+    /**
+     * Opt-in mask-map footprint for a dimension: the bytes of the coarse masks
+     * currently held, and the number of cubes. The masks themselves are not in
+     * this body (design §6: the route only reports their bytes).
+     */
+    private void handleWorldQueryIndex(HttpExchange exchange) throws IOException {
+        if (!checkAuth(exchange)) return;
+        if (!"GET".equals(exchange.getRequestMethod())) {
+            sendJson(exchange, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        var server = BotManager.getServer();
+        if (server == null) {
+            sendJson(exchange, 503, Map.of("error", "Server not ready"));
+            return;
+        }
+        sendJson(exchange, 200, com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
+                .index(server));
     }
 
     // ── Helpers ──

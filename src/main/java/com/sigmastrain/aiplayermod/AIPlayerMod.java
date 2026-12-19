@@ -178,6 +178,7 @@ public class AIPlayerMod {
         BotManager.tick();
         com.sigmastrain.aiplayermod.bot.BotAggro.tick();
         com.sigmastrain.aiplayermod.bot.AnchorManager.tick(event.getServer());
+        com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get().tick(event.getServer());
         TransmuteRegistry.tickSave(event.getServer().getTickCount());
 
         long currentTick = event.getServer().getTickCount();

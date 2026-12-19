@@ -1,0 +1,37 @@
+## MODIFIED Requirements
+
+### Requirement: Mod API Endpoint Categories
+The mod MUST expose endpoints across all listed categories to provide full bot control to the Python agent.
+
+| Category | Count | Key Endpoints |
+|----------|-------|---------------|
+| Bot Lifecycle | 3 | POST /bots, DELETE /bots, GET /bots |
+| Observation | 10 | /bot/{name}/status, /inventory, /entities, /blocks, /brain, /xp, /surface_scan, POST /api/world_query, GET /api/world_query/index |
+| Navigation | 4 | /goto, /fly_to, /teleport, /look |
+| Combat | 2 | /attack, /combat_mode |
+| Mining/Building | 3 | /mine, /place, /find_blocks |
+| Crafting | 7 | /craft, /craft_chain, /smelt, /anvil, /smithing, /brew, /enchant |
+| XP Economy | 4 | /xp, /meditate, /conjure, /repair |
+| Inventory | 7 | /equip, /use, /drop, /collect, /swap, /container*, /send_item |
+| Chat | 3 | /chat, /system_chat, /inject_chat |
+| Directives | 3 | GET/POST/DELETE /bot/{name}/directive |
+| Registries | 8 | /transmute/*, /enchantments, /containers/*, /bot/{name}/nearby_containers |
+| Server | 3 | /health, /server/dimensions, /server/players |
+
+`POST /api/world_query` and `GET /api/world_query/index` are Observation
+endpoints under the existing Thread Safety / Timeouts contract (a
+`server.execute()` hop with a bounded join; expiry is the documented 503).
+
+#### Scenario: Agent creates a bot via lifecycle endpoint
+- GIVEN the mod API is running
+- WHEN the agent sends POST /bots with a bot name
+- THEN the mod MUST create the bot and return a success response
+- AND GET /bots MUST include the newly created bot
+
+#### Scenario: World query routes are listed as observation endpoints
+- GIVEN the mod API is running
+- WHEN the agent POSTs a query to `/api/world_query` for loaded chunks
+- THEN the answer is the compact JSON of the `world_query` requirement and is
+  produced on the server thread behind the same bounded join as the other
+  observation routes
+- AND `GET /api/world_query/index` reports the mask-map bytes only

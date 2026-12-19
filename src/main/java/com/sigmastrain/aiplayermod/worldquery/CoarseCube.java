@@ -1,0 +1,253 @@
+package com.sigmastrain.aiplayermod.worldquery;
+
+import java.io.ByteArrayOutputStream;
+import java.util.Arrays;
+import java.util.zip.Deflater;
+
+/**
+ * The coarse layer of one 64³ query cube: a 512-bit occupancy mask per target
+ * block id (k=8: 8×8×8 = 512 coarse cells of 8³ blocks; bit index
+ * {@code (lx << 6) | (lz << 3) | ly} in cell coordinates 0..7). A bit is set
+ * when the cell contains at least one block of that target id in a loaded
+ * chunk.
+ *
+ * <p>Pure Java: the mask is fed through {@link #feedSection} (palette-index
+ * form), so it can be built from a chunk's palette without a Minecraft world,
+ * and {@link #zlibBytes} measures the compressed size the budgets are stated
+ * in (12 B for an empty 512-bit mask, 12–41 B for a hit cube measured).
+ *
+ * <p>Load state of the cube's 4×4 chunk columns: a cube is <em>loaded</em>
+ * (all chunk columns loaded), <em>unloaded</em> (none) or <em>mixed</em>
+ * (some loaded). A mixed cube is read from its loaded chunks and counted as
+ * unloaded: 1 in the shell's unloaded count — it cannot prove absence.
+ */
+public final class CoarseCube {
+
+    public static final int CELLS = 512;
+    public static final int WORDS = 8; // 8 longs = 512 bits
+    public static final int CELL_SHIFT = 3; // 8 blocks per coarse cell side
+    /** Chunk columns per cube side: 64 / 16 = 4. */
+    public static final int COLUMNS = 4;
+
+    private final String[] targets;
+    private final long[] masks; // per target id, ordered, 8 longs each
+    private final int cx, cy, cz;
+
+    private int loadedColumns;
+    private int unloadedColumns;
+    /** Which of the 16 chunk columns (4×4) have been fed at least one section. */
+    private final boolean[] columnSeen = new boolean[COLUMNS * COLUMNS];
+
+    private CoarseCube(int cx, int cy, int cz, String[] targets) {
+        this.cx = cx;
+        this.cy = cy;
+        this.cz = cz;
+        this.targets = targets.clone();
+        this.masks = new long[targets.length * WORDS];
+    }
+
+    /** An empty cube for cube coordinate {@code (cx, cy, cz)} tracking {@code targets}. */
+    public static CoarseCube create(int cx, int cy, int cz, String[] targets) {
+        return new CoarseCube(cx, cy, cz, targets);
+    }
+
+    /** A cube none of whose chunk columns were loaded: unknown, never "absent". */
+    public static CoarseCube unloaded(int cx, int cy, int cz, String[] targets) {
+        CoarseCube c = new CoarseCube(cx, cy, cz, targets);
+        c.unloadedColumns = COLUMNS * COLUMNS;
+        return c;
+    }
+
+    /** Set the coarse cell holding world block {@code (x, y, z)} for target index {@code t}. */
+    public void set(int t, int x, int y, int z) {
+        if (t < 0 || t >= targets.length) return;
+        int lx = x - cx * ShellGeometry.CUBE;
+        int ly = y - cy * ShellGeometry.CUBE;
+        int lz = z - cz * ShellGeometry.CUBE;
+        if (lx < 0 || lx >= 64 || ly < 0 || ly >= 64 || lz < 0 || lz >= 64) return;
+        int cell = ((lx >> CELL_SHIFT) << 6) | ((lz >> CELL_SHIFT) << 3) | (ly >> CELL_SHIFT);
+        masks[t * WORDS + (cell >>> 6)] |= 1L << (cell & 63);
+    }
+
+    /** Target index of a block id, or -1 when the id is not one this cube tracks. */
+    public int targetIndex(String blockId) {
+        for (int t = 0; t < targets.length; t++) {
+            if (targets[t].equals(blockId)) return t;
+        }
+        return -1;
+    }
+
+    /**
+     * Feed one 16³ chunk section whose world origin is {@code (sx0, sy0, sz0)}.
+     * {@code palette} maps palette index → block id; {@code index} holds a
+     * palette index per position in section order {@code (sy << 8) | (sz << 4)
+     * | sx} (or {@code null} for an all-air section). {@code loaded} says
+     * whether the section's chunk was loaded; an unloaded section counts one
+     * unloaded column (callers feed each of the cube's 16 sections of the
+     * column in order: 4 y-cubes × 4 sections). Positions outside the cube are
+     * ignored.
+     */
+    public void feedSection(int sx0, int sy0, int sz0, String[] palette, int[] index, boolean loaded) {
+        // A cube spans 4×4 = 16 chunk columns (16×16 each) and 4 vertical
+        // sections per column (64 blocks tall). Record the column's load state
+        // once, from the first section fed for it; the column index is the
+        // column's corner inside the cube.
+        int colX = Math.floorDiv(sx0, 16) - cx * COLUMNS;
+        int colZ = Math.floorDiv(sz0, 16) - cz * COLUMNS;
+        boolean inCube = colX >= 0 && colX < COLUMNS && colZ >= 0 && colZ < COLUMNS;
+        if (inCube) {
+            int ci = colZ * COLUMNS + colX;
+            if (!columnSeen[ci]) {
+                columnSeen[ci] = true;
+                if (loaded) loadedColumns++; else unloadedColumns++;
+            }
+        }
+        if (!loaded) return;
+        if (palette == null || palette.length == 0) return;
+        if (index == null || index.length == 0) return; // empty section: air only
+        // Resolve the palette entries to target indices once per section.
+        int[] palTarget = new int[palette.length];
+        Arrays.fill(palTarget, -1);
+        for (int p = 0; p < palette.length; p++) palTarget[p] = targetIndex(palette[p]);
+        int cx0 = cx * ShellGeometry.CUBE, cy0 = cy * ShellGeometry.CUBE, cz0 = cz * ShellGeometry.CUBE;
+        for (int i = 0; i < index.length; i++) {
+            int p = index[i];
+            if (p < 0 || p >= palTarget.length) continue;
+            int t = palTarget[p];
+            if (t < 0) continue;
+            int lx = (sx0 + (i & 15)) - cx0;
+            int ly = (sy0 + ((i >> 8) & 15)) - cy0;
+            int lz = (sz0 + ((i >> 4) & 15)) - cz0;
+            if (lx < 0 || lx >= 64 || ly < 0 || ly >= 64 || lz < 0 || lz >= 64) continue;
+            int cell = ((lx >> CELL_SHIFT) << 6) | ((lz >> CELL_SHIFT) << 3) | (ly >> CELL_SHIFT);
+            masks[t * WORDS + (cell >>> 6)] |= 1L << (cell & 63);
+        }
+    }
+
+    /** True when every chunk column of the cube was loaded. */
+    public boolean fullyLoaded() { return loadedColumns == COLUMNS * COLUMNS; }
+    /** True when no chunk column of the cube was loaded: unknown, not absent. */
+    public boolean noneLoaded() { return loadedColumns == 0; }
+    /** True when some but not all chunk columns of the cube were loaded. */
+    public boolean mixed() { return loadedColumns > 0 && loadedColumns < COLUMNS * COLUMNS; }
+    /** True when the cube holds data for at least one loaded column. */
+    public boolean hasLoaded() { return loadedColumns > 0; }
+
+    /** Unloaded chunk columns in this cube (never-fed included). */
+    public int unloadedCount() { return (COLUMNS * COLUMNS) - loadedColumns; }
+
+    public int loadedColumns() { return loadedColumns; }
+    public int unloadedColumns() { return unloadedColumns; }
+
+    public int cx() { return cx; }
+    public int cy() { return cy; }
+    public int cz() { return cz; }
+    public String[] targets() { return targets.clone(); }
+    public int targetCount() { return targets.length; }
+
+    /** The 8 mask words for target {@code t} (a copy). */
+    public long[] maskWords(int t) {
+        long[] out = new long[WORDS];
+        if (t < 0 || t >= targets.length) return out;
+        System.arraycopy(masks, t * WORDS, out, 0, WORDS);
+        return out;
+    }
+
+    /** Number of coarse cells set for target {@code t}. */
+    public int hitCells(int t) {
+        int n = 0;
+        if (t < 0 || t >= targets.length) return 0;
+        for (int i = 0; i < WORDS; i++) n += Long.bitCount(masks[t * WORDS + i]);
+        return n;
+    }
+
+    /** The cell indices set for target {@code t}, ascending. */
+    public int[] hitCellIndices(int t) {
+        int n = hitCells(t);
+        int[] out = new int[n];
+        int k = 0;
+        for (int w = 0; w < WORDS; w++) {
+            long bits = masks[t * WORDS + w];
+            while (bits != 0L) {
+                int b = Long.numberOfTrailingZeros(bits);
+                out[k++] = (w << 6) | b;
+                bits &= bits - 1;
+            }
+        }
+        return out;
+    }
+
+    /** Coarse cell index to its world-space 8³ origin {@code {x, y, z}}. */
+    public int[] cellOrigin(int cell) {
+        int lx = (cell >>> 6) & 7;
+        int lz = (cell >>> 3) & 7;
+        int ly = cell & 7;
+        return new int[]{cx * ShellGeometry.CUBE + lx * 8, cy * ShellGeometry.CUBE + ly * 8,
+                cz * ShellGeometry.CUBE + lz * 8};
+    }
+
+    /**
+     * The mask of target {@code t} as the 64-byte big-endian word array
+     * (512 bits, 8 longs) — the plain form whose zlib size is the measured
+     * 12–41 B per hit cube / 12 B empty cube.
+     */
+    public byte[] maskBytesPlain(int t) {
+        long[] w = maskWords(t);
+        byte[] out = new byte[WORDS * 8];
+        for (int i = 0; i < WORDS; i++) {
+            long v = w[i];
+            for (int b = 0; b < 8; b++) {
+                out[i * 8 + b] = (byte) (v >>> (56 - 8 * b));
+            }
+        }
+        return out;
+    }
+
+    /** Zlib size in bytes of the plain mask of target {@code t}. */
+    public int zlibBytes(int t) {
+        return zlibSize(maskBytesPlain(t));
+    }
+
+    /** The cube's coarse mask bytes over all targets (sum of {@link #zlibBytes}). */
+    public long zlibBytesAll() {
+        long sum = 0;
+        for (int t = 0; t < targets.length; t++) sum += zlibBytes(t);
+        return sum;
+    }
+
+    /** Raw-deflate (zlib) size of {@code plain}. */
+    public static int zlibSize(byte[] plain) {
+        Deflater d = new Deflater(Deflater.DEFAULT_COMPRESSION, false);
+        try {
+            d.setInput(plain);
+            d.finish();
+            ByteArrayOutputStream out = new ByteArrayOutputStream(plain.length);
+            byte[] buf = new byte[plain.length + 64];
+            while (!d.finished()) {
+                int n = d.deflate(buf);
+                out.write(buf, 0, n);
+            }
+            return out.size();
+        } finally {
+            d.end();
+        }
+    }
+
+    /** Deflate {@code plain} as a zlib stream (for the wire mask map). */
+    public static byte[] zlibCompress(byte[] plain) {
+        Deflater d = new Deflater(Deflater.DEFAULT_COMPRESSION, false);
+        try {
+            d.setInput(plain);
+            d.finish();
+            ByteArrayOutputStream out = new ByteArrayOutputStream(plain.length);
+            byte[] buf = new byte[plain.length + 64];
+            while (!d.finished()) {
+                int n = d.deflate(buf);
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        } finally {
+            d.end();
+        }
+    }
+}

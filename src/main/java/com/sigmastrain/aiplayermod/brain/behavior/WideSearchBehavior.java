@@ -5,6 +5,9 @@ import com.sigmastrain.aiplayermod.bot.BotPlayer;
 import com.sigmastrain.aiplayermod.brain.BehaviorResult;
 import com.sigmastrain.aiplayermod.brain.Directive;
 import com.sigmastrain.aiplayermod.brain.ProgressReport;
+import com.sigmastrain.aiplayermod.worldquery.CoarseQuery;
+import com.sigmastrain.aiplayermod.worldquery.ShellGeometry;
+import com.sigmastrain.aiplayermod.worldquery.WorldQueryService;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
@@ -75,6 +78,8 @@ public class WideSearchBehavior implements Behavior {
 
     private BlockPos foundPos;
     private String foundId;
+    /** The bot this search runs for (set in start); used by the world-query shell short-cut. */
+    private BotPlayer searchBot;
 
     // Movement
     private Vec3 moveTarget;
@@ -93,6 +98,7 @@ public class WideSearchBehavior implements Behavior {
     @Override
     public void start(BotPlayer bot, Directive directive) {
         progress.reset();
+        searchBot = bot;
 
         searchTarget = directive.getTarget();
         if (searchTarget == null || searchTarget.isBlank()) {
@@ -141,6 +147,41 @@ public class WideSearchBehavior implements Behavior {
     private void beginShell() {
         int radius = shellRadii[Math.min(shellIndex, shellRadii.length - 1)];
         currentRadius = radius;
+
+        // Coarse-to-fine query for this shell (design §7): one call replaces
+        // the cell round-robin. Entity searches keep the entity scan. On a hit
+        // the bot paths to the block exactly as today; on none it escalates;
+        // when the query cannot answer (unavailable, error, pending cubes, more
+        // candidates than the route's 8-target limit) the existing cell scan
+        // runs unchanged as the fallback.
+        if (!"entity".equalsIgnoreCase(searchType)) {
+            ShellOutcome q = tryShellQuery(radius);
+            switch (q.kind) {
+                case HIT -> {
+                    onFound(searchBot, q.pos, q.id);
+                    return;
+                }
+                case NONE_CLEAN -> {
+                    progress.logEvent("Shell " + (shellIndex + 1) + ": radius=" + radius
+                            + " world_query none (" + q.loadedCubes + " loaded cubes, 0 unloaded)");
+                    phase = Phase.EXPANDING;
+                    progress.setPhase("expanding");
+                    return;
+                }
+                case NONE_UNLOADED -> {
+                    String report = "no target found in " + q.loadedCubes + " loaded cubes ("
+                            + q.unloadedCubes + " unloaded"
+                            + (q.unloadedMixed > 0 ? ", " + q.unloadedMixed + " mixed" : "") + ")";
+                    progress.logEvent("Shell " + (shellIndex + 1) + ": radius=" + radius + " " + report);
+                    progress.putResult("unloaded_report", report);
+                    progress.putResult("unloaded_cells", q.unloadedCubes);
+                    phase = Phase.EXPANDING;
+                    progress.setPhase("expanding");
+                    return;
+                }
+                default -> { /* FALLBACK: run the existing cell scan below */ }
+            }
+        }
 
         // Build cell grid and assign round-robin
         List<int[]> allCells = cellsFor(center.getX(), center.getZ(), radius);
@@ -356,6 +397,156 @@ public class WideSearchBehavior implements Behavior {
         navTicks = 0;
         phase = Phase.FOUND_PATHING;
         progress.setPhase("found_pathing");
+    }
+
+    /**
+     * Outcome of the world query for the current shell (design §7).
+     * <ul>
+     *   <li>{@code HIT}: the query answered the shell's extent and found the
+     *       nearest target; path to it as today.</li>
+     *   <li>{@code NONE_CLEAN}: answered, no hit, {@code unloaded == 0} — the
+     *       target is absent over the loaded extent; escalate.</li>
+     *   <li>{@code NONE_UNLOADED}: answered, no hit, some cubes unloaded
+     *       (unknown, not absent); escalate with the counts reported.</li>
+     *   <li>{@code FALLBACK}: the query could not answer (unavailable, error,
+     *       pending cubes, no candidate ids or more than the 8-target limit):
+     *       the existing cell scan runs unchanged.</li>
+     * </ul>
+     */
+    private static final class ShellOutcome {
+        enum Kind { HIT, NONE_CLEAN, NONE_UNLOADED, FALLBACK }
+        final Kind kind;
+        final BlockPos pos;
+        final String id;
+        final int loadedCubes;
+        final long unloadedCubes;
+        final long unloadedMixed;
+
+        private ShellOutcome(Kind kind, BlockPos pos, String id, int loadedCubes,
+                             long unloadedCubes, long unloadedMixed) {
+            this.kind = kind;
+            this.pos = pos;
+            this.id = id;
+            this.loadedCubes = loadedCubes;
+            this.unloadedCubes = unloadedCubes;
+            this.unloadedMixed = unloadedMixed;
+        }
+
+        static ShellOutcome fallback() {
+            return new ShellOutcome(Kind.FALLBACK, null, null, 0, 0, 0);
+        }
+
+        static ShellOutcome hit(BlockPos pos, String id) {
+            return new ShellOutcome(Kind.HIT, pos, id, 0, 0, 0);
+        }
+
+        static ShellOutcome none(boolean clean, int loaded, long unloaded, long mixed) {
+            return new ShellOutcome(clean ? Kind.NONE_CLEAN : Kind.NONE_UNLOADED,
+                    null, null, loaded, unloaded, mixed);
+        }
+    }
+
+    /**
+     * One coarse-to-fine query for the current shell's extent (design §7,
+     * spec "The search callers use the query with a fallback").
+     *
+     * <p>Targets are the registered block ids that {@link #fuzzyMatch}
+     * accepts for {@code searchTarget} — the exact set the cell scan matches —
+     * capped at the route's 8-target limit: an empty set (no block id can
+     * match, e.g. an entity-style target) or more than 8 candidates is not a
+     * query case and the existing cell scan runs.
+     *
+     * <p>The call is made with the current shell radius ({@code radius}); the
+     * answer covers the ladder from that radius upward (one call, not one per
+     * shell). A hit in any shell of that extent is the nearest one overall;
+     * the caller gets the hit shell from {@code nearest.shell()}. When no
+     * target is in the extent the shell counts come from the shell records:
+     * a shell not yet built (pending) means the query cannot answer, so the
+     * cell scan runs; otherwise {@code unloaded} is summed over the shells
+     * from this radius up.
+     */
+    private ShellOutcome tryShellQuery(int radius) {
+        if (searchBot == null) return ShellOutcome.fallback();
+        try {
+            ServerLevel level = searchBot.getPlayer().serverLevel();
+            List<String> targets = new ArrayList<>();
+            for (var entry : BuiltInRegistries.BLOCK.entrySet()) {
+                String id = entry.getKey().location().toString();
+                if (fuzzyMatch(id, searchTarget)) {
+                    targets.add(id);
+                    if (targets.size() > 8) return ShellOutcome.fallback(); // over the route limit
+                }
+            }
+            if (targets.isEmpty()) return ShellOutcome.fallback();
+            CoarseQuery.Answer answer = WorldQueryService.get().query(
+                    level, center.getX(), center.getZ(), radius, targets.toArray(new String[0]));
+
+            // The nearest hit across the targets and the shells of the extent.
+            CoarseQuery.Hit best = null;
+            String bestId = null;
+            for (String t : targets) {
+                CoarseQuery.TargetResult r = answer.targets().get(t);
+                if (r == null) continue;
+                CoarseQuery.Hit hit = r.nearest();
+                if (hit == null) continue;
+                if (best == null || betterHit(hit, best)) {
+                    best = hit;
+                    bestId = t;
+                }
+            }
+            if (best != null) {
+                BlockPos pos = new BlockPos(best.x(), best.y(), best.z());
+                String id = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()).toString();
+                if (!fuzzyMatch(id, searchTarget)) return ShellOutcome.fallback();
+                progress.logEvent("Shell " + (shellIndex + 1) + ": radius=" + radius
+                        + " world_query hit in shell " + best.shell());
+                return ShellOutcome.hit(pos, id);
+            }
+
+            // No hit: aggregate the shell records for the shells this call covered
+            // (the ladder from radius up). The first target's records name the
+            // shells; counts are identical across targets.
+            CoarseQuery.TargetResult first = answer.targets().get(targets.get(0));
+            if (first == null) return ShellOutcome.fallback();
+            int loadedCubes = 0;
+            long unloadedCubes = 0;
+            long unloadedMixed = 0;
+            int[] seq = ShellGeometry.shellSequence(radius);
+            for (int i = 0; i < seq.length; i++) {
+                int shRadius = seq[i];
+                CoarseQuery.ShellHit sh = null;
+                for (CoarseQuery.ShellHit s : first.shells()) {
+                    if (s.radius() == shRadius) { sh = s; break; }
+                }
+                if (sh == null) return ShellOutcome.fallback();
+                if (shRadius < radius) continue;
+                // Not built yet: the query did not answer for this shell, so it
+                // cannot prove absence. Fall back to the cell scan (the old path,
+                // which never claims absence) rather than treating the shell as clear.
+                if (sh.pending() || !sh.built()) return ShellOutcome.fallback();
+                unloadedCubes += sh.unloaded();
+                unloadedMixed += sh.unloadedMixed();
+                int prev = i > 0 ? seq[i - 1] : 0;
+                int ringCubes = ShellGeometry.ringCubes(shRadius, prev);
+                loadedCubes += Math.max(0, ringCubes - sh.unloaded() + sh.unloadedMixed());
+            }
+            if (unloadedCubes == 0) {
+                return ShellOutcome.none(true, loadedCubes, 0, 0);
+            }
+            return ShellOutcome.none(false, loadedCubes, unloadedCubes, unloadedMixed);
+        } catch (Throwable t) {
+            return ShellOutcome.fallback();
+        }
+    }
+
+    /** Distance, then lower x, then lower z, then lower y (design §5.2, same as CoarseQuery). */
+    static boolean betterHit(CoarseQuery.Hit a, CoarseQuery.Hit b) {
+        if (a == null) return false;
+        if (b == null) return true;
+        if (a.dist() != b.dist()) return a.dist() < b.dist();
+        if (a.x() != b.x()) return a.x() < b.x();
+        if (a.z() != b.z()) return a.z() < b.z();
+        return a.y() < b.y();
     }
 
     private BehaviorResult tickFoundPathing(BotPlayer bot) {

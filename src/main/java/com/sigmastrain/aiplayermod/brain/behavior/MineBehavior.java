@@ -4,6 +4,8 @@ import com.sigmastrain.aiplayermod.bot.BotPlayer;
 import com.sigmastrain.aiplayermod.brain.BehaviorResult;
 import com.sigmastrain.aiplayermod.brain.Directive;
 import com.sigmastrain.aiplayermod.brain.ProgressReport;
+import com.sigmastrain.aiplayermod.worldquery.CoarseQuery;
+import com.sigmastrain.aiplayermod.worldquery.WorldQueryService;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -45,6 +47,14 @@ public class MineBehavior implements Behavior {
     // Escalating search
     private static final int[] SEARCH_RADII = {64, 128, 256, 512, 1024};
     private int radiusIndex;
+    // Coarse-to-fine world query: tried once per radius (and per target) before
+    // the budgeted block scan. When the query has no hit (or is unavailable) the
+    // existing BlockScanCursor scan runs unchanged. -1 = not tried.
+    private int queryTriedRadius = -1;
+    private String queryTriedTarget;
+    /** Radius and target for which the query proved the extent empty (built, loaded, no hit). */
+    private int queryCompleteRadius = -1;
+    private String queryCompleteTarget;
 
     // Column scan state
     private static final int COLUMN_SCAN_RADIUS = 32;
@@ -109,6 +119,9 @@ public class MineBehavior implements Behavior {
         this.radiusIndex = 0;
         this.useColumnScan = false;
         this.emptyBreaks = 0;
+        this.queryTriedRadius = -1;
+        this.queryCompleteRadius = -1;
+        this.queryCompleteTarget = null;
         progress.reset();
 
         // NOTE: no "already have enough" early-exit. L3 computes incremental
@@ -195,11 +208,40 @@ public class MineBehavior implements Behavior {
             scanNearestDist = Double.MAX_VALUE;
             int radius = SEARCH_RADII[Math.min(radiusIndex, SEARCH_RADII.length - 1)];
             radius = Math.min(radius, maxRadius);
+            // Coarse-to-fine query first, once per radius/target, on the shell
+            // (radius) leg of the alternation. A hit is the nearest block within
+            // the radius; no hit (or query unavailable, busy, 503) falls through
+            // to the unchanged budgeted BlockScanCursor scan.
+            if (!scanIsColumn && !queryTried(radius)) {
+                BlockPos hit = tryWorldQuery(level, center, radius, search);
+                if (hit != null) {
+                    scanCursor = null;
+                    queryTriedRadius = -1;
+                    queryTriedTarget = null;
+                    queryCompleteRadius = -1;
+                    radiusIndex = 0;
+                    targetPos = hit;
+                    progress.logEvent("Found " + targetBlock + " at " + hit.toShortString() + " (world_query)");
+                    enterPhase(Phase.EQUIPPING);
+                    return BehaviorResult.RUNNING;
+                }
+            }
             scanCursor = scanIsColumn
                     ? BlockScanCursor.column(center.getX(), center.getY(), center.getZ(),
                             COLUMN_SCAN_RADIUS, level.getMinBuildHeight())
                     : BlockScanCursor.shell(center.getX(), center.getY(), center.getZ(),
                             radius, level.getMinBuildHeight(), level.getMaxBuildHeight());
+        }
+
+        // The query answered the current radius completely (every shell built and
+        // loaded, no hit): the BlockScanCursor over the same radius has nothing to
+        // add, so skip it and treat the leg as exhausted below.
+        if (!scanIsColumn && queryProvedEmpty(Math.min(
+                SEARCH_RADII[Math.min(radiusIndex, SEARCH_RADII.length - 1)], maxRadius))) {
+            queryCompleteRadius = -1;
+            queryCompleteTarget = null;
+            exhaustShellLeg(bot, level);
+            return BehaviorResult.RUNNING;
         }
 
         final String baseFinal = search.contains(":") ? search.substring(search.indexOf(':') + 1) : search;
@@ -248,7 +290,18 @@ public class MineBehavior implements Behavior {
         }
 
         // Shell scan finished with no match: escalate the radius, as the
-        // unbudgeted search did on a shell miss.
+        // unbudgeted search did on a shell miss. exhaustShellLeg enters
+        // CHANNELING itself when the ladder is spent; the tick reports RUNNING.
+        exhaustShellLeg(bot, level);
+        return BehaviorResult.RUNNING;
+    }
+
+    /**
+     * The shell leg for the current radius is exhausted (the scan finished with
+     * no match, or the query proved the radius empty): escalate the radius, as
+     * the unbudgeted search did, and channel when the ladder is spent.
+     */
+    private BehaviorResult exhaustShellLeg(BotPlayer bot, ServerLevel level) {
         int radius = SEARCH_RADII[Math.min(radiusIndex, SEARCH_RADII.length - 1)];
         radius = Math.min(radius, maxRadius);
         radiusIndex++;
@@ -270,6 +323,82 @@ public class MineBehavior implements Behavior {
         List<BlockPos> results = new ArrayList<>(columnScanResults);
         columnScanResults.clear();
         return results;
+    }
+
+    private boolean queryTried(int radius) {
+        return queryTriedRadius == radius && Objects.equals(queryTriedTarget, targetBlock);
+    }
+
+    /**
+     * One coarse-to-fine query for the current radius (design §7): targets are
+     * the searched block id (plus the deepslate ore variant for ore searches, and
+     * nothing for the log family, which falls back to the scan). Returns the
+     * nearest confirmed hit, or null when the query is unavailable, still
+     * building, or found nothing — the caller then runs the existing scan.
+     */
+    private BlockPos tryWorldQuery(ServerLevel level, BlockPos center, int radius, String search) {
+        queryTriedRadius = radius;
+        queryTriedTarget = targetBlock;
+        String base = search.contains(":") ? search.substring(search.indexOf(':') + 1) : search;
+        // The log family ("log"/"logs") names dozens of block ids: over the
+        // route's 8-target limit, so it is left to the scan (design §7).
+        if (base.equals("log") || base.equals("logs")) return null;
+        List<String> targets = new ArrayList<>(2);
+        targets.add("minecraft:" + base);
+        // An ore search matches the stone and deepslate variants of the same
+        // ore (matchesBlock, below): ask for both ids.
+        if (base.endsWith("_ore")) targets.add("minecraft:deepslate_" + base);
+        try {
+            CoarseQuery.Answer answer = WorldQueryService.get().query(
+                    level, center.getX(), center.getZ(), radius, targets.toArray(new String[0]));
+            // The search's own extent is asked (radius x):
+            //  * if every shell of the extent is built and fully loaded (the
+            //    answer is complete) the query IS the scan's answer: its nearest
+            //    hit, or "nothing here" — the scan finds nothing more either, so
+            //    it is skipped and the ladder escalates as before;
+            //  * when a shell is still building (pending) or holds unloaded
+            //    cubes the query cannot prove absence: a hit it does have is
+            //    taken, otherwise the existing BlockScanCursor scan runs unchanged.
+            String oreBase = base.endsWith("_ore") ? base.substring(0, base.length() - 4) : null;
+            CoarseQuery.Hit best = null;
+            for (String t : targets) {
+                CoarseQuery.TargetResult r = answer.targets().get(t);
+                if (r == null || r.nearest() == null) continue;
+                CoarseQuery.Hit hit = r.nearest();
+                // Defence in depth: the query already confirms the hit against
+                // the live block state; re-check it is still the searched block.
+                String id = BuiltInRegistries.BLOCK.getKey(
+                        level.getBlockState(new BlockPos(hit.x(), hit.y(), hit.z())).getBlock()).toString();
+                if (!matchesBlock(id, base, oreBase)) continue;
+                if (best == null || CoarseQuery.better(hit, best)) best = hit;
+            }
+            if (best != null) return new BlockPos(best.x(), best.y(), best.z());
+            CoarseQuery.TargetResult first = answer.targets().get(targets.get(0));
+            boolean complete = first != null && first.built();
+            if (first != null) {
+                for (CoarseQuery.ShellHit sh : first.shells()) {
+                    if (sh.pending() || !sh.built() || sh.unloaded() > 0) { complete = false; break; }
+                }
+            }
+            if (complete) {
+                queryCompleteRadius = radius;
+                queryCompleteTarget = targetBlock;
+            }
+        } catch (Throwable t) {
+            // Query unavailable (older/partial state, error): fall back to scan.
+            return null;
+        }
+        return null;
+    }
+
+    /**
+     * Whether the query proved nothing of the target in the current radius
+     * (every shell built and loaded, no hit): the BlockScanCursor scan over
+     * the same radius has nothing to add, so the caller treats the leg as
+     * exhausted and the ladder escalates as before.
+     */
+    private boolean queryProvedEmpty(int radius) {
+        return queryCompleteRadius == radius && Objects.equals(queryCompleteTarget, targetBlock);
     }
 
     /**

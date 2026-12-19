@@ -1,0 +1,278 @@
+package com.sigmastrain.aiplayermod.worldquery;
+
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Pure-Java cube store and bounded builder for the coarse-to-fine query
+ * (design §5): the LRU of built 64³ coarse cubes, a build queue drained by a
+ * per-tick time budget (≤ 2 ms of build work per server tick, about one
+ * 16³ section), dirty marking on block change / chunk load-unload, and a
+ * re-verify stamp (a cube older than {@link #REVERIFY_TICKS} is re-built in
+ * the background; its current mask keeps answering while the rebuild waits,
+ * stale-while-revalidate — the fine layer is read live, so a stale mask can
+ * only miss a candidate, never report a false hit).
+ *
+ * <p>Pending means waiting for a build that may change what the shell would
+ * answer:
+ * <ul>
+ *   <li>never built — the first build is queued;</li>
+ *   <li>built for other targets — the union is queued;</li>
+ *   <li>dirty (a block change or chunk load/unload hook saw it) — the rebuild
+ *       is queued and the cube reads not built until it lands: the old mask is
+ *       known stale, so the shell is reported pending, never answered;</li>
+ *   <li>a re-verify (past the stamp) queues the rebuild but does not make the
+ *       cube pending: the current mask is served meanwhile.</li>
+ * </ul>
+ *
+ * <p>The Minecraft glue implements {@link CubeBuilder} (fills a cube from a
+ * level's chunk sections); the tests pass a fake builder and a fake clock,
+ * so the store logic is exercised with no world.
+ */
+public final class WorldQueryStore {
+
+    /** A cube older than this many ticks is re-verified (design §5, task 2.2). */
+    public static final int REVERIFY_TICKS = 100;
+    /** LRU ceiling on built cubes (each cube is a few hundred bytes of masks). */
+    public static final int MAX_CUBES = 8192;
+
+    /** Fills {@code cube} from the world's chunk sections at its coordinate. */
+    @FunctionalInterface
+    public interface CubeBuilder {
+        void build(CoarseCube cube);
+    }
+
+    /** Current server tick. */
+    @FunctionalInterface
+    public interface Clock {
+        long tick();
+    }
+
+    /** Key of a cube: dimension + cube coordinate. */
+    public record Key(String dimension, int cx, int cy, int cz) {
+        public static Key of(String dimension, int cx, int cy, int cz) {
+            return new Key(dimension, cx, cy, cz);
+        }
+    }
+
+    private final String dimension;
+    private final CubeBuilder builder;
+    private final Clock clock;
+    private final int maxCubes;
+
+    private final LinkedHashMap<Key, Entry> built = new LinkedHashMap<>(256, 0.75f, true);
+    private final LinkedHashMap<Key, String[]> queued = new LinkedHashMap<>();
+
+    /** A built cube with its targets and build tick. */
+    static final class Entry {
+        final CoarseCube cube;
+        final String[] targets;
+        final long builtTick;
+        boolean dirty;
+        /** Re-queued because it was found dirty and not rebuilt yet: the query reports pending. */
+        boolean rebuildPending;
+
+        Entry(CoarseCube cube, String[] targets, long builtTick) {
+            this.cube = cube;
+            this.targets = targets;
+            this.builtTick = builtTick;
+        }
+    }
+
+    public WorldQueryStore(String dimension, CubeBuilder builder, Clock clock) {
+        this(dimension, builder, clock, MAX_CUBES);
+    }
+
+    public WorldQueryStore(String dimension, CubeBuilder builder, Clock clock, int maxCubes) {
+        this.dimension = dimension;
+        this.builder = builder;
+        this.clock = clock;
+        this.maxCubes = maxCubes;
+    }
+
+    public String dimension() { return dimension; }
+
+    /** Mark the cube holding world position {@code (x, y, z)} dirty (block change). */
+    public void markDirty(int x, int y, int z) {
+        Key k = Key.of(dimension, ShellGeometry.cubeIndex(x), ShellGeometry.cubeIndex(y),
+                ShellGeometry.cubeIndex(z));
+        Entry e = built.get(k);
+        if (e != null) e.dirty = true;
+    }
+
+    /** Mark a chunk column's cube column dirty (chunk load/unload). */
+    public void markColumnDirty(int chunkX, int chunkZ) {
+        int cx0 = Math.floorDiv(chunkX, 4), cz0 = Math.floorDiv(chunkZ, 4);
+        for (int cy = 0; cy < ShellGeometry.Y_CUBES; cy++) {
+            Entry e = built.get(Key.of(dimension, cx0, cy, cz0));
+            if (e != null) e.dirty = true;
+        }
+    }
+
+    private static boolean fresh(Entry e, long now) {
+        return now - e.builtTick < REVERIFY_TICKS;
+    }
+
+    /** The entry's re-verify stamp (build tick), as stored. */
+    long builtTickOf(int cx, int cy, int cz) {
+        Entry e = built.get(Key.of(dimension, cx, cy, cz));
+        return e == null ? -1 : e.builtTick;
+    }
+
+    private static boolean covers(Entry e, String[] targets) {
+        for (String t : targets) {
+            boolean found = false;
+            for (String have : e.targets) if (have.equals(t)) { found = true; break; }
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    /**
+     * The cube for the query, or {@code null} when it is not built yet. A built
+     * cube that does not cover the requested targets is re-queued for the union
+     * and reads not built. A <b>dirty</b> cube (an event hook saw a block change
+     * or a chunk load/unload) is re-queued for a rebuild and reads as not built
+     * ({@link #pending} is true) until the rebuild lands, so the shell is
+     * reported pending rather than answering from a mask known to be stale. A
+     * cube past its {@link #REVERIFY_TICKS} stamp is re-queued in the background
+     * and its current mask is served in the meantime (stale-while-revalidate:
+     * the fine layer is read live, so a stale mask can only miss a candidate,
+     * never report a false hit; design §10).
+     */
+    public CoarseCube cube(int cx, int cy, int cz, String[] targets) {
+        Key k = Key.of(dimension, cx, cy, cz);
+        Entry e = built.get(k);
+        if (e == null) {
+            queue(k, targets);
+            return null;
+        }
+        if (!covers(e, targets)) {
+            queue(k, union(e.targets, targets));
+            return null;
+        }
+        if (e.dirty) {
+            // A known-stale cube is rebuilt; until it lands the query reports
+            // the shell pending (the old mask is not an answer, see #pending).
+            e.dirty = false;
+            e.rebuildPending = true;
+            queue(k, e.targets);
+            return null;
+        }
+        if (!fresh(e, clock.tick())) {
+            queue(k, e.targets);   // stale-while-revalidate: the mask below still answers
+        }
+        return e.cube;
+    }
+
+    /**
+     * Whether the cube is waiting for a build. A cube is pending after it was
+     * queued by a query (not built yet) or re-queued because it was dirty; a
+     * cube past its re-verify stamp is re-queued in the background while its
+     * current mask is still served (stale-while-revalidate).
+     */
+    public boolean pending(int cx, int cy, int cz, int shellRadius) {
+        Key k = Key.of(dimension, cx, cy, cz);
+        if (!queued.containsKey(k)) return false;
+        Entry e = built.get(k);
+        if (e == null) return true;       // never built: waiting for the first build
+        if (!covers(e, queued.get(k))) return true;   // re-queued for new targets: not built for them yet
+        return e.rebuildPending;          // re-queued because dirty; re-verify queues silently
+    }
+
+    private void queue(Key k, String[] targets) {
+        String[] existing = queued.get(k);
+        if (existing == null) {
+            queued.put(k, targets.clone());
+        } else if (!containsAll(existing, targets)) {
+            queued.put(k, union(existing, targets));
+        }
+    }
+
+    private static boolean containsAll(String[] have, String[] want) {
+        for (String w : want) {
+            boolean found = false;
+            for (String h : have) if (h.equals(w)) { found = true; break; }
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    private static String[] union(String[] a, String[] b) {
+        int n = a.length;
+        String[] out = new String[a.length + b.length];
+        System.arraycopy(a, 0, out, 0, a.length);
+        for (String s : b) {
+            boolean found = false;
+            for (int i = 0; i < n; i++) if (out[i].equals(s)) { found = true; break; }
+            if (!found) out[n++] = s;
+        }
+        if (n == out.length) return out;
+        String[] cut = new String[n];
+        System.arraycopy(out, 0, cut, 0, n);
+        return cut;
+    }
+
+    public int queueDepth() { return queued.size(); }
+    public boolean hasPending() { return !queued.isEmpty(); }
+    public int size() { return built.size(); }
+
+    /** Total zlib bytes of the coarse masks currently held in this store. */
+    public long maskBytes() {
+        long total = 0;
+        for (Entry e : built.values()) total += e.cube.zlibBytesAll();
+        return total;
+    }
+
+    /**
+     * Drain the build queue for up to {@code budgetMs} milliseconds of wall
+     * time: build cubes until the budget is spent, then stop (the rest waits
+     * for the next tick). Returns the number of cubes built. Called from the
+     * server tick hook; the world is only read here.
+     */
+    public int tickBuild(int budgetMs) {
+        return tickBuildNanos(budgetMs * 1_000_000L);
+    }
+
+    /**
+     * Drain the build queue for up to {@code budgetNs} nanoseconds. One cube
+     * is always built per call when the queue is non-empty, so a zero or tiny
+     * budget still makes progress (one cube per tick at worst).
+     */
+    public int tickBuildNanos(long budgetNs) {
+        if (queued.isEmpty()) return 0;
+        long start = System.nanoTime();
+        int builtNow = 0;
+        Iterator<Map.Entry<Key, String[]>> it = queued.entrySet().iterator();
+        while (it.hasNext()) {
+            if (builtNow > 0 && System.nanoTime() - start >= budgetNs) break;
+            Map.Entry<Key, String[]> en = it.next();
+            it.remove();
+            Key k = en.getKey();
+            if (!k.dimension().equals(dimension)) continue;
+            String[] targets = en.getValue();
+            CoarseCube c = CoarseCube.create(k.cx(), k.cy(), k.cz(), targets);
+            builder.build(c);
+            put(k, new Entry(c, targets, clock.tick()));
+            builtNow++;
+        }
+        return builtNow;
+    }
+
+    private void put(Key k, Entry e) {
+        built.put(k, e);
+        while (built.size() > maxCubes) {
+            Iterator<Map.Entry<Key, Entry>> it = built.entrySet().iterator();
+            if (!it.hasNext()) break;
+            it.next();
+            it.remove();
+        }
+    }
+
+    /** Drop all built cubes (world unload / dimension reset). */
+    public void clear() {
+        built.clear();
+        queued.clear();
+    }
+}
