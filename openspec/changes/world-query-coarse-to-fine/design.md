@@ -18,23 +18,28 @@ behaviour finally reports as a normal tool result or chat line (for example
 
 Server side, mod side (Minecraft process). No new database, no new service.
 
-**Per chunk, built lazily the first time a radius covers part of it:**
+**Per chunk, built lazily the first time the query box covers part of it:**
+(a 64³ query cube spans 4×4 chunks horizontally; a chunk contributes the
+part of those cubes that falls inside it)
 
 A chunk is 16×16×384 = 98,304 positions = 12 sections of 16³. The coarse
-layers are per **cube**, not per chunk — a chunk is cut into 2×2×24 =
-48 cubes of 8³ (by `coarse8`) or 4×4×96 = 384 cubes of 4³; the per-chunk
-figure below is the sum over those cubes. One cube of 8³ is one 512-bit
-mask (64 B plain, 12–41 B zlib — the measured range), one cube of 4³ is one
-64-bit mask (8 B plain).
+layers are per **8³ cube**, not per chunk — a cube holds 512 fine 8³ cells,
+one bit each, and a chunk holds 48 such cubes (2×2×24) for the full column,
+of which only the cubes the query box covers are ever built. One 8³ cube is
+one 512-bit mask (64 B plain, 12–41 B zlib — the measured range); the
+optional `coarse4` cube is one 64-bit mask (8 B plain).
 
 | layer | resolution | cube | mask per cube per target id | bytes per **cube** | bytes per chunk (all 12 sections), per target id |
 |---|---|---|---|---|---|
-| `coarse8` | 8×8×8 cells | 8³ | 512 bits | 64 B plain, **12–41 B zlib** | 48 cubes × 12–41 B zlib (plain upper bound 48 × 64 = 3,072 B) |
-| `coarse4` (optional) | 4×4×4 cells | 4³ | 64 bits | 8 B plain | 384 cubes × 8 B = 3,072 B plain |
+| `coarse8` | k=8: a 64³ query cube is 8×8×8 coarse cells | 64³ query cube (= 512 fine 8³ cells) | 512 bits | 64 B plain, **12–41 B zlib** | per 64³ query cube; a chunk holds 48 of its own 8³ cubes (full column) |
+| `coarse4` (optional) | k=4: a 64³ query cube is 16×16×16 coarse cells | 64³ query cube | 4,096 bits | 512 B plain | per 64³ query cube |
 | `rle` | 1×1×1 | on demand | — | ~10 KB median, worst 37,947 B per 64³ cube | not stored per chunk |
 
-The 64³ cube the measurements use is 8×8×8 `coarse8` cubes = one 8³ bitmap
-of 512 bits = **64 B plain** (zlib 12–41 B) — the same size as §5 step 1.
+The **64³ query cube** the measurements use is 8×8×8 = 512 fine 8³ cells,
+i.e. one k=8 bitmap of 512 bits = **64 B plain** (zlib 12–41 B for a hit,
+12 B absent) — §5 step 1. A 64³ query cube therefore comes from 8×8 = 64
+chunk-column pieces (one per chunk row and column of the cube) at the cube's
+y-band; the 48-per-chunk figure above is the whole chunk column.
 
 - Coarse masks are computed from the chunk's palette + block states at build
   time (a chunk has 12 sections of 16³; built once, off the scan path).
