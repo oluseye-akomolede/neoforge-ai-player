@@ -1,0 +1,27 @@
+# Test glasses feed on the tailnet (phase 2, change g2-glasses-tailnet-feed).
+# Same Service as agent-glasses-service.yaml plus the tailscale operator
+# annotations used by minecraft-test/aibot-agent (aibot-dashboard-test).
+# Apply in the minecraft-test namespace in place of agent-glasses-service.yaml:
+#   kubectl -n minecraft-test apply -f deploy/agent-glasses-service.test.yaml
+# Hostname differs from prod's (aibot-glasses-test) and from the dashboard's.
+# Ports/selector unchanged: port 5001 only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: aibot-glasses
+  namespace: minecraft-test
+  labels:
+    app: aibot-agent
+    app.kubernetes.io/part-of: aiplayermod
+  annotations:
+    tailscale.com/expose: "true"
+    tailscale.com/hostname: aibot-glasses-test
+spec:
+  type: ClusterIP
+  selector:
+    app: aibot-agent
+  ports:
+    - name: glasses
+      port: 5001
+      targetPort: 5001
+      protocol: TCP

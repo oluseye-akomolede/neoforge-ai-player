@@ -7,8 +7,9 @@ manifests or touch pods.
 
 ## 1. Spec (before any manifest change)
 
-- [ ] 1.1 `g2-glasses-tailnet-feed` spec delta reviewed and PASSed.
-- [ ] 1.2 `openspec validate g2-glasses-tailnet-feed --strict` passes.
+- [x] 1.1 `g2-glasses-tailnet-feed` spec delta reviewed and PASSed
+      (REVIEW-spec-814839c.md at eaee372).
+- [x] 1.2 `openspec validate g2-glasses-tailnet-feed --strict` passes.
 
 ## 2. Manifest annotation (after spec PASS)
 

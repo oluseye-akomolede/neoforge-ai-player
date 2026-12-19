@@ -1,0 +1,27 @@
+# Prod glasses feed on the tailnet (phase 2, change g2-glasses-tailnet-feed).
+# Same Service as agent-glasses-service.yaml plus the tailscale operator
+# annotations used by minecraft/aibot-agent (aibot-dashboard). Apply in the
+# minecraft namespace in place of agent-glasses-service.yaml:
+#   kubectl -n minecraft apply -f deploy/agent-glasses-service.prod.yaml
+# Ports/selector unchanged: port 5001 only, so the dashboard (:5000) is not
+# reachable through this device.
+apiVersion: v1
+kind: Service
+metadata:
+  name: aibot-glasses
+  namespace: minecraft
+  labels:
+    app: aibot-agent
+    app.kubernetes.io/part-of: aiplayermod
+  annotations:
+    tailscale.com/expose: "true"
+    tailscale.com/hostname: aibot-glasses
+spec:
+  type: ClusterIP
+  selector:
+    app: aibot-agent
+  ports:
+    - name: glasses
+      port: 5001
+      targetPort: 5001
+      protocol: TCP
