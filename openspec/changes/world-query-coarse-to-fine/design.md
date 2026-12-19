@@ -1,7 +1,7 @@
 # Design: coarse-to-fine world query
 
 Status: proposal for review (spec only). No code in this change.
-Base: `docs/world-query/research.md` at 61ef02a (reviewer PASS at 4cf991d, errata 61ef02a).
+Base: `docs/world-query/research.md` at 61ef02a (reviewer PASS at 49612a2, review 2aeb80b; post-PASS errata 4cf991d and 61ef02a).
 
 ## 1. The query, in one line
 
@@ -73,8 +73,10 @@ layer is read fresh; the coarse mask only selects which cells to read.
    coarse ring around the origin (one bitmap per target, zlib). 64³ cube →
    8³ = 512 bits → **12–41 B** measured for a hit cube (median 37 B pooled);
   an absent ring packs to a flat **12 B** in all 8 sampled cubes. The ring
-   radius is the bot's search radius; for radii > 64 the ring is tiled in
-   64-block squares.
+   radius is the bot's search radius, clamped to a 64-block square around
+   the origin: a radius above 64 is answered over that 64-block square and
+   the response reports `radius_clamped: true`; the larger radius is the
+   caller's escalation over `shellSequence` (§5 step 5).
 2. **Nearest coarse hit per target.** The ring index gives the candidate
    coarse cells in distance order. Ties broken by lower x, then y, then z
    (deterministic, same as `search_sizes`).
@@ -91,7 +93,7 @@ layer is read fresh; the coarse mask only selects which cells to read.
    radius; on `none` in loaded cells, escalate to the next shell of
    `shellSequence` (the existing ladder) without re-reading the cells
    already searched — the coarse ring of the larger radius reuses the inner
-   tiles.
+   64-block squares (the cubes already built and verified, §6 LRU).
 
 ## 6. Wire format and the HTTP API
 
@@ -112,9 +114,11 @@ POST /api/world_query
 - **Bounded**: at most 8 target ids per call (extra ids are **rejected**
   with 400, not clamped); ring radius above 64 is **clamped to 64** and the
   answer reports `"radius_clamped": true` (larger radii are the caller's
-  escalation loop over `shellSequence`, which yields at most 6 shells:
-  32, 64, 128, 256, 512 and the supplied radius if it is not on the ladder —
-  512 ceiling). The response body is at most **16,384 bytes**, the same
+  escalation loop over `shellSequence`: when the start radius is below
+  512 the ladder yields at most 6 shells (32, 64, 128, 256, 512 and the
+  supplied radius if it is not on the ladder — 512 ceiling); when the start
+  radius is already ≥ 512 the single shell is that radius clamped to 1024,
+  so start 1024 yields 1024 alone, one call). The response body is at most **16,384 bytes**, the same
   number as the dashboard's payload bound but enforced here by the route's
   own serializer with a hard **8-target limit per call**: 8 × 1,587 B worst
   hit + coarse + envelope < 16,384 B (measured coarse+fine is 384 B median,
@@ -133,16 +137,17 @@ POST /api/world_query
   the other observation handlers.
 - **Payload for a renderer (later)**: `?cells=1` adds the RLE of the
   coarse-hit cells; same bound; not consumed by this change.
-- **Spec naming**: the 16,384-byte bound and the 5 ms slice this design
-  references earlier were the G2 dashboard bound; the numbers here are the
-  route's own, stated in the bot-behaviors delta (8 targets, 16,384 B,
-  503 on expiry).
+- **Spec naming**: the 16,384-byte bound is stated in the bot-behaviors
+  delta and enforced by this route's own serializer (8 targets, 16,384 B,
+  503 on expiry); it is independent of the dashboard's payload bound.
 - **Contract with api-http**: the route is one more **observation** endpoint
-  (reads world state): it is added to the Observation row of the Mod API
-  Endpoint Categories table and obeys the live Thread Safety and Timeouts
+  (reads world state) that obeys the live Thread Safety and Timeouts
   requirements unchanged (server-thread task, bounded join, 503 on expiry).
   No api-http requirement is modified by this change, so the change carries
-  no api-http delta; the route is registered under the existing contract.
+  no api-http delta. The Mod API Endpoint Categories table in
+  `openspec/specs/api-http/spec.md` is updated in the code change that adds
+  the route (as an api-http delta at that time), not by this spec-only
+  change.
 - **No planner**: the world_query route is a bot-code API. The planner's
   `BotPlayer.getNearbyBlocks` terrain line and the 40-tick refresh are
   unchanged.
