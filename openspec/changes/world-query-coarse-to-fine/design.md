@@ -28,22 +28,21 @@ layer is per **64³ query cube**, not per chunk — a 64³ cube holds 8×8×8 =
 `coarse8` mask of one 64³ cube is 512 bits (64 B plain, 12–41 B zlib — the
 measured range); the optional `coarse4` mask is 16³ = 4,096 bits (512 B
 plain). A 64³ cube spans 4×4 chunk columns (2² per axis) so a chunk
-contributes 2×2×8 = 32 of its 16³ sections to the 8 cubes of the y-band it
-touches; a chunk column (12 sections) holds 16³ blocks and is built only
-where the query box covers it.
+contributes 4×4 = 16 of its 16³ sections to each of the 6 cubes of the y-band
+it touches (384/64 = 6); a chunk column (12 sections) holds 16³ blocks and
+is built only where the query box covers it.
 
 | layer | resolution | cube | mask per cube per target id | bytes per **cube** | bytes per chunk (all 12 sections), per target id |
 |---|---|---|---|---|---|
-| `coarse8` | k=8: a 64³ query cube is 8×8×8 coarse cells (8³ blocks each) | 64³ query cube | 512 bits | 64 B plain, **12–41 B zlib** | per 64³ query cube (16 chunk sections: 4×4 columns × 1 section) |
+| `coarse8` | k=8: a 64³ query cube is 8×8×8 coarse cells (8³ blocks each) | 64³ query cube | 512 bits | 64 B plain, **12–41 B zlib** | per 64³ query cube = 64 chunk sections (4×4 columns × 4 sections, see below) |
 | `coarse4` (optional) | k=4: a 64³ query cube is 16×16×16 coarse cells | 64³ query cube | 4,096 bits | 512 B plain | per 64³ query cube |
 | `rle` | 1×1×1 | on demand | — | ~10 KB median, worst 37,947 B per 64³ cube | not stored per chunk |
 
 The **64³ query cube** the measurements use is 8×8×8 = 512 coarse cells,
 i.e. one k=8 bitmap of 512 bits = **64 B plain** (zlib 12–41 B for a hit,
-12 B absent) — §5 step 1. It comes from 16 chunk sections (4×4 chunk columns
-× one 16-tall section at the cube's y-band): reading the 64³ cube reads
-16 × 16³ = 65,536 blocks, and the chunk column of 12 sections is
-16×16×384 blocks.
+12 B absent) — §5 step 1. It is a 64×64×64 block volume = 262,144 positions =
+4×4 chunk columns × 4 16-tall sections (64 sections of 16³ = 65,536 per
+section); the chunk column of 12 sections is 16×16×384 blocks.
 
 - Coarse masks are computed from the chunk's palette + block states at build
   time (a chunk has 12 sections of 16³; built once, off the scan path).
@@ -139,8 +138,8 @@ inner box is not counted again.
 
 - A cube that holds the target for none of the 4 ids is 4 × 12 = 48 B (12 B
   per id); a hit cube is up to 4 × 41 = 164 B. The measured region files had
-  at most 1 hit cube per 64³ cube (11 hit cubes over 8 × 24 = 192, median
-  37 B), so **81.3 KiB (all absent) to 278.0 KB (all hit) at radius 512 with 4
+  11 of the 192 measured 64³ cubes held a hit cube (≈ 5.7 %, median
+  hit 37 B, so the all-hit 278 KB case is the worst case, not the typical one), so **81.3 KiB (all absent) to 278.0 KB (all hit) at radius 512 with 4
   targets** is the honest range (the 512 ring alone: 58.5 KB all absent,
   199.9 KB all hit); radius ≤ 256 is ≤ 86 KB plain / 54 KB zlib
   all-hit; radius 64 is ≤ 5 KB all-hit. The 32 shell and the 512 shell in
@@ -198,7 +197,8 @@ POST /api/world_query
                {"radius": 64,  "nearest": {"x": 3, "y": 64, "z": 11, "dist": 11.4}, "hits": 3, "unloaded": 0, "bytes": 419, "ms": 2},
                {"radius": 128, "nearest": {...}, "hits": 3, "unloaded": 0, "bytes": 15400, "ms": 9},
                {"radius": 256, "nearest": {...}, "hits": 3, "unloaded": 0, "bytes": 53800, "ms": 30},
-               {"radius": 512, "nearest": {...}, "hits": 3, "unloaded": 12, "bytes": 199900, "ms": 50}]}},
+               {"radius": 512, "nearest": {...}, "hits": 3, "unloaded": 12, "bytes": 199900, "ms": 50, "built": true}]},
+             "built": true}},
         "bytes": {"plain": 278000}, "ms": 50, "radius_clamped": false}
 ```
 
@@ -210,8 +210,9 @@ POST /api/world_query
   the start radius is already ≥ 512 the single shell is that radius clamped
   to 1024, so start 1024 yields 1024 alone. The **compact JSON answer** is
   at most **16,384 bytes**, enforced by the route's own serializer with a
-  hard **8-target limit per call**: 8 targets × 5 shells × ~120 B per shell
-  record < 16,384 B. The **mask map** is not in this body: the per-cube masks
+  hard **8-target limit per call**: even 8 targets × 6 shells (the maximum
+  ladder length, when the supplied radius is off the ladder) × ~120 B per
+  shell record ≈ 5.8 KB < 16,384 B. The **mask map** is not in this body: the per-cube masks
   live in the cache file (`/api/world_query/index`, §2) and the route only
   reports their bytes; a box whose mask map would exceed the route's
   response cap is re-zipped as a single-entry blob, and a blob still over
@@ -310,7 +311,7 @@ they reuse the format and add their own rendering work.
   layer is transient. Only the cubes inside loaded, queried chunks exist.
 - **The 512 shell is the expensive one** — by the arithmetic of §5 the whole
   512 box is 1,734 cubes, ≤ 278 KB of zlib masks at 4 targets worst case
-  (≤ 58.5 KB all absent, ≤ 433.5 KB plain), and its first build is done as a
+  (≤ 83,232 B / 81.3 KiB all absent, ≤ 433.5 KB plain), and its first build is done as a
   bounded background task (≤ 2 ms per tick), never on the call path; a call
   answers from the cubes already built (`pending` for shells not yet built).
   The answer reports bytes and ms per shell next to the cheap shells, so
