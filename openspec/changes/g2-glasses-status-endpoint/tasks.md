@@ -120,5 +120,9 @@ was the unbounded per-entity list. Spec first, then code.
       16,384 bytes and every cap asserted.
 - [x] 6.4 Mutants: mobs ungrouped / cap raised / task uncapped each redden
       the bound test, then restored.
-- [ ] 6.5 Reviewer PASS on spec, then code; send lead the reviewed sha on
-      row qitem-g2-payload-bound-1812a.
+- [x] 6.5 Reviewer PASS on spec, then code; send lead the reviewed sha on
+      row qitem-g2-payload-bound-1812a. Spec PASS at cee42a2
+      (REVIEW-spec-cee42a2.md); code PASS at 976060a
+      (REVIEW-code-976060a.md: M6 players-sort mutant killed by the unsorted
+      PlayersSortThenCapTest added at 976060a; suite 28 OK).
+
