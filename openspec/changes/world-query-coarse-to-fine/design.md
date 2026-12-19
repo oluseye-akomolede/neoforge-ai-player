@@ -77,26 +77,33 @@ layer is read fresh; the coarse mask only selects which cells to read.
 ## 5. Levels and the search algorithm
 
 1. **Coarse cubes, k=8.** For each target id the coarse cube of 64³ blocks
-   around the origin is the occupancy of its 8³ = 512 coarse cells (one bit
-   each, zlib) — **12–41 B** measured for a hit cube (median 37 B pooled), a
-   flat **12 B** for a cube without the target (all 8 sampled cubes). The
-   index is the set of such 64³ cubes that tile the query box; a larger box
-   adds cubes, it is never a different kind of answer.
+   is the occupancy of its 8³ = 512 coarse cells (one bit each, zlib) —
+   **12–41 B** measured for a hit cube (median 37 B pooled), a flat **12 B**
+   for a cube without the target (all 8 sampled cubes). The index is the set
+   of such 64³ cubes that tile the query box; a larger box adds cubes, it is
+   never a different kind of answer.
 2. **Per shell nearest hit.** For each shell `s` of `shellSequence` up to
-   the radius (32, 64, 128, 256, 512 — the square ring of half-side `s`),
-   the coarse cubes in that ring are read and the nearest coarse hit per
-   target is taken in distance order; ties by lower x, then y, then z
-   (deterministic, same as `search_sizes`). The shell's answer is the
-   nearest hit inside it (or `none` in the loaded cells), its distance, its
-   `bytes`, `ms` and `unloaded` cube count.
+   the radius (32, 64, 128, 256, 512 — the square ring of half-side `s`,
+   full height, as the existing scan searches XZ columns), the coarse cubes
+   in that ring are read and the nearest coarse hit per target is taken in
+   distance order; ties by lower x, then lower z, then lower y (deterministic;
+   the harness `nearest_hit` keeps the first in `(dx, dz, dy)` order, which is
+   that same key). The shell's answer is the nearest hit inside it (or
+   `none` in the loaded cubes), its distance, its `bytes`, `ms` and
+   `unloaded` (the count of cubes of the shell that lie in unloaded chunks,
+   the same unit everywhere: `shells[].unloaded` and `ring.unloaded`). A
+   cube is either loaded (all 16×16 chunk columns of it are loaded), unloaded
+   (none), or **mixed**; a mixed cube is read from its loaded chunks and
+   counted as `unloaded: 1` (it cannot prove absence), and the answer says
+   so with `unloaded_mixed` when it is above 0.
 3. **Fine read of the hit cells only.** For each target, the coarse cells
    in each shell that are set are read at 8×8×8 block resolution from the
    live block states; RLE is encoded only for the wire answer when the
    caller asks for the cell payload (e.g. a renderer). The search answer is
    the hit position list.
 4. **Answer.** Per target: per shell the nearest hit `(x, y, z, dist)` or
-   `none`, with the shell's unloaded cube count (so `none` means "none in
-   the loaded cells of the shell, N unloaded"); and the overall nearest (the
+   `none`, with the shell's `unloaded` cube count (so `none` means "none in
+   the loaded cubes of the shell, N unloaded"); the overall nearest (the
    first shell that holds one, since shells are nested rings); the bytes of
    the coarse cubes and of the cells read; the milliseconds taken.
 5. **Escalation** (caller side): a caller wanting one shell sends that
@@ -106,31 +113,67 @@ layer is read fresh; the coarse mask only selects which cells to read.
    whole extent) or shell by shell, because the coarse cubes of inner
    shells are the same cubes.
 
-**Budgets (full extent, 4 targets, all 6 shells — closed form from the
-measured per-cube means; confirmed on test in task 2.8 before code sign-off).**
+**Budgets (full extent, 4 targets, all shells — closed form, one formula
+and one set of counts; confirmed on test in task 2.8 before code sign-off).**
 
-| shell (half-side `s`) | 64³ cubes covering the box (⌈2s/64⌉²) | ring cubes (box minus inner box) | plain zlib masks, 4 targets, 12–41 B per hit cube / 12 B absent (measured) |
-|---|---:|---:|---:|
-| 32 | 1 | 1 | 4 × 41 = 164 B (≤) |
-| 64 | 1 | — | 4 × 41 = 164 B (≤) |
-| 128 | 8 | 7 | 32 × 41 = 1.3 KB (≤) |
-| 256 | 64 | 56 | 256 × 41 = 10.5 KB (≤) |
-| 512 | 512 | 448 | 512 × 4 × 41 = **84 KB worst case** (12 KB if no cube is a hit for any of the 4 ids) |
-| **whole box 512** | **512 cubes** (the shells are nested; nothing is counted twice) | | **≤ 84 KB zlib worst case** |
+The box of half-side `s` is `2s+1` blocks wide in X and Z (a square, as
+`cellsFor` lays it out) and the full world height (384 blocks = 6 cubes of
+64). The number of 64³ cubes per side is `n(s) = ceil((2s+1)/64)` and the
+box holds `n(s)² × 6` cubes: **32 → 2²×6 = 24, 64 → 3²×6 = 54, 128 → 5²×6 =
+150, 256 → 9²×6 = 486, 512 → 17²×6 = 1,734**. The shells are nested: the
+120-plane and the 512 box are the same formula, and a cube counted for the
+inner box is not counted again.
 
-- A cube that holds the target for none of the 4 ids is 4 × 12 = 48 B (12 B per id); a hit cube is up to 4 × 41 = 164 B. The measured region files had at most 1 hit cube per 64³ cube (11 hit cubes over 8 × 24 = 192, median 37 B), so 12–84 KB is the honest range for radius 512 with 4 targets; radius ≤ 256 is ≤ 10.5 KB.
-- **Build memory**: ≤ 64 MB transient for the 512 coarse cubes + fine
-  hit cells at radius 512 (cubes are built, serialized, and released shell
-  by shell; the LRU keeps the serialized masks only).
-- **Time**: ≤ 50 ms per call on the server thread (coarse mask read over
-  the extent + fine read of the hit cells), **400 ms hard cap** mapped to
-  the api-http 503. A build (first query of new chunks) is budgeted inside
-  the same slice (per-shell build ≤ 10 ms); a slow build resumes on the
-  next call via the persisted mask file, never blocking the server thread
-  past the cap.
+| shell half-side `s` | box cubes `n(s)²×6` | ring cubes (box minus inner box) | coarse masks, 4 targets, all-hit ring ≤ 4×41 B/cube | all-absent ring ≤ 4×12 B/cube | plain (uncompressed bitset) ≤ 4×64 B/cube |
+|---|---:|---:|---:|---:|---:|
+| 32 | 2²×6 = 24 | 24 | ≤ 3,936 B (3.8 KB) | ≤ 1,152 B (1.1 KB) | ≤ 6.1 KB |
+| 64 | 3²×6 = 54 | 30 | ≤ 4,920 B (4.8 KB) | ≤ 1,440 B (1.4 KB) | ≤ 7.7 KB |
+| 128 | 5²×6 = 150 | 96 | ≤ 15,744 B (15.4 KB) | ≤ 4,608 B (4.5 KB) | ≤ 24.6 KB |
+| 256 | 9²×6 = 486 | 336 | ≤ 55,104 B (53.8 KB) | ≤ 16,128 B (15.8 KB) | ≤ 86.0 KB |
+| 512 | 17²×6 = 1,734 | 1,248 | ≤ 204,672 B (199.9 KB) | ≤ 59,904 B (58.5 KB) | ≤ 319.5 KB |
+| **whole box 512** | **1,734 cubes** (nested; counted once) | | **≤ 278.0 KB zlib worst case** (every cube a hit for all 4 ids) | **≤ 58.5 KB** (no hit for any id) | **≤ 433.5 KB plain** |
+
+- A cube that holds the target for none of the 4 ids is 4 × 12 = 48 B (12 B
+  per id); a hit cube is up to 4 × 41 = 164 B. The measured region files had
+  at most 1 hit cube per 64³ cube (11 hit cubes over 8 × 24 = 192, median
+  37 B), so **58.5 KB (all absent) to 278 KB (all hit) at radius 512 with 4
+  targets** is the honest range; radius ≤ 256 is ≤ 86 KB plain / 54 KB zlib
+  all-hit; radius 64 is ≤ 5 KB all-hit. The 32 shell and the 512 shell in
+  *one* call cost the whole box (1,734 cubes), not 512 cubes: an earlier
+  budget row of this design (1/1/8/64/512 cubes, 84 KB, 64 MB) was wrong,
+  since it counted a 64³ box as one cube per shell and a 512 box as 8 cubes
+  per side.
+- **Build memory**: the masks themselves are small — 1,734 cubes × 4
+  targets × 64 B plain = **0.44 MB** — the transient cost is the chunk data
+  the build reads: one chunk's 24 palette-index sections = 24 × 4,096 B =
+  98,304 B (0.1 MB); a 512 box touches 65 × 65 = 4,225 chunk columns but
+  the build holds **one chunk at a time** (build, serialize masks, release),
+  so the transient ceiling is 8 chunks' sections (≈ 0.8 MB) plus the
+  serialized masks (≤ 0.44 MB) + the LRU — **the 64 MB ceiling is not
+  needed; state it as ≤ 4 MB transient and drop 64 MB**.
+- **Time**: a full 512 build is not a per-call cost. Reading one 64³ cube is
+  262,144 block positions = 64 sections of 16³; at a Java array-scan rate of
+  ~10⁸ positions/s that is ~2.6 ms per cube, and 1,734 cubes would be ~4.5 s
+  if built in one go (the harness's pure-Python RLE of one 64³ cube took
+  39.6–672.7 ms, median 58.8 ms — 0.4–6.6 M positions/s — so the mod build
+  must not be modelled on the harness). Therefore: **the coarse build is
+  never on the call path**. It is done as a bounded background task on the
+  first query of a region (≤ 2 ms of build work per server tick, i.e. about
+  one section), and a call answers from the cubes already built
+  (`built: true/false` per shell; a shell not yet built answers `pending:
+  true` instead of a false `none`). The first query of a 512 box is
+  therefore answered over the built shells and the remainder as pending;
+  the caller (MineBehavior) waits for the next tick's answer, and the
+  existing `BlockScanCursor` remains the fallback the whole time. **Per-call
+  time budget: ≤ 50 ms on the server thread reads the built coarse masks
+  only** (1,734 × ≤ 164 B = ≤ 278 KB of already-serialized bytes; the read
+  itself is a copy, ≪ 50 ms), and the api-http bound (400 ms hard cap → 503)
+  applies to that read, not to the build. Task 2.8 measures the build rate
+  on test and the read time at 64/128/256/512 and records both; the numbers
+  above are the arithmetic the ceilings are derived from, not a measurement.
 - The per-shell answer is what makes the budget honest: the 512 shell is
-  covered in the same call, its bytes and ms are reported next to the
-  cheap shells, and the 16,384-byte bound applies to the compact JSON
+  covered in the same call (once built), its bytes and ms are reported next
+  to the cheap shells, and the 16,384-byte bound applies to the compact JSON
   answer (positions, distances, counters) — not to the mask map, which is
   its own opt-in resource (§6).
 
@@ -258,13 +301,14 @@ they reuse the format and add their own rendering work.
   a 64³ query cube's `coarse8` mask is 12–41 B zlib per target id (12 B
   absent; 64 B plain), the optional `coarse4` mask 512 B plain; the fine
   layer is transient. Only the cubes inside loaded, queried chunks exist.
-- **The 512 shell is the expensive one** (≤ 84 KB of coarse masks at 4
-  targets worst case, ~50 ms at the cube means): the answer reports its bytes and ms
-  next to the cheap shells, the budgets in §5 are per extent so the cost
-  cannot hide, and the measurement task 2.8 confirms them on test at 128,
-  256 and 512 before the code change is called done. A slow first build
-  resumes on the next call via the persisted mask file instead of blocking
-  the server thread past the 400 ms cap.
+- **The 512 shell is the expensive one** — by the arithmetic of §5 the whole
+  512 box is 1,734 cubes, ≤ 278 KB of zlib masks at 4 targets worst case
+  (≤ 58.5 KB all absent, ≤ 433.5 KB plain), and its first build is done as a
+  bounded background task (≤ 2 ms per tick), never on the call path; a call
+  answers from the cubes already built (`pending` for shells not yet built).
+  The answer reports bytes and ms per shell next to the cheap shells, so
+  the cost cannot hide, and task 2.8 confirms build rate, read time and
+  bytes on test at 128, 256 and 512 before the code change is called done.
 
 ## 11. Alternatives considered
 

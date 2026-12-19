@@ -15,20 +15,28 @@ radius at or above 512 is that radius alone). The answer is per shell: for
 each shell in the extent the nearest hit and the shell's own bytes, time and
 unloaded cube count — the whole ring 128, 256 or 512 is covered, not just the
 first 64. The work a call may do is fixed and advertised in the answer as
-`bytes.plain` and `ms` with the budgets over all 6 shells at 4 targets:
-coarse mask bytes over the nested boxes 32/64/128/256/512 = 1/1/8/64/512
-cubes — at most 4 × 41 B = 164 B per hit cube and 4 × 12 B = 48 B per cube
-without the target (12–41 B per 8³ cube measured), so 164 B (32) + 164 B
-(64) + 1.3 KB (128) + 10.5 KB (256) + 84 KB (512) worst case zlib, with a
-≤ 64 MB transient build memory ceiling and ≤ 50 ms per call on the server
-thread (400 ms hard cap). Two bounds apply: the
+`bytes.plain` and `ms` with the budgets over the whole extent at 4 targets:
+the box of half-side `s` is `2s+1` wide (a square, `cellsFor`) and full height
+(6 cubes of 64), so it holds `ceil((2s+1)/64)² × 6` 64³ cubes — 24 (32),
+54 (64), 150 (128), 486 (256), 1,734 (512) — and the shells are nested rings
+over that one box (ring = box minus the inner box: 24, 30, 96, 336, 1,248).
+At most 4 × 41 B = 164 B per hit cube and 4 × 12 B = 48 B per cube without
+the target (12–41 B per 8³ cube measured), so the whole 512 box is at most
+278.0 KB of zlib masks (every cube a hit for all 4 ids), 58.5 KB when all
+absent, and 433.5 KB uncompressed; the 512 ring alone is ≤ 199.9 KB (all
+hit); 256 is ≤ 53.8 KB; 64 is ≤ 4.8 KB. The mask build is never on the call
+path: it is a bounded background task (≤ 2 ms per server tick), a call
+answers from the cubes already built (`pending` for shells not yet built),
+transient memory ≤ 4 MB (masks 0.44 MB plain + one chunk's sections at a
+time), and the call itself reads built masks in ≤ 50 ms on the server thread
+(400 ms hard cap). Two bounds apply: the
 **machine-readable query answer** (positions, distances, per-shell counters)
 is a compact JSON body of at most 16,384 bytes, and the **mask map** (the
 per-cube cache as a re-zipped, single-entry cache file, `/api/world_query/index`
 for a bounding box) is served as a separate opt-in resource whose size is the
-sum of the coarse cubes in the box (the 84 KB figure above); when a mask map
-answer for a box exceeds the route's response cap it is reduced to the next
-coarser level and the answer says `truncated: true`. At most 8 target ids per
+sum of the coarse cubes in the box (the 278 KB whole-512-box figure above);
+when a mask map answer for a box exceeds the route's response cap it is
+reduced to the next coarser level and the answer says `truncated: true`. At most 8 target ids per
 call (more are rejected with 400). The route is an **observation** endpoint
 under the existing `api-http` Thread Safety and Timeouts requirements: the
 query runs inside `server.execute()` on the main server thread, the handler
@@ -54,10 +62,11 @@ median (worst 37,947 B).
 #### Scenario: Target present but rare
 
 - **WHEN** the target exists in the searched extent only as a few scattered
-  blocks (for example 3 diamond ores in a 512-block ring, 4,096–2,097,152
-  cubes), and every coarse cube not holding it is a flat 12-byte mask
+  blocks (for example 3 diamond ores in the 1,734-cube 512-block box; 8,388,608–4,294,967,296
+  blocks and 512–262,144 coarse cells per target), and every coarse cube not
+  holding it is a flat 12-byte mask
 - **THEN** the coarse masks for the extent are dominated by absent cubes (the
-  measured per-cube mean zlib of a hit cube is 12–75 B, an absent cube 12 B),
+  measured per-cube zlib of a hit cube is 12–41 B, an absent cube 12 B),
   the hit cubes narrow the fine read to the few 8³ cells that hold the target,
   the answer returns the nearest hit in the first shell that holds one, and
   the reported `bytes.plain` and `ms` stay within the design.md §6 and §7

@@ -89,7 +89,7 @@ never sent to the planner. It fixes, in `design.md`:
 
 | | today | after |
 |---|---|---|
-| nearest-block search | cell-by-cell full-column sweep, 2,048 reads/tick, tens of thousands of ticks at radius 512 | one `world_query` over the full radius (all shells of `shellSequence` in one call): coarse mask + fine RLE of the hit cells; measured 384 B median / 1,587 B worst hit; radius 512 with 4 targets ≤ 84 KB of coarse masks and ≤ 50 ms |
+| nearest-block search | cell-by-cell full-column sweep, 2,048 reads/tick, tens of thousands of ticks at radius 512 | one `world_query` over the full radius (all shells of `shellSequence` in one call): coarse mask + fine RLE of the hit cells; measured 384 B median / 1,587 B worst hit; radius 512 with 4 targets ≤ 278 KB of coarse masks worst case (58.5 KB all absent, 1,734 cubes), built in a ≤ 2 ms/tick background task, ≤ 50 ms per call |
 | answer when the chunk is not loaded | scans loaded chunks only, cannot tell "absent" from "unloaded" | the answer names the cells that were **not loaded**; an absence claim covers only loaded cells |
 | `WideSearchBehavior` path | the bot paths to each cell before scanning it | unchanged for the *found* block: the bot still paths to the reported position; the movement between cells is gone unless the query finds nothing and the behaviour falls back (design.md §8) |
 | planner prompt | no change | no change — the query returns an answer string, not a world summary |
