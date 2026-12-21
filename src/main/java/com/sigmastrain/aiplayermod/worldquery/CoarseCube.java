@@ -58,17 +58,6 @@ public final class CoarseCube {
         return c;
     }
 
-    /** Set the coarse cell holding world block {@code (x, y, z)} for target index {@code t}. */
-    public void set(int t, int x, int y, int z) {
-        if (t < 0 || t >= targets.length) return;
-        int lx = x - cx * ShellGeometry.CUBE;
-        int ly = y - cy * ShellGeometry.CUBE;
-        int lz = z - cz * ShellGeometry.CUBE;
-        if (lx < 0 || lx >= 64 || ly < 0 || ly >= 64 || lz < 0 || lz >= 64) return;
-        int cell = ((lx >> CELL_SHIFT) << 6) | ((lz >> CELL_SHIFT) << 3) | (ly >> CELL_SHIFT);
-        masks[t * WORDS + (cell >>> 6)] |= 1L << (cell & 63);
-    }
-
     /** Target index of a block id, or -1 when the id is not one this cube tracks. */
     public int targetIndex(String blockId) {
         for (int t = 0; t < targets.length; t++) {

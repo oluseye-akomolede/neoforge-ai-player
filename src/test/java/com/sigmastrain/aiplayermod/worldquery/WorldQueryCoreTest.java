@@ -883,6 +883,29 @@ class WorldQueryCoreTest {
     }
 
     @Test
+    void ring_excludes_a_wholly_inner_cube_column() {
+        // Origin (0,0), 128→256 shell: box(128) is [-128,128], box(256) is
+        // [-256,256]. Cube columns (0,0) and (-2,0) span blocks inside the inner
+        // square on every side (0..63 and -128..-65), so they hold no ring
+        // block and must not be listed. Column (2,0) spans 128..191: blocks
+        // 129..191 are past the inner square → listed; (-3,0) spans -192..-129
+        // (x=-129 is at distance 129) → listed.
+        assertFalse(ShellGeometry.columnInRing(0, 0, 0, 0, 256, 128),
+                "a cube wholly inside box(prev) is not in the ring");
+        assertFalse(ShellGeometry.columnInRing(-2, 0, 0, 0, 256, 128),
+                "the -128..-65 column is wholly inside box(prev) too");
+        assertTrue(ShellGeometry.columnInRing(2, 0, 0, 0, 256, 128),
+                "a cube reaching past the inner square is in the ring");
+        assertTrue(ShellGeometry.columnInRing(-3, 0, 0, 0, 256, 128));
+        // and the ring listing agrees with the predicate column by column
+        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 256, 128)) {
+            assertFalse(c[0] == 0 && c[2] == 0,
+                    "cube column (0,0) is wholly inner and must not be listed");
+            assertTrue(ShellGeometry.columnInRing(c[0], c[2], 0, 0, 256, 128));
+        }
+    }
+
+    @Test
     void shell_loop_covers_every_shell_including_the_last() {
         // Mutant: loop drops the last shell → a hit only in the 512 shell is lost.
         FakeWorld world = new FakeWorld();
