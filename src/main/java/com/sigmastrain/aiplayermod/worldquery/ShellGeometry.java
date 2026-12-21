@@ -206,43 +206,25 @@ public final class ShellGeometry {
      * block column of the ring {@code (prev, s]}. The ring is the square of
      * half-side {@code s} minus the square of half-side {@code prev}; the
      * footprint is the block square {@code [cx*64, cx*64+63]} ×
-     * {@code [cz*64, cz*64+63]}. The footprint is in the ring unless it lies
-     * wholly inside the inner square, so:
-     * <ul>
-     *   <li>it lies wholly inside box(s): some block of it is in the outer
-     *       square but not the inner one;</li>
-     *   <li>it extends past box(s): some block of it in the outer square lies
-     *       on the border row/column of the outer square (reached first), and
-     *       that block is outside the inner square when the outer square is
-     *       not itself inside the inner square (`s > prev`).</li>
-     * </ul>
+     * {@code [cz*64, cz*64+63]}. The footprint is in the ring iff the part of
+     * it inside box(s) reaches outside the inner square — whether it lies
+     * wholly inside box(s) or straddles the outer border (the border row is
+     * reached first, and it is outside the inner square whenever the outer
+     * square is not itself inside the inner one, s &gt; prev).
      */
     public static boolean columnInRing(int cx, int cz, int originX, int originZ, int s, int prev) {
         int minX = cx * CUBE, maxX = minX + CUBE - 1;
         int minZ = cz * CUBE, maxZ = minZ + CUBE - 1;
         int sMinX = originX - s, sMaxX = originX + s, sMinZ = originZ - s, sMaxZ = originZ + s;
         int iMinX = originX - prev, iMaxX = originX + prev, iMinZ = originZ - prev, iMaxZ = originZ + prev;
-        boolean whollyIn = maxX >= sMinX && minX <= sMaxX && maxZ >= sMinZ && minZ <= sMaxZ;
-        if (whollyIn) {
-            // footprint ∩ box(s) is [max(minX,sMinX), min(maxX,sMaxX)] × ... ;
-            // it is inside the inner square iff both clipped intervals are.
-            int x0 = Math.max(minX, sMinX), x1 = Math.min(maxX, sMaxX);
-            int z0 = Math.max(minZ, sMinZ), z1 = Math.min(maxZ, sMaxZ);
-            return x0 < iMinX || x1 > iMaxX || z0 < iMinZ || z1 > iMaxZ;
-        }
-        // straddles the outer border: the footprint meets box(s) on the border row/column of
-        // box(s), which is in the ring as long as s > prev — provided that border block is
-        // not itself inside the inner square (an off-cube origin can have box(s) run past
-        // box(prev) on one side only, e.g. origin 32, s=64, prev=32: border x=96 is core,
-        // border x=-32 lies on the inner edge and is excluded, border z=±64 is ring).
-        boolean meets = maxX >= sMinX && minX <= sMaxX && maxZ >= sMinZ && minZ <= sMaxZ;
-        if (!meets || s <= prev) return false;
-        int bx1 = Math.min(Math.max(sMinX, minX), sMaxX);
-        int bx2 = Math.min(Math.max(sMaxX, minX), sMaxX);
-        int bz1 = Math.min(Math.max(sMinZ, minZ), sMaxZ);
-        int bz2 = Math.min(Math.max(sMaxZ, minZ), sMaxZ);
-        return bx1 < iMinX || bx1 > iMaxX || bx2 < iMinX || bx2 > iMaxX
-                || bz1 < iMinZ || bz1 > iMaxZ || bz2 < iMinZ || bz2 > iMaxZ;
+        if (!(maxX >= sMinX && minX <= sMaxX && maxZ >= sMinZ && minZ <= sMaxZ)) return false;
+        // footprint ∩ box(s) is [max(minX,sMinX), min(maxX,sMaxX)] × [max(minZ,sMinZ), min(maxZ,sMaxZ)];
+        // the footprint holds a ring block iff that intersection leaves the inner square
+        // (for s > prev the outer square is not inside the inner one, so the union is the
+        // ring; for a single shell with prev = 0 the inner square is the origin only).
+        int x0 = Math.max(minX, sMinX), x1 = Math.min(maxX, sMaxX);
+        int z0 = Math.max(minZ, sMinZ), z1 = Math.min(maxZ, sMaxZ);
+        return x0 < iMinX || x1 > iMaxX || z0 < iMinZ || z1 > iMaxZ;
     }
 
     /**
