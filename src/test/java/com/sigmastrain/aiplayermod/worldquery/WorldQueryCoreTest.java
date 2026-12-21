@@ -837,18 +837,17 @@ class WorldQueryCoreTest {
 
     @Test
     void ring_cube_listing_skips_inner_cubes_and_keeps_straddlers() {
-        // On-cube origin (0,0), ladder step 32→64: box(32) spans [-32,32] (2 columns
-        // per side), box(64) spans [-64,64] (3 columns: -64, 0, 64 — straddling).
-        // The ring listing is NOT box minus box: a straddling cube is listed by
-        // every shell whose ring passes through it. At origin (0,0) box(64) has
-        // 3×3 columns all touching the ring (9 × 6 = 54), above the 30-cube
-        // ringCubes(64,32) budget. Assert the invariant: the listing is the
-        // columnInRing columns × 6 y-cubes, every listed column touches the ring,
-        // and the count is not the budget figure.
+        // Origin (0,0), ladder step 32→64: box(32) spans blocks [-32,32] (cube
+        // columns -1..0), box(64) spans blocks [-64,64] (cube columns -1..1, cube 1
+        // straddles the border). The ring listing is NOT box minus box: a straddling
+        // cube is listed by every shell whose ring passes through it. Walk the real
+        // cube-column bounds (minCube/maxCube) and assert the invariant: the listing
+        // is the columnInRing columns × 6 y-cubes, every listed column touches the
+        // ring, and the count is above the ringCubes(64,32) budget of 30.
         List<int[]> r = ShellGeometry.ringCubeCoords(0, 0, 64, 32);
         int cols = 0;
-        for (int cx = -64; cx <= 64; cx += 64) {
-            for (int cz = -64; cz <= 64; cz += 64) {
+        for (int cx = ShellGeometry.minCube(0, 64); cx <= ShellGeometry.maxCube(0, 64); cx++) {
+            for (int cz = ShellGeometry.minCube(0, 64); cz <= ShellGeometry.maxCube(0, 64); cz++) {
                 if (ShellGeometry.columnInRing(cx, cz, 0, 0, 64, 32)) cols++;
             }
         }
