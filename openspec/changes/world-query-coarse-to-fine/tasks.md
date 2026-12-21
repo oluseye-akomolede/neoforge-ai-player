@@ -1,7 +1,7 @@
 # Tasks: world-query coarse-to-fine
 
-Spec only in this change. Code tasks are listed for the follow-up change;
-they are ticked there, not here.
+The spec was reviewed first; the lead's code GO then put the code tasks below
+in this change (2.8 is the lead's measurement run on test).
 
 ## 1. Spec
 
