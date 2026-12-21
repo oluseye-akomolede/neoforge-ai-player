@@ -696,4 +696,252 @@ class WorldQueryCoreTest {
         assertTrue(ans.radiusClamped());
         assertEquals(1024, ans.targets().get(OAK).shells().get(0).radius());
     }
+
+    // ── Second-round mutant coverage: each assertion below kills one mutant ──
+
+    @Test
+    void cell_bit_index_is_x_then_z_then_y_not_swapped() {
+        // Mutant swaps x/z in the bit index: the cell at x=16, z=8 must live at
+        // index (2<<6)|(1<<3)|0 = 136, and the swapped index 64 must be empty.
+        FakeWorld world = new FakeWorld();
+        world.put(16, 70, 8, OAK);
+        CoarseCube cube = CoarseCube.create(0, 1, 0, new String[]{OAK});
+        world.fillCube(cube);
+        int[] hit = cube.hitCellIndices(0);
+        assertEquals(1, hit.length);
+        assertEquals((2 << 6) | (1 << 3) | 0, hit[0]);
+        // the 8³ cell at block (16, 64..71, 8..15) is [16..23, 64..71, 8..15]
+        assertArrayEquals(new int[]{16, 64, 8}, cube.cellOrigin(hit[0]));
+        // the symmetric fixture (x=8, z=16) maps to the mirrored index
+        FakeWorld w2 = new FakeWorld();
+        w2.put(8, 70, 16, OAK);
+        CoarseCube c2 = CoarseCube.create(0, 1, 0, new String[]{OAK});
+        w2.fillCube(c2);
+        assertEquals((1 << 6) | (2 << 3) | 0, c2.hitCellIndices(0)[0]);
+    }
+
+    @Test
+    void none_loaded_cube_is_counted_unloaded_and_contributes_no_candidate() {
+        // Mutant drops "continue" after counting a none-loaded cube: the empty
+        // mask holds no hit, so only the unloaded count can tell — a fully
+        // unloaded ring is 24 cubes, all counted, none a candidate.
+        FakeWorld world = new FakeWorld();
+        world.put(5, 70, 5, OAK); // in cube (0,1,0): loaded in this test
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        // Load only the origin cube's columns; unload every other column.
+        for (int cx = -1; cx <= 1; cx++)
+            for (int cz = -1; cz <= 1; cz++)
+                for (int colX = 0; colX < 4; colX++)
+                    for (int colZ = 0; colZ < 4; colZ++)
+                        if (cx != 0 || cz != 0)
+                            world.unloadedColumns.add(FakeWorld.columnKey(cx * 4 + colX, cz * 4 + colZ));
+        run(store, world, 0, 0, 32, List.of(OAK));
+        buildAll(store, 5000);
+        clock.addAndGet(50);
+        CoarseQuery.Answer ans = run(store, world, 0, 0, 32, List.of(OAK));
+        CoarseQuery.ShellHit sh = ans.targets().get(OAK).shells().get(0);
+        // ring 32 = 24 cubes: 6 in the centre column (cy 0..5) loaded except
+        // the block's cube; 18 in the 8 neighbour columns none-loaded
+        assertEquals(18, sh.unloaded(), "every none-loaded cube of the ring is counted");
+        assertEquals(0, sh.unloadedMixed(), "none-loaded cubes are not mixed");
+        assertNotNull(sh.nearest());
+        assertEquals(5, sh.nearest().x());
+    }
+
+    @Test
+    void pending_cube_is_never_answered_even_when_a_mask_exists() {
+        // Mutant: "cube == null OR pending" narrowed to "cube == null". A cube
+        // built then marked dirty is re-queued and reads pending; the query
+        // must not serve its stale mask as a hit or as a final none.
+        FakeWorld world = new FakeWorld();
+        world.put(5, 70, 5, OAK);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        run(store, world, 0, 0, 32, List.of(OAK));
+        buildAll(store, 5000);
+        clock.addAndGet(50);
+        store.markDirty(5, 70, 5);
+        run(store, world, 0, 0, 32, List.of(OAK)); // re-queues the dirty cube
+        assertTrue(store.pending(0, 1, 0, 32));
+        CoarseQuery.Answer ans = run(store, world, 0, 0, 32, List.of(OAK));
+        CoarseQuery.TargetResult tr = ans.targets().get(OAK);
+        assertTrue(tr.shells().get(0).pending());
+        assertFalse(tr.shells().get(0).built());
+        assertNull(tr.shells().get(0).nearest(), "a pending cube's mask is not served as a hit");
+        assertNull(tr.nearest());
+    }
+
+    @Test
+    void re_verify_boundary_is_exclusive_and_queue_silently() {
+        // Mutant: stamp window becomes inclusive (<=). A cube built at tick 0
+        // is fresh at tick 99 and due at tick 100.
+        FakeWorld world = new FakeWorld();
+        world.put(5, 70, 5, OAK);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        run(store, world, 0, 0, 32, List.of(OAK));
+        buildAll(store, 5000);
+        clock.set(WorldQueryStore.REVERIFY_TICKS - 1);
+        store.cube(0, 1, 0, new String[]{OAK});
+        assertFalse(store.hasPending(), "tick 99 of a cube built at 0 is still fresh");
+        clock.set(WorldQueryStore.REVERIFY_TICKS);
+        store.cube(0, 1, 0, new String[]{OAK});
+        assertTrue(store.hasPending(), "tick 100 of a cube built at 0 is re-verify due");
+        // a re-verify is queued silently: the shell is not pending
+        assertFalse(store.pending(0, 1, 0, 32), "re-verify queues without making the cube pending");
+    }
+
+    @Test
+    void a_cube_built_for_other_targets_is_requeued_for_the_union() {
+        // Mutant: covers() check disabled → a cube asked for a new target is
+        // served from the old mask instead of being re-queued.
+        FakeWorld world = new FakeWorld();
+        world.put(5, 70, 5, IRON);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        store.cube(0, 1, 0, new String[]{OAK});
+        buildAll(store, 5000);
+        assertNull(store.cube(0, 1, 0, new String[]{OAK, IRON}), "new target → not built yet");
+        assertTrue(store.hasPending(), "the union is queued");
+        assertTrue(store.pending(0, 1, 0, 32));
+        buildAll(store, 5000);
+        assertFalse(store.hasPending());
+        CoarseCube c = store.cube(0, 1, 0, new String[]{OAK, IRON});
+        assertNotNull(c);
+        assertEquals(1, c.hitCellIndices(1).length, "the rebuilt cube holds the new target");
+    }
+
+    @Test
+    void ring_cube_listing_skips_inner_cubes_and_keeps_straddlers() {
+        // On-cube origin (0,0), ladder step 32→64: box(32) is 3×3 columns? no —
+        // 2s+1 = 65 wide → ceil(65/64)=2 → 4 columns (-1..0, 0..1? see counts).
+        // The invariant tested: ring(64, 32) has the ringCubes(64,32) count and
+        // every listed column touches the block ring (prev, s]; box(64) minus
+        // box(32) in columns.
+        List<int[]> r = ShellGeometry.ringCubeCoords(0, 0, 64, 32);
+        assertEquals(ShellGeometry.ringCubes(64, 32), r.size());
+        for (int[] c : r) {
+            assertTrue(ShellGeometry.columnInRing(c[0], c[2], 0, 0, 64, 32),
+                    "listed cube column " + c[0] + "," + c[2] + " must touch the 32..64 ring");
+        }
+        // a wholly-inner column (0,0) is never in the 32..64 ring
+        assertFalse(ShellGeometry.columnInRing(0, 0, 0, 0, 64, 32));
+        // a straddling column at an off-cube origin: origin x=32, s=64, prev=32:
+        // column cx=0 spans 0..63; box(64) = [-32,96]; ring block x in (-32, -1]∪[96,96]
+        // and z outside (-32,32) — the column x 0..63 has z= -32..-1 reachable at
+        // cz=-1; column (0,-1) holds ring blocks so it is listed.
+        assertTrue(ShellGeometry.columnInRing(0, -1, 32, 0, 64, 32),
+                "a straddling cube column is listed by the ring it touches");
+        // the inner 32 ring (first shell, prev = 0) lists column (0,-1) too,
+        // since column (0,-1) spans z -64..-1 which meets box(32) z -32..32
+        assertTrue(ShellGeometry.columnInRing(0, -1, 32, 0, 32, 0));
+    }
+
+    @Test
+    void shell_loop_covers_every_shell_including_the_last() {
+        // Mutant: loop drops the last shell → a hit only in the 512 shell is lost.
+        FakeWorld world = new FakeWorld();
+        world.put(500, 70, 0, OAK); // Chebyshev 500 → 512 shell
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        run(store, world, 0, 0, 32, List.of(OAK));
+        buildAll(store, 5000);
+        clock.addAndGet(50);
+        CoarseQuery.TargetResult tr = run(store, world, 0, 0, 32, List.of(OAK)).targets().get(OAK);
+        assertEquals(5, tr.shells().size(), "32,64,128,256,512");
+        assertEquals(512, tr.shells().get(4).radius());
+        assertNotNull(tr.shells().get(4).nearest(), "the 512 shell is searched");
+        assertEquals(3, tr.firstShell());
+    }
+
+    @Test
+    void plain_bytes_are_summed_and_match_the_per_shell_bytes() {
+        // Mutant: plain += 0.
+        FakeWorld world = new FakeWorld();
+        world.put(5, 70, 5, OAK);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        run(store, world, 0, 0, 32, List.of(OAK));
+        buildAll(store, 5000);
+        clock.addAndGet(50);
+        CoarseQuery.Answer ans = run(store, world, 0, 0, 32, List.of(OAK));
+        long sum = 0;
+        for (CoarseQuery.ShellHit sh : ans.targets().get(OAK).shells()) sum += sh.bytes();
+        assertEquals(sum, ans.plainBytes(), "plain bytes = sum of shell bytes");
+        assertTrue(ans.plainBytes() > 0, "built shells have measured bytes");
+    }
+
+    @Test
+    void mask_word_or_keeps_every_hit_cell_in_the_same_word() {
+        // Mutant replaces |= with =: two hits in the same 8-long mask word (cells
+        // 0..63 share word 0) lose the first. Both must survive.
+        FakeWorld world = new FakeWorld();
+        world.put(0, 64, 0, OAK);   // cell 0
+        world.put(16, 64, 0, OAK);  // cell index (2<<6)|0|0 = 128 → word 2
+        world.put(8, 64, 0, OAK);   // cell (1<<6)|0|0 = 64 → word 1
+        world.put(0, 64, 8, OAK);   // cell (0<<6)|(1<<3)|0 = 8 → word 0
+        CoarseCube cube = CoarseCube.create(0, 1, 0, new String[]{OAK});
+        world.fillCube(cube);
+        assertEquals(4, cube.hitCells(0));
+        List<Integer> cells = new ArrayList<>();
+        for (int c : cube.hitCellIndices(0)) cells.add(c);
+        assertTrue(cells.contains(0));
+        assertTrue(cells.contains(8));
+        assertTrue(cells.contains(64));
+        assertTrue(cells.contains(128));
+        // two hits in ONE mask word (both in word 0: cells 0 and 8)
+        assertEquals(2, Long.bitCount(cube.maskWords(0)[0]), "word 0 keeps both bits");
+    }
+
+    @Test
+    void tie_is_broken_by_x_then_z_then_y() {
+        // Mutant: z tie-break reversed.
+        CoarseQuery.Hit a = new CoarseQuery.Hit(-10, 70, 0, 10.0, 32);
+        CoarseQuery.Hit b = new CoarseQuery.Hit(-10, 70, 0, 10.0, 32);
+        assertFalse(CoarseQuery.better(a, b), "an equal hit does not displace the incumbent");
+        // equal dist, same x, z differs: lower z wins
+        CoarseQuery.Hit p = new CoarseQuery.Hit(1, 70, 2, 10.0, 32);
+        CoarseQuery.Hit q = new CoarseQuery.Hit(1, 70, 1, 10.0, 32);
+        assertTrue(CoarseQuery.better(q, p), "same x and dist: lower z wins");
+        assertFalse(CoarseQuery.better(p, q));
+        // all equal except y: lower y wins
+        CoarseQuery.Hit r = new CoarseQuery.Hit(1, 70, 1, 10.0, 32);
+        CoarseQuery.Hit s = new CoarseQuery.Hit(1, 71, 1, 10.0, 32);
+        assertTrue(CoarseQuery.better(r, s), "same x, z and dist: lower y wins");
+        assertFalse(CoarseQuery.better(s, r));
+        // through the query: two hits in the same x column, different z, same dist
+        FakeWorld world = new FakeWorld();
+        world.put(0, 70, 7, OAK);
+        world.put(0, 70, -7, OAK);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        run(store, world, 0, 0, 32, List.of(OAK));
+        buildAll(store, 5000);
+        clock.addAndGet(50);
+        CoarseQuery.Hit nearest = run(store, world, 0, 0, 32, List.of(OAK)).targets().get(OAK).nearest();
+        assertNotNull(nearest);
+        assertEquals(-7, nearest.z(), "lower z wins the tie at equal x");
+    }
+
+    @Test
+    void lru_evicts_beyond_the_ceiling() {
+        // Mutant: eviction disabled.
+        FakeWorld world = new FakeWorld();
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 2);
+        for (int cy = 0; cy < 3; cy++) {
+            store.cube(0, cy, 0, new String[]{OAK});
+        }
+        buildAll(store, 5000);
+        assertEquals(2, store.size(), "ceiling of 2 built cubes");
+    }
 }
