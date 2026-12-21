@@ -796,6 +796,25 @@ class WorldQueryCoreTest {
     }
 
     @Test
+    void store_evicts_the_oldest_cube_when_over_the_cube_cap() {
+        // Mutant: the LRU eviction loop is disabled → the store grows past its cap.
+        FakeWorld world = new FakeWorld();
+        world.put(5, 70, 5, OAK);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 2);
+        // build four cubes: (0,1,0) is the first in, then (0,2,0), (0,3,0), (1,1,0)
+        String[] t = new String[]{OAK};
+        for (int[] c : new int[][]{{0, 1, 0}, {0, 2, 0}, {0, 3, 0}, {1, 1, 0}}) {
+            store.cube(c[0], c[1], c[2], t);
+            buildAll(store, 10);
+        }
+        assertEquals(2, store.size(), "the store never holds more cubes than its cap");
+        // an evicted cube reports not built (it is re-queued on the next query)
+        assertNull(store.cube(0, 1, 0, t), "the oldest cube was evicted");
+    }
+
+    @Test
     void a_cube_built_for_other_targets_is_requeued_for_the_union() {
         // Mutant: covers() check disabled → a cube asked for a new target is
         // served from the old mask instead of being re-queued.
