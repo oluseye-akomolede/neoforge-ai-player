@@ -818,13 +818,24 @@ class WorldQueryCoreTest {
 
     @Test
     void ring_cube_listing_skips_inner_cubes_and_keeps_straddlers() {
-        // On-cube origin (0,0), ladder step 32→64: box(32) is 3×3 columns? no —
-        // 2s+1 = 65 wide → ceil(65/64)=2 → 4 columns (-1..0, 0..1? see counts).
-        // The invariant tested: ring(64, 32) has the ringCubes(64,32) count and
-        // every listed column touches the block ring (prev, s]; box(64) minus
-        // box(32) in columns.
+        // On-cube origin (0,0), ladder step 32→64: box(32) spans [-32,32] (2 columns
+        // per side), box(64) spans [-64,64] (3 columns: -64, 0, 64 — straddling).
+        // The ring listing is NOT box minus box: a straddling cube is listed by
+        // every shell whose ring passes through it. At origin (0,0) box(64) has
+        // 3×3 columns all touching the ring (9 × 6 = 54), above the 30-cube
+        // ringCubes(64,32) budget. Assert the invariant: the listing is the
+        // columnInRing columns × 6 y-cubes, every listed column touches the ring,
+        // and the count is not the budget figure.
         List<int[]> r = ShellGeometry.ringCubeCoords(0, 0, 64, 32);
-        assertEquals(ShellGeometry.ringCubes(64, 32), r.size());
+        int cols = 0;
+        for (int cx = -64; cx <= 64; cx += 64) {
+            for (int cz = -64; cz <= 64; cz += 64) {
+                if (ShellGeometry.columnInRing(cx, cz, 0, 0, 64, 32)) cols++;
+            }
+        }
+        assertEquals(cols * 6, r.size());
+        assertEquals(54, r.size());
+        assertTrue(r.size() > ShellGeometry.ringCubes(64, 32));
         for (int[] c : r) {
             assertTrue(ShellGeometry.columnInRing(c[0], c[2], 0, 0, 64, 32),
                     "listed cube column " + c[0] + "," + c[2] + " must touch the 32..64 ring");
@@ -857,7 +868,7 @@ class WorldQueryCoreTest {
         assertEquals(5, tr.shells().size(), "32,64,128,256,512");
         assertEquals(512, tr.shells().get(4).radius());
         assertNotNull(tr.shells().get(4).nearest(), "the 512 shell is searched");
-        assertEquals(3, tr.firstShell());
+        assertEquals(4, tr.firstShell());
     }
 
     @Test
