@@ -67,6 +67,23 @@ public class WideSearchBehavior implements Behavior {
     private int currentRadius;
     private int shellIndex;
 
+    // World-query state for the current search (start(), before beginShell()).
+    /** The one whole-extent answer for this search, or null: not issued yet, or unavailable. */
+    private CoarseQuery.Answer queryAnswer;
+    /** The query was issued once (first shell). A later shell never issues it again. */
+    private boolean queryIssued;
+    /** Targets of the issued query. */
+    private String[] queryTargets;
+    /** How many times the world query was actually issued in this search (test seam). */
+    int queryIssueCount;
+    /**
+     * The world-query fetch for this behavior (test seam): returns the answer for
+     * (startRadius, targets). Null = the real service through the bot's level.
+     */
+    java.util.function.BiFunction<Integer, String[], CoarseQuery.Answer> queryFetcher;
+    /** The target ids fuzzyMatch accepts (test seam). Null = the block registry. */
+    java.util.function.Supplier<List<String>> queryTargetSupplier;
+
     // Cell grid for current shell
     private List<int[]> myCells;
     private int cellIdx;
@@ -122,6 +139,14 @@ public class WideSearchBehavior implements Behavior {
         // (512), a single 512 shell.
         int startRadius = resolveStartRadius(extra.get("radius"), directive.getRadius());
         shellRadii = shellSequence(startRadius);
+        // The extent (start radius up to the ceiling) is queried ONCE at the
+        // first shell: the answer already covers every shell of the ladder, so
+        // a later shell never re-issues the same whole-extent query. Cleared
+        // at the start of each search.
+        queryAnswer = null;
+        queryIssued = false;
+        queryTargets = null;
+        queryIssueCount = 0;
 
         if (directive.hasLocation()) {
             center = new BlockPos((int) directive.getX(), (int) directive.getY(), (int) directive.getZ());
@@ -155,26 +180,17 @@ public class WideSearchBehavior implements Behavior {
         // candidates than the route's 8-target limit) the existing cell scan
         // runs unchanged as the fallback.
         if (!"entity".equalsIgnoreCase(searchType)) {
-            ShellOutcome q = tryShellQuery(radius);
+            ShellOutcome q = shellQueryFor(shellIndex);
             switch (q.kind) {
                 case HIT -> {
                     onFound(searchBot, q.pos, q.id);
                     return;
                 }
-                case NONE_CLEAN -> {
-                    progress.logEvent("Shell " + (shellIndex + 1) + ": radius=" + radius
-                            + " world_query none (" + q.loadedCubes + " loaded cubes, 0 unloaded)");
-                    phase = Phase.EXPANDING;
-                    progress.setPhase("expanding");
-                    return;
-                }
-                case NONE_UNLOADED -> {
-                    String report = "no target found in " + q.loadedCubes + " loaded cubes ("
-                            + q.unloadedCubes + " unloaded"
-                            + (q.unloadedMixed > 0 ? ", " + q.unloadedMixed + " mixed" : "") + ")";
-                    progress.logEvent("Shell " + (shellIndex + 1) + ": radius=" + radius + " " + report);
-                    progress.putResult("unloaded_report", report);
-                    progress.putResult("unloaded_cells", q.unloadedCubes);
+                case NONE_CLEAN, NONE_UNLOADED -> {
+                    // Printed under the shell index that was answered (this
+                    // one), with this shell's radius and ring counts — never
+                    // the whole-extent result under another shell's index.
+                    logShellNone(shellIndex, q);
                     phase = Phase.EXPANDING;
                     progress.setPhase("expanding");
                     return;
@@ -387,6 +403,10 @@ public class WideSearchBehavior implements Behavior {
     }
 
     private void onFound(BotPlayer bot, BlockPos pos, String id) {
+        onFoundInShell(bot, pos, id, shellIndex);
+    }
+
+    private void onFoundInShell(BotPlayer bot, BlockPos pos, String id, int shellOfHit) {
         foundPos = pos;
         foundId = id;
         progress.logEvent("FOUND: " + id + " at " + pos.toShortString());
@@ -413,7 +433,7 @@ public class WideSearchBehavior implements Behavior {
      *       the existing cell scan runs unchanged.</li>
      * </ul>
      */
-    private static final class ShellOutcome {
+    static final class ShellOutcome {
         enum Kind { HIT, NONE_CLEAN, NONE_UNLOADED, FALLBACK }
         final Kind kind;
         final BlockPos pos;
@@ -421,121 +441,236 @@ public class WideSearchBehavior implements Behavior {
         final int loadedCubes;
         final long unloadedCubes;
         final long unloadedMixed;
+        /** The answer's shell (its radius) that holds the hit. */
+        final int hitShell;
 
         private ShellOutcome(Kind kind, BlockPos pos, String id, int loadedCubes,
-                             long unloadedCubes, long unloadedMixed) {
+                             long unloadedCubes, long unloadedMixed, int hitShell) {
             this.kind = kind;
             this.pos = pos;
             this.id = id;
             this.loadedCubes = loadedCubes;
             this.unloadedCubes = unloadedCubes;
             this.unloadedMixed = unloadedMixed;
+            this.hitShell = hitShell;
         }
 
         static ShellOutcome fallback() {
-            return new ShellOutcome(Kind.FALLBACK, null, null, 0, 0, 0);
+            return new ShellOutcome(Kind.FALLBACK, null, null, 0, 0, 0, -1);
         }
 
-        static ShellOutcome hit(BlockPos pos, String id) {
-            return new ShellOutcome(Kind.HIT, pos, id, 0, 0, 0);
+        static ShellOutcome hit(BlockPos pos, String id, int hitShell) {
+            return new ShellOutcome(Kind.HIT, pos, id, 0, 0, 0, hitShell);
         }
 
         static ShellOutcome none(boolean clean, int loaded, long unloaded, long mixed) {
             return new ShellOutcome(clean ? Kind.NONE_CLEAN : Kind.NONE_UNLOADED,
-                    null, null, loaded, unloaded, mixed);
+                    null, null, loaded, unloaded, mixed, -1);
         }
     }
 
     /**
-     * One coarse-to-fine query for the current shell's extent (design §7,
+     * The world-query outcome for the shell at index {@code si} (design §7,
      * spec "The search callers use the query with a fallback").
      *
-     * <p>Targets are the registered block ids that {@link #fuzzyMatch}
-     * accepts for {@code searchTarget} — the exact set the cell scan matches —
-     * capped at the route's 8-target limit: an empty set (no block id can
-     * match, e.g. an entity-style target) or more than 8 candidates is not a
-     * query case and the existing cell scan runs.
+     * <p>The whole extent is queried ONCE per search: at the first shell, with
+     * the starting radius, through {@link WorldQueryService#query}; the
+     * answer already covers every shell of {@code shellSequence(start)} (the
+     * ladder from the starting radius up to the ceiling, or the single
+     * supplied shell at or above 512). A later shell of the same search never
+     * re-issues the query — it reads the one stored answer, so a no-hit
+     * search makes one query call, not one per shell.
      *
-     * <p>The call is made with the current shell radius ({@code radius}); the
-     * answer covers the ladder from that radius upward (one call, not one per
-     * shell). A hit in any shell of that extent is the nearest one overall;
-     * the caller gets the hit shell from {@code nearest.shell()}. When no
-     * target is in the extent the shell counts come from the shell records:
-     * a shell not yet built (pending) means the query cannot answer, so the
-     * cell scan runs; otherwise {@code unloaded} is summed over the shells
-     * from this radius up.
+     * <p>For the shell at index {@code si} the answer's shell record for
+     * {@code shellRadii[si]} (and the earlier shells of the ladder the answer
+     * already reported) gives three outcomes:
+     * <ul>
+     *   <li>HIT: the target's nearest hit is reported in this shell; the live
+     *       block state must still confirm a matching id, else FALLBACK.</li>
+     *   <li>NONE_CLEAN / NONE_UNLOADED: this shell is built, no hit in it;
+     *       the counts are this shell's ring only ({@code ringCubes(radius,
+     *       prev)}), never the sum over the whole extent. Unloaded cubes are
+     *       reported as unknown, not absent.</li>
+     *   <li>FALLBACK: the query could not answer for this shell (unavailable,
+     *       error, missing shell record, shell not built yet / pending, or a
+     *       pending rebuild elsewhere in the extent), or no target id could
+     *       be derived ({@link #fuzzyMatch} accepts none, or more than the
+     *       route's 8-target limit): the existing cell scan runs unchanged,
+     *       and because the query was issued once it is never re-issued for
+     *       the rest of this search.</li>
+     * </ul>
+     *
+     * <p>Targets are the registered block ids that {@link #fuzzyMatch}
+     * accepts for {@code searchTarget} — the exact set the cell scan matches
+     * — capped at the route's 8-target limit.
      */
-    private ShellOutcome tryShellQuery(int radius) {
-        if (searchBot == null) return ShellOutcome.fallback();
+    private ShellOutcome shellQueryFor(int si) {
+        if (queryAnswer == null) {
+            if (queryIssued) return ShellOutcome.fallback(); // issued once and unusable: stay on the cell scan
+            if (!issueQuery(shellRadii[0])) return ShellOutcome.fallback();
+        }
+        return decideShell(queryAnswer, queryTargets, shellRadii, si, searchTarget, this::liveId);
+    }
+
+    /** The block id currently at pos through the bot's level, or null when unreadable. */
+    private String liveId(int x, int y, int z) {
         try {
             ServerLevel level = searchBot.getPlayer().serverLevel();
-            List<String> targets = new ArrayList<>();
-            for (var entry : BuiltInRegistries.BLOCK.entrySet()) {
-                String id = entry.getKey().location().toString();
-                if (fuzzyMatch(id, searchTarget)) {
-                    targets.add(id);
-                    if (targets.size() > 8) return ShellOutcome.fallback(); // over the route limit
-                }
-            }
-            if (targets.isEmpty()) return ShellOutcome.fallback();
-            CoarseQuery.Answer answer = WorldQueryService.get().query(
-                    level, center.getX(), center.getZ(), radius, targets.toArray(new String[0]));
-
-            // The nearest hit across the targets and the shells of the extent.
-            CoarseQuery.Hit best = null;
-            String bestId = null;
-            for (String t : targets) {
-                CoarseQuery.TargetResult r = answer.targets().get(t);
-                if (r == null) continue;
-                CoarseQuery.Hit hit = r.nearest();
-                if (hit == null) continue;
-                if (best == null || betterHit(hit, best)) {
-                    best = hit;
-                    bestId = t;
-                }
-            }
-            if (best != null) {
-                BlockPos pos = new BlockPos(best.x(), best.y(), best.z());
-                String id = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()).toString();
-                if (!fuzzyMatch(id, searchTarget)) return ShellOutcome.fallback();
-                progress.logEvent("Shell " + (shellIndex + 1) + ": radius=" + radius
-                        + " world_query hit in shell " + best.shell());
-                return ShellOutcome.hit(pos, id);
-            }
-
-            // No hit: aggregate the shell records for the shells this call covered
-            // (the ladder from radius up). The first target's records name the
-            // shells; counts are identical across targets.
-            CoarseQuery.TargetResult first = answer.targets().get(targets.get(0));
-            if (first == null) return ShellOutcome.fallback();
-            int loadedCubes = 0;
-            long unloadedCubes = 0;
-            long unloadedMixed = 0;
-            int[] seq = ShellGeometry.shellSequence(radius);
-            for (int i = 0; i < seq.length; i++) {
-                int shRadius = seq[i];
-                CoarseQuery.ShellHit sh = null;
-                for (CoarseQuery.ShellHit s : first.shells()) {
-                    if (s.radius() == shRadius) { sh = s; break; }
-                }
-                if (sh == null) return ShellOutcome.fallback();
-                if (shRadius < radius) continue;
-                // Not built yet: the query did not answer for this shell, so it
-                // cannot prove absence. Fall back to the cell scan (the old path,
-                // which never claims absence) rather than treating the shell as clear.
-                if (sh.pending() || !sh.built()) return ShellOutcome.fallback();
-                unloadedCubes += sh.unloaded();
-                unloadedMixed += sh.unloadedMixed();
-                int prev = i > 0 ? seq[i - 1] : 0;
-                int ringCubes = ShellGeometry.ringCubes(shRadius, prev);
-                loadedCubes += Math.max(0, ringCubes - sh.unloaded() + sh.unloadedMixed());
-            }
-            if (unloadedCubes == 0) {
-                return ShellOutcome.none(true, loadedCubes, 0, 0);
-            }
-            return ShellOutcome.none(false, loadedCubes, unloadedCubes, unloadedMixed);
+            return BuiltInRegistries.BLOCK.getKey(level.getBlockState(new BlockPos(x, y, z)).getBlock()).toString();
         } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * Pure decision for the shell at index {@code si} from the ONE whole-extent
+     * answer (design §7). The query is never re-issued here: the answer
+     * already covers every shell of the ladder from the starting radius up.
+     *
+     * <p>For the shell at index {@code si} the answer's shell record for
+     * {@code shellRadii[si]} gives three outcomes:
+     * <ul>
+     *   <li>HIT: the target's nearest hit is reported in this shell; the live
+     *       block state must still confirm a matching id, else FALLBACK.</li>
+     *   <li>NONE_CLEAN / NONE_UNLOADED: this shell is built, no hit in it;
+     *       the counts are this shell's ring only ({@code ringCubes(radius,
+     *       prev)}), never the sum over the whole extent. Unloaded cubes are
+     *       reported as unknown, not absent.</li>
+     *   <li>FALLBACK: the answer has no shell record for this radius, the
+     *       shell is not built yet / pending, or the id does not confirm.</li>
+     * </ul>
+     */
+    static ShellOutcome decideShell(CoarseQuery.Answer answer, String[] targets, int[] shellRadii, int si,
+                                    String searchTarget, LiveId liveId) {
+        if (answer == null || answer.targets() == null || si < 0 || si >= shellRadii.length) {
             return ShellOutcome.fallback();
+        }
+        int radius = shellRadii[si];
+        int prev = si > 0 ? shellRadii[si - 1] : 0;
+
+        // Any target's hit at this shell index: earliest shell first, nearest within it.
+        CoarseQuery.Hit best = null;
+        for (int t = 0; t < targets.length; t++) {
+            CoarseQuery.TargetResult r = answer.targets().get(targets[t]);
+            if (r == null) return ShellOutcome.fallback();
+            CoarseQuery.ShellHit sh = shellRecord(r, radius);
+            if (sh == null) return ShellOutcome.fallback();
+            if (sh.pending() || !sh.built()) return ShellOutcome.fallback();
+            CoarseQuery.Hit hit = sh.nearest();
+            if (hit == null) continue;
+            if (best == null || betterHit(hit, best)) best = hit;
+        }
+        if (best != null) {
+            BlockPos pos = new BlockPos(best.x(), best.y(), best.z());
+            String id = liveId.at(best.x(), best.y(), best.z());
+            if (id == null || !fuzzyMatch(id, searchTarget)) return ShellOutcome.fallback();
+            return ShellOutcome.hit(pos, id, best.shell());
+        }
+
+        // No hit in this shell's ring. The counts are this shell's OWN ring
+        // (CoarseQuery computes them per shell from ringCubeCoords): unloaded
+        // cubes are reported as unknown, never absent.
+        int ring = ShellGeometry.ringCubes(radius, prev);
+        long unloaded = 0;
+        long mixed = 0;
+        for (int t = 0; t < targets.length; t++) {
+            CoarseQuery.TargetResult r = answer.targets().get(targets[t]);
+            CoarseQuery.ShellHit sh = r == null ? null : shellRecord(r, radius);
+            if (sh == null) return ShellOutcome.fallback();
+            if (t == 0) {
+                unloaded = sh.unloaded();
+                mixed = sh.unloadedMixed();
+            }
+        }
+        int loaded = Math.max(0, ring - (int) unloaded + (int) mixed);
+        if (unloaded == 0) {
+            return ShellOutcome.none(true, loaded, 0, 0);
+        }
+        return ShellOutcome.none(false, loaded, unloaded, mixed);
+    }
+
+    /** Live block-id lookup for the hit re-check (the real caller's level). */
+    @FunctionalInterface
+    interface LiveId {
+        String at(int x, int y, int z);
+    }
+
+    /** The answer's shell record for {@code radius} in {@code r}, or null when absent. */
+    private static CoarseQuery.ShellHit shellRecord(CoarseQuery.TargetResult r, int radius) {
+        for (CoarseQuery.ShellHit sh : r.shells()) {
+            if (sh.radius() == radius) return sh;
+        }
+        return null;
+    }
+
+    /**
+     * Issue the ONE whole-extent query of this search for the starting radius.
+     * On success the answer is stored and true is returned; on any
+     * refusal/failure false (the cell scan runs). {@code queryIssued} is set
+     * on the first call whatever the outcome, so no later shell issues it.
+     */
+    private boolean issueQuery(int startRadius) {
+        queryIssued = true;
+        try {
+            List<String> ids;
+            if (queryTargetSupplier != null) {
+                ids = queryTargetSupplier.get();
+            } else {
+                ids = new ArrayList<>();
+                for (var entry : BuiltInRegistries.BLOCK.entrySet()) {
+                    String id = entry.getKey().location().toString();
+                    if (fuzzyMatch(id, searchTarget)) ids.add(id);
+                }
+            }
+            // Over the route's 8-target limit: no query, the cell scan runs.
+            if (ids.isEmpty() || ids.size() > 8) return false;
+            String[] arr = ids.toArray(new String[0]);
+            CoarseQuery.Answer answer;
+            if (queryFetcher != null) {
+                queryIssueCount++;
+                answer = queryFetcher.apply(startRadius, arr);
+            } else {
+                if (searchBot == null) return false;
+                ServerLevel level = searchBot.getPlayer().serverLevel();
+                queryIssueCount++;
+                answer = WorldQueryService.get().query(
+                        level, center.getX(), center.getZ(), startRadius, arr);
+            }
+            if (answer == null || answer.targets() == null) return false;
+            // Every ladder radius must have a shell record for every target:
+            // a missing one is not an answer for this extent.
+            for (String t : arr) {
+                CoarseQuery.TargetResult r = answer.targets().get(t);
+                if (r == null || r.shells() == null) return false;
+                for (int rad : shellRadii) {
+                    if (shellRecord(r, rad) == null) return false;
+                }
+            }
+            queryAnswer = answer;
+            queryTargets = arr;
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * Log a no-hit outcome under the shell that ANSWERED it — the current
+     * shell index — with its own radius and ring counts, never the
+     * whole-extent result under another shell's index.
+     */
+    private void logShellNone(int si, ShellOutcome q) {
+        int radius = shellRadii[Math.min(si, shellRadii.length - 1)];
+        if (q.kind == ShellOutcome.Kind.NONE_CLEAN) {
+            progress.logEvent("Shell " + (si + 1) + ": radius=" + radius
+                    + " world_query none (" + q.loadedCubes + " loaded cubes, 0 unloaded)");
+        } else {
+            String report = "no target found in " + q.loadedCubes + " loaded cubes ("
+                    + q.unloadedCubes + " unloaded"
+                    + (q.unloadedMixed > 0 ? ", " + q.unloadedMixed + " mixed" : "") + ")";
+            progress.logEvent("Shell " + (si + 1) + ": radius=" + radius + " " + report);
+            progress.putResult("unloaded_report", report);
+            progress.putResult("unloaded_cells", q.unloadedCubes);
         }
     }
 

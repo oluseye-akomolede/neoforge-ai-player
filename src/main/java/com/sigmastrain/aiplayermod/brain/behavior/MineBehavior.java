@@ -342,45 +342,18 @@ public class MineBehavior implements Behavior {
         String base = search.contains(":") ? search.substring(search.indexOf(':') + 1) : search;
         // The log family ("log"/"logs") names dozens of block ids: over the
         // route's 8-target limit, so it is left to the scan (design §7).
-        if (base.equals("log") || base.equals("logs")) return null;
-        List<String> targets = new ArrayList<>(2);
-        targets.add("minecraft:" + base);
-        // An ore search matches the stone and deepslate variants of the same
-        // ore (matchesBlock, below): ask for both ids.
-        if (base.endsWith("_ore")) targets.add("minecraft:deepslate_" + base);
+        List<String> targets = queryTargetsFor(base);
+        if (targets.isEmpty()) return null;
         try {
             CoarseQuery.Answer answer = WorldQueryService.get().query(
                     level, center.getX(), center.getZ(), radius, targets.toArray(new String[0]));
-            // The search's own extent is asked (radius x):
-            //  * if every shell of the extent is built and fully loaded (the
-            //    answer is complete) the query IS the scan's answer: its nearest
-            //    hit, or "nothing here" — the scan finds nothing more either, so
-            //    it is skipped and the ladder escalates as before;
-            //  * when a shell is still building (pending) or holds unloaded
-            //    cubes the query cannot prove absence: a hit it does have is
-            //    taken, otherwise the existing BlockScanCursor scan runs unchanged.
-            String oreBase = base.endsWith("_ore") ? base.substring(0, base.length() - 4) : null;
-            CoarseQuery.Hit best = null;
-            for (String t : targets) {
-                CoarseQuery.TargetResult r = answer.targets().get(t);
-                if (r == null || r.nearest() == null) continue;
-                CoarseQuery.Hit hit = r.nearest();
-                // Defence in depth: the query already confirms the hit against
-                // the live block state; re-check it is still the searched block.
-                String id = BuiltInRegistries.BLOCK.getKey(
-                        level.getBlockState(new BlockPos(hit.x(), hit.y(), hit.z())).getBlock()).toString();
-                if (!matchesBlock(id, base, oreBase)) continue;
-                if (best == null || CoarseQuery.better(hit, best)) best = hit;
+            QueryDecision d = decideQuery(answer, targets, base, pos ->
+                    BuiltInRegistries.BLOCK.getKey(
+                            level.getBlockState(pos).getBlock()).toString());
+            if (d.hit() != null) {
+                return new BlockPos(d.hit().x(), d.hit().y(), d.hit().z());
             }
-            if (best != null) return new BlockPos(best.x(), best.y(), best.z());
-            CoarseQuery.TargetResult first = answer.targets().get(targets.get(0));
-            boolean complete = first != null && first.built();
-            if (first != null) {
-                for (CoarseQuery.ShellHit sh : first.shells()) {
-                    if (sh.pending() || !sh.built() || sh.unloaded() > 0) { complete = false; break; }
-                }
-            }
-            if (complete) {
+            if (d.complete()) {
                 queryCompleteRadius = radius;
                 queryCompleteTarget = targetBlock;
             }
@@ -389,6 +362,53 @@ public class MineBehavior implements Behavior {
             return null;
         }
         return null;
+    }
+
+    /** The query targets for a searched base id: the id itself, plus the deepslate
+     *  variant for an ore search (matchesBlock matches both). Empty for the log
+     *  family (over the route's 8-target limit — left to the scan, design §7). */
+    static List<String> queryTargetsFor(String base) {
+        if (base.equals("log") || base.equals("logs")) return List.of();
+        List<String> targets = new ArrayList<>(2);
+        targets.add("minecraft:" + base);
+        if (base.endsWith("_ore")) targets.add("minecraft:deepslate_" + base);
+        return targets;
+    }
+
+    /** What a world-query answer means to the mine search: the confirmed nearest
+     *  hit (or null), and whether the answer proved the extent empty (every shell
+     *  built, loaded and without unloaded cubes — the scan can be skipped). */
+    record QueryDecision(CoarseQuery.Hit hit, boolean complete) {}
+
+    /**
+     * Decide a mine-search query answer (design §7, spec "The search callers
+     * use the query with a fallback"): the nearest hit over the asked targets,
+     * re-verified against the live block id (defence in depth), and whether
+     * the answer is complete (every shell built, loaded, no unloaded cubes —
+     * only then does the query prove absence and skip the scan).
+     */
+    static QueryDecision decideQuery(CoarseQuery.Answer answer, List<String> targets, String base,
+                                     java.util.function.Function<BlockPos, String> liveId) {
+        if (answer == null || answer.targets() == null) return new QueryDecision(null, false);
+        String oreBase = base.endsWith("_ore") ? base.substring(0, base.length() - 4) : null;
+        CoarseQuery.Hit best = null;
+        for (String t : targets) {
+            CoarseQuery.TargetResult r = answer.targets().get(t);
+            if (r == null || r.nearest() == null) continue;
+            CoarseQuery.Hit hit = r.nearest();
+            String id = liveId.apply(new BlockPos(hit.x(), hit.y(), hit.z()));
+            if (!matchesBlock(id, base, oreBase)) continue;
+            if (best == null || CoarseQuery.better(hit, best)) best = hit;
+        }
+        if (best != null) return new QueryDecision(best, false);
+        CoarseQuery.TargetResult first = answer.targets().get(targets.get(0));
+        boolean complete = first != null && first.built();
+        if (first != null) {
+            for (CoarseQuery.ShellHit sh : first.shells()) {
+                if (sh.pending() || !sh.built() || sh.unloaded() > 0) { complete = false; break; }
+            }
+        }
+        return new QueryDecision(null, complete);
     }
 
     /**

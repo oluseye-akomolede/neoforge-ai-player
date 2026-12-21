@@ -26,33 +26,33 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * re-verify, the query answer with a fake world and the compact wire shape.
  * No Minecraft imports.
  */
-class WorldQueryCoreTest {
+public class WorldQueryCoreTest {
 
-    private static final String OAK = "minecraft:oak_log";
-    private static final String IRON = "minecraft:iron_ore";
+    public static final String OAK = "minecraft:oak_log";
+    public static final String IRON = "minecraft:iron_ore";
 
     /** A tiny fake world: block positions → block id, plus unloaded chunk columns. */
-    static final class FakeWorld {
-        final Map<Long, String> blocks = new HashMap<>();
-        final Set<Long> unloadedColumns = new HashSet<>();
+    public static final class FakeWorld {
+        public final Map<Long, String> blocks = new HashMap<>();
+        public final Set<Long> unloadedColumns = new HashSet<>();
 
-        static long key(int x, int y, int z) {
+        public static long key(int x, int y, int z) {
             return (((long) x & 0x3FFFFFFL) << 38) | (((long) z & 0x3FFFFFFL) << 12) | (y & 0xFFFL);
         }
 
-        static long columnKey(int cx, int cz) {
+        public static long columnKey(int cx, int cz) {
             return ((long) cx << 32) | (cz & 0xFFFFFFFFL);
         }
 
-        void put(int x, int y, int z, String id) { blocks.put(key(x, y, z), id); }
+        public void put(int x, int y, int z, String id) { blocks.put(key(x, y, z), id); }
 
-        String fineAt(int x, int y, int z) {
+        public String fineAt(int x, int y, int z) {
             if (unloadedColumns.contains(columnKey(x >> 4, z >> 4))) return null;
             return blocks.get(key(x, y, z));
         }
 
         /** Fill a cube through the real section path: 4×4 columns × 4 sections of 16³. */
-        void fillCube(CoarseCube cube) {
+        public void fillCube(CoarseCube cube) {
             int wx0 = cube.cx() * 64, wy0 = cube.cy() * 64, wz0 = cube.cz() * 64;
             String[] targets = cube.targets();
             for (int colX = 0; colX < 4; colX++) {
@@ -86,7 +86,7 @@ class WorldQueryCoreTest {
         private static int sz0(CoarseCube c, int colZ) { return c.cz() * 64 + colZ * 16; }
     }
 
-    private static CoarseQuery.Answer run(WorldQueryStore store, FakeWorld world, int ox, int oz,
+    public static CoarseQuery.Answer run(WorldQueryStore store, FakeWorld world, int ox, int oz,
                                            int radius, List<String> targets) {
         String[] arr = targets.toArray(new String[0]);
         CoarseQuery.CubeProvider provider = (cx, cy, cz, t) -> store.cube(cx, cy, cz, t);
@@ -96,7 +96,7 @@ class WorldQueryCoreTest {
 
     /** Build tick in a test: one cube per call when the store is under a tiny budget, so a
      *  queue bug can spin here; the wall-clock cap turns that into a failed test, not a hang. */
-    private static void buildAll(WorldQueryStore store, int ticks) {
+    public static void buildAll(WorldQueryStore store, int ticks) {
         long deadline = System.nanoTime() + 8_000_000_000L;
         int i = 0;
         while (i < ticks && store.hasPending()) {
