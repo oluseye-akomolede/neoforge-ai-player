@@ -231,9 +231,18 @@ public final class ShellGeometry {
             return x0 < iMinX || x1 > iMaxX || z0 < iMinZ || z1 > iMaxZ;
         }
         // straddles the outer border: the footprint meets box(s) on the border row/column of
-        // box(s), which is in the ring as long as s > prev.
+        // box(s), which is in the ring as long as s > prev — provided that border block is
+        // not itself inside the inner square (an off-cube origin can have box(s) run past
+        // box(prev) on one side only, e.g. origin 32, s=64, prev=32: border x=96 is core,
+        // border x=-32 lies on the inner edge and is excluded, border z=±64 is ring).
         boolean meets = maxX >= sMinX && minX <= sMaxX && maxZ >= sMinZ && minZ <= sMaxZ;
-        return meets && s > prev;
+        if (!meets || s <= prev) return false;
+        int bx1 = Math.min(Math.max(sMinX, minX), sMaxX);
+        int bx2 = Math.min(Math.max(sMaxX, minX), sMaxX);
+        int bz1 = Math.min(Math.max(sMinZ, minZ), sMaxZ);
+        int bz2 = Math.min(Math.max(sMaxZ, minZ), sMaxZ);
+        return bx1 < iMinX || bx1 > iMaxX || bx2 < iMinX || bx2 > iMaxX
+                || bz1 < iMinZ || bz1 > iMaxZ || bz2 < iMinZ || bz2 > iMaxZ;
     }
 
     /**

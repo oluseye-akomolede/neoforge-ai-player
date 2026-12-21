@@ -858,8 +858,19 @@ class WorldQueryCoreTest {
             assertTrue(ShellGeometry.columnInRing(c[0], c[2], 0, 0, 64, 32),
                     "listed cube column " + c[0] + "," + c[2] + " must touch the 32..64 ring");
         }
-        // a wholly-inner column (0,0) is never in the 32..64 ring
-        assertFalse(ShellGeometry.columnInRing(0, 0, 0, 0, 64, 32));
+        // column (0,0) spans blocks 0..63 and straddles box(64) ([-64,64]) at x=64:
+        // some of its blocks (x=64, or z=64) are in the ring, so it IS listed.
+        assertTrue(ShellGeometry.columnInRing(0, 0, 0, 0, 64, 32));
+        // a wholly-inner column: (-2,-2) spans blocks -128..-65, entirely outside
+        // box(64) ([-64,64]) — the (32..64) ring never passes through it.
+        assertFalse(ShellGeometry.columnInRing(-2, -2, 0, 0, 64, 32));
+        // every 3×3 cube column of box(64) touches the 32..64 ring at its border
+        // (cube -1 spans -64..-1, reaching the ring's x=-64/z=-64 border row).
+        assertTrue(ShellGeometry.columnInRing(-1, -1, 0, 0, 64, 32));
+        // the 32..64 ring excludes every block with Chebyshev ≤ 32
+        assertTrue(ShellGeometry.inBlockRing(64, 0, 0, 0, 64, 32));
+        assertFalse(ShellGeometry.inBlockRing(32, 0, 0, 0, 64, 32));
+        assertFalse(ShellGeometry.inBlockRing(31, 5, 0, 0, 64, 32));
         // a straddling column at an off-cube origin: origin x=32, s=64, prev=32:
         // column cx=0 spans 0..63; box(64) = [-32,96]; ring block x in (-32, -1]∪[96,96]
         // and z outside (-32,32) — the column x 0..63 has z= -32..-1 reachable at
