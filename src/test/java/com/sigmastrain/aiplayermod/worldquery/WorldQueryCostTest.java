@@ -585,4 +585,56 @@ class WorldQueryCostTest {
         assertNull(cut.targets().get(OAK).nearest(), "a cut-off answer claims no hit");
         assertFalse(cut.targets().get(OAK).built(), "a cut-off answer is not complete");
     }
+
+    @Test
+    void tick_accounting_emits_one_line_per_5s_window_with_an_active_tick_and_none_when_idle() {
+        // Lead 17:54Z (b): every 5 s while a build or search is active, one line
+        // with avg/max tick ms, cubes built, columns read, pending. Idle windows
+        // emit nothing; a window carries the sums of the ticks it saw.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.accountingLines().clear();
+        long t0 = 1_000_000_000L;
+        svc.accWindowStartForTest(t0);
+        long interval = WorldQueryService.ACCOUNTING_INTERVAL_NS;
+        svc.recordTickAccounting(1_000_000L, 1, 0, 5, t0 + 1_000_000L);
+        svc.recordTickAccounting(3_000_000L, 0, 4, 4, t0 + 2_000_000L);
+        svc.recordTickAccounting(0L, 0, 0, 4, t0 + 3_000_000L); // idle tick: no active work, no line
+        assertTrue(svc.accountingLines().isEmpty(), "no line before the 5 s window ends");
+        svc.recordTickAccounting(0L, 0, 0, 4, t0 + interval); // window roll-over, idle
+        assertEquals(1, svc.accountingLines().size(), "one line at the 5 s roll-over");
+        WorldQueryService.Accounting a = svc.accountingLines().get(0);
+        assertEquals(2, a.activeTicks, "two active ticks (the idle tick is not counted)");
+        assertEquals(2_000_000L, a.avgNs, "avg over active ticks: (1+3)/2 ms");
+        assertEquals(3_000_000L, a.maxNs, "max over active ticks");
+        assertEquals(1, a.cubesBuilt, "cubes built in the window");
+        assertEquals(4, a.columnsRead, "columns read in the window");
+        assertEquals(4, a.pending, "pending at the line");
+        // Next window: entirely idle -> no line.
+        svc.recordTickAccounting(0L, 0, 0, 0, t0 + 2 * interval);
+        assertEquals(1, svc.accountingLines().size(), "an idle 5 s window emits nothing");
+        svc.accountingLines().clear();
+    }
+
+    @Test
+    void a_search_walk_is_an_active_event_in_the_same_5s_accounting_window() {
+        // Lead 17:54Z (b): "while a build or search is active". A query tick that
+        // spent its time in the server-thread walk (dispatchWorldQuery ->
+        // server.execute -> query) and built nothing must still appear in
+        // max_ms of the next accounting line.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.accountingLines().clear();
+        long t0 = 2_000_000_000L;
+        svc.accWindowStartForTest(t0);
+        long interval = WorldQueryService.ACCOUNTING_INTERVAL_NS;
+        svc.recordSearchAccounting(90_000_000L, 12, t0 + 1_000_000L); // a 90 ms walk, 12 cubes pending
+        assertTrue(svc.accountingLines().isEmpty(), "no line before the 5 s window ends");
+        svc.recordSearchAccounting(0L, 12, t0 + interval); // roll-over tick, walk elapsed 0 (to flush)
+        assertEquals(1, svc.accountingLines().size(), "one line at the 5 s roll-over");
+        WorldQueryService.Accounting a = svc.accountingLines().get(0);
+        assertEquals(1, a.activeTicks, "the 90 ms walk is one active event");
+        assertEquals(90_000_000L, a.maxNs, "the walk's wall time is the window's max");
+        assertEquals(0, a.cubesBuilt, "the walk built nothing");
+        assertEquals(12, a.pending, "pending at the line");
+        svc.accountingLines().clear();
+    }
 }

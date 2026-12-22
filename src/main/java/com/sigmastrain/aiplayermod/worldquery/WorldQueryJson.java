@@ -1,6 +1,7 @@
 package com.sigmastrain.aiplayermod.worldquery;
 
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
@@ -19,7 +20,9 @@ public final class WorldQueryJson {
     /** The compact answer body is at most this many bytes. */
     public static final int MAX_BODY = 16_384;
 
-    private static final Gson GSON = new Gson();
+    /** Serializes JSON nulls: the wire shape (design §6) carries {@code nearest: null},
+     *  and plain {@code Gson} would drop every JsonNull member. */
+    private static final Gson GSON = new GsonBuilder().serializeNulls().create();
 
     private WorldQueryJson() {}
 

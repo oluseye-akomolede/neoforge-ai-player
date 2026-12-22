@@ -257,4 +257,42 @@ class HttpApiServerWorldQueryRouteTest {
         assertEquals(500, boom.status, "unexpected failure → 500");
         assertTrue(boom.bodyText().contains("internal_error"));
     }
+
+    @Test
+    void an_absent_target_over_never_generated_cubes_answers_200_with_nearest_null_never_503() throws Exception {
+        // Lead 17:54Z (e): a never-generated chunk is FINISHED-and-empty, so an
+        // absent target settles as a complete answer: the route writes 200 JSON
+        // with nearest null, never the 503 cap timeout. Here every cube in the
+        // box is marked never-generated on all 16 columns (settled empty) and
+        // the real route writer sends the real CoarseQuery answer.
+        String[] ts = new String[]{"minecraft:oak_log"};
+        com.sigmastrain.aiplayermod.worldquery.CoarseQuery.CubeProvider provider =
+                (cx, cy, cz, t) -> {
+                    com.sigmastrain.aiplayermod.worldquery.CoarseCube c =
+                            com.sigmastrain.aiplayermod.worldquery.CoarseCube.create(cx, cy, cz, ts);
+                    for (int row = 0; row < 4; row++) {
+                        for (int col = 0; col < 4; col++) {
+                            c.markNeverGenerated(row * 4 + col, (cx * 4 + col) * 16, (cz * 4 + row) * 16);
+                        }
+                    }
+                    return c;
+                };
+        com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer ans =
+                com.sigmastrain.aiplayermod.worldquery.CoarseQuery.run(0, 0, 16, ts, provider,
+                        (x, y, z, t) -> false, (cx, cy, cz, r) -> false, 400, null, null);
+        assertNotNull(ans, "settled never-generated cubes give a complete answer, not null");
+        assertFalse(ans.cutOff(), "not cut off by the bound");
+        assertFalse(ans.pendingAny(), "nothing pending: no shell waits on a never-generated chunk");
+        HttpApiServer srv = server();
+        FakeExchange ex = new FakeExchange("POST", "{}");
+        srv.writeWorldQueryAnswer(ex, ans);
+        assertEquals(200, ex.status, "absent targets over settled never-generated cubes are 200, not 503");
+        JsonObject out = JsonParser.parseString(ex.bodyText()).getAsJsonObject();
+        JsonObject target = out.getAsJsonObject("targets").getAsJsonObject("minecraft:oak_log");
+        assertNotNull(target, "the target entry is in the answer: " + ex.bodyText());
+        assertTrue(target.has("nearest") && target.get("nearest").isJsonNull(),
+                "nearest: null on the wire (design §6): an honest absent answer: " + ex.bodyText());
+        assertTrue(target.get("built").getAsBoolean(), "built: the answer is complete");
+        assertTrue(ex.bodyText().contains("\"nearest\":null"), "the body carries the null literally");
+    }
 }

@@ -179,7 +179,8 @@ public class WorldQueryGhostLoadTest {
         WorldQueryStore.ResumableBuilder step = WorldQueryService.stepperFor(level, cs);
         CoarseCube cube = CoarseCube.create(0, 1, 0, targets());
         assertTrue(step.step(cube, 50_000_000L), "no loaded chunk: all 16 columns are decided from saved data / unknown");
-        assertEquals(16, level.chunkNowCalls.size(), "one already-loaded lookup per column");
+        assertEquals(64, level.chunkNowCalls.size(),
+                "one already-loaded lookup per 16^3 section slot (4 per column); still a non-loading getter");
         for (long[] call : level.chunkNowCalls) {
             // cube (0,1,0) -> chunk columns (0..3, 0..3); every column was looked up in (0..3,0..3)
             assertTrue(call[0] >= 0 && call[0] < 4 && call[1] >= 0 && call[1] < 4, "looked up its own cube columns");
@@ -1081,5 +1082,84 @@ public class WorldQueryGhostLoadTest {
         assertNull(tr.nearest(), "nearest null: none found");
         assertFalse(ans.pendingAny(), "no shell is pending: nothing to wait for");
         assertFalse(ans.cutOff(), "not cut off by the bound");
+    }
+
+    // ---------------------------------------------------------------- per-tick budget (lead 17:54Z (c))
+
+    /**
+     * One virtual section slot costs this much on the test clock. It is a model
+     * unit (the production cost of one 16³ section feed: 4096 palette reads
+     * through the synchronised container getter), not a wall-clock measurement;
+     * the budget is the production 2 ms/tick.
+     */
+    private static final long SLOT_NS = 300_000L;
+    private static final long BUDGET_NS = 2_000_000L;
+
+    /**
+     * A timing seam over a real ghost build: every already-loaded lookup the
+     * stepper makes (one per 16³ section slot fed) costs {@link #SLOT_NS} on the
+     * virtual clock the store's tick uses too, so the tick's measured elapsed
+     * time is the work the stepper actually did in that tick.
+     */
+    static final class VirtualClock implements WorldQueryService.ColumnSource, CoarseQuery.Ticker {
+        final AtomicLong now = new AtomicLong();
+        final FakeColumnSource view = new FakeColumnSource();
+
+        @Override public long nanoTime() { return now.get(); }
+
+        @Override public net.minecraft.world.level.chunk.LevelChunk chunkNow(int chunkX, int chunkZ) {
+            now.addAndGet(SLOT_NS);
+            return view.chunkNow(chunkX, chunkZ);
+        }
+
+        @Override public int minSection() { return view.minSection(); }
+    }
+
+    @Test
+    void the_512_ladder_never_spends_more_than_one_tick_budget_plus_one_section_slot_per_tick() {
+        // Lead 17:54Z (c): a timing seam that fails if any single tick's
+        // worldquery work exceeds the budget (+ small slack), driven over a
+        // realistic cube count: the whole 512 ladder (1,734 cubes). The virtual
+        // clock charges one 16³ section slot per lookup the stepper makes; the
+        // budget is checked before every section slot, so a tick spends at most
+        // the budget plus the one slot it was in the middle of when the budget
+        // ran out. A regression that checks the budget only per chunk column
+        // (four slots) overshoots by that and turns this red.
+        VirtualClock virt = new VirtualClock();
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> CompletableFuture.completedFuture(Optional.<CompoundTag>empty()),
+                SavedSections::parse); // every column is never generated: settles on the first feed
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", null,
+                WorldQueryService.stepperFor(virt, cs, virt), () -> 0L, 256, virt);
+        String[] ts = targets();
+        int prev = 0;
+        java.util.Set<String> queued = new java.util.HashSet<>();
+        for (int s : ShellGeometry.LADDER) {
+            for (int[] c : ShellGeometry.ringCubeCoords(0, 0, s, prev)) {
+                if (queued.add(c[0] + "," + c[1] + "," + c[2])) store.cube(c[0], c[1], c[2], ts);
+            }
+            prev = s;
+        }
+        assertEquals(1734, queued.size(), "the 512 ladder is the 1,734-cube cold box (ShellGeometry.boxCubes(512))");
+        int ticks = 0;
+        long maxTick = 0;
+        while (store.hasPending() && ticks < 300_000) {
+            long t0 = virt.nanoTime();
+            store.tickBuildNanos(BUDGET_NS);
+            long spent = virt.nanoTime() - t0;
+            maxTick = Math.max(maxTick, spent);
+            assertTrue(spent <= BUDGET_NS + SLOT_NS,
+                    "tick " + ticks + " spent " + spent + " ns > budget " + BUDGET_NS + " + one slot " + SLOT_NS
+                            + " (the budget must be checked before every 16^3 section, not only per column)");
+            ticks++;
+        }
+        assertFalse(store.hasPending(), "the 512 ladder builds within " + ticks + " ticks");
+        assertTrue(ticks > 1734, "more than one tick of work: the budget really cut the build up");
+        // The store emptied: every cube was built whole, none is left in progress.
+        // The 256-cube cap evicts least-recently-used finished cubes, so lookups
+        // are fewer than 1,734 x 64 by whole sections of evicted, finished cubes —
+        // never more (no cube is ever fed past its 64 slots).
+        assertTrue(virt.view.chunkNowCalls.size() <= 1734L * 64,
+                "no cube fed more than 64 slots: " + virt.view.chunkNowCalls.size());
     }
 }

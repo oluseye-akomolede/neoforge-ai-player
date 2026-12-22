@@ -88,6 +88,7 @@ public final class WorldQueryStore {
     private CoarseCube inProgressCube;
     private String[] inProgressTargets;
     private final Clock clock;
+    private final CoarseQuery.Ticker ticker;
     private final int maxCubes;
 
     private final LinkedHashMap<Key, Entry> built = new LinkedHashMap<>(256, 0.75f, true);
@@ -136,11 +137,23 @@ public final class WorldQueryStore {
 
     public WorldQueryStore(String dimension, CubeBuilder builder, ResumableBuilder stepper,
                            Clock clock, int maxCubes) {
+        this(dimension, builder, stepper, clock, maxCubes, null);
+    }
+
+    /**
+     * A store with a timing seam for the per-tick build budget ({@code ticker}
+     * null = {@code System::nanoTime}). The seam lets a test drive the budget
+     * measurement without wall-clock sleeps: the tick's build work must stay
+     * within the budget measured on this clock.
+     */
+    public WorldQueryStore(String dimension, CubeBuilder builder, ResumableBuilder stepper,
+                           Clock clock, int maxCubes, CoarseQuery.Ticker ticker) {
         this.dimension = dimension;
         this.builder = builder;
         this.stepper = stepper;
         this.clock = clock;
         this.maxCubes = maxCubes;
+        this.ticker = ticker != null ? ticker : System::nanoTime;
     }
 
     public String dimension() { return dimension; }
@@ -363,18 +376,18 @@ public final class WorldQueryStore {
      */
     public int tickBuildNanos(long budgetNs) {
         if (queued.isEmpty() && inProgressKey == null) return 0;
-        long start = System.nanoTime();
+        long start = ticker.nanoTime();
         int builtNow = 0;
         // 1. Continue a cube cut off by an earlier tick's budget.
         if (inProgressKey != null) {
-            long remaining = budgetNs - (System.nanoTime() - start);
+            long remaining = budgetNs - (ticker.nanoTime() - start);
             boolean done = continueInProgress(Math.max(0, remaining));
             if (done) builtNow++;
             else { publish(); return builtNow; }
         }
         Iterator<Map.Entry<Key, String[]>> it = queued.entrySet().iterator();
         while (it.hasNext()) {
-            if (System.nanoTime() - start >= budgetNs) break;
+            if (ticker.nanoTime() - start >= budgetNs) break;
             Map.Entry<Key, String[]> en = it.next();
             Key k = en.getKey();
             if (!k.dimension().equals(dimension)) { it.remove(); continue; }
@@ -384,7 +397,7 @@ public final class WorldQueryStore {
                 inProgressKey = k;
                 inProgressCube = CoarseCube.create(k.cx(), k.cy(), k.cz(), targets);
                 inProgressTargets = targets;
-                long remaining = budgetNs - (System.nanoTime() - start);
+                long remaining = budgetNs - (ticker.nanoTime() - start);
                 if (continueInProgress(Math.max(0, remaining))) builtNow++;
                 else break; // the slice ended inside the budget: continue next tick
             } else {
