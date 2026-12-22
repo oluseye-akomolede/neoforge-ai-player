@@ -556,10 +556,12 @@ class WorldQueryCostTest {
     }
 
     @Test
-    void a_bound_spent_mid_candidate_build_stops_and_flags_the_answer_cut_off() {
-        // Same item: the candidate-cell build across a shell's cubes is
-        // bounded too — a bound spent while collecting candidates stops before
-        // the shell is served complete.
+    void a_bound_spent_after_the_ring_stops_before_any_block_read() {
+        // Same item: a bound spent after the ring's cubes are read (here at the
+        // first candidate check) stops before any fine block read and flags
+        // the answer cut off. Note: the candidate-build bound check has no
+        // observable mutant — the per-cell check right after catches the same
+        // state before any read — so this pins the answer, not that line.
         WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
         world.put(14, 70, 0, OAK);
         WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
@@ -569,9 +571,10 @@ class WorldQueryCostTest {
         buildAll(store, 5000);
 
         AtomicLong calls = new AtomicLong();
-        // t0 = 0, ladder check = 0, ring-loop check = 0, then the candidate
-        // build check is spent (60 ms past the 50 ms bound).
-        CoarseQuery.Ticker ticker = () -> calls.getAndIncrement() < 3 ? 0L : 60_000_000L;
+        // call 0 = t0, call 1 = ladder check, calls 2..25 = the ring-loop check
+        // of the 24 cubes of the 16 shell, call 26 = the candidate-build check
+        // (spent, 60 ms past the 50 ms bound).
+        CoarseQuery.Ticker ticker = () -> calls.getAndIncrement() < 26 ? 0L : 60_000_000L;
         CoarseQuery.Stats stats = new CoarseQuery.Stats();
         CoarseQuery.Answer cut = CoarseQuery.run(0, 0, 16, targets,
                 (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
