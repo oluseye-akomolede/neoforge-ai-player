@@ -121,6 +121,18 @@ public class HttpApiServer {
         return BoundedWait.await(future, joinTimeoutMs);
     }
 
+    /**
+     * The world_query route's hard cap (spec "The 400 ms cap is enforced"):
+     * the route waits at most this long for the server thread; past it the
+     * request is answered with the documented 503 (naming timeout_ms 400),
+     * never a partial 200, and the caller runs its scan fallback.
+     */
+    static final long WORLD_QUERY_CAP_MS = 400;
+
+    private <T> T boundedJoin(java.util.concurrent.CompletableFuture<T> future, long timeoutMs) {
+        return BoundedWait.await(future, timeoutMs);
+    }
+
     public void start() {
         try {
             server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
@@ -2257,13 +2269,18 @@ public class HttpApiServer {
         } catch (IOException e) {
             throw e;
         } catch (RuntimeException e) {
-            AIPlayerMod.LOGGER.warn("world_query handler failed: {}", e.toString());
-            try {
-                sendJson(exchange, 500, Map.of("error", "internal_error",
-                        "message", String.valueOf(e.getMessage())));
-            } catch (IOException | RuntimeException unanswered) {
-                AIPlayerMod.LOGGER.debug("world_query error reply could not be sent: {}", unanswered.toString());
-            }
+            worldQueryFailure(exchange, e);
+        }
+    }
+
+    /** The 500 JSON body for an unexpected world_query handler failure. */
+    void worldQueryFailure(HttpExchange exchange, RuntimeException e) {
+        AIPlayerMod.LOGGER.warn("world_query handler failed: {}", e.toString());
+        try {
+            sendJson(exchange, 500, Map.of("error", "internal_error",
+                    "message", String.valueOf(e.getMessage())));
+        } catch (IOException | RuntimeException unanswered) {
+            AIPlayerMod.LOGGER.debug("world_query error reply could not be sent: {}", unanswered.toString());
         }
     }
 
@@ -2320,17 +2337,20 @@ public class HttpApiServer {
         // The dimension is the request's `dimension` field (a JSON string),
         // not the body object: at 94396a8 body.getAsString() threw on an
         // object, so every request answered from minecraft:overworld or hung.
-        String dimension = body.has("dimension") && body.get("dimension").isJsonPrimitive()
-                ? body.get("dimension").getAsString() : "minecraft:overworld";
+        String dimension = worldQueryDimension(body);
 
         var server = BotManager.getServer();
         if (server == null) {
             sendJson(exchange, 503, Map.of("error", "Server not ready"));
             return;
         }
+        var location = net.minecraft.resources.ResourceLocation.tryParse(dimension);
+        if (location == null) {
+            sendJson(exchange, 404, Map.of("error", "Unknown dimension: " + dimension));
+            return;
+        }
         var levelKey = net.minecraft.resources.ResourceKey.create(
-                net.minecraft.core.registries.Registries.DIMENSION,
-                net.minecraft.resources.ResourceLocation.tryParse(dimension));
+                net.minecraft.core.registries.Registries.DIMENSION, location);
         var level = levelKey == null ? null : server.getLevel(levelKey);
         if (level == null) {
             sendJson(exchange, 404, Map.of("error", "Unknown dimension: " + dimension));
@@ -2339,16 +2359,26 @@ public class HttpApiServer {
         final int fRadius = requestedRadius;
         final int fOx = ox, fOz = oz;
         final String[] fTargets = targets.toArray(new String[0]);
-        var future = new java.util.concurrent.CompletableFuture<com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer>();
+        var future = new java.util.concurrent.CompletableFuture<java.util.Optional<com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer>>();
         server.execute(() -> {
             try {
-                future.complete(com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
-                        .query(level, fOx, fOz, fRadius, fTargets));
+                // Fan in: the call reads the built masks of the extent and
+                // queues the rest for the background builder; it never builds
+                // synchronously. A null answer means the call's own wall-clock
+                // bound ended the walk.
+                future.complete(java.util.Optional.ofNullable(
+                        com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
+                                .query(level, fOx, fOz, fRadius, fTargets)));
             } catch (Exception e) {
                 future.completeExceptionally(e);
             }
         });
-        var answer = boundedJoin(future);
+        var opt = boundedJoin(future, WORLD_QUERY_CAP_MS);
+        var answer = opt == null ? null : opt.orElse(null);
+        if (answer == null) {
+            // The server thread's bound ended the walk: no partial answer, 503.
+            throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS);
+        }
         JsonObject out = com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.answer(answer);
         String compact = com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.toCompactJson(out);
         int n = com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.bodyBytes(out);
@@ -2362,6 +2392,23 @@ public class HttpApiServer {
         try (OutputStream os = exchange.getResponseBody()) {
             os.write(bytes);
         }
+    }
+
+    /**
+     * The dimension id of a world_query request body: the {@code dimension}
+     * field when it is a JSON string, {@code minecraft:overworld} when absent
+     * or not a string. Never reads the body object itself (the 94396a8 defect:
+     * {@code body.getAsString()} threw on an object, so every dimension-named
+     * request answered from the overworld or hung).
+     */
+    static String worldQueryDimension(JsonObject body) {
+        if (body != null && body.has("dimension")) {
+            var d = body.get("dimension");
+            if (d.isJsonPrimitive() && d.getAsJsonPrimitive().isString()) {
+                return d.getAsString();
+            }
+        }
+        return "minecraft:overworld";
     }
 
     /**

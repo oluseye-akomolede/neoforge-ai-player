@@ -142,6 +142,12 @@ public final class CoarseCube {
         return out;
     }
 
+    /** Whether the coarse cell {@code cell} of target {@code t} has its bit set. */
+    public boolean hasBit(int t, int cell) {
+        if (t < 0 || t >= targets.length || cell < 0 || cell >= CELLS) return false;
+        return (masks[t * WORDS + (cell >>> 6)] & (1L << (cell & 63))) != 0L;
+    }
+
     /** Number of coarse cells set for target {@code t}. */
     public int hitCells(int t) {
         int n = 0;
@@ -200,6 +206,15 @@ public final class CoarseCube {
      * slot until that target's size is measured.
      */
     private int[] zlibBytesCache;
+    /** Number of zlib size measurements done for this cube (test seam). */
+    private static final java.util.concurrent.atomic.AtomicInteger DEFLATES =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    /** Count of zlib size measurements since the last reset (tests: deflates per query). */
+    public static int deflateCount() { return DEFLATES.get(); }
+
+    /** Reset the deflate counter (tests). */
+    public static void resetDeflateCount() { DEFLATES.set(0); }
 
     /** Zlib size in bytes of the plain mask of target {@code t}. */
     public int zlibBytes(int t) {
@@ -208,14 +223,21 @@ public final class CoarseCube {
         int cached = zlibBytesCache[t];
         if (cached <= 0) {
             cached = zlibSize(maskBytesPlain(t));
+            DEFLATES.incrementAndGet();
             zlibBytesCache[t] = cached;
         }
         return cached;
     }
 
-    /** The cube's coarse mask bytes over all targets (cached; sum of {@link #zlibBytes}). */
+    /**
+     * The cube's coarse mask bytes over all targets, from the cache primed at
+     * build. Deflating here would put a mask measurement on the query path.
+     */
     public long zlibBytesAll() {
-        return cachedBytesAll();
+        long sum = 0;
+        if (zlibBytesCache == null) return 0; // not primed: never deflate on the call path
+        for (int t = 0; t < targets.length; t++) sum += zlibBytesCache[t];
+        return sum;
     }
 
     /** Cached total mask bytes for the cube; measured once per cube. */

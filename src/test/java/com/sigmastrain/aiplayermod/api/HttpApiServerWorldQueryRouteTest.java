@@ -1,0 +1,197 @@
+package com.sigmastrain.aiplayermod.api;
+
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.sun.net.httpserver.Headers;
+import com.sun.net.httpserver.HttpContext;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpPrincipal;
+import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Send-back defect 1 (row b30a585b): {@code POST /api/world_query} read
+ * {@code body.getAsString()} (the body object) instead of the
+ * {@code dimension} field, so every request answered from
+ * {@code minecraft:overworld} or hung when a dimension was named. At 94396a8
+ * a dimension-named request threw inside the handler and the HTTP client hung.
+ *
+ * <p>Drives the production handler through a fake {@link HttpExchange}: the
+ * request with {@code "dimension": "minecraft:the_nether"} must be parsed
+ * (dimension read as a string), must produce a status (the test server has no
+ * {@code MinecraftServer}, so the handler answers 503 Server not ready — the
+ * point is it answers, never hangs), and an invalid dimension id must be a
+ * status, not an exception. The pure {@link HttpApiServer#worldQueryDimension}
+ * seam proves the named dimension is the one selected.
+ */
+class HttpApiServerWorldQueryRouteTest {
+
+    /** A minimal in-memory HttpExchange that records status and body. */
+    static final class FakeExchange extends HttpExchange {
+        private final String method;
+        private final String body;
+        final Headers reqHeaders = new Headers();
+        final Headers respHeaders = new Headers();
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int status = -1;
+        RuntimeException throwOnRequestHeaders;
+
+        FakeExchange(String method, String body) {
+            this.method = method;
+            this.body = body;
+        }
+
+        @Override public Headers getRequestHeaders() {
+            if (throwOnRequestHeaders != null) throw throwOnRequestHeaders;
+            return reqHeaders;
+        }
+        @Override public Headers getResponseHeaders() { return respHeaders; }
+        @Override public URI getRequestURI() { return URI.create("/api/world_query"); }
+        @Override public String getRequestMethod() { return method; }
+        @Override public HttpContext getHttpContext() { return null; }
+        @Override public void close() {}
+        @Override public InputStream getRequestBody() {
+            return new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8));
+        }
+        @Override public OutputStream getResponseBody() { return out; }
+        @Override public void sendResponseHeaders(int rCode, long responseLength) { this.status = rCode; }
+        @Override public InetSocketAddress getRemoteAddress() { return new InetSocketAddress("127.0.0.1", 0); }
+        @Override public int getResponseCode() { return status; }
+        @Override public InetSocketAddress getLocalAddress() { return new InetSocketAddress("127.0.0.1", 0); }
+        @Override public String getProtocol() { return "HTTP/1.1"; }
+        @Override public Object getAttribute(String name) { return null; }
+        @Override public void setAttribute(String name, Object value) {}
+        @Override public void setStreams(InputStream i, OutputStream o) {}
+        @Override public HttpPrincipal getPrincipal() { return null; }
+
+        String bodyText() { return out.toString(StandardCharsets.UTF_8); }
+    }
+
+    private static HttpApiServer server() {
+        return new HttpApiServer(0, null, null);
+    }
+
+    private static void invokeHandleWorldQuery(HttpApiServer srv, HttpExchange ex) throws Exception {
+        Method m = HttpApiServer.class.getDeclaredMethod("handleWorldQuery", HttpExchange.class);
+        m.setAccessible(true);
+        m.invoke(srv, ex);
+    }
+
+    // ── the parsing seam: the dimension is the field, never the body object ──
+
+    @Test
+    void the_dimension_is_read_from_the_dimension_field_and_defaults_to_overworld() {
+        JsonObject nether = JsonParser.parseString(
+                "{\"targets\":[\"minecraft:stone\"],\"origin\":{\"x\":0,\"z\":0},"
+                        + "\"dimension\":\"minecraft:the_nether\"}").getAsJsonObject();
+        assertEquals("minecraft:the_nether", HttpApiServer.worldQueryDimension(nether));
+
+        JsonObject absent = JsonParser.parseString(
+                "{\"targets\":[\"minecraft:stone\"],\"origin\":{\"x\":0,\"z\":0}}").getAsJsonObject();
+        assertEquals("minecraft:overworld", HttpApiServer.worldQueryDimension(absent),
+                "no dimension field: the documented overworld default");
+
+        // A non-string dimension (number/object/null) falls back to the default
+        // instead of throwing like body.getAsString() did on the body object.
+        JsonObject number = JsonParser.parseString("{\"dimension\":7}").getAsJsonObject();
+        assertEquals("minecraft:overworld", HttpApiServer.worldQueryDimension(number));
+        JsonObject object = JsonParser.parseString("{\"dimension\":{\"id\":\"x\"}}").getAsJsonObject();
+        assertEquals("minecraft:overworld", HttpApiServer.worldQueryDimension(object));
+        assertEquals("minecraft:overworld", HttpApiServer.worldQueryDimension(null));
+    }
+
+    // ── the route through the production handler ───────────────────────────
+
+    @Test
+    void a_dimension_named_request_is_answered_with_a_status_and_never_hangs() throws Exception {
+        HttpApiServer srv = server();
+        FakeExchange ex = new FakeExchange("POST",
+                "{\"targets\":[\"minecraft:stone\"],\"origin\":{\"x\":0,\"z\":0},"
+                        + "\"dimension\":\"minecraft:the_nether\"}");
+        // Must return promptly with a status: BotManager.getServer() is null in
+        // the unit test, so the handler's "Server not ready" 503 is the answer.
+        // At 94396a8 this path threw (body.getAsString on an object) and the
+        // client hung with no response.
+        invokeHandleWorldQuery(srv, ex);
+        assertEquals(503, ex.status, "a dimension-named request gets a status, not a hang");
+        assertTrue(ex.bodyText().contains("Server not ready"));
+    }
+
+    @Test
+    void an_unexpected_failure_inside_the_handler_returns_500_json_not_a_dropped_response() throws Exception {
+        // The wrapper path the sender reported: at 94396a8 a dimension-named
+        // request threw inside the handler and the client hung. This drives
+        // the exact catch that now answers it.
+        HttpApiServer srv = server();
+        FakeExchange ex = new FakeExchange("POST", "{}");
+        srv.worldQueryFailure(ex, new IllegalStateException("boom"));
+        assertEquals(500, ex.status, "an unexpected handler failure is a status, not a hang");
+        assertTrue(ex.bodyText().contains("internal_error"), "JSON error body: " + ex.bodyText());
+        assertTrue(ex.bodyText().contains("boom"));
+    }
+
+    @Test
+    void an_invalid_dimension_id_returns_a_status_not_an_exception() throws Exception {
+        HttpApiServer srv = server();
+        FakeExchange ex = new FakeExchange("POST",
+                "{\"targets\":[\"minecraft:stone\"],\"origin\":{\"x\":0,\"z\":0},"
+                        + "\"dimension\":\"not a valid id with spaces\"}");
+        invokeHandleWorldQuery(srv, ex);
+        // No MinecraftServer in the unit test → 503 Server not ready before the
+        // id lookup; either way a status is sent and nothing throws.
+        assertEquals(503, ex.status);
+    }
+
+    // ── the index route reads a snapshot and is safe during a build ─────────
+
+    @Test
+    void the_index_route_answers_503_without_a_server_and_405_on_wrong_method() throws Exception {
+        HttpApiServer srv = server();
+        FakeExchange get = new FakeExchange("GET", "");
+        invokeHandleWorldQueryIndex(srv, get);
+        assertEquals(503, get.status, "GET index with no server: 503 Server not ready");
+
+        FakeExchange post = new FakeExchange("POST", "{}");
+        invokeHandleWorldQueryIndex(srv, post);
+        assertEquals(405, post.status, "index is GET only");
+    }
+
+    private static void invokeHandleWorldQueryIndex(HttpApiServer srv, HttpExchange ex) throws Exception {
+        Method m = HttpApiServer.class.getDeclaredMethod("handleWorldQueryIndex", HttpExchange.class);
+        m.setAccessible(true);
+        m.invoke(srv, ex);
+    }
+
+    // ── defect 4: the 400 ms route cap is enforced ───────────────────────────
+
+    @Test
+    void the_route_cap_is_400_ms_and_a_timeout_names_that_value() throws Exception {
+        assertEquals(400L, HttpApiServer.WORLD_QUERY_CAP_MS);
+        var never = new java.util.concurrent.CompletableFuture<String>();
+        java.util.concurrent.CompletableFuture.runAsync(() -> {
+            try { BoundedWait.await(never, HttpApiServer.WORLD_QUERY_CAP_MS); }
+            catch (BoundedWait.Timeout e) { never.complete("timeout:" + e.timeoutMs()); }
+            catch (Exception e) { never.complete("other:" + e); }
+        });
+        long start = System.nanoTime();
+        String out = BoundedWait.await(never, 2_000);
+        long tookMs = (System.nanoTime() - start) / 1_000_000L;
+        assertEquals("timeout:400", out, "the timeout raised names the route cap");
+        assertTrue(tookMs < 1_500, "the 400 ms cap expires at 400 ms, took " + tookMs + " ms");
+    }
+}

@@ -38,9 +38,18 @@ public final class CoarseQuery {
     public record TargetResult(String target, Hit nearest, int firstShell, int hits,
                                List<ShellHit> shells, boolean built) {}
 
-    /** The whole answer. */
+    /**
+     * The whole answer. {@code pendingAny} is true when some shell answered
+     * pending; {@code cutOff} is true when the time bound ended the walk (a
+     * partial answer: the caller discards it and falls back to its scan).
+     */
     public record Answer(Map<String, TargetResult> targets, long plainBytes, int ms,
-                         boolean radiusClamped) {}
+                         boolean radiusClamped, boolean pendingAny, boolean cutOff) {
+        public Answer(Map<String, TargetResult> targets, long plainBytes, int ms,
+                      boolean radiusClamped) {
+            this(targets, plainBytes, ms, radiusClamped, false, false);
+        }
+    }
 
     /** Provider of the coarse cube at a coordinate for {@code targets}, or null when not built. */
     @FunctionalInterface
@@ -58,6 +67,41 @@ public final class CoarseQuery {
         String blockAt(int x, int y, int z);
     }
 
+    /**
+     * Live fine layer for the direct query path: compares the block state at
+     * {@code (x, y, z)} against a target index (the caller's target table)
+     * without formatting a registry-key string per block position. A position
+     * in an unloaded chunk returns {@code false}.
+     */
+    @FunctionalInterface
+    public interface FineMatch {
+        boolean isTarget(int x, int y, int z, int targetIndex);
+    }
+
+    /** Monotonic clock for the query's time bound; {@code nanoTime} when absent. */
+    @FunctionalInterface
+    public interface Ticker {
+        long nanoTime();
+    }
+
+    /**
+     * Elapsed-time observer for one query call: its wall clock and the count
+     * of live fine reads. The cost tests assert on these counters, not on wall
+     * time.
+     */
+    public static final class Stats {
+        private long blockReads;
+        private int shellsScanned;
+        private boolean cutOff;
+
+        public long blockReads() { return blockReads; }
+        public int shellsScanned() { return shellsScanned; }
+        public boolean cutOff() { return cutOff; }
+        void addRead() { blockReads++; }
+        void shell() { shellsScanned++; }
+        void cut() { cutOff = true; }
+    }
+
     /** Whether a cube a provider returned null for is still waiting for its build. */
     @FunctionalInterface
     public interface PendingProbe {
@@ -66,11 +110,110 @@ public final class CoarseQuery {
 
     private CoarseQuery() {}
 
+    /**
+     * Candidate 8³ cell with its squared distance bounds from the origin:
+     * {@code minD2} is the squared distance of the cell's nearest point in XZ
+     * (a lower bound on any hit inside it), {@code maxD2} the farthest.
+     */
+    private record Cand(CoarseCube cube, int cell, int ox, int oy, int oz, long minD2, long maxD2) {}
+
+    /**
+     * Squared distance of the cell's nearest point in XZ: a lower bound on any
+     * hit in it (0 when the cell spans the origin axis). The cell's x range is
+     * {@code [ox, ox+7]}: entirely left → {@code originX - (ox+7)}; entirely
+     * right → {@code ox - originX}.
+     */
+    static long minCellD2(int ox, int oz, int originX, int originZ) {
+        int dx = ox + 7 < originX ? originX - (ox + 7) : (ox > originX ? ox - originX : 0);
+        int dz = oz + 7 < originZ ? originZ - (oz + 7) : (oz > originZ ? oz - originZ : 0);
+        return (long) dx * dx + (long) dz * dz;
+    }
+
+    /** Squared distance of the cell's farthest point in XZ: an upper bound on any hit in it. */
+    static long maxCellD2(int ox, int oz, int originX, int originZ) {
+        int a = ox - originX, b = ox + 7 - originX;
+        int dx = Math.max(Math.abs(a), Math.abs(b));
+        int c = oz - originZ, d = oz + 7 - originZ;
+        int dz = Math.max(Math.abs(c), Math.abs(d));
+        return (long) dx * dx + (long) dz * dz;
+    }
+
+    /** Squared XZ distance of an exact position (design uses the Euclidean distance). */
+    static long d2(int x, int z, int originX, int originZ) {
+        long dx = x - originX, dz = z - originZ;
+        return dx * dx + dz * dz;
+    }
+
+    /**
+     * Run a query with no time bound and the string probe (tests, small
+     * fixtures).
+     */
     public static Answer run(int originX, int originZ, int startRadius, String[] targets,
                              CubeProvider provider, FineProbe fine, PendingProbe pending) {
+        return run(originX, originZ, startRadius, targets, provider,
+                (x, y, z, t) -> targets[t].equals(fine.blockAt(x, y, z)), pending, 0L, null, null);
+    }
+
+    /**
+     * Run a query with a string probe and an optional time bound. The bound is
+     * an elapsed-time bound (from the call's start; {@code 0} = none): the
+     * shell walk stops when it is spent and the answer is marked
+     * {@code shellcut} (a partial answer the caller must discard — never a
+     * "none").
+     */
+    public static Answer run(int originX, int originZ, int startRadius, String[] targets,
+                             CubeProvider provider, FineProbe fine, PendingProbe pending,
+                             long boundMs) {
+        return run(originX, originZ, startRadius, targets, provider,
+                (x, y, z, t) -> targets[t].equals(fine.blockAt(x, y, z)), pending, boundMs, null, null);
+    }
+
+    /** Run with a Block-compare fine layer. */
+    public static Answer runMatched(int originX, int originZ, int startRadius, String[] targets,
+                                    CubeProvider provider, FineMatch fine, PendingProbe pending) {
+        return run(originX, originZ, startRadius, targets, provider, fine, pending, 0L, null, null);
+    }
+
+    /** Run with a Block-compare fine layer and a time bound (milliseconds, 0 = none). */
+    public static Answer runMatched(int originX, int originZ, int startRadius, String[] targets,
+                                    CubeProvider provider, FineMatch fine, PendingProbe pending,
+                                    long boundMs) {
+        return run(originX, originZ, startRadius, targets, provider, fine, pending, boundMs, null, null);
+    }
+
+    /**
+     * The one query implementation.
+     *
+     * <p>Read-cost bounds (spec: World Query Read Cost Is Bounded):
+     * <ul>
+     *   <li>mask bytes come from the cube's cache primed at build — the call
+     *       never deflates;</li>
+     *   <li>per target, the walk is <b>settled</b> at the first shell that
+     *       holds a hit: later shells are reported with the shell's own
+     *       pending/unloaded/bytes counts but no hit scan (no fine reads);</li>
+     *   <li>inside a shell, the candidate cells of every target are visited
+     *       nearest-first (by the cell's nearest possible distance from the
+     *       origin); the scan stops once no remaining candidate can beat the
+     *       best confirmed hit (equal-distance candidates are still examined
+     *       so the tie-break holds);</li>
+     *   <li>a pending shell answers pending with no live reads.</li>
+     * </ul>
+     *
+     * <p>{@code boundMs > 0} bounds the call's wall time (measured with
+     * {@code ticker}, or {@link System#nanoTime()} when null): once spent,
+     * the shell walk stops, the remaining shells carry no hit, and the answer
+     * is flagged cut-off. {@code stats} (optional) counts the block reads and
+     * shells scanned.
+     */
+    public static Answer run(int originX, int originZ, int startRadius, String[] targets,
+                             CubeProvider provider, FineMatch fine, PendingProbe pending,
+                             long boundMs, Ticker ticker, Stats stats) {
         int[] shells = ShellGeometry.shellSequence(startRadius);
         boolean clamped = ShellGeometry.radiusClamped(startRadius);
         int n = targets.length;
+        Ticker clock = ticker != null ? ticker : System::nanoTime;
+        long t0 = clock.nanoTime();
+        long boundNs = boundMs > 0 ? boundMs * 1_000_000L : 0L;
 
         Hit[] overall = new Hit[n];
         int[] firstShell = new int[n];
@@ -83,12 +226,17 @@ public final class CoarseQuery {
         }
 
         long plain = 0;
-        long t0 = System.nanoTime();
         int prev = 0;
         boolean anyPending = false;
+        boolean cutOff = false;
 
         for (int si = 0; si < shells.length; si++) {
+            if (boundNs > 0 && si > 0 && clock.nanoTime() - t0 >= boundNs) {
+                cutOff = true;
+                break;
+            }
             int s = shells[si];
+            if (stats != null) stats.shell();
             List<int[]> ring = ShellGeometry.ringCubeCoords(originX, originZ, s, prev);
             boolean shellPending = false;
             List<CoarseCube> cubes = new ArrayList<>(ring.size());
@@ -126,26 +274,68 @@ public final class CoarseQuery {
                 continue;
             }
 
+            // A target settled in an earlier shell pays for no fine reads here.
+            boolean[] open = new boolean[n];
+            boolean anyOpen = false;
+            for (int t = 0; t < n; t++) {
+                open[t] = overall[t] == null;
+                if (open[t]) anyOpen = true;
+            }
             Hit[] shellNearest = new Hit[n];
             int[] shellHits = new int[n];
-            for (CoarseCube cube : cubes) {
+            if (anyOpen) {
+                // Per open target, visit its candidate cells nearest-first by
+                // the cell's lower-bound squared distance; stop once no
+                // remaining cell can reach the best confirmed hit (equal
+                // distance included: the tie-break needs those cells).
                 for (int t = 0; t < n; t++) {
-                    for (int cell : cube.hitCellIndices(t)) {
-                        int[] o = cube.cellOrigin(cell);
-                        Hit h = nearestInCell(o[0], o[1], o[2], targets[t], originX, originZ,
-                                s, prev, fine);
+                    if (!open[t]) continue;
+                    List<Cand> tc = new ArrayList<>();
+                    for (CoarseCube cube : cubes) {
+                        for (int cell : cube.hitCellIndices(t)) {
+                            int[] o = cube.cellOrigin(cell);
+                            tc.add(new Cand(cube, cell, o[0], o[1], o[2],
+                                    minCellD2(o[0], o[2], originX, originZ),
+                                    maxCellD2(o[0], o[2], originX, originZ)));
+                        }
+                    }
+                    tc.sort((a, b) -> {
+                        int c = Long.compare(a.minD2, b.minD2);
+                        if (c != 0) return c;
+                        c = Integer.compare(a.ox, b.ox);
+                        if (c != 0) return c;
+                        c = Integer.compare(a.oz, b.oz);
+                        if (c != 0) return c;
+                        return Integer.compare(a.oy, b.oy);
+                    });
+                    int limit = tc.size();
+                    for (int i = 0; i < limit; i++) {
+                        if (boundNs > 0 && clock.nanoTime() - t0 >= boundNs) {
+                            cutOff = true;
+                            break;
+                        }
+                        Cand c = tc.get(i);
+                        Hit h = nearestInCellMatched(c.ox, c.oy, c.oz, t, originX, originZ,
+                                s, prev, fine, stats);
                         if (h == null) continue;
                         shellHits[t]++;
-                        if (better(h, shellNearest[t])) shellNearest[t] = h;
+                        if (better(h, shellNearest[t])) {
+                            shellNearest[t] = h;
+                            // Stop after the last candidate whose lower bound
+                            // can still reach the best hit (equal distance
+                            // included: the tie-break needs those cells).
+                            limit = Math.min(limit, lastReaching(tc, i, d2(h.x(), h.z(), originX, originZ)) + 1);
+                        }
                     }
+                    if (cutOff) break;
                 }
             }
 
-            long shellMs = (System.nanoTime() - t0) / 1_000_000L;
+            long shellMs = (clock.nanoTime() - t0) / 1_000_000L;
             for (int t = 0; t < n; t++) {
                 Hit hit = shellNearest[t];
                 shellList[t].add(new ShellHit(s, hit, shellHits[t], unloaded, unloadedMixed,
-                        shellBytes, (int) shellMs, true, false));
+                        shellBytes, (int) shellMs, !cutOff, false));
                 totalHits[t] += shellHits[t];
                 if (hit != null && overall[t] == null) {
                     overall[t] = hit;
@@ -153,15 +343,57 @@ public final class CoarseQuery {
                 }
             }
             prev = s;
+            if (cutOff) break;
         }
 
-        int totalMs = (int) Math.max(1, (System.nanoTime() - t0) / 1_000_000L);
+        int totalMs = (int) Math.max(1, (clock.nanoTime() - t0) / 1_000_000L);
         Map<String, TargetResult> results = new LinkedHashMap<>();
         for (int t = 0; t < n; t++) {
             results.put(targets[t], new TargetResult(targets[t], overall[t], firstShell[t],
-                    totalHits[t], shellList[t], !anyPending));
+                    totalHits[t], shellList[t], !anyPending && !cutOff));
         }
-        return new Answer(results, plain, totalMs, clamped);
+        if (stats != null && cutOff) stats.cut();
+        return new Answer(results, plain, totalMs, clamped, anyPending, cutOff);
+    }
+
+    /**
+     * Last index (inclusive) of a candidate whose lower bound {@code minD2}
+     * can still reach {@code d2} — the position of the last element with
+     * {@code minD2 <= d2} in the {@code minD2}-sorted list. Returns -1 when
+     * no candidate reaches.
+     */
+    static int lastReaching(List<Cand> cands, int from, long d2) {
+        int lo = 0, hi = cands.size() - 1, ans = -1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            if (cands.get(mid).minD2 <= d2) {
+                ans = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return ans;
+    }
+
+    /** Nearest confirmed hit of target index {@code t} in the 8³ cell, comparing the block state. */
+    static Hit nearestInCellMatched(int ox, int oy, int oz, int t, int originX, int originZ,
+                                    int s, int prev, FineMatch fine, Stats stats) {
+        Hit best = null;
+        for (int dy = 0; dy < 8; dy++) {
+            for (int dz = 0; dz < 8; dz++) {
+                for (int dx = 0; dx < 8; dx++) {
+                    int x = ox + dx, y = oy + dy, z = oz + dz;
+                    if (!ShellGeometry.inBlockRing(x, z, originX, originZ, s, prev)) continue;
+                    if (stats != null) stats.addRead();
+                    if (!fine.isTarget(x, y, z, t)) continue;
+                    double d = ShellGeometry.distance(x, z, originX, originZ);
+                    Hit h = new Hit(x, y, z, d, s);
+                    if (better(h, best)) best = h;
+                }
+            }
+        }
+        return best;
     }
 
     /** Nearest confirmed hit of {@code target} in the 8³ cell at {@code (ox, oy, oz)}, inside the ring. */

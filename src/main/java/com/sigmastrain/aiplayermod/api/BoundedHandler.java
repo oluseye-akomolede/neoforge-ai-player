@@ -56,9 +56,12 @@ public final class BoundedHandler implements HttpHandler {
         // safe rather than lossy. Anything else escaping would be an unhandled
         // exception on a pool thread, so RuntimeException is caught too.
         try {
+            // Name the bound that expired: a route-specific cap (world_query's
+            // 400 ms) raises Timeout(400) through the same wrapper.
+            long expiredMs = e.timeoutMs() > 0 ? e.timeoutMs() : joinTimeoutMs;
             byte[] body = gson.toJson(Map.of(
-                    "error", "server thread did not respond within " + joinTimeoutMs + " ms",
-                    "timeout_ms", joinTimeoutMs)).getBytes(StandardCharsets.UTF_8);
+                    "error", "server thread did not respond within " + expiredMs + " ms",
+                    "timeout_ms", expiredMs)).getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(503, body.length);
             try (OutputStream os = exchange.getResponseBody()) {

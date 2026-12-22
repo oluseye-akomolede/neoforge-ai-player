@@ -1,0 +1,288 @@
+package com.sigmastrain.aiplayermod.worldquery;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Send-back defect 3 (row b30a585b): the read cost of one query call on the
+ * server thread (1,535 ms cold absent, 1,373–2,378 ms partial hit). The tests
+ * here count block reads and deflate calls per query — not wall time — so
+ * they fail deterministically on 94396a8 where:
+ * <ul>
+ *   <li>every cube was deflated per target per query
+ *       ({@code zlibBytesAll} → {@link CoarseCube#zlibSize} on the call path);</li>
+ *   <li>{@code nearestInCell} read the full 8³ cell (up to 512 reads) for every
+ *       hit cell of every shell, with no nearest-first stop;</li>
+ *   <li>the shell walk kept scanning the far shells after a hit
+ *       ({@code shellSequence(64)} always ran 64..512).</li>
+ * </ul>
+ */
+class WorldQueryCostTest {
+
+    private static final String OAK = WorldQueryCoreTest.OAK;
+    private static final String IRON = WorldQueryCoreTest.IRON;
+
+    private static CoarseQuery.Answer query(WorldQueryStore store, WorldQueryCoreTest.FakeWorld world,
+                                            int ox, int oz, int radius, String[] targets,
+                                            CoarseQuery.Stats stats) {
+        return CoarseQuery.run(ox, oz, radius, targets,
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> targets[t].equals(world.fineAt(x, y, z)),
+                store::pending, 0L, null, stats);
+    }
+
+    private static void buildAll(WorldQueryStore store, int max) {
+        for (int i = 0; i < max && store.hasPending(); i++) store.tickBuild(60_000);
+    }
+
+    // ── 3a: a query never deflates ───────────────────────────────────────────
+
+    @Test
+    void a_query_call_never_deflates_a_mask_and_the_second_run_costs_the_same() {
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(10, 70, 5, OAK);
+        world.put(-40, 70, 20, OAK);
+        world.put(30, 64, -30, IRON);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] targets = {OAK, IRON};
+        // Build the whole 64 shell once (the store primes each cube's cache at build).
+        query(store, world, 0, 0, 64, targets, null);
+        buildAll(store, 5000);
+        clock.addAndGet(1000);
+
+        CoarseCube.resetDeflateCount();
+        CoarseQuery.Answer first = query(store, world, 0, 0, 64, targets, null);
+        assertEquals(0, CoarseCube.deflateCount(),
+                "a query call must read the cached mask bytes, never deflate on the call path");
+        assertTrue(first.plainBytes() > 0, "bytes must come from the cache");
+
+        CoarseCube.resetDeflateCount();
+        CoarseQuery.Answer second = query(store, world, 0, 0, 64, targets, null);
+        assertEquals(0, CoarseCube.deflateCount(), "second run: still no deflate");
+        assertEquals(first.plainBytes(), second.plainBytes(),
+                "the reported bytes are the cached values, unchanged between runs");
+    }
+
+    @Test
+    void the_store_primed_each_cubes_byte_cache_when_it_was_built() {
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(10, 70, 5, OAK);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] targets = {OAK};
+        CoarseCube.resetDeflateCount();
+        query(store, world, 0, 0, 32, targets, null);
+        buildAll(store, 2000);
+        int afterBuild = CoarseCube.deflateCount();
+        assertTrue(afterBuild > 0, "the build path measures the masks once per cube");
+        // The measurement happened at build time, not on the call: a call after
+        // the build adds zero deflates.
+        CoarseCube.resetDeflateCount();
+        query(store, world, 0, 0, 32, targets, null);
+        assertEquals(0, CoarseCube.deflateCount());
+    }
+
+    // ── 3b: fine reads are nearest-first and stop at the best hit ────────────
+
+    @Test
+    void fine_reads_stop_after_the_nearest_confirmed_hit_and_do_not_scan_the_cell_far_out() {
+        // One target block in a cell at the origin's cell. The cell is 8³
+        // (up to 512 reads) and further cells at equal distance in other
+        // shells are candidate cells too. At 94396a8 every candidate cell of
+        // every shell was read: nearestInCell read the whole 512-block cell
+        // and the 64 shell re-read the same border cube.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(0, 70, 0, OAK);      // in the origin cell (cell origin 0,64,0): 0 blocks away
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] targets = {OAK};
+        query(store, world, 0, 0, 64, targets, null);
+        buildAll(store, 5000);
+        clock.addAndGet(1000);
+
+        CoarseQuery.Stats stats = new CoarseQuery.Stats();
+        CoarseQuery.Answer ans = query(store, world, 0, 0, 64, targets, stats);
+        CoarseQuery.TargetResult tr = ans.targets().get(OAK);
+        assertNotNull(tr.nearest());
+        assertEquals(0, tr.nearest().x());
+        // The walk is settled at the first shell with a hit (0 here: the
+        // origin cell is in the 64 shell for start 0 → 64):
+        assertEquals(64, tr.nearest().shell());
+        // One cell of 8³ is the most a settled hit can cost: the candidate
+        // cell read is the whole cell plus any equal-distance cell in the same
+        // shell. Far shells are not scanned.
+        assertTrue(stats.blockReads() <= 512,
+                "settled at the first hit: one 8³ cell of reads at most, got " + stats.blockReads());
+        // start 64 → 64, 128, 256, 512: the shell objects are still reported
+        // (ring counts per shell) but the later shells pay no fine reads.
+        assertEquals(4, stats.shellsScanned(), "start 64 walks 64, 128, 256, 512");
+        for (int i = 1; i < tr.shells().size(); i++) {
+            assertNull(tr.shells().get(i).nearest(), "shell after the settled hit is not scanned");
+            assertEquals(0, tr.shells().get(i).hits());
+        }
+        assertFalse(stats.cutOff());
+    }
+
+    @Test
+    void a_hit_in_the_first_shell_does_not_scan_the_later_shells() {
+        // start 16 → shells [16, 32, 64, 128, 256, 512]. A hit inside ring 16
+        // settles the target; the 512-wide ladder must not read lives for the
+        // remaining shells (at 94396a8 6 shells were scanned and every hit
+        // cell was read in each shell where the border cube repeated).
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(5, 70, 5, OAK);       // ring 16
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] targets = {OAK};
+        query(store, world, 0, 0, 16, targets, null);
+        buildAll(store, 5000);
+        clock.addAndGet(1000);
+
+        CoarseQuery.Stats stats = new CoarseQuery.Stats();
+        CoarseQuery.Answer ans = query(store, world, 0, 0, 16, targets, stats);
+        CoarseQuery.TargetResult tr = ans.targets().get(OAK);
+        assertNotNull(tr.nearest());
+        assertEquals(16, tr.nearest().shell());
+        assertEquals(0, tr.firstShell());
+        // The walk stops at the hit shell: only that shell's candidate cells
+        // are read; the 32/64/128/256/512 shells pay no fine reads.
+        assertTrue(stats.blockReads() <= 512,
+                "a near hit must not pay for the far shells: reads=" + stats.blockReads());
+        for (int i = 1; i < tr.shells().size(); i++) {
+            CoarseQuery.ShellHit sh = tr.shells().get(i);
+            assertNull(sh.nearest(), "shell after the settled hit is not scanned");
+            assertEquals(0, sh.hits());
+        }
+    }
+
+    @Test
+    void an_absent_target_over_the_whole_512_ladder_reads_no_blocks() {
+        // Absent target: the masks are all empty, so there are no candidate
+        // cells and zero live reads; the check is bounded by the masks alone.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(500, 70, 500, OAK);   // oak exists far away, iron is absent everywhere
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] targets = {IRON};
+        // Warm the whole 512 ladder: every cube of the 512 box is built.
+        query(store, world, 0, 0, 512, targets, null);
+        buildAll(store, 5000);
+        clock.addAndGet(1000);
+
+        CoarseCube.resetDeflateCount();
+        CoarseQuery.Stats stats = new CoarseQuery.Stats();
+        CoarseQuery.Answer ans = query(store, world, 0, 0, 64, targets, stats);
+        assertEquals(0, stats.blockReads(), "an absent target's empty masks select no candidate cells");
+        assertEquals(0, CoarseCube.deflateCount(), "absent query deflates nothing on the call path");
+        assertNull(ans.targets().get(IRON).nearest());
+        // Built masks only: the shell answered, and the bytes are the cache's.
+        assertTrue(ans.plainBytes() > 0);
+    }
+
+    @Test
+    void a_distant_single_hit_bounds_reads_to_the_candidate_cells_before_it() {
+        // A hit at distance d in the first non-empty shell: the nearest-first
+        // order visits only candidate cells whose nearest possible point is
+        // within d — never the whole shell.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(20, 70, 0, OAK);      // ~20 blocks out, in shell 32 from start 0
+        world.put(60, 70, 0, OAK);      // farther, same shell family
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] targets = {OAK};
+        query(store, world, 0, 0, 64, targets, null);
+        buildAll(store, 5000);
+        clock.addAndGet(1000);
+
+        CoarseQuery.Stats stats = new CoarseQuery.Stats();
+        CoarseQuery.Answer ans = query(store, world, 0, 0, 64, targets, stats);
+        CoarseQuery.TargetResult tr = ans.targets().get(OAK);
+        assertNotNull(tr.nearest());
+        assertEquals(20, tr.nearest().x());
+        // Candidate cells whose nearest point is <= 20 from the origin: the
+        // cells containing the origin (minD2 0) and the cells spanning x=...20.
+        // A whole 64-ring has 24 cubes × cells; reading every hit cell of every
+        // shell at 94396a8 cost far more than this bound.
+        assertTrue(stats.blockReads() <= 4 * 512,
+                "nearest-first stop bounds the reads to the cells nearer than the hit: " + stats.blockReads());
+    }
+
+    // ── 3c: pending shells are not live-scanned ─────────────────────────────
+
+    @Test
+    void a_shell_whose_cubes_are_not_built_is_pending_with_no_live_reads() {
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(0, 70, 0, OAK);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] targets = {OAK};
+        // Do NOT build: the store is a cold store. The query must queue the
+        // cubes and report pending shells — it must not build or read lives.
+        CoarseQuery.Stats stats = new CoarseQuery.Stats();
+        CoarseQuery.Answer ans = query(store, world, 0, 0, 64, targets, stats);
+        CoarseQuery.TargetResult tr = ans.targets().get(OAK);
+        assertNull(tr.nearest());
+        assertEquals(0, stats.blockReads(), "a pending shell answers with no live block reads");
+        assertTrue(tr.shells().get(0).pending(), "the cold store's shell is pending, not absent");
+        assertFalse(tr.shells().get(0).built());
+        assertTrue(ans.pendingAny());
+        assertTrue(store.queueDepth() > 0, "the call queued the cubes for the background builder");
+        assertTrue(store.size() == 0, "the call never built a cube synchronously");
+    }
+
+    // ── 4: the call is time-bounded (direct behaviour path) ──────────────────
+
+    @Test
+    void a_spent_bound_ends_the_shell_walk_and_flags_the_answer_cut_off() {
+        // A fake clock: the first reading is t0, the next readings are 60 ms
+        // later — past a 50 ms bound. The walk must stop before the second
+        // shell and mark the answer cut-off (the caller falls back to its scan;
+        // a cut-off answer is never a "none").
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(300, 70, 300, OAK);      // far out, only findable in the 512 shell
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] targets = {OAK};
+        query(store, world, 0, 0, 16, targets, null);
+        buildAll(store, 5000);
+        clock.addAndGet(1000);
+
+        // The first reading is t0, the second closes the first shell, the third
+        // (the check before the second shell) is already past the bound.
+        AtomicLong calls = new AtomicLong();
+        CoarseQuery.Ticker ticker = () -> calls.getAndIncrement() < 2 ? 0L : 60_000_000L;
+        CoarseQuery.Stats stats = new CoarseQuery.Stats();
+        CoarseQuery.Answer cut = CoarseQuery.run(0, 0, 16, targets,
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> targets[t].equals(world.fineAt(x, y, z)),
+                store::pending, 50L, ticker, stats);
+        assertTrue(cut.cutOff(), "a bound-expired answer is flagged cut-off");
+        assertEquals(1, stats.shellsScanned(), "the walk stops before paying for the remaining shells");
+        assertTrue(cut.targets().get(OAK).shells().size() < 6,
+                "the remaining shells are not walked");
+        assertNull(cut.targets().get(OAK).nearest(), "a cut-off answer claims no hit");
+
+        // With no bound the same fixture finds the target in the 512 shell.
+        CoarseQuery.Answer full = query(store, world, 0, 0, 16, targets, null);
+        assertFalse(full.cutOff());
+        assertNotNull(full.targets().get(OAK).nearest());
+        assertEquals(512, full.targets().get(OAK).nearest().shell());
+    }
+}

@@ -418,7 +418,10 @@ public class WorldQueryCoreTest {
         assertArrayEquals(new int[]{16, 32, 64, 128, 256, 512},
                 ShellGeometry.shellSequence(16));
         assertNotNull(tr.nearest());
-        // The nearest overall is the 16-shell hit; the ~40 hit is the 64 shell's nearest.
+        // The nearest overall is the 16-shell hit. The walk is settled for this
+        // target at the 16 shell (spec "Settled"): the later shells are reported
+        // with their own counts but are not scanned for hits — the ~40 hit in
+        // the 64 shell is never confirmed once a nearer hit has settled.
         assertEquals(10, tr.nearest().x());
         assertEquals(16, tr.nearest().shell());
         assertEquals(0, tr.firstShell());
@@ -434,10 +437,8 @@ public class WorldQueryCoreTest {
         assertEquals(0, s32.hits());
         CoarseQuery.ShellHit s64 = tr.shells().get(2);
         assertEquals(64, s64.radius());
-        assertNotNull(s64.nearest(), "the Chebyshev-40 hit is in the 64 shell");
-        assertEquals(64, s64.nearest().shell());
-        assertEquals(40, s64.nearest().x());
-        assertEquals(1, s64.hits());
+        assertNull(s64.nearest(), "settled at the 16 shell: the 64 shell is not scanned for hits");
+        assertEquals(0, s64.hits());
         assertEquals(0, tr.shells().get(1).hits(), "nothing in the (16, 32] ring");
         // only one fixture: a single target at ~40 (Chebyshev 40) lands in the 64 shell
         FakeWorld w2 = new FakeWorld();

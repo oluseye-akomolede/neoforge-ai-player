@@ -192,23 +192,57 @@ public final class WorldQueryService {
     // ---------------------------------------------------------------- query
 
     /**
-     * Run a query on the server thread for {@code level}, at block
-     * {@code (originX, originZ)} (y is the query is an XZ ring: the full
-     * height of the strip is searched, design §2), within {@code radius}
-     * (clamped to 1024), for {@code targets}.
+     * Direct-path time bound (design §6, spec "World Query Read Cost Is
+     * Bounded"): a behaviour calling the query from the tick thread gets at
+     * most this long; past it the call ends without an answer and the
+     * behaviour runs its scan fallback. The HTTP route uses its own 400 ms
+     * cap.
      */
-    public CoarseQuery.Answer query(ServerLevel level, int originX, int originZ, int radius, String[] targets) {
+    public static final long DIRECT_BOUND_MS = 50;
+
+    /**
+     * Run a query on the server thread for {@code level}, at block
+     * {@code (originX, originZ)} (the query is an XZ ring over the full
+     * height), within {@code radius} (clamped to 1024), for {@code targets},
+     * bounded by {@link #DIRECT_BOUND_MS}. Returns {@code null} when the bound
+     * expired (the caller falls back to its scan — a cut-off answer is never
+     * a "none").
+     */
+    public CoarseQuery.Answer query(ServerLevel level, int originX, int originZ, int radius,
+                                    String[] targets) {
+        return query(level, originX, originZ, radius, targets, DIRECT_BOUND_MS);
+    }
+
+    /**
+     * Run a query with an explicit time bound in milliseconds ({@code 0} = no
+     * bound). Returns {@code null} when the bound ended the walk.
+     */
+    public CoarseQuery.Answer query(ServerLevel level, int originX, int originZ, int radius,
+                                    String[] targets, long boundMs) {
         WorldQueryStore store = store(level);
-        int[] origin = {originX, originZ};
         CoarseQuery.CubeProvider provider = (cx, cy, cz, t) -> store.cube(cx, cy, cz, t);
-        CoarseQuery.FineProbe fine = (x, y, z) -> {
-            if (!level.hasChunk(x >> 4, z >> 4)) return null;
+        // Targets are the registry ids requested; compare the block state
+        // directly (block == target block) instead of formatting a
+        // registry-key string per block position.
+        net.minecraft.world.level.block.Block[] blocks = new net.minecraft.world.level.block.Block[targets.length];
+        for (int i = 0; i < targets.length; i++) {
+            net.minecraft.resources.ResourceLocation rl =
+                    net.minecraft.resources.ResourceLocation.tryParse(targets[i]);
+            net.minecraft.world.level.block.Block b = rl == null ? null
+                    : BuiltInRegistries.BLOCK.get(rl);
+            blocks[i] = b == null || BuiltInRegistries.BLOCK.getKey(b).equals(
+                    net.minecraft.world.level.block.Blocks.AIR) ? null : b;
+        }
+        CoarseQuery.FineMatch fine = (x, y, z, t) -> {
+            if (blocks[t] == null) return false;
+            if (!level.hasChunk(x >> 4, z >> 4)) return false;
             BlockState st = level.getBlockState(new BlockPos(x, y, z));
-            if (st.isAir()) return null;
-            return BuiltInRegistries.BLOCK.getKey(st.getBlock()).toString();
+            return !st.isAir() && st.getBlock() == blocks[t];
         };
         CoarseQuery.PendingProbe pending = store::pending;
-        return CoarseQuery.run(originX, originZ, radius, targets, provider, fine, pending);
+        CoarseQuery.Answer answer = CoarseQuery.run(originX, originZ, radius, targets,
+                provider, fine, pending, boundMs, null, null);
+        return answer.cutOff() ? null : answer;
     }
 
     /** Convenience for a behaviour: the query on a bot's level. */

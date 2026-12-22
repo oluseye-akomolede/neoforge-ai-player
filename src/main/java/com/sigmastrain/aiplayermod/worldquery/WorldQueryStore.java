@@ -63,12 +63,16 @@ public final class WorldQueryStore {
 
     private final LinkedHashMap<Key, Entry> built = new LinkedHashMap<>(256, 0.75f, true);
     private final LinkedHashMap<Key, String[]> queued = new LinkedHashMap<>();
+    /** Sum of {@link Entry#bytes} over {@code built}; maintained by {@link #put}/{@link #evict}. */
+    private long builtBytes;
 
     /** A built cube with its targets and build tick. */
     static final class Entry {
         final CoarseCube cube;
         final String[] targets;
         final long builtTick;
+        /** Cached total mask bytes of the cube, computed once at build. */
+        final long bytes;
         boolean dirty;
         /** Re-queued because it was found dirty and not rebuilt yet: the query reports pending. */
         boolean rebuildPending;
@@ -77,6 +81,7 @@ public final class WorldQueryStore {
             this.cube = cube;
             this.targets = targets;
             this.builtTick = builtTick;
+            this.bytes = cube.cachedBytesAll();
         }
     }
 
@@ -98,16 +103,24 @@ public final class WorldQueryStore {
         Key k = Key.of(dimension, ShellGeometry.cubeIndex(x), ShellGeometry.cubeIndex(y),
                 ShellGeometry.cubeIndex(z));
         Entry e = built.get(k);
-        if (e != null) e.dirty = true;
+        if (e != null && !e.dirty) {
+            e.dirty = true;
+            publish();
+        }
     }
 
     /** Mark a chunk column's cube column dirty (chunk load/unload). */
     public void markColumnDirty(int chunkX, int chunkZ) {
         int cx0 = Math.floorDiv(chunkX, 4), cz0 = Math.floorDiv(chunkZ, 4);
+        boolean changed = false;
         for (int cy = 0; cy < ShellGeometry.Y_CUBES; cy++) {
             Entry e = built.get(Key.of(dimension, cx0, cy, cz0));
-            if (e != null) e.dirty = true;
+            if (e != null && !e.dirty) {
+                e.dirty = true;
+                changed = true;
+            }
         }
+        if (changed) publish();
     }
 
     private static boolean fresh(Entry e, long now) {
@@ -148,16 +161,16 @@ public final class WorldQueryStore {
             queue(k, targets);
             return null;
         }
-        if (!covers(e, targets)) {
-            queue(k, union(e.targets, targets));
-            return null;
-        }
         if (e.dirty) {
             // A known-stale cube is rebuilt; until it lands the query reports
             // the shell pending (the old mask is not an answer, see #pending).
             e.dirty = false;
             e.rebuildPending = true;
             queue(k, e.targets);
+            return null;
+        }
+        if (!covers(e, targets)) {
+            queue(k, union(e.targets, targets));
             return null;
         }
         if (!fresh(e, clock.tick())) {
@@ -174,21 +187,23 @@ public final class WorldQueryStore {
      */
     public boolean pending(int cx, int cy, int cz, int shellRadius) {
         Key k = Key.of(dimension, cx, cy, cz);
-        if (!queued.containsKey(k)) return false;
+        String[] queuedTargets = queued.get(k);
         Entry e = built.get(k);
-        if (e == null) return true;       // never built: waiting for the first build
-        if (!covers(e, queued.get(k))) return true;   // re-queued for new targets: not built for them yet
-        return e.rebuildPending;          // re-queued because dirty; re-verify queues silently
+        if (e == null) return queuedTargets != null; // never built: waiting for the first build
+        if (e.dirty || e.rebuildPending) return queuedTargets != null && containsAll(queuedTargets, e.targets);
+        if (queuedTargets != null && !covers(e, queuedTargets)) return true; // new targets: not built for them yet
+        return false;                     // re-verify queues silently
     }
 
     private void queue(Key k, String[] targets) {
         String[] existing = queued.get(k);
         if (existing == null) {
             queued.put(k, targets.clone());
+            publish();
         } else if (!containsAll(existing, targets)) {
             queued.put(k, union(existing, targets));
+            publish();
         }
-        publish();
     }
 
     private static boolean containsAll(String[] have, String[] want) {
@@ -221,9 +236,7 @@ public final class WorldQueryStore {
 
     /** Total zlib bytes of the coarse masks currently held in this store. */
     public long maskBytes() {
-        long total = 0;
-        for (Entry e : built.values()) total += e.cube.zlibBytesAll();
-        return total;
+        return builtBytes;
     }
 
     /** An immutable counters snapshot safe to read from any thread. */
@@ -231,18 +244,20 @@ public final class WorldQueryStore {
 
     /**
      * Published counters, written on the server thread by {@link #publish()}
-     * (called after every mutation) and read from the HTTP thread by the
-     * index route. At 94396a8 the route read the live {@code built} and
+     * (after every mutation) and read from the HTTP thread by the index
+     * route. At 94396a8 the route read the live {@code built} and
      * {@code queued} maps while the tick thread mutated them, raising
      * ConcurrentModificationException; this volatile snapshot is the fix.
      */
     private volatile Snapshot snapshot = new Snapshot(0, 0, 0);
 
-    /** Recompute and publish the index counters; call on the server thread. */
+    /**
+     * O(1) publish from the cached per-cube byte totals. The zlib cache was
+     * primed when each cube was built ({@link #tickBuildNanos}), so this never
+     * deflates and never iterates a map on the HTTP thread's behalf.
+     */
     public void publish() {
-        long b = 0;
-        for (Entry e : built.values()) b += e.cube.cachedBytesAll();
-        snapshot = new Snapshot(built.size(), queued.size(), b);
+        snapshot = new Snapshot(built.size(), queued.size(), builtBytes);
     }
 
     /** The last published counters; safe to call from any thread. */
@@ -286,12 +301,15 @@ public final class WorldQueryStore {
 
 
     private void put(Key k, Entry e) {
-        built.put(k, e);
+        Entry old = built.put(k, e);
+        if (old != null) builtBytes -= old.bytes;
+        builtBytes += e.bytes;
         while (built.size() > maxCubes) {
             Iterator<Map.Entry<Key, Entry>> it = built.entrySet().iterator();
             if (!it.hasNext()) break;
-            it.next();
+            Entry oldest = it.next().getValue();
             it.remove();
+            builtBytes -= oldest.bytes;
         }
     }
 
@@ -299,6 +317,7 @@ public final class WorldQueryStore {
     public void clear() {
         built.clear();
         queued.clear();
+        builtBytes = 0;
         publish();
     }
 }
