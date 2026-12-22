@@ -1059,7 +1059,7 @@ public class WorldQueryCoreTest {
     @Test
     void a_slice_stepper_that_restarts_at_column_zero_starves_the_cube_so_slices_must_resume() {
         // Task 3.3: the build is sliced by budget. The slice cursor must move
-        // forward across calls (WorldQueryService.sliceNextColumn). A stepper
+        // forward across calls (WorldQueryService.stepperFor's per-cube cursor). A stepper
         // that restarts at column 0 every call never reaches the last column
         // and the cube never completes -- this pins the resume requirement.
         int[] call = {0};

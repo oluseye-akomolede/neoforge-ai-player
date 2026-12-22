@@ -665,6 +665,112 @@ public class WorldQueryGhostLoadTest {
         }
     }
 
+    /**
+     * A ghost source that also counts reads: lets a test assert that requeue
+     * cost does not touch unknown slots of cubes that did not land.
+     */
+    static final class CountingGhost implements WorldQueryStore.GhostSource {
+        final TestSource src = new TestSource();
+        final GhostSource.ColumnStore cs = src.store();
+        int reads;
+
+        @Override
+        public int[] drainLanded() {
+            int[] d = cs.drainLanded();
+            reads++;
+            return d;
+        }
+    }
+
+    @Test
+    void a_landing_read_requeues_only_cubes_that_hold_that_column_not_every_built_cube() {
+        // Reviewer blocker (mutant C): reverting requeueUnknownCubes to the
+        // O(built x landed) loop (iterate every built cube, call
+        // holdsLanded on it) left every test green. This test pins the cheap
+        // shape: with two built cubes (0,1,0) and (64,1,0), a landing read for
+        // chunk (1,0) belongs only to the first cube; the second holds no
+        // column of that read, so it must not be re-queued (queue stays depth
+        // 1, not 2). A loop over every built cube that re-queues on a
+        // wrongly-matched column turns this red.
+        AtomicLong clock = new AtomicLong();
+        CountingGhost src = new CountingGhost();
+        GhostSource.ColumnStore cs = src.cs;
+        WorldQueryStore.ResumableBuilder stepper = (cube, budgetNs) -> {
+            int col = cube.cx() == 0 ? 1 : 2; // cube (0,1,0) has 4 cols; (64,1,0) has its own
+            GhostSource.State st = cs.state(col, 0);
+            if (st.status() == GhostSource.Status.READY) {
+                for (int sy = 0; sy < 4; sy++) {
+                    SavedSections.ParsedSection p = null;
+                    for (SavedSections.ParsedSection q : st.sections()) if (q.y() == 4 + sy) p = q;
+                    cube.feedGhostSection(col * 16, 64 + sy * 16, 0, p == null ? null : p.labels(), p == null ? null : p.codes());
+                }
+            } else {
+                if (st.status() == GhostSource.Status.PENDING) cs.request(col, 0, cube.targets());
+                cube.markUnknownColumn(col, col * 16, 0);
+            }
+            for (int c = 0; c < 4; c++)
+                for (int r = 0; r < 4; r++) {
+                    if (c == col && r == 0) continue;
+                    for (int sy = 0; sy < 4; sy++) cube.feedSection(c * 16, 64 + sy * 16, r * 16, null, null, true);
+                }
+            return true;
+        };
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", null, stepper, clock::get);
+        assertNull(store.cube(0, 1, 0, targets()), "cube A (0,1,0) not built yet");
+        assertNull(store.cube(64, 1, 0, targets()), "cube B (64,1,0) not built yet");
+        assertEquals(2, store.tickBuildNanos(50_000_000L), "both cubes built, each requesting its own column");
+        assertTrue(store.pending(0, 1, 0, 64), "cube A pending: its column is unknown");
+        assertTrue(store.pending(64, 1, 0, 64), "cube B pending: its column is unknown");
+        // Only the read for chunk (1,0) of cube A lands; cube B's column (2,0) stays open.
+        int i = -1;
+        synchronized (src.src.requested) {
+            for (int j = 0; j < src.src.requested.size(); j++)
+                if (src.src.requested.get(j)[0] == 1 && src.src.requested.get(j)[1] == 0) i = j;
+        }
+        assertTrue(i >= 0, "chunk (1,0) was requested by cube A");
+        src.src.land(i, savedChunk(1, 0, List.of(
+                new CompoundTag() {{ putByte("Y", (byte) 4); }},
+                new CompoundTag() {{ putByte("Y", (byte) 5); }},
+                new CompoundTag() {{ putByte("Y", (byte) 6); }},
+                new CompoundTag() {{ putByte("Y", (byte) 7); }})));
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (cs.state(1, 0).status() != GhostSource.Status.READY && System.nanoTime() < deadline) Thread.onSpinWait();
+        assertEquals(GhostSource.Status.READY, cs.state(1, 0).status(), "the saved read landed");
+        store.requeueUnknownCubes(src);
+        assertEquals(1, store.queueDepth(), "only the cube that holds chunk (1,0) is re-queued, not every built cube");
+        assertEquals(1, src.reads);
+    }
+
+    @Test
+    void an_in_progress_cube_restarted_by_a_landed_read_starts_from_column_zero() {
+        // Reviewer note (in-progress restart): the slice stepper kept its
+        // cursor in a map keyed by the cube's position; when a landed read
+        // restarted the in-progress cube, the restarted cube resumed at the
+        // old cursor and never fed the columns before it (a restart meant to
+        // re-read them). The cursor is now keyed by the cube instance and
+        // restart() drops the old cursor, so the restarted build starts at
+        // column 0.
+        // Mutant: keep the position-keyed cursor and ignore restart() -> the
+        // restarted cube resumes at column k and never re-feeds column 0.
+        TestSource src = new TestSource();
+        GhostSource.ColumnStore cs = src.store();
+        FakeColumnSource level = new FakeColumnSource();
+        WorldQueryStore.ResumableBuilder step = WorldQueryService.stepperFor(level, cs);
+        CoarseCube cube = CoarseCube.create(0, 1, 0, targets());
+        // A 0 ns budget lets the first column run, then the slice pauses after
+        // column 0: the cube is cut off mid-build with cursor = 1.
+        assertFalse(step.step(cube, 0L), "the budget ends the slice mid-cube");
+        assertEquals(1, level.chunkNowCalls.size(), "exactly column 0 was fed before the cut-off");
+        // A landed read restarts that in-progress cube: the stepper drops its
+        // cursor, so the next slice re-feeds from column 0 (not from column 1).
+        step.restart(cube);
+        level.chunkNowCalls.clear();
+        assertFalse(step.step(cube, 0L), "the restarted cube slices again");
+        assertFalse(level.chunkNowCalls.isEmpty(), "the restarted cube feeds a column on its first slice");
+        long[] first = level.chunkNowCalls.get(0);
+        assertEquals(0L, first[0], "the restarted cube starts again at column 0 (chunk x=0), not the old cursor");
+    }
+
     @Test
     void a_never_generated_column_makes_the_answer_incomplete_at_every_radius_not_empty() {
         // Lead 15:03Z "results disagree by size ... or the answers are reporting

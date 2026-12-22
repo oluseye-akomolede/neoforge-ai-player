@@ -51,13 +51,6 @@ public final class CoarseCube {
      * it false (existing unloaded semantics, counted unloaded only).
      */
     private final boolean[] unknownColumn = new boolean[COLUMNS * COLUMNS];
-    /**
-     * Unknown columns whose saved-data read is still open (PENDING: a read
-     * was requested or not yet answered). An ABSENT (never-generated) column
-     * is unknown but settled: it stays pending for the query, and no rebuild
-     * can change it, so the store does not re-queue the cube for it.
-     */
-    private final boolean[] openUnknown = new boolean[COLUMNS * COLUMNS];
 
     private CoarseCube(int cx, int cy, int cz, String[] targets) {
         this.cx = cx;
@@ -136,7 +129,6 @@ public final class CoarseCube {
             if (!ghostColumn[ci]) {
                 ghostColumn[ci] = true;
                 unknownColumn[ci] = false; // saved data answered this column
-                openUnknown[ci] = false;
             }
         }
         if (palette == null || palette.length == 0 || index == null || index.length == 0) return;
@@ -149,16 +141,6 @@ public final class CoarseCube {
      * never-generated chunk). The cube stays pending for that column.
      */
     public void markUnknownColumn(int ci, int sx0, int sz0) {
-        markUnknownColumn(ci, sx0, sz0, true);
-    }
-
-    /**
-     * As {@link #markUnknownColumn(int, int, int)}, with {@code open} telling
-     * whether the column's saved-data read is still in flight (PENDING) or
-     * settled as never generated (ABSENT). Both stay unknown for the query;
-     * only an open read can still change the cube.
-     */
-    public void markUnknownColumn(int ci, int sx0, int sz0, boolean open) {
         if (ci < 0 || ci >= COLUMNS * COLUMNS) return;
         if (!columnSeen[ci]) {
             columnSeen[ci] = true;
@@ -166,19 +148,7 @@ public final class CoarseCube {
         }
         if (!ghostColumn[ci]) {
             unknownColumn[ci] = true;
-            openUnknown[ci] = open;
         }
-    }
-
-    /**
-     * True when at least one unknown column's saved-data read is still open:
-     * a rebuild may still resolve it. A cube with only settled (never
-     * generated) unknown columns is still pending for the query but stable;
-     * re-queuing it would rebuild it forever with the same result.
-     */
-    public boolean hasOpenUnknowns() {
-        for (boolean u : openUnknown) if (u) return true;
-        return false;
     }
 
     private void applyBits(int sx0, int sy0, int sz0, String[] palette, int[] index) {

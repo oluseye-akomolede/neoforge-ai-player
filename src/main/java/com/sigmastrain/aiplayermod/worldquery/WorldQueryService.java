@@ -62,7 +62,6 @@ public final class WorldQueryService {
                 for (WorldQueryStore s : instance.stores.values()) s.clear();
                 instance.stores.clear();
                 instance.columnStores.clear();
-                instance.sliceNextColumn.clear();
             }
             instance = null;
         }
@@ -244,14 +243,6 @@ public final class WorldQueryService {
     }
 
     /**
-     * Chunk columns (of the cube's 16) already fed in the current in-progress
-     * build. The resumable stepper returns false when the budget ends; the
-     * next slice must continue at the next column, not restart at column 0
-     * (a restarting stepper would starve the 16th column forever).
-     */
-    private final Map<String, Integer> sliceNextColumn = new ConcurrentHashMap<>();
-
-    /**
      * The resumable builder a store is created with: the same as
      * {@link #stepperFor(ServerLevel)}, but each unloaded chunk column whose
      * saved data is ghost-ready is fed from that saved data
@@ -266,28 +257,36 @@ public final class WorldQueryService {
 
     /** The resumable ghost stepper over a {@link ColumnSource} (already-loaded view only). */
     static WorldQueryStore.ResumableBuilder stepperFor(ColumnSource level, GhostSource.ColumnStore colStore) {
-        WorldQueryService svc = get();
-        return (cube, budgetNs) -> {
-            long start = System.nanoTime();
-            String key = cube.cx() + "," + cube.cy() + "," + cube.cz();
-            int next = svc.sliceNextColumn.getOrDefault(key, 0);
-            if (next >= 16) next = 0;
-            while (next < 16) {
-                if (next > 0 && System.nanoTime() - start >= budgetNs) {
-                    svc.sliceNextColumn.put(key, next);
-                    return false;
-                }
-                feedOneSection(level, cube, next, colStore);
-                next++;
-            }
-            svc.sliceNextColumn.remove(key);
-            return true;
-        };
-    }
+        return new WorldQueryStore.ResumableBuilder() {
+            // Per-cube slice cursors, keyed by the cube instance: a restarted
+            // cube is a fresh instance and must start from column 0. Keyed by
+            // position a restart would resume at the old cursor and never feed
+            // the columns before it (reviewer note: in-progress restart).
+            private final java.util.Map<CoarseCube, Integer> cursor =
+                    java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
 
-    /** Clear the per-cube slice cursors (level unload / reset). */
-    void clearSliceCursors() {
-        sliceNextColumn.clear();
+            @Override
+            public void restart(CoarseCube cube) {
+                cursor.remove(cube);
+            }
+
+            @Override
+            public boolean step(CoarseCube cube, long budgetNs) {
+                long start = System.nanoTime();
+                int next = cursor.getOrDefault(cube, 0);
+                if (next >= 16) next = 0;
+                while (next < 16) {
+                    if (next > 0 && System.nanoTime() - start >= budgetNs) {
+                        cursor.put(cube, next);
+                        return false;
+                    }
+                    feedOneSection(level, cube, next, colStore);
+                    next++;
+                }
+                cursor.remove(cube);
+                return true;
+            }
+        };
     }
 
     /**
@@ -345,8 +344,7 @@ public final class WorldQueryService {
         if (st.status() == GhostSource.Status.PENDING) colStore.request(chunkX, chunkZ, cube.targets());
         // PENDING: the read is open (a rebuild can still resolve it).
         // ABSENT: never generated, settled (pending for the query, stable).
-        cube.markUnknownColumn(row * CoarseCube.COLUMNS + col, wx0, wz0,
-                st.status() == GhostSource.Status.PENDING); // ci = colZ * 4 + colX (B1)
+        cube.markUnknownColumn(row * CoarseCube.COLUMNS + col, wx0, wz0); // ci = colZ * 4 + colX (B1)
     }
 
     /** Feed the 4 sections of one chunk column from the loaded chunk (no loading getter). */

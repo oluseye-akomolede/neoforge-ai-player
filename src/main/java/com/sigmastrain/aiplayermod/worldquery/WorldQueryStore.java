@@ -55,6 +55,15 @@ public final class WorldQueryStore {
          * the build is continued on a later tick (the cube is still pending).
          */
         boolean step(CoarseCube cube, long budgetNs);
+
+        /**
+         * A cube that was being built over ticks is restarted from its first
+         * slice with fresh data (a landed saved read restarts it on the next
+         * tick). Any per-cube slice cursor the builder kept for the old
+         * instance must be dropped, or the fresh cube would resume past the
+         * columns the restart is meant to re-read.
+         */
+        default void restart(CoarseCube cube) {}
     }
 
     /** Current server tick. */
@@ -432,10 +441,12 @@ public final class WorldQueryStore {
             // Restart the in-progress cube on the next tick with the landed ghost data.
             Key k = inProgressKey;
             String[] targets = inProgressTargets;
-            queue(k, targets);
+            CoarseCube old = inProgressCube;
             inProgressKey = null;
             inProgressCube = null;
             inProgressTargets = null;
+            if (stepper != null) stepper.restart(old);
+            queue(k, targets);
             changed = true;
         }
         if (changed) publish();
@@ -469,6 +480,7 @@ public final class WorldQueryStore {
     public void clear() {
         built.clear();
         queued.clear();
+        if (stepper != null && inProgressCube != null) stepper.restart(inProgressCube);
         inProgressKey = null;
         inProgressCube = null;
         inProgressTargets = null;
