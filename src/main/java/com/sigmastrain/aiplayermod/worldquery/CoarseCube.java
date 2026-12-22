@@ -37,6 +37,20 @@ public final class CoarseCube {
     private int unloadedColumns;
     /** Which of the 16 chunk columns (4×4) have been fed at least one section. */
     private final boolean[] columnSeen = new boolean[COLUMNS * COLUMNS];
+    /**
+     * Columns whose mask bits came from saved NBT off the server thread (ghost
+     * load, task 3.2): a hint only, never a loaded read; a hit is confirmed by
+     * a live read (see {@code CoarseQuery}'s fine probe).
+     */
+    private final boolean[] ghostColumn = new boolean[COLUMNS * COLUMNS];
+    /**
+     * Columns that are unloaded and have no usable saved data (still being
+     * read, or never generated): the cube stays pending for that column and
+     * nothing is created for it (spec "never-generated chunk is unknown").
+     * Only the ghost-loading builder sets this; a plain unloaded feed leaves
+     * it false (existing unloaded semantics, counted unloaded only).
+     */
+    private final boolean[] unknownColumn = new boolean[COLUMNS * COLUMNS];
 
     private CoarseCube(int cx, int cy, int cz, String[] targets) {
         this.cx = cx;
@@ -92,8 +106,51 @@ public final class CoarseCube {
             }
         }
         if (!loaded) return;
-        if (palette == null || palette.length == 0) return;
-        if (index == null || index.length == 0) return; // empty section: air only
+        applyBits(sx0, sy0, sz0, palette, index);
+    }
+
+    /**
+     * Feed a deep-copied section read off the server thread from a chunk's
+     * saved NBT (ghost load, task 3.2). The column is counted as unloaded
+     * (never a loaded read) and marked ghost; the mask bits are a hint only:
+     * a fine hit from a ghost bit is confirmed by a live read before it is
+     * reported (the fine probe checks {@code hasChunk} first). A ghost feed on
+     * a column that was already fed loaded leaves the loaded state alone.
+     */
+    public void feedGhostSection(int sx0, int sy0, int sz0, String[] palette, int[] index) {
+        int colX = Math.floorDiv(sx0, 16) - cx * COLUMNS;
+        int colZ = Math.floorDiv(sz0, 16) - cz * COLUMNS;
+        if (colX >= 0 && colX < COLUMNS && colZ >= 0 && colZ < COLUMNS) {
+            int ci = colZ * COLUMNS + colX;
+            if (!columnSeen[ci]) {
+                columnSeen[ci] = true;
+                unloadedColumns++;
+            }
+            if (!ghostColumn[ci]) {
+                ghostColumn[ci] = true;
+                unknownColumn[ci] = false; // saved data answered this column
+            }
+        }
+        if (palette == null || palette.length == 0 || index == null || index.length == 0) return;
+        applyBits(sx0, sy0, sz0, palette, index);
+    }
+
+    /**
+     * Mark one of the 16 chunk columns (by {@code ci = colZ * 4 + colX}) as
+     * unknown: unloaded with no usable saved data (a pending ghost read or a
+     * never-generated chunk). The cube stays pending for that column.
+     */
+    public void markUnknownColumn(int ci, int sx0, int sz0) {
+        if (ci < 0 || ci >= COLUMNS * COLUMNS) return;
+        if (!columnSeen[ci]) {
+            columnSeen[ci] = true;
+            unloadedColumns++;
+        }
+        if (!ghostColumn[ci]) unknownColumn[ci] = true;
+    }
+
+    private void applyBits(int sx0, int sy0, int sz0, String[] palette, int[] index) {
+        if (palette == null || palette.length == 0 || index == null || index.length == 0) return;
         // Resolve the palette entries to target indices once per section.
         int[] palTarget = new int[palette.length];
         Arrays.fill(palTarget, -1);
@@ -127,6 +184,31 @@ public final class CoarseCube {
 
     public int loadedColumns() { return loadedColumns; }
     public int unloadedColumns() { return unloadedColumns; }
+
+    /**
+     * Columns whose mask came from saved NBT off the server thread (ghost
+     * load, task 3.2): a hint only, never a loaded read.
+     */
+    public int ghostCount() {
+        int n = 0;
+        for (boolean g : ghostColumn) if (g) n++;
+        return n;
+    }
+
+    /**
+     * True when at least one chunk column of the cube is unknown: unloaded
+     * with no usable saved data (its read is still pending, or the chunk was
+     * never generated). The cube stays pending for that column (task 3.2).
+     */
+    public boolean hasUnknownColumns() {
+        for (boolean u : unknownColumn) if (u) return true;
+        return false;
+    }
+
+    /** Whether chunk column {@code ci = colZ * 4 + colX} of the cube is unknown. */
+    public boolean columnUnknown(int ci) {
+        return ci >= 0 && ci < COLUMNS * COLUMNS && unknownColumn[ci];
+    }
 
     public int cx() { return cx; }
     public int cy() { return cy; }

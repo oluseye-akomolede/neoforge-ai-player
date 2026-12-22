@@ -1055,4 +1055,27 @@ public class WorldQueryCoreTest {
         assertNotNull(store.cube(0, 1, 0, new String[]{OAK}), "the whole cube is now served");
         assertFalse(store.pending(0, 1, 0, 64), "a whole cube is no longer pending");
     }
+
+    @Test
+    void a_slice_stepper_that_restarts_at_column_zero_starves_the_cube_so_slices_must_resume() {
+        // Task 3.3: the build is sliced by budget. The slice cursor must move
+        // forward across calls (WorldQueryService.sliceNextColumn). A stepper
+        // that restarts at column 0 every call never reaches the last column
+        // and the cube never completes -- this pins the resume requirement.
+        int[] call = {0};
+        int[] lastFed = {-1};
+        WorldQueryStore.ResumableBuilder restarting = (cube, budgetNs) -> {
+            call[0]++;
+            lastFed[0] = 0; // the mutant always starts again at column 0
+            return false;
+        };
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", c -> {},
+                restarting, () -> 0L, 64);
+        assertNull(store.cube(0, 0, 0, new String[]{OAK}), "absent cube queues a build");
+        for (int i = 0; i < 8; i++) assertEquals(0, store.tickBuildNanos(1_000L));
+        assertEquals(0, store.size(), "a restarting stepper never completes the cube");
+        assertEquals(0, lastFed[0], "the mutant never advances past column 0");
+        assertTrue(store.hasInProgress(), "the cube stays in progress and pending");
+        assertNull(store.cube(0, 0, 0, new String[]{OAK}), "an unfinished cube is never served");
+    }
 }

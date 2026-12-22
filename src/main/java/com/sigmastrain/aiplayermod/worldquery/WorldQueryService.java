@@ -58,6 +58,8 @@ public final class WorldQueryService {
             if (instance != null) {
                 for (WorldQueryStore s : instance.stores.values()) s.clear();
                 instance.stores.clear();
+                instance.columnStores.clear();
+                instance.sliceNextColumn.clear();
             }
             instance = null;
         }
@@ -67,13 +69,24 @@ public final class WorldQueryService {
         return level.dimension().location().toString();
     }
 
+    /** Per-dimension ghost column stores (saved-NBT reads, task 3.2). */
+    private final Map<String, GhostSource.ColumnStore> columnStores = new ConcurrentHashMap<>();
+
+    /** The ghost column store of a dimension, created lazily from the level's region storage. */
+    private GhostSource.ColumnStore columnStore(ServerLevel level) {
+        return columnStores.computeIfAbsent(dimKey(level), k -> levelBoundColumnStore(level));
+    }
+
     /** The store for a dimension, creating it with a level-backed builder. */
     private WorldQueryStore store(ServerLevel level) {
         String key = dimKey(level);
-        return stores.computeIfAbsent(key, k -> new WorldQueryStore(k,
-                WorldQueryService.columnsFor(level),
-                WorldQueryService.stepperFor(level),
-                () -> level.getServer().getTickCount()));
+        return stores.computeIfAbsent(key, k -> {
+            GhostSource.ColumnStore colStore = columnStore(level);
+            return new WorldQueryStore(k,
+                    WorldQueryService.columnsFor(level),
+                    WorldQueryService.stepperFor(level, colStore),
+                    () -> level.getServer().getTickCount());
+        });
     }
 
     /**
@@ -196,33 +209,93 @@ public final class WorldQueryService {
      * store continues next tick. The cube stays pending until the last section.
      */
     static WorldQueryStore.ResumableBuilder stepperFor(ServerLevel level) {
+        return stepperFor(level, levelBoundColumnStore(level));
+    }
+
+    /** The ghost column store of a level (not yet in the service's per-dimension map). */
+    static GhostSource.ColumnStore levelBoundColumnStore(ServerLevel level) {
+        return new GhostSource.ColumnStore(GhostSource.regionReader(level), SavedSections::parse);
+    }
+
+    /**
+     * Chunk columns (of the cube's 16) already fed in the current in-progress
+     * build. The resumable stepper returns false when the budget ends; the
+     * next slice must continue at the next column, not restart at column 0
+     * (a restarting stepper would starve the 16th column forever).
+     */
+    private final Map<String, Integer> sliceNextColumn = new ConcurrentHashMap<>();
+
+    /**
+     * The resumable builder a store is created with: the same as
+     * {@link #stepperFor(ServerLevel)}, but each unloaded chunk column whose
+     * saved data is ghost-ready is fed from that saved data
+     * ({@link #feedGhostColumn}), and each column whose saved data is not
+     * ready marks the cube unknown (pending) and asks the column store to read
+     * its saved data off the server thread. {@code colStore.tick()} re-queues
+     * the cubes that hold an unknown column when a saved read lands.
+     */
+    static WorldQueryStore.ResumableBuilder stepperFor(ServerLevel level, GhostSource.ColumnStore colStore) {
+        WorldQueryService svc = get();
         return (cube, budgetNs) -> {
             long start = System.nanoTime();
-            int next = 0;
+            String key = cube.cx() + "," + cube.cy() + "," + cube.cz();
+            int next = svc.sliceNextColumn.getOrDefault(key, 0);
+            if (next >= 16) next = 0;
             while (next < 16) {
-                if (next > 0 && System.nanoTime() - start >= budgetNs) return false;
-                feedOneSection(level, cube, next++);
+                if (next > 0 && System.nanoTime() - start >= budgetNs) {
+                    svc.sliceNextColumn.put(key, next);
+                    return false;
+                }
+                feedOneSection(level, cube, next, colStore);
+                next++;
             }
+            svc.sliceNextColumn.remove(key);
             return true;
         };
     }
 
-    /** The {@code index}-th of the cube's 16 chunk columns (col*4+row). */
-    static void feedOneSection(ServerLevel level, CoarseCube cube, int index) {
+    /** Clear the per-cube slice cursors (level unload / reset). */
+    void clearSliceCursors() {
+        sliceNextColumn.clear();
+    }
+
+    /**
+     * Feed chunk column {@code index} (col*4+row) of {@code cube} from the
+     * already-loaded view, the ghost and unknown rules of task 3.2, or the old
+     * plain unloaded behaviour when {@code colStore} is null:
+     * <ul>
+     *   <li>loaded: the live sections ({@link #feedOneSection(ServerLevel, CoarseCube, int)});</li>
+     *   <li>not loaded, saved data ghost-ready: {@link SavedSections} was parsed
+     *       off the server thread when the read landed; its sections are fed as
+     *       ghost bits (hint only, the fine probe confirms by a live read);</li>
+     *   <li>not loaded, never generated or not read yet: the column is marked
+     *       unknown (the cube stays pending for it) and the read is requested;
+     *       nothing is created for it.</li>
+     * </ul>
+     */
+    static void feedOneSection(ServerLevel level, CoarseCube cube, int index, GhostSource.ColumnStore colStore) {
+        if (colStore == null) { feedOneSection(level, cube, index); return; }
         int col = index >> 2, row = index & 3;
-        int cubeX0 = cube.cx() * ShellGeometry.CUBE;
+        int chunkX = cube.cx() * 4 + col, chunkZ = cube.cz() * 4 + row;
+        int wx0 = chunkX * 16;
+        int wz0 = chunkZ * 16;
         int cubeY0 = cube.cy() * ShellGeometry.CUBE;
-        int cubeZ0 = cube.cz() * ShellGeometry.CUBE;
-        int wx0 = cubeX0 + col * 16;
-        int wz0 = cubeZ0 + row * 16;
-        LevelChunk chunk = level.getChunkSource().getChunkNow((wx0) >> 4, (wz0) >> 4);
-        if (chunk == null) {
-            for (int sy = 0; sy < 4; sy++) {
-                cube.feedSection(wx0, cubeY0 + sy * 16, wz0, null, null, false);
-            }
+        LevelChunk chunk = level.getChunkSource().getChunkNow(chunkX, chunkZ);
+        if (chunk != null) {
+            feedLiveColumn(cube, wx0, cubeY0, wz0, chunk, level.getMinSection());
             return;
         }
-        int minSection = level.getMinSection();
+        GhostSource.State st = colStore.state(chunkX, chunkZ);
+        if (st.status() == GhostSource.Status.READY) {
+            feedGhostColumn(cube, wx0, cubeY0, wz0, st.sections());
+            return;
+        }
+        if (st.status() == GhostSource.Status.PENDING) colStore.request(chunkX, chunkZ, cube.targets());
+        cube.markUnknownColumn(col * CoarseCube.COLUMNS + row, wx0, wz0);
+    }
+
+    /** Feed the 4 sections of one chunk column from the loaded chunk (no loading getter). */
+    static void feedLiveColumn(CoarseCube cube, int wx0, int cubeY0, int wz0, LevelChunk chunk, int minSection) {
         for (int sy = 0; sy < 4; sy++) {
             int wy0 = cubeY0 + sy * 16;
             int sectionIndex = (wy0 >> 4) - minSection;
@@ -242,20 +315,67 @@ public final class WorldQueryService {
     }
 
     /**
+     * Feed the 4 sections of one unloaded chunk column from its parsed saved
+     * NBT ({@link SavedSections}). A section without a target is fed as an
+     * empty ghost section (the column is still counted ghost / unloaded).
+     */
+    static void feedGhostColumn(CoarseCube cube, int wx0, int cubeY0, int wz0, SavedSections.ParsedSection[] sections) {
+        for (int sy = 0; sy < 4; sy++) {
+            int wy0 = cubeY0 + sy * 16;
+            SavedSections.ParsedSection ps = null;
+            if (sections != null) {
+                for (SavedSections.ParsedSection s : sections) {
+                    if (s != null && s.y() == (wy0 >> 4)) { ps = s; break; }
+                }
+            }
+            if (ps == null) {
+                cube.feedGhostSection(wx0, wy0, wz0, null, null);
+            } else {
+                cube.feedGhostSection(wx0, wy0, wz0, ps.labels(), ps.codes());
+            }
+        }
+    }
+
+    /**
+     * The {@code index}-th of the cube's 16 chunk columns (col*4+row), plain
+     * loaded/unloaded feed (no ghost load): an unloaded column is fed as not
+     * loaded (unknown, counted unloaded only).
+     */
+    static void feedOneSection(ServerLevel level, CoarseCube cube, int index) {
+        int col = index >> 2, row = index & 3;
+        int cubeY0 = cube.cy() * ShellGeometry.CUBE;
+        int chunkX = cube.cx() * 4 + col, chunkZ = cube.cz() * 4 + row;
+        int wx0 = chunkX * 16;
+        int wz0 = chunkZ * 16;
+        LevelChunk chunk = level.getChunkSource().getChunkNow(chunkX, chunkZ);
+        if (chunk == null) {
+            for (int sy = 0; sy < 4; sy++) {
+                cube.feedSection(wx0, cubeY0 + sy * 16, wz0, null, null, false);
+            }
+            return;
+        }
+        feedLiveColumn(cube, wx0, cubeY0, wz0, chunk, level.getMinSection());
+    }
+
+    /**
      * Tick hook: drain the build queues under the per-tick budget. Called from
      * {@code AIPlayerMod.onServerTick} on the server thread.
      */
     public void tick(MinecraftServer server) {
         if (stores.isEmpty()) return;
-        int budgetMs = Math.max(1, (int) Math.round(BUILD_MS_PER_TICK));
         for (Map.Entry<String, WorldQueryStore> e : stores.entrySet()) {
             WorldQueryStore store = e.getValue();
+            // A saved-data read that landed since the last tick re-queues the
+            // cubes holding an unknown column (task 3.2): the cube is rebuilt
+            // with the ghost feed and stops being pending for that column.
+            GhostSource.ColumnStore colStore = columnStores.get(e.getKey());
+            if (colStore != null) store.requeueUnknownCubes(colStore);
             if (store.queueDepth() == 0) continue;
             ServerLevel level = server.getLevel(net.minecraft.resources.ResourceKey.create(
                     net.minecraft.core.registries.Registries.DIMENSION,
                     net.minecraft.resources.ResourceLocation.tryParse(e.getKey())));
             if (level == null) continue;
-            store.tickBuild(budgetMs);
+            store.tickBuild(Math.max(1, (int) Math.round(BUILD_MS_PER_TICK)));
         }
     }
 
@@ -281,6 +401,7 @@ public final class WorldQueryService {
         synchronized (WorldQueryService.class) {
             WorldQueryStore s = stores.remove(dimKey(level));
             if (s != null) s.clear();
+            columnStores.remove(dimKey(level));
         }
     }
 
@@ -517,6 +638,8 @@ public final class WorldQueryService {
             d.put("cubes", c);
             d.put("pending", snap.pending());
             d.put("bytes", b);
+            GhostSource.ColumnStore colStore = columnStores.get(e.getKey());
+            if (colStore != null) d.put("unknown_columns", colStore.pendingCount());
             dims.put(e.getKey(), d);
         }
         Map<String, Object> out = new java.util.LinkedHashMap<>();

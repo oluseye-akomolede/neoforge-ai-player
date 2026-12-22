@@ -96,6 +96,13 @@ public final class WorldQueryStore {
         boolean dirty;
         /** Re-queued because it was found dirty and not rebuilt yet: the query reports pending. */
         boolean rebuildPending;
+        /**
+         * Re-queued because an unknown chunk column's saved-data read landed
+         * (task 3.2): the ghost rebuild is queued and the cube stays pending
+         * until it lands, so the coarse mask is never served without the
+         * column's saved bits.
+         */
+        boolean staleUnknown;
 
         Entry(CoarseCube cube, String[] targets, long builtTick) {
             this.cube = cube;
@@ -201,6 +208,14 @@ public final class WorldQueryStore {
             queue(k, e.targets);
             return null;
         }
+        if (e.staleUnknown || e.cube.hasUnknownColumns()) {
+            // An unknown column (its saved-data read has not landed, or the
+            // chunk has never been generated): the cube cannot prove absence,
+            // so it is rebuilt and read as pending until whole (task 3.2).
+            if (!e.staleUnknown) { e.staleUnknown = true; publish(); }
+            queue(k, e.targets);
+            return null;
+        }
         if (!covers(e, targets)) {
             queue(k, union(e.targets, targets));
             return null;
@@ -224,6 +239,7 @@ public final class WorldQueryStore {
         Entry e = built.get(k);
         if (e == null) return queuedTargets != null; // never built: waiting for the first build
         if (e.dirty || e.rebuildPending) return queuedTargets != null && containsAll(queuedTargets, e.targets);
+        if (e.staleUnknown || e.cube.hasUnknownColumns()) return true; // unknown column: saved data not in the mask yet
         if (queuedTargets != null && !covers(e, queuedTargets)) return true; // new targets: not built for them yet
         return false;                     // re-verify queues silently
     }
@@ -368,9 +384,64 @@ public final class WorldQueryStore {
     /** True when a cube is being built over ticks (pending until whole). */
     boolean hasInProgress() { return inProgressKey != null; }
 
+    /**
+     * Saved-data reads that landed since the last call (task 3.2): the store
+     * is told which (dimension, chunk column) are ghost-ready now.
+     */
+    @FunctionalInterface
+    public interface GhostSource {
+        /** Drain the reads that landed: chunk column keys ({@code (chunkX, chunkZ)} pairs). */
+        int[] drainLanded();
+    }
+
+    /**
+     * Re-queue every built cube that holds an unknown chunk column and whose
+     * column's saved-data read has landed: the cube is rebuilt (ghost feed)
+     * and stays pending until the rebuild is whole. Also re-queues an
+     * in-progress cube whose unknown columns just landed (it is restarted).
+     */
+    public void requeueUnknownCubes(GhostSource source) {
+        int[] landed = source.drainLanded();
+        if (landed == null || landed.length == 0) return;
+        boolean changed = false;
+        for (Map.Entry<Key, Entry> en : built.entrySet()) {
+            Key k = en.getKey();
+            Entry e = en.getValue();
+            if (!e.cube.hasUnknownColumns() && !e.staleUnknown) continue;
+            if (e.staleUnknown) continue; // already queued for the ghost rebuild
+            if (!holdsLanded(k, e.cube, landed)) continue;
+            e.staleUnknown = true;
+            queue(k, e.targets);
+            changed = true;
+        }
+        if (inProgressKey != null && inProgressCube.hasUnknownColumns()
+                && holdsLanded(inProgressKey, inProgressCube, landed)) {
+            // Restart the in-progress cube on the next tick with the landed ghost data.
+            Key k = inProgressKey;
+            String[] targets = inProgressTargets;
+            queue(k, targets);
+            inProgressKey = null;
+            inProgressCube = null;
+            inProgressTargets = null;
+            changed = true;
+        }
+        if (changed) publish();
+    }
+
+    private static boolean holdsLanded(Key k, CoarseCube cube, int[] landed) {
+        for (int i = 0; i + 1 < landed.length; i += 2) {
+            int col = landed[i] - k.cx() * 4;
+            int row = landed[i + 1] - k.cz() * 4;
+            if (col < 0 || col >= 4 || row < 0 || row >= 4) continue;
+            if (cube.columnUnknown(col * 4 + row)) return true;
+        }
+        return false;
+    }
+
     private void put(Key k, Entry e) {
         Entry old = built.put(k, e);
         if (old != null) builtBytes -= old.bytes;
+        e.staleUnknown = false; // a fresh build replaces any stale-unknown state
         builtBytes += e.bytes;
         while (built.size() > maxCubes) {
             Iterator<Map.Entry<Key, Entry>> it = built.entrySet().iterator();
