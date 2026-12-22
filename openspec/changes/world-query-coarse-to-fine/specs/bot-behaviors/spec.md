@@ -93,3 +93,102 @@ median (worst 37,947 B).
 
 - **WHEN** a call names more than 8 targets, or a search radius above 1024, or the server thread does not answer within the configured timeout
 - **THEN** more than 8 targets are rejected with HTTP 400, a radius above 1024 is clamped to 1024 and the answer carries `radius_clamped: true`, and an expired wait returns the HTTP 503 error body the caller falls back on
+
+### Requirement: World Query Read Cost Is Bounded
+
+The query call MUST read only already-built coarse masks and the fine detail
+of candidate cells; it MUST NOT deflate masks, build cubes, or scan the whole
+extent past a hit while serving a call. The bounds are:
+
+- **Cached mask bytes**: each cube's compressed size is computed once when
+  the cube is built and cached; a call reports `bytes` from the cache and
+  never deflates a mask again.
+- **Nearest-first fine reads**: candidate 8³ cells are visited in
+  nearest-first order per shell; the fine read stops as soon as no remaining
+  candidate cell can hold a nearer hit than the best confirmed one. The
+  fine layer compares the block state (block / block id) directly, not a
+  formatted registry-key string per block position.
+- **Built masks only, bounded time**: a call reads the built masks of the
+  shells in its extent; a shell not yet built answers `pending: true` without
+  live block reads. One call reads built masks in ≤ 50 ms on the server
+  thread at 4 targets over the full 512 extent; the 400 ms hard cap is
+  enforced by the route and an over-cap call is cut off by the bound, never
+  answered with a partial 200.
+- **Settled**: the shell walk stops at the first shell that holds a hit; a
+  shell after a hit is not scanned for hits (the answer reports the first
+  hit shell and no later hit), so a near hit does not pay for the far shells.
+
+#### Scenario: A call costs the same on the second run and never deflates
+
+- **WHEN** a query is run twice over the same built cubes
+- **THEN** the mask bytes reported are the cached values (the deflate count
+  per query is zero), and the reported `bytes` are unchanged between the
+  runs
+
+#### Scenario: Fine reads stop at the nearest confirmed hit
+
+- **WHEN** a shell holds candidate cells at several distances
+- **THEN** the fine layer visits candidate cells nearest-first and stops
+  once no further candidate can beat the best confirmed hit; the number of
+  live block reads for the shell is bounded by the candidates nearer than
+  the hit plus the cells of equal distance
+
+#### Scenario: A shell not yet built is pending, not a live scan
+
+- **WHEN** the query is called and some cubes of a shell have not been built
+  yet by the background builder
+- **THEN** that shell answers `built: false, pending: true` with no live
+  block reads and no cube builds triggered by the call; the shells that are
+  built answer normally; the call returns within the 50 ms read budget
+
+#### Scenario: The 400 ms cap is enforced
+
+- **WHEN** a call does not complete within the 400 ms cap
+- **THEN** the route answers the documented HTTP 503 error body (never a 200
+  with a partial answer), and the caller runs its scan fallback
+
+#### Scenario: The direct behaviour path is time-bounded
+
+- **WHEN** `MineBehavior` or `WideSearchBehavior` calls the query directly
+  (tick thread, not the HTTP route) and the call does not finish within the
+  bound
+- **THEN** the call ends at the bound without an answer and the behaviour
+  falls back to its existing `BlockScanCursor` scan / cell scan; the tick
+  thread is never held past the bound by a query
+
+### Requirement: World Query Route Inputs Are Robust
+
+The route MUST honour the request's `dimension` field and answer every
+request with a status:
+
+- the `dimension` field (default `minecraft:overworld`) selects the
+  dimension whose store is queried; a request naming `minecraft:the_nether`
+  answers from that dimension's store, not the overworld's;
+- an unexpected exception while serving the request returns an error status
+  (500) with a JSON error body, never a dropped connection or a hang;
+- `GET /api/world_query/index` is safe to call while the server thread is
+  building cubes: it reads a published snapshot of the store counters
+  (cubes, pending, bytes) and never iterates the live store's maps, so it
+  cannot raise `ConcurrentModificationException` and never reports a partial
+  or torn state.
+
+#### Scenario: A dimension-named request is answered from that dimension
+
+- **WHEN** `POST /api/world_query` names `"dimension": "minecraft:the_nether"`
+- **THEN** the request is parsed (the dimension field is read as a string,
+  not the body object), the answer is built from the nether's store, and a
+  response status (200 or an error status) is returned; the client never
+  hangs
+
+#### Scenario: An unexpected exception returns an error status
+
+- **WHEN** the handler fails unexpectedly while serving a query
+- **THEN** the response is an error status with a JSON error body; the
+  connection is closed normally and no request is left unanswered
+
+#### Scenario: The index route is safe during a build
+
+- **WHEN** `GET /api/world_query/index` is called while the tick thread is
+  mutating the store (building cubes, marking dirty)
+- **THEN** the route answers 200 from a consistent snapshot of
+  cubes/pending/bytes and never raises a concurrent-modification error
