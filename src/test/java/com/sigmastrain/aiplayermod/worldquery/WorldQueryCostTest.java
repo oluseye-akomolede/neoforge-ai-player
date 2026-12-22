@@ -68,6 +68,63 @@ class WorldQueryCostTest {
         assertEquals(512, r.shells().get(4).radius());
     }
 
+    // ── 15:03Z blockers: nested-shell agreement and incomplete-vs-empty ─────
+
+    @Test
+    void a_larger_search_includes_what_a_smaller_one_finds() {
+        // Lead 15:03Z: results disagreed by size (a 128 search came back empty for
+        // the ore a 64 search found 14 blocks away; a 256 search missed stone at
+        // the bot's own position). On a settled store every radius must agree on a
+        // hit inside the smaller radius. Mutant: a shell that skips the inner ring
+        // or a hit signalled only in one radius's answer.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(14, 70, 0, IRON);   // inside the 32 shell (14 blocks away)
+        world.put(-4, 70, 3, OAK);    // at the bot's own column
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] both = {OAK, IRON};
+        query(store, world, 0, 0, 256, both, null);
+        buildAll(store, 20000);
+
+        for (int radius : new int[]{32, 64, 128, 256}) {
+            CoarseQuery.Answer ans = query(store, world, 0, 0, radius, both, null);
+            CoarseQuery.TargetResult iron = ans.targets().get(IRON);
+            CoarseQuery.TargetResult oak = ans.targets().get(OAK);
+            assertNotNull(iron.nearest(), "iron at 14 must be found at radius " + radius);
+            assertEquals(14, iron.nearest().x(), "iron x at radius " + radius);
+            assertEquals(0, iron.nearest().z(), "iron z at radius " + radius);
+            assertNotNull(oak.nearest(), "oak at the bot's column must be found at radius " + radius);
+            assertTrue(iron.built(), "the answer is complete at radius " + radius);
+        }
+    }
+
+    @Test
+    void an_incomplete_answer_is_never_reported_as_a_complete_empty_one() {
+        // Lead 15:03Z: "or the answers are reporting incomplete as empty". When a
+        // shell holds a pending cube, the answer must be built=false (incomplete)
+        // and must not drop the pending shell's hit silently as "none found".
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(14, 70, 0, IRON);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] targets = {IRON};
+        query(store, world, 0, 0, 128, targets, null);
+        buildAll(store, 20000);
+        CoarseQuery.Answer before = query(store, world, 0, 0, 128, targets, null);
+        assertTrue(before.targets().get(IRON).built(), "settled store: complete");
+        assertEquals(14, before.targets().get(IRON).nearest().x());
+
+        // Dirty a cube in the 32 shell (origin cube) so its shell is pending again.
+        store.markDirty(0, 1, 0);
+        CoarseQuery.Answer ans = query(store, world, 0, 0, 128, targets, null);
+        CoarseQuery.TargetResult r = ans.targets().get(IRON);
+        assertFalse(r.built(), "a pending shell makes the answer incomplete, not empty");
+        boolean pendingShell = r.shells().stream().anyMatch(CoarseQuery.ShellHit::pending);
+        assertTrue(pendingShell, "the pending shell is reported pending");
+    }
+
     // ── >2.8-1fe0285 F5: the build queue drains ──────────────────────────────
 
     @Test
@@ -460,5 +517,69 @@ class WorldQueryCostTest {
                 (x, y, z, t) -> targets[t].equals(world.fineAt(x, y, z)),
                 0, 0, 16, targets, 0, ticker);
         assertNull(cut, "a cut-off direct-path answer is null, never a claimed result");
+    }
+
+    @Test
+    void a_bound_spent_mid_ring_stops_before_reading_the_rest_of_the_ring() {
+        // Lead row 8e868f5c item (b): rare targets were 60–125 ms against the
+        // 50 ms direct bound because the ring of a shell could be read whole.
+        // The bound is checked before every cube read inside the ring too: a
+        // bound spent mid-ring ends the walk right there, the shell is
+        // recorded cut off (not built), and no further cube of the ring is read.
+        // Mutant: removing the ring-loop bound check reads the whole ring
+        // (24 cube calls) before the between-shell check notices.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(300, 70, 300, OAK);
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, () -> 1000L, 8192);
+        String[] targets = {OAK};
+        query(store, world, 0, 0, 16, targets, null);
+        buildAll(store, 5000);
+
+        AtomicLong reads = new AtomicLong();
+        AtomicLong calls = new AtomicLong();
+        // call 1 = t0, call 2 = ladder check (not spent), call 3 = first ring
+        // cube check (spent, 60 ms past a 50 ms bound).
+        CoarseQuery.Ticker ticker = () -> calls.getAndIncrement() < 2 ? 0L : 60_000_000L;
+        CoarseQuery.Stats stats = new CoarseQuery.Stats();
+        CoarseQuery.Answer cut = CoarseQuery.run(0, 0, 16, targets,
+                (cx, cy, cz, t) -> { reads.incrementAndGet(); return store.cube(cx, cy, cz, t); },
+                (x, y, z, t) -> targets[t].equals(world.fineAt(x, y, z)),
+                store::pending, 50L, ticker, stats);
+        assertTrue(cut.cutOff(), "a bound spent mid-ring flags the answer cut off");
+        assertNull(cut.targets().get(OAK).nearest(), "a cut-off answer claims no hit");
+        assertEquals(0, reads.get(), "no cube of the ring is read once the bound is spent");
+        assertTrue(cut.targets().get(OAK).shells().isEmpty()
+                        || !cut.targets().get(OAK).shells().get(0).built(),
+                "the cut-off shell is not reported as built");
+        assertEquals(1, stats.shellsScanned(), "the walk does not go on to the next shell");
+    }
+
+    @Test
+    void a_bound_spent_mid_candidate_build_stops_and_flags_the_answer_cut_off() {
+        // Same item: the candidate-cell build across a shell's cubes is
+        // bounded too — a bound spent while collecting candidates stops before
+        // the shell is served complete.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(14, 70, 0, OAK);
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, () -> 1000L, 8192);
+        String[] targets = {OAK};
+        query(store, world, 0, 0, 16, targets, null);
+        buildAll(store, 5000);
+
+        AtomicLong calls = new AtomicLong();
+        // t0 = 0, ladder check = 0, ring-loop check = 0, then the candidate
+        // build check is spent (60 ms past the 50 ms bound).
+        CoarseQuery.Ticker ticker = () -> calls.getAndIncrement() < 3 ? 0L : 60_000_000L;
+        CoarseQuery.Stats stats = new CoarseQuery.Stats();
+        CoarseQuery.Answer cut = CoarseQuery.run(0, 0, 16, targets,
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> targets[t].equals(world.fineAt(x, y, z)),
+                store::pending, 50L, ticker, stats);
+        assertTrue(cut.cutOff(), "a bound spent in the candidate build flags the answer cut off");
+        assertEquals(0, stats.blockReads(), "no fine block is read after the bound");
+        assertNull(cut.targets().get(OAK).nearest(), "a cut-off answer claims no hit");
+        assertFalse(cut.targets().get(OAK).built(), "a cut-off answer is not complete");
     }
 }

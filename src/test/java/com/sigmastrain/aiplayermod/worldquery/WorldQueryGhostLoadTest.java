@@ -300,7 +300,7 @@ public class WorldQueryGhostLoadTest {
         assertTrue(store.pending(0, 1, 0, 64), "a cube with an unknown column stays pending");
         assertNull(store.cube(0, 1, 0, targets()), "never served while a column is unknown");
         store.requeueUnknownCubes(cs);
-        assertEquals(1, store.queueDepth(), "the unknown cube is queued for its saved-data rebuild, nothing landed yet");
+        assertEquals(0, store.queueDepth(), "nothing landed: the open read, not a query call, triggers the rebuild");
         assertEquals(0, cs.drainLanded().length, "nothing landed yet");
 
         // The saved read lands: the column holds no target (all air sections).
@@ -369,6 +369,60 @@ public class WorldQueryGhostLoadTest {
         assertEquals(GhostSource.Status.READY, cs.state(1, 0).status(), "the saved read landed");
         store.requeueUnknownCubes(cs);
         assertEquals(1, store.queueDepth(), "the landed nonzero-column read re-queues the cube");
+    }
+
+    @Test
+    void a_cube_whose_unknown_column_is_never_generated_is_not_requeued_forever() {
+        // Lead 15:03Z, "the index never completed": a built cube with an unknown column
+        // that the ghost source answered ABSENT (never generated, nothing to read) was
+        // re-queued by every cube() call and every requeueUnknownCubes tick, so the
+        // builder rebuilt it forever (2 ms/tick spin, queue never drained). It stays
+        // pending (authored rule: an ungenerated chunk is unknown), but it is not
+        // queued again until a read lands for one of its columns.
+        // Mutant: re-queue whenever hasUnknownColumns() -> queueDepth becomes 1.
+        AtomicLong clock = new AtomicLong();
+        TestSource src = new TestSource();
+        GhostSource.ColumnStore cs = src.store();
+        WorldQueryStore.ResumableBuilder stepper = (cube, budgetNs) -> {
+            GhostSource.State st = cs.state(0, 0);
+            if (st.status() == GhostSource.Status.READY) {
+                for (int sy = 0; sy < 4; sy++) {
+                    SavedSections.ParsedSection p = null;
+                    for (SavedSections.ParsedSection q : st.sections()) if (q.y() == 4 + sy) p = q;
+                    cube.feedGhostSection(0, 64 + sy * 16, 0, p == null ? null : p.labels(), p == null ? null : p.codes());
+                }
+            } else {
+                if (st.status() == GhostSource.Status.PENDING) cs.request(0, 0, cube.targets());
+                cube.markUnknownColumn(0, 0, 0);
+            }
+            for (int col = 0; col < 4; col++)
+                for (int row = 0; row < 4; row++) {
+                    if (col == 0 && row == 0) continue;
+                    for (int sy = 0; sy < 4; sy++) cube.feedSection(col * 16, 64 + sy * 16, row * 16, null, null, true);
+                }
+            return true;
+        };
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", null, stepper, clock::get);
+        assertNull(store.cube(0, 1, 0, targets()), "not built yet: the query queues the cube");
+        assertEquals(1, store.tickBuildNanos(50_000_000), "built once, requesting the one saved read");
+        assertTrue(store.pending(0, 1, 0, 64), "the unknown column keeps the cube pending");
+        // The read lands as "no such chunk": never generated, nothing to read, nothing created.
+        src.land(0, null);
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (cs.state(0, 0).status() == GhostSource.Status.PENDING && System.nanoTime() < deadline) Thread.onSpinWait();
+        assertEquals(GhostSource.Status.ABSENT, cs.state(0, 0).status(), "never generated: no saved data");
+        // Drain the landing, rebuild once with the settled unknown column, then hammer the
+        // query path: nothing new landed, so nothing may be queued again.
+        store.requeueUnknownCubes(cs);
+        assertEquals(1, store.queueDepth(), "the landing re-queues the cube for one rebuild");
+        assertEquals(1, store.tickBuildNanos(50_000_000), "rebuilt with the settled column");
+        assertTrue(store.pending(0, 1, 0, 64), "still pending: never generated stays unknown");
+        for (int i = 0; i < 50; i++) {
+            assertNull(store.cube(0, 1, 0, targets()), "pending, not re-queued");
+            store.requeueUnknownCubes(cs);
+        }
+        assertEquals(0, store.queueDepth(), "no spin: nothing landed, the cube is not queued again");
+        assertEquals(0, store.tickBuildNanos(50_000_000), "the builder has nothing to rebuild");
     }
 
     @Test
@@ -577,5 +631,134 @@ public class WorldQueryGhostLoadTest {
         for (int i = 0; i < 16; i++) cs.request(i % 4, i / 4, targets());
         for (int i = 0; i < 16; i++) cs.request(i % 4, i / 4, targets());
         assertEquals(16, src.requested.size(), "one saved read per column, no matter how often asked");
+    }
+
+    // ---------------------------------------------------------------- 15:03Z: disagreement by size
+
+    /** Land saved data for every column the ghost store has requested so far. */
+    private static void landAllRequested(TestSource src, java.util.Set<Integer> landed) {
+        java.util.List<long[]> req;
+        synchronized (src.requested) { req = new java.util.ArrayList<>(src.requested); }
+        for (int j = 0; j < req.size(); j++) {
+            if (!landed.add(j)) continue;
+            long[] r = req.get(j);
+            if (r[0] == 0 && r[1] == 0) {
+                src.land(j, savedChunk(0, 0, List.of(
+                        section(4, new String[]{STONE, OAK}, oneAt(pos(14, 70, 0), 0, 1)))));
+            } else {
+                src.land(j, savedChunk((int) r[0], (int) r[1], List.of()));
+            }
+        }
+    }
+
+    private static void settleAll(TestSource src, GhostSource.ColumnStore cs, java.util.Set<Integer> landed) {
+        long deadline = System.nanoTime() + 3_000_000_000L;
+        while (System.nanoTime() < deadline) {
+            boolean all = true;
+            java.util.List<long[]> req;
+            synchronized (src.requested) { req = new java.util.ArrayList<>(src.requested); }
+            for (long[] r : req) {
+                if (cs.state((int) r[0], (int) r[1]).status() == GhostSource.Status.PENDING) { all = false; break; }
+            }
+            if (all) break;
+            Thread.onSpinWait();
+        }
+    }
+
+    @Test
+    void a_never_generated_column_makes_the_answer_incomplete_at_every_radius_not_empty() {
+        // Lead 15:03Z "results disagree by size ... or the answers are reporting
+        // incomplete as empty": on a real ghost store, a cube with a column whose
+        // saved read never lands (PENDING, never generated / not read yet) stays
+        // pending. Every radius's answer must then be built=false with a pending
+        // shell - never a complete "none found".
+        AtomicLong clock = new AtomicLong();
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> new CompletableFuture<>(), // never completes: column stays PENDING
+                SavedSections::parse);
+        FakeColumnSource level = new FakeColumnSource(); // no loaded chunks
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", null,
+                WorldQueryService.stepperFor(level, cs), clock::get);
+        String[] ts = targets();
+        // The cube at (0,1,0) covers chunk columns (0..3, 0..3); all unloaded, so every
+        // column is unknown/pending: the cube can never be served.
+        assertNull(store.cube(0, 1, 0, ts), "never served while a column is unknown");
+        assertEquals(1, store.tickBuildNanos(50_000_000L), "the stepper builds the cube (pending)");
+        assertTrue(store.pending(0, 1, 0, 32), "still pending: a never-generated column");
+
+        CoarseQuery.Answer ans32 = CoarseQuery.run(0, 0, 32, ts,
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> false,
+                store::pending, 0L, null, null);
+        assertFalse(ans32.targets().get(OAK).built(),
+                "radius 32: a pending shell makes the answer incomplete (built=false), not empty");
+        CoarseQuery.ShellHit sh32 = ans32.targets().get(OAK).shells().get(0);
+        assertTrue(sh32.pending(), "radius 32: the shell is reported pending");
+        assertFalse(sh32.built(), "radius 32: a pending shell is not built");
+        assertNull(ans32.targets().get(OAK).nearest(), "radius 32: no hit is claimed from a pending shell");
+
+        CoarseQuery.Answer ans128 = CoarseQuery.run(0, 0, 128, ts,
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> false,
+                store::pending, 0L, null, null);
+        assertFalse(ans128.targets().get(OAK).built(), "radius 128: incomplete as well, not empty");
+        boolean anyPending = ans128.targets().get(OAK).shells().stream().anyMatch(CoarseQuery.ShellHit::pending);
+        assertTrue(anyPending, "radius 128: a shell is reported pending");
+    }
+
+    @Test
+    void nested_radii_agree_on_a_real_ghost_store_once_settled() {
+        // Lead 15:03Z "results disagree by size": a bigger radius reported empty
+        // where a smaller one found the ore. On a real ghost store (real stepper,
+        // real ColumnStore) once the 128 box's cubes have all settled from saved
+        // data, every radius (32, 64, 128) must be a complete answer (built=true)
+        // and agree on the hit: a ghost bit is a HINT only (a saved-data hit is
+        // confirmed by a loaded read before it is reported), and a ghost-only
+        // column is reported UNLOADED, never as absent - so every radius says
+        // nearest=null with unloaded > 0 and hits=0, never built=false ("empty").
+        AtomicLong clock = new AtomicLong();
+        TestSource src = new TestSource();
+        GhostSource.ColumnStore cs = src.store();
+        FakeColumnSource level = new FakeColumnSource(); // no loaded chunks
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", null,
+                WorldQueryService.stepperFor(level, cs), clock::get);
+        String[] ts = targets();
+        java.util.Set<Integer> landed = new java.util.HashSet<>();
+
+        // Queue and build the whole 128 box, landing saved data as reads appear.
+        CoarseQuery.Answer first = CoarseQuery.run(0, 0, 128, ts,
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> false,
+                store::pending, 0L, null, null);
+        assertFalse(first.targets().get(OAK).built(), "an unbuilt 128 box is not complete");
+        for (int i = 0; i < 400; i++) {
+            store.tickBuildNanos(50_000_000L);
+            landAllRequested(src, landed);
+            settleAll(src, cs, landed);
+            store.requeueUnknownCubes(cs);
+            if (!store.hasPending()) break;
+        }
+        assertFalse(store.hasPending(), "the 128 box settled: every cube built from saved data");
+        assertTrue(landed.size() >= 400, "the whole 128 box was read from saved data, got " + landed.size());
+
+        CoarseCube dbg = store.cube(0, 1, 0, ts);
+        assertNotNull(dbg, "the origin cube is served (settled)");
+        assertTrue(dbg.ghostCount() == 16, "the origin cube is all ghost, got " + dbg.ghostCount());
+        assertEquals(0, dbg.unknownCount(), "no unknown column: every saved read landed");
+        assertEquals(0, dbg.loadedColumns(), "no loaded column in a ghost-only store");
+
+        for (int radius : new int[]{32, 64, 128}) {
+            CoarseQuery.Answer a = CoarseQuery.run(0, 0, radius, ts,
+                    (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                    (x, y, z, t) -> x == 14 && y == 70 && z == 0,
+                    store::pending, 0L, null, null);
+            CoarseQuery.TargetResult tr = a.targets().get(OAK);
+            assertTrue(tr.built(), "radius " + radius + ": the settled ghost store is complete");
+            assertNull(tr.nearest(), "radius " + radius + ": a ghost bit alone is not a reported hit");
+            assertEquals(0, tr.hits(), "radius " + radius + ": no confirmed hit");
+            CoarseQuery.ShellHit sh = tr.shells().get(0);
+            assertTrue(sh.unloaded() > 0, "radius " + radius + ": ghost columns count unloaded, never absent");
+            assertEquals(0, sh.unloadedMixed(), "radius " + radius + ": no loaded column in the first shell");
+        }
     }
 }

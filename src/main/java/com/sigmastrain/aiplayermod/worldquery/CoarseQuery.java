@@ -257,6 +257,10 @@ public final class CoarseQuery {
             int unloaded = 0;
             int unloadedMixed = 0;
             for (int[] c : ring) {
+                if (boundNs > 0 && clock.nanoTime() - t0 >= boundNs) {
+                    cutOff = true;
+                    break;
+                }
                 CoarseCube cube = provider.cube(c[0], c[1], c[2], targets);
                 if (cube == null || pending.pending(c[0], c[1], c[2], s)) {
                     // Not built, or a rebuild is queued (dirty): the shell is
@@ -278,13 +282,17 @@ public final class CoarseQuery {
             for (CoarseCube cube : cubes) shellBytes += cube.zlibBytesAll();
             plain += shellBytes;
 
-            if (shellPending) {
-                anyPending = true;
+            if (shellPending || cutOff) {
+                // A shell cut off mid-ring (this shell's cubes were not all
+                // read) is reported cut off, not partial: the remaining cubes
+                // of the ring were never looked at.
+                if (shellPending) anyPending = true;
                 for (int t = 0; t < n; t++) {
                     shellList[t].add(new ShellHit(s, null, 0, unloaded, unloadedMixed,
                             0, 0, false, true));
                 }
                 prev = s;
+                if (cutOff) break;
                 continue;
             }
 
@@ -305,7 +313,12 @@ public final class CoarseQuery {
                 for (int t = 0; t < n; t++) {
                     if (!open[t]) continue;
                     List<Cand> tc = new ArrayList<>();
+                    build:
                     for (CoarseCube cube : cubes) {
+                        if (boundNs > 0 && clock.nanoTime() - t0 >= boundNs) {
+                            cutOff = true;
+                            break build;
+                        }
                         for (int cell : cube.hitCellIndices(t)) {
                             int[] o = cube.cellOrigin(cell);
                             tc.add(new Cand(cube, cell, o[0], o[1], o[2],
@@ -313,6 +326,7 @@ public final class CoarseQuery {
                                     maxCellD2(o[0], o[2], originX, originZ)));
                         }
                     }
+                    if (cutOff) break;
                     tc.sort((a, b) -> {
                         int c = Long.compare(a.minD2, b.minD2);
                         if (c != 0) return c;

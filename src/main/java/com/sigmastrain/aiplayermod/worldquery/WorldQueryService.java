@@ -343,7 +343,10 @@ public final class WorldQueryService {
             return;
         }
         if (st.status() == GhostSource.Status.PENDING) colStore.request(chunkX, chunkZ, cube.targets());
-        cube.markUnknownColumn(row * CoarseCube.COLUMNS + col, wx0, wz0); // ci = colZ * 4 + colX (B1)
+        // PENDING: the read is open (a rebuild can still resolve it).
+        // ABSENT: never generated, settled (pending for the query, stable).
+        cube.markUnknownColumn(row * CoarseCube.COLUMNS + col, wx0, wz0,
+                st.status() == GhostSource.Status.PENDING); // ci = colZ * 4 + colX (B1)
     }
 
     /** Feed the 4 sections of one chunk column from the loaded chunk (no loading getter). */

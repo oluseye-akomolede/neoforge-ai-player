@@ -208,12 +208,19 @@ public final class WorldQueryStore {
             queue(k, e.targets);
             return null;
         }
-        if (e.staleUnknown || e.cube.hasUnknownColumns()) {
-            // An unknown column (its saved-data read has not landed, or the
+        if (e.staleUnknown) {
+            // A read landed for one of this cube's unknown columns: the cube
+            // was already re-queued by requeueUnknownCubes, read it as pending
+            // until the rebuild lands.
+            return null;
+        }
+        if (e.cube.hasUnknownColumns()) {
+            // An unknown column (its saved-data read is still open, or the
             // chunk has never been generated): the cube cannot prove absence,
-            // so it is rebuilt and read as pending until whole (task 3.2).
-            if (!e.staleUnknown) { e.staleUnknown = true; publish(); }
-            queue(k, e.targets);
+            // so it reads as pending until its read lands (requeueUnknownCubes
+            // then re-queues the cube once, on new information: a landing
+            // read). Re-queuing it here on every query would rebuild a cube
+            // with settled never-generated columns forever.
             return null;
         }
         if (!covers(e, targets)) {
@@ -404,15 +411,21 @@ public final class WorldQueryStore {
         int[] landed = source.drainLanded();
         if (landed == null || landed.length == 0) return;
         boolean changed = false;
-        for (Map.Entry<Key, Entry> en : built.entrySet()) {
-            Key k = en.getKey();
-            Entry e = en.getValue();
-            if (!e.cube.hasUnknownColumns() && !e.staleUnknown) continue;
-            if (e.staleUnknown) continue; // already queued for the ghost rebuild
-            if (!holdsLanded(k, e.cube, landed)) continue;
-            e.staleUnknown = true;
-            queue(k, e.targets);
-            changed = true;
+        // Iterate the landed columns, not every built cube: each landed chunk
+        // column (cx, cz) belongs to the cube column (cx >> 2, cz >> 2) and
+        // its 6 vertical cubes. O(landed), not O(built * landed) per tick.
+        for (int i = 0; i + 1 < landed.length; i += 2) {
+            int ccx = landed[i] >> 2, ccz = landed[i + 1] >> 2;
+            for (int cy = 0; cy < ShellGeometry.Y_CUBES; cy++) {
+                Key k = Key.of(dimension, ccx, cy, ccz);
+                Entry e = built.get(k);
+                if (e == null || e.staleUnknown) continue; // not built, or already queued
+                if (!e.cube.hasUnknownColumns()) continue;
+                if (!holdsLanded(k, e.cube, new int[]{landed[i], landed[i + 1]})) continue;
+                e.staleUnknown = true;
+                queue(k, e.targets);
+                changed = true;
+            }
         }
         if (inProgressKey != null && inProgressCube.hasUnknownColumns()
                 && holdsLanded(inProgressKey, inProgressCube, landed)) {
