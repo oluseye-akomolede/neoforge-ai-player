@@ -289,4 +289,66 @@ class WorldQueryCostTest {
         assertNotNull(full.targets().get(OAK).nearest());
         assertEquals(512, full.targets().get(OAK).nearest().shell());
     }
+
+    @Test
+    void an_already_spent_bound_is_checked_before_the_shell_ladder_is_selected() {
+        // B2: shellSequence(start) must not run past an expired bound. The
+        // ticker's second reading is already past a 50 ms bound, so the walk
+        // must stop before selecting any shell: no shell scanned, no blocks
+        // read, the answer is cut off.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(300, 70, 300, OAK);
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, () -> 1000L, 8192);
+        String[] targets = {OAK};
+        query(store, world, 0, 0, 64, targets, null);
+        buildAll(store, 5000);
+
+        AtomicLong calls = new AtomicLong();
+        CoarseQuery.Ticker ticker = () -> calls.getAndIncrement() < 1 ? 0L : 60_000_000L;
+        CoarseQuery.Stats stats = new CoarseQuery.Stats();
+        CoarseQuery.Answer cut = CoarseQuery.run(0, 0, 64, targets,
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> targets[t].equals(world.fineAt(x, y, z)),
+                store::pending, 50L, ticker, stats);
+        assertTrue(cut.cutOff(), "a bound already spent at t0 is flagged cut-off");
+        assertEquals(0, stats.shellsScanned(), "the ladder is not walked past an expired bound");
+        assertEquals(0, stats.blockReads(), "no block is read after the bound");
+        assertNull(cut.targets().get(OAK).nearest(), "a cut-off answer claims no hit");
+    }
+
+    @Test
+    void the_direct_behaviour_path_is_always_time_bounded() {
+        // B2: the direct behaviour path (WorldQueryService.runBounded) carries a
+        // real default bound — DIRECT_BOUND_MS — and a zero bound means "use the
+        // default", never "no bound". A ticker that jumps past the bound makes
+        // runBounded return null (cut off, caller falls back to its scan).
+        // Mutant: DIRECT_BOUND_MS = 0 would leave runBounded unbounded and it
+        // would return the full answer instead of null.
+        assertTrue(WorldQueryService.DIRECT_BOUND_MS > 0,
+                "the direct behaviour path has a positive default bound: " + WorldQueryService.DIRECT_BOUND_MS);
+        assertEquals(WorldQueryService.DIRECT_BOUND_MS, WorldQueryService.directBoundMs(0),
+                "a zero bound on the direct path resolves to DIRECT_BOUND_MS, not no bound");
+        assertEquals(WorldQueryService.DIRECT_BOUND_MS, WorldQueryService.directBoundMs(-1),
+                "a negative bound on the direct path resolves to DIRECT_BOUND_MS");
+        assertEquals(25, WorldQueryService.directBoundMs(25), "an explicit positive bound is kept");
+
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(300, 70, 300, OAK);
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, () -> 1000L, 8192);
+        String[] targets = {OAK};
+        query(store, world, 0, 0, 16, targets, null);
+        buildAll(store, 5000);
+
+        // First reading t0, second reading already past DIRECT_BOUND_MS: the
+        // walk stops cut off and runBounded reports null (no "none").
+        AtomicLong calls = new AtomicLong();
+        CoarseQuery.Ticker ticker = () -> calls.getAndIncrement() < 1
+                ? 0L : (WorldQueryService.DIRECT_BOUND_MS + 10) * 1_000_000L;
+        CoarseQuery.Answer cut = WorldQueryService.runBounded(store,
+                (x, y, z, t) -> targets[t].equals(world.fineAt(x, y, z)),
+                0, 0, 16, targets, 0, ticker);
+        assertNull(cut, "a cut-off direct-path answer is null, never a claimed result");
+    }
 }

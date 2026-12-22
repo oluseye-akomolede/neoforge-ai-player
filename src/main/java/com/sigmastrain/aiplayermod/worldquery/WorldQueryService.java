@@ -214,16 +214,52 @@ public final class WorldQueryService {
     }
 
     /**
-     * Run a query with an explicit time bound in milliseconds ({@code 0} = no
-     * bound). Returns {@code null} when the bound ended the walk.
+     * Run a query with an explicit time bound in milliseconds ({@code <= 0} =
+     * the direct-path default, {@link #DIRECT_BOUND_MS} — the behaviour path
+     * is always time-bounded, a zero bound is never "no bound" on it). Returns
+     * {@code null} when the bound ended the walk (the caller falls back to
+     * its scan).
      */
     public CoarseQuery.Answer query(ServerLevel level, int originX, int originZ, int radius,
                                     String[] targets, long boundMs) {
         WorldQueryStore store = store(level);
+        return runBounded(store, matchedFine(level, targets), originX, originZ, radius, targets,
+                directBoundMs(boundMs), null);
+    }
+
+    /**
+     * The direct-path bound: an explicit positive bound when one is given,
+     * else {@link #DIRECT_BOUND_MS}. A zero/negative bound means "use the
+     * default", never "no bound" on the behaviour path.
+     */
+    static long directBoundMs(long boundMs) {
+        return boundMs > 0 ? boundMs : DIRECT_BOUND_MS;
+    }
+
+    /**
+     * One bounded query over an existing store and fine reader: the body of
+     * the direct (behaviour) query paths, with the direct-path bound resolved
+     * through {@link #directBoundMs(long)}. Package-private so the cost tests
+     * drive the exact direct-path bound without a {@code ServerLevel}. Returns
+     * {@code null} when the bound ended the walk (cut off): a cut-off answer is
+     * never a "none".
+     */
+    static CoarseQuery.Answer runBounded(WorldQueryStore store, CoarseQuery.FineMatch fine,
+                                         int originX, int originZ, int radius, String[] targets,
+                                         long boundMs, CoarseQuery.Ticker ticker) {
         CoarseQuery.CubeProvider provider = (cx, cy, cz, t) -> store.cube(cx, cy, cz, t);
-        // Targets are the registry ids requested; compare the block state
-        // directly (block == target block) instead of formatting a
-        // registry-key string per block position.
+        CoarseQuery.Answer answer = CoarseQuery.run(originX, originZ, radius, targets,
+                provider, fine, store::pending, directBoundMs(boundMs), ticker, null);
+        return answer.cutOff() ? null : answer;
+    }
+
+    /**
+     * The fine reader of the server-thread path: the live level, read after
+     * the coarse mask said the cell holds a target. Targets are the registry
+     * ids requested; the block state is compared directly (block == target
+     * block) instead of formatting a registry-key string per block position.
+     */
+    private static CoarseQuery.FineMatch matchedFine(ServerLevel level, String[] targets) {
         net.minecraft.world.level.block.Block[] blocks = new net.minecraft.world.level.block.Block[targets.length];
         for (int i = 0; i < targets.length; i++) {
             net.minecraft.resources.ResourceLocation rl =
@@ -233,16 +269,12 @@ public final class WorldQueryService {
             blocks[i] = b == null || BuiltInRegistries.BLOCK.getKey(b).equals(
                     net.minecraft.world.level.block.Blocks.AIR) ? null : b;
         }
-        CoarseQuery.FineMatch fine = (x, y, z, t) -> {
+        return (x, y, z, t) -> {
             if (blocks[t] == null) return false;
             if (!level.hasChunk(x >> 4, z >> 4)) return false;
             BlockState st = level.getBlockState(new BlockPos(x, y, z));
             return !st.isAir() && st.getBlock() == blocks[t];
         };
-        CoarseQuery.PendingProbe pending = store::pending;
-        CoarseQuery.Answer answer = CoarseQuery.run(originX, originZ, radius, targets,
-                provider, fine, pending, boundMs, null, null);
-        return answer.cutOff() ? null : answer;
     }
 
     /** Convenience for a behaviour: the query on a bot's level. */

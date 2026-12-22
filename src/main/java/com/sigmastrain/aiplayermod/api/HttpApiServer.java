@@ -164,9 +164,20 @@ public class HttpApiServer {
      */
     private void registerBounded(HttpServer server, String path,
                                  com.sun.net.httpserver.HttpHandler handler) {
-        final com.sun.net.httpserver.HttpHandler bounded = new BoundedHandler(handler, joinTimeoutMs, gson,
-                msg -> AIPlayerMod.LOGGER.warn("{}", msg));
+        final com.sun.net.httpserver.HttpHandler bounded = boundedRoute(handler);
         server.createContext(path, exchange -> dispatch(bounded, requestPools.hopPool, exchange));
+    }
+
+    /**
+     * The wrapper every bounded route passes through: a handler whose
+     * {@link BoundedWait.Timeout} becomes the documented 503. Package-private
+     * so a test can drive a route handler through the exact production wrapper
+     * and observe the status (the B1 send-back: the world_query cap gave 500
+     * because the handler's own catch turned the Timeout into internal_error).
+     */
+    com.sun.net.httpserver.HttpHandler boundedRoute(com.sun.net.httpserver.HttpHandler handler) {
+        return new BoundedHandler(handler, joinTimeoutMs, gson,
+                msg -> AIPlayerMod.LOGGER.warn("{}", msg));
     }
 
     /**
@@ -2257,7 +2268,7 @@ public class HttpApiServer {
      * and the answer says {@code radius_clamped:true}. The compact 200 body is
      * at most 16,384 bytes through {@link WorldQueryJson}.
      */
-    private void handleWorldQuery(HttpExchange exchange) throws IOException {
+    void handleWorldQuery(HttpExchange exchange) throws IOException {
         if (!checkAuth(exchange)) return;
         // Every request gets a status: an unexpected failure is a 500 JSON
         // error body, never a dropped connection or a hang (the send-back at
@@ -2267,6 +2278,12 @@ public class HttpApiServer {
         try {
             handleWorldQueryInner(exchange);
         } catch (IOException e) {
+            throw e;
+        } catch (BoundedWait.Timeout e) {
+            // The 400 ms route cap (or the shared join timeout) is the
+            // documented 503: rethrow it to BoundedHandler, which names the
+            // expired bound (timeout_ms 400). Only a genuinely unexpected
+            // exception is a 500.
             throw e;
         } catch (RuntimeException e) {
             worldQueryFailure(exchange, e);
@@ -2338,8 +2355,19 @@ public class HttpApiServer {
         // not the body object: at 94396a8 body.getAsString() threw on an
         // object, so every request answered from minecraft:overworld or hung.
         String dimension = worldQueryDimension(body);
+        dispatchWorldQuery(exchange, dimension, requestedRadius, ox, oz, targets);
+    }
 
-        var server = BotManager.getServer();
+    /**
+     * Resolve the dimension, run the server-thread call under the 400 ms cap,
+     * and answer. Package-private seam: the B1 test overrides it to throw
+     * {@link BoundedWait#Timeout} from inside the real handler, proving the
+     * handler's catch rethrows the cap expiry to {@link #boundedRoute} (503
+     * naming timeout_ms 400) rather than swallowing it into a 500.
+     */
+    void dispatchWorldQuery(HttpExchange exchange, String dimension, int requestedRadius,
+                            int ox, int oz, List<String> targets) throws IOException {
+        var server = worldQueryServer();
         if (server == null) {
             sendJson(exchange, 503, Map.of("error", "Server not ready"));
             return;
@@ -2349,13 +2377,44 @@ public class HttpApiServer {
             sendJson(exchange, 404, Map.of("error", "Unknown dimension: " + dimension));
             return;
         }
-        var levelKey = net.minecraft.resources.ResourceKey.create(
-                net.minecraft.core.registries.Registries.DIMENSION, location);
-        var level = levelKey == null ? null : server.getLevel(levelKey);
+        var level = worldQueryLevel(server, location);
         if (level == null) {
             sendJson(exchange, 404, Map.of("error", "Unknown dimension: " + dimension));
             return;
         }
+        var future = queryFuture(server, level, requestedRadius, ox, oz, targets);
+        var opt = worldQueryJoin(future);
+        var answer = opt == null ? null : opt.orElse(null);
+        if (answer == null) {
+            // The server thread's bound ended the walk: no partial answer, 503.
+            throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS);
+        }
+        writeWorldQueryAnswer(exchange, answer);
+    }
+
+    /** Seam: the running server (null in a unit test without a server). */
+    net.minecraft.server.MinecraftServer worldQueryServer() {
+        return BotManager.getServer();
+    }
+
+    /** Seam: resolve the request's dimension against the server (null = unknown). */
+    net.minecraft.server.level.ServerLevel worldQueryLevel(net.minecraft.server.MinecraftServer server,
+                                                            net.minecraft.resources.ResourceLocation location) {
+        var levelKey = net.minecraft.resources.ResourceKey.create(
+                net.minecraft.core.registries.Registries.DIMENSION, location);
+        return levelKey == null ? null : server.getLevel(levelKey);
+    }
+
+    /**
+     * The world_query server-thread call: runs the query on the server thread
+     * and completes the future with its (optional) answer. Package-private
+     * seam (B1 test: a stub future whose join expires the cap, or an empty
+     * answer, without a MinecraftServer).
+     */
+    java.util.concurrent.CompletableFuture<java.util.Optional<com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer>>
+            queryFuture(net.minecraft.server.MinecraftServer server,
+                        net.minecraft.server.level.ServerLevel level,
+                        int requestedRadius, int ox, int oz, List<String> targets) {
         final int fRadius = requestedRadius;
         final int fOx = ox, fOz = oz;
         final String[] fTargets = targets.toArray(new String[0]);
@@ -2373,12 +2432,12 @@ public class HttpApiServer {
                 future.completeExceptionally(e);
             }
         });
-        var opt = boundedJoin(future, WORLD_QUERY_CAP_MS);
-        var answer = opt == null ? null : opt.orElse(null);
-        if (answer == null) {
-            // The server thread's bound ended the walk: no partial answer, 503.
-            throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS);
-        }
+        return future;
+    }
+
+    /** Write a world_query answer as the 200 JSON body (or the 413 cap error). */
+    void writeWorldQueryAnswer(HttpExchange exchange,
+                               com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer answer) throws IOException {
         JsonObject out = com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.answer(answer);
         String compact = com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.toCompactJson(out);
         int n = com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.bodyBytes(out);
@@ -2392,6 +2451,16 @@ public class HttpApiServer {
         try (OutputStream os = exchange.getResponseBody()) {
             os.write(bytes);
         }
+    }
+
+    /**
+     * Wait for the world_query server-thread future under the 400 ms cap.
+     * Package-private seam: tests override it to expire the bound without a
+     * MinecraftServer (B1 — prove the Timeout thrown at the cap reaches
+     * {@link #boundedRoute} as the 503, not the 500).
+     */
+    <T> T worldQueryJoin(java.util.concurrent.CompletableFuture<T> future) {
+        return boundedJoin(future, WORLD_QUERY_CAP_MS);
     }
 
     /**

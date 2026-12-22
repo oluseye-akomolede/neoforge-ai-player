@@ -208,12 +208,26 @@ public final class CoarseQuery {
     public static Answer run(int originX, int originZ, int startRadius, String[] targets,
                              CubeProvider provider, FineMatch fine, PendingProbe pending,
                              long boundMs, Ticker ticker, Stats stats) {
-        int[] shells = ShellGeometry.shellSequence(startRadius);
         boolean clamped = ShellGeometry.radiusClamped(startRadius);
         int n = targets.length;
         Ticker clock = ticker != null ? ticker : System::nanoTime;
         long t0 = clock.nanoTime();
         long boundNs = boundMs > 0 ? boundMs * 1_000_000L : 0L;
+
+        // The shell sequence is built inside the bound so a spent bound is
+        // checked before the ladder is selected (B2: shellSequence(64) must
+        // not run past an expired bound).
+        int[] shells = ShellGeometry.shellSequence(startRadius);
+        if (boundNs > 0 && clock.nanoTime() - t0 >= boundNs) {
+            // Nothing has been read yet: the whole walk is cut off.
+            Map<String, TargetResult> results = new LinkedHashMap<>();
+            for (int t = 0; t < n; t++) {
+                results.put(targets[t], new TargetResult(targets[t], null, -1, 0,
+                        new ArrayList<>(), false));
+            }
+            if (stats != null) stats.cut();
+            return new Answer(results, 0, 1, clamped, false, true);
+        }
 
         Hit[] overall = new Hit[n];
         int[] firstShell = new int[n];

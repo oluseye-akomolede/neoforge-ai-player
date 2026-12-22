@@ -17,6 +17,7 @@ import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -193,5 +194,67 @@ class HttpApiServerWorldQueryRouteTest {
         long tookMs = (System.nanoTime() - start) / 1_000_000L;
         assertEquals("timeout:400", out, "the timeout raised names the route cap");
         assertTrue(tookMs < 1_500, "the 400 ms cap expires at 400 ms, took " + tookMs + " ms");
+    }
+
+    // ── B1: the cap through the production handler + BoundedHandler is a 503 ─
+
+    /** A handler that expires the bound the way the route's cap does. */
+    private static final class TimeoutHandler implements com.sun.net.httpserver.HttpHandler {
+        private final long ms;
+        TimeoutHandler(long ms) { this.ms = ms; }
+        @Override public void handle(HttpExchange exchange) {
+            throw new BoundedWait.Timeout(ms);
+        }
+    }
+
+    private static void driveBounded(HttpApiServer srv, HttpExchange ex,
+                                     com.sun.net.httpserver.HttpHandler h) throws Exception {
+        srv.boundedRoute(h).handle(ex);
+    }
+
+    @Test
+    void the_route_cap_timeout_reaches_BoundedHandler_as_503_naming_400ms() throws Exception {
+        // The B1 path: the 400 ms cap (or the shared join) throws
+        // BoundedWait.Timeout inside the handler; the production wrapper must
+        // write the documented 503 naming timeout_ms 400, not let a handler
+        // catch turn it into the 500 internal_error body.
+        HttpApiServer srv = server();
+        FakeExchange ex = new FakeExchange("POST",
+                "{\"targets\":[\"minecraft:stone\"],\"origin\":{\"x\":0,\"z\":0}}");
+        driveBounded(srv, ex, new TimeoutHandler(HttpApiServer.WORLD_QUERY_CAP_MS));
+        assertEquals(503, ex.status, "a world_query cap expiry is the documented 503");
+        assertTrue(ex.bodyText().contains("\"timeout_ms\": 400"),
+                "the 503 names the 400 ms cap: " + ex.bodyText());
+    }
+
+    @Test
+    void handleWorldQuery_lets_the_cap_timeout_reach_BoundedHandler_as_503_never_500() throws Exception {
+        // B1: handleWorldQuery's catch must rethrow BoundedWait.Timeout so the
+        // production BoundedHandler writes the 503 naming timeout_ms 400; only
+        // an unexpected RuntimeException becomes the 500 internal_error body
+        // (defect 1). This drives the real handleWorldQuery through the real
+        // boundedRoute; dispatchWorldQuery is the seam that throws the cap
+        // expiry inside the handler exactly as the 400 ms join does.
+        HttpApiServer capSrv = new HttpApiServer(0, null, null) {
+            @Override
+            void dispatchWorldQuery(HttpExchange exchange, String dimension, int requestedRadius,
+                                    int ox, int oz, List<String> targets) {
+                throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS);
+            }
+        };
+        FakeExchange cap = new FakeExchange("POST",
+                "{\"targets\":[\"minecraft:stone\"],\"origin\":{\"x\":0,\"z\":0}}");
+        driveBounded(capSrv, cap, capSrv::handleWorldQuery);
+        assertEquals(503, cap.status, "a world_query cap expiry is the documented 503, never 500");
+        assertTrue(cap.bodyText().contains("\"timeout_ms\": 400"),
+                "the 503 names the 400 ms cap: " + cap.bodyText());
+        assertFalse(cap.bodyText().contains("internal_error"),
+                "the cap timeout must not be turned into the 500 body: " + cap.bodyText());
+
+        // The unexpected failure still answers 500 internal_error.
+        FakeExchange boom = new FakeExchange("POST", "{}");
+        server().worldQueryFailure(boom, new IllegalStateException("boom"));
+        assertEquals(500, boom.status, "unexpected failure → 500");
+        assertTrue(boom.bodyText().contains("internal_error"));
     }
 }
