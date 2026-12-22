@@ -742,6 +742,70 @@ public class WorldQueryGhostLoadTest {
     }
 
     @Test
+    void a_landed_read_examines_only_its_own_cube_columns_not_every_settled_cube() {
+        // Reviewer re-review (1291f20): the previous test only killed a
+        // behavioural mutant (holdsLanded removed). The old shape at 4735c83
+        // (iterate every built cube, holdLanded on each, KEEPING holdsLanded)
+        // is behaviourally identical to the landed-keyed loop: queueDepth is 1
+        // on both. This test tells the two shapes apart by counting holdsLanded
+        // calls: with many settled built cubes that hold no landed column, the
+        // built-iterating loop examines every built cube (N calls); the
+        // landed-keyed loop examines only the 6 vertical cubes of the landed
+        // column (at most 6 calls). Assertion: count <= 6 per landed column.
+        AtomicLong clock = new AtomicLong();
+        CountingGhost src = new CountingGhost();
+        GhostSource.ColumnStore cs = src.cs;
+        WorldQueryStore.ResumableBuilder stepper = (cube, budgetNs) -> {
+            int col = 0;
+            GhostSource.State st = cs.state(cube.cx() * 4 + col, cube.cz() * 4);
+            if (st.status() == GhostSource.Status.READY) {
+                for (int sy = 0; sy < 4; sy++) {
+                    SavedSections.ParsedSection p = null;
+                    for (SavedSections.ParsedSection q : st.sections()) if (q.y() == 4 + sy) p = q;
+                    cube.feedGhostSection(col * 16, 64 + sy * 16, 0, p == null ? null : p.labels(), p == null ? null : p.codes());
+                }
+            } else {
+                if (st.status() == GhostSource.Status.PENDING) cs.request(cube.cx() * 4 + col, cube.cz() * 4, cube.targets());
+                cube.markUnknownColumn(col, 0, 0);
+            }
+            for (int c = 0; c < 4; c++)
+                for (int r = 0; r < 4; r++) {
+                    if (c == col && r == 0) continue;
+                    for (int sy = 0; sy < 4; sy++) cube.feedSection(c * 16, 64 + sy * 16, r * 16, null, null, true);
+                }
+            return true;
+        };
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", null, stepper, clock::get);
+        // Eight built cubes at different chunk columns (x = 0, 64, 128, ... in
+        // block coords = cube cx 0,1,2,...). Each requests its own column 0
+        // (chunk (4*cx, 0)) and marks it unknown (never lands except chunk
+        // (0,0) below). Cube (0,1,0) is the one that holds chunk (0,0).
+        for (int c = 0; c < 8; c++) assertNull(store.cube(64 * c, 1, 0, targets()));
+        assertEquals(8, store.tickBuildNanos(50_000_000L), "eight cubes built");
+        assertTrue(store.pending(0, 1, 0, 64), "cube (0,1,0) pending: its column (0,0) unknown");
+        // Land only the read for chunk (0,0): the column-0 read of cube (0,1,0).
+        int i = -1;
+        synchronized (src.src.requested) {
+            for (int j = 0; j < src.src.requested.size(); j++)
+                if (src.src.requested.get(j)[0] == 0 && src.src.requested.get(j)[1] == 0) { i = j; break; }
+        }
+        assertTrue(i >= 0, "chunk (0,0) was requested");
+        src.src.land(i, savedChunk(0, 0, List.of(
+                new CompoundTag() {{ putByte("Y", (byte) 4); }},
+                new CompoundTag() {{ putByte("Y", (byte) 5); }},
+                new CompoundTag() {{ putByte("Y", (byte) 6); }},
+                new CompoundTag() {{ putByte("Y", (byte) 7); }})));
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (cs.state(0, 0).status() != GhostSource.Status.READY && System.nanoTime() < deadline) Thread.onSpinWait();
+        assertEquals(GhostSource.Status.READY, cs.state(0, 0).status(), "the saved read landed");
+        store.requeueUnknownCubes(src);
+        assertEquals(1, store.queueDepth(), "exactly one cube (the holder of chunk (0,0)) is re-queued");
+        assertTrue(store.holdsLandedCalls() <= 6,
+                "holdsLanded examined " + store.holdsLandedCalls()
+                        + " cubes for one landed column: the old built-iterating loop examines all 8 built cubes");
+    }
+
+    @Test
     void an_in_progress_cube_restarted_by_a_landed_read_starts_from_column_zero() {
         // Reviewer note (in-progress restart): the slice stepper kept its
         // cursor in a map keyed by the cube's position; when a landed read
@@ -769,6 +833,63 @@ public class WorldQueryGhostLoadTest {
         assertFalse(level.chunkNowCalls.isEmpty(), "the restarted cube feeds a column on its first slice");
         long[] first = level.chunkNowCalls.get(0);
         assertEquals(0L, first[0], "the restarted cube starts again at column 0 (chunk x=0), not the old cursor");
+    }
+
+    @Test
+    void a_landed_read_restarting_an_in_progress_cube_calls_the_stepper_restart_hook() {
+        // Reviewer note (non-blocking, same species): removing the
+        // `stepper.restart(old)` call in requeueUnknownCubes leaves GhostLoad
+        // green. The direct test above calls step.restart(cube) itself, so it
+        // never pins the CALL SITE. This store-driven test drives the real
+        // path: a cube cut off mid-build (in-progress, one column unknown),
+        // that column's saved read lands, requeueUnknownCubes restarts the
+        // cube, and the instrumented stepper records restart(...).
+        // Mutant: delete `if (stepper != null) stepper.restart(old);` -> the
+        // recorded restart list stays empty and this test reddens.
+        AtomicLong clock = new AtomicLong();
+        TestSource src = new TestSource();
+        GhostSource.ColumnStore cs = src.store();
+        java.util.List<CoarseCube> restarted = new java.util.ArrayList<>();
+        WorldQueryStore.ResumableBuilder stepper = new WorldQueryStore.ResumableBuilder() {
+            @Override public void restart(CoarseCube cube) { restarted.add(cube); }
+
+            @Override public boolean step(CoarseCube cube, long budgetNs) {
+                // Mark the column unknown (open read) and end the slice early:
+                // the cube is cut off mid-build, in progress.
+                GhostSource.State st = cs.state(1, 0);
+                if (st.status() == GhostSource.Status.PENDING) cs.request(1, 0, cube.targets());
+                cube.markUnknownColumn(1, 16, 0);
+                for (int c = 0; c < 4; c++)
+                    for (int r = 0; r < 4; r++) {
+                        if (c == 1 && r == 0) continue;
+                        for (int sy = 0; sy < 4; sy++) cube.feedSection(c * 16, 64 + sy * 16, r * 16, null, null, true);
+                    }
+                return false; // the slice ends: the cube stays in progress
+            }
+        };
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", null, stepper, clock::get);
+        assertNull(store.cube(0, 1, 0, targets()));
+        assertEquals(0, store.tickBuildNanos(50_000_000L), "the cube is cut off mid-build, in progress");
+        assertTrue(store.hasInProgress(), "the cube is in progress");
+        // Land the read for its unknown column (1,0) = chunk (17,0)? Column 1 of
+        // cube (0,1,0) is chunk x = 1, z = 0.
+        int i = -1;
+        synchronized (src.requested) {
+            for (int j = 0; j < src.requested.size(); j++)
+                if (src.requested.get(j)[0] == 1 && src.requested.get(j)[1] == 0) i = j;
+        }
+        assertTrue(i >= 0, "chunk (1,0) was requested by the in-progress build");
+        src.land(i, savedChunk(1, 0, List.of(
+                new CompoundTag() {{ putByte("Y", (byte) 4); }},
+                new CompoundTag() {{ putByte("Y", (byte) 5); }},
+                new CompoundTag() {{ putByte("Y", (byte) 6); }},
+                new CompoundTag() {{ putByte("Y", (byte) 7); }})));
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (cs.state(1, 0).status() != GhostSource.Status.READY && System.nanoTime() < deadline) Thread.onSpinWait();
+        assertEquals(GhostSource.Status.READY, cs.state(1, 0).status(), "the saved read landed");
+        WorldQueryStore.GhostSource drain = () -> cs.drainLanded();
+        store.requeueUnknownCubes(drain);
+        assertEquals(1, restarted.size(), "requeueUnknownCubes called stepper.restart on the restarted in-progress cube");
     }
 
     @Test

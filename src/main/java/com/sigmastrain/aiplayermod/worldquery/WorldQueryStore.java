@@ -299,6 +299,20 @@ public final class WorldQueryStore {
     public boolean hasPending() { return !queued.isEmpty(); }
     public int size() { return built.size(); }
 
+    /**
+     * Test seam: calls to holdsLanded during the last requeueUnknownCubes.
+     * Pins the O(landed) requeue: the cheap shape examines the 6 vertical
+     * cubes of each landed column (at most 6 per landed column); the old
+     * O(built x landed) shape (iterate every built cube, holdsLanded on it)
+     * examines every built cube. Count is per landed pair x built-cube or
+     * 6 x landed - the test asserts it stays at the landed bound even with
+     * many settled built cubes present (reviewer: behaviourally identical
+     * shapes cannot be told apart by queueDepth alone).
+     */
+    private int holdsLandedCalls;
+
+    public int holdsLandedCalls() { return holdsLandedCalls; }
+
     /** Total zlib bytes of the coarse masks currently held in this store. */
     public long maskBytes() {
         return builtBytes;
@@ -419,6 +433,7 @@ public final class WorldQueryStore {
     public void requeueUnknownCubes(GhostSource source) {
         int[] landed = source.drainLanded();
         if (landed == null || landed.length == 0) return;
+        holdsLandedCalls = 0;
         boolean changed = false;
         // Iterate the landed columns, not every built cube: each landed chunk
         // column (cx, cz) belongs to the cube column (cx >> 2, cz >> 2) and
@@ -452,7 +467,8 @@ public final class WorldQueryStore {
         if (changed) publish();
     }
 
-    private static boolean holdsLanded(Key k, CoarseCube cube, int[] landed) {
+    private boolean holdsLanded(Key k, CoarseCube cube, int[] landed) {
+        holdsLandedCalls++;
         for (int i = 0; i + 1 < landed.length; i += 2) {
             int col = landed[i] - k.cx() * 4;
             int row = landed[i + 1] - k.cz() * 4;
