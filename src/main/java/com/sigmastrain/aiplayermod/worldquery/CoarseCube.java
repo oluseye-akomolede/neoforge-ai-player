@@ -223,7 +223,6 @@ public final class CoarseCube {
         int cached = zlibBytesCache[t];
         if (cached <= 0) {
             cached = zlibSize(maskBytesPlain(t));
-            DEFLATES.incrementAndGet();
             zlibBytesCache[t] = cached;
         }
         return cached;
@@ -249,6 +248,7 @@ public final class CoarseCube {
 
     /** Raw-deflate (zlib) size of {@code plain}. */
     public static int zlibSize(byte[] plain) {
+        DEFLATES.incrementAndGet();
         Deflater d = new Deflater(Deflater.DEFAULT_COMPRESSION, false);
         try {
             d.setInput(plain);

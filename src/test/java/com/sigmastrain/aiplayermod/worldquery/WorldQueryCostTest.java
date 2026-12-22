@@ -143,6 +143,8 @@ class WorldQueryCostTest {
         // cell was read in each shell where the border cube repeated).
         WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
         world.put(5, 70, 5, OAK);       // ring 16
+        world.put(300, 70, 300, OAK);   // far out, only in the 512 shell: a walk that
+        // did not settle would read this cell in the last shell and report a hit there
         AtomicLong clock = new AtomicLong();
         WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
                 world::fillCube, clock::get, 8192);
@@ -200,7 +202,9 @@ class WorldQueryCostTest {
         // within d — never the whole shell.
         WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
         world.put(20, 70, 0, OAK);      // ~20 blocks out, in shell 32 from start 0
-        world.put(60, 70, 0, OAK);      // farther, same shell family
+        world.put(60, 70, 0, OAK);      // farther, same shell family (its own cell)
+        world.put(-60, 70, 0, OAK);     // another far hit cell in the same shell
+        world.put(0, 70, 60, OAK);      // and another
         AtomicLong clock = new AtomicLong();
         WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
                 world::fillCube, clock::get, 8192);
@@ -218,7 +222,7 @@ class WorldQueryCostTest {
         // cells containing the origin (minD2 0) and the cells spanning x=...20.
         // A whole 64-ring has 24 cubes × cells; reading every hit cell of every
         // shell at 94396a8 cost far more than this bound.
-        assertTrue(stats.blockReads() <= 4 * 512,
+        assertTrue(stats.blockReads() <= 512,
                 "nearest-first stop bounds the reads to the cells nearer than the hit: " + stats.blockReads());
     }
 
