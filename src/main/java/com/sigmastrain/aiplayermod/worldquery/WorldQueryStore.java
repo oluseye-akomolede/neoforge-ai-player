@@ -318,6 +318,22 @@ public final class WorldQueryStore {
     public int size() { return built.size(); }
 
     /**
+     * Built cubes that still read pending: waiting for an unknown chunk
+     * column's saved data ({@link Entry#staleUnknown}) or waiting for a queued
+     * rebuild ({@link Entry#rebuildPending}/{@link Entry#dirty}). Reported in
+     * the 5 s tick-accounting line as {@code pending_unknown}; O(built), called
+     * once per accounting flush, not per tick. Not part of the query path.
+     */
+    public int pendingUnknownCount() {
+        int n = 0;
+        if (inProgressCube != null && inProgressCube.hasUnknownColumns()) n++; // cut off mid-build on an unknown column
+        for (Entry e : built.values()) {
+            if (e.staleUnknown || e.rebuildPending || e.dirty || e.cube.hasUnknownColumns()) n++;
+        }
+        return n;
+    }
+
+    /**
      * Test seam: calls to holdsLanded during the last requeueUnknownCubes.
      * Pins the O(landed) requeue: the cheap shape examines the 6 vertical
      * cubes of each landed column (at most 6 per landed column); the old

@@ -720,4 +720,74 @@ class WorldQueryCostTest {
         svc.accountingLines().clear();
         svc.clearForTest();
     }
+
+    // ── Lead 22:16Z (a): the phase split of the accounting line ──
+
+    @Test
+    void the_accounting_line_splits_window_time_by_phase_and_the_phases_add_up() {
+        // The 8-arg accounting: drain (requeueUnknownCubes) + build (whole
+        // tickBuild, live excluded) + live (loaded-chunk feeds) + query (walk)
+        // + other = the window's total work; avg = total / active events. A
+        // tick (3 ms: 0.5 drain, 2.2 tickBuild of which 1.2 live → 1.0 build,
+        // other = 3.0 - 0.5 - 2.2 = 0.3) plus a 4 ms search walk.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        svc.accountingLines().clear();
+        long t0 = 8_000_000_000L;
+        svc.accWindowStartForTest(t0);
+        svc.recordTickAccounting(3_000_000L, 1, 0, 0, 500_000L, 2_200_000L, 1_200_000L, t0 + 1_000L);
+        svc.recordSearchAccounting(4_000_000L, 0, t0 + 2_000L);
+        svc.recordTickAccounting(0L, 0, 0, 0, 0L, 0L, 0L, t0 + WorldQueryService.ACCOUNTING_INTERVAL_NS);
+        assertEquals(1, svc.accountingLines().size());
+        WorldQueryService.Accounting a = svc.accountingLines().get(0);
+        assertEquals(500_000L, a.drainNs, "drain_ms is the requeueUnknownCubes time");
+        assertEquals(1_000_000L, a.buildNs, "build_ms excludes live (2.2 - 1.2)");
+        assertEquals(1_200_000L, a.liveNs, "live_ms is the loaded-chunk feed time");
+        assertEquals(4_000_000L, a.queryNs, "query_ms is the walk time");
+        assertEquals(300_000L, a.otherNs, "other_ms is the rest of the tick body (3.0 - 0.5 - 2.2)");
+        assertEquals(7_000_000L, a.drainNs + a.buildNs + a.liveNs + a.queryNs + a.otherNs,
+                "phases add up to the window's total work (0.5 + 1.0 + 1.2 + 4.0 + 0.3 = 7.0 ms)");
+        assertEquals(3_500_000L, a.avgNs, "avg_ms = total / active events (7.0 ms / 2)");
+        assertEquals(4_000_000L, a.maxNs, "max_ms is the walk (4 ms)");
+        svc.accountingLines().clear();
+        svc.clearForTest();
+    }
+
+    @Test
+    void an_unknown_column_cube_stays_pending_and_a_completed_read_leaves_nothing_in_flight() {
+        // Text fix (lead 22:16Z (a)): pending_unknown > 0 with ghost_in_flight
+        // bounded does NOT explain a stalled map; what does is that the cube
+        // stays pending (hasUnknownColumns) and is rebuilt whole on every
+        // landing. One cube whose 16 columns are all unloaded+not-ready requests
+        // 16 saved reads; the reads are in flight; when they complete ABSENT
+        // (never generated) the column stays unknown, nothing is in flight, and
+        // the cube is still pending.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        svc.accountingLines().clear();
+        long t0 = 10_000_000_000L;
+        svc.accWindowStartForTest(t0);
+        WorldQueryGhostLoadTest.TestSource ts = new WorldQueryGhostLoadTest.TestSource();
+        GhostSource.ColumnStore cs = ts.store();
+        WorldQueryGhostLoadTest.FakeColumnSource view = new WorldQueryGhostLoadTest.FakeColumnSource();
+        svc.putColumnStoreForTest("minecraft:overworld", cs);
+        WorldQueryStore store = svc.newStore("minecraft:overworld", view, cs, () -> 0L);
+        store.cube(0, 1, 0, new String[]{OAK});
+        svc.putStoreForTest("minecraft:overworld", store);
+        // Build the cube whole: a generous build budget lets the real stepper
+        // walk all 64 slots in one call (32 ms; the cube is the only one queued).
+        store.tickBuild(32);
+        assertEquals(16, ts.requested.size(), "all 16 unloaded columns requested a saved read");
+        assertEquals(16, WorldQueryService.ghostInFlightOf(cs), "the 16 reads are on the IO worker");
+        svc.recordTickAccounting(1_000_000L, 1, 0, 0, 0L, 1_000_000L, 0L, t0 + WorldQueryService.ACCOUNTING_INTERVAL_NS);
+        WorldQueryService.Accounting a = svc.accountingLines().get(0);
+        assertEquals(16, a.ghostInFlight, "ghost_in_flight counts the reads on the IO worker");
+        assertTrue(a.pendingUnknown >= 1, "the cube waiting on its unknown columns is pending_unknown");
+        // Complete every read with no saved data (ABSENT): no longer in flight.
+        for (var f : ts.futures) f.complete(java.util.Optional.empty());
+        assertEquals(0, WorldQueryService.ghostInFlightOf(cs), "completed reads (ABSENT) are not in flight");
+        assertTrue(store.pending(0, 1, 0, 512), "the cube still reads pending: never-generated columns stay unknown");
+        svc.accountingLines().clear();
+        svc.clearForTest();
+    }
 }

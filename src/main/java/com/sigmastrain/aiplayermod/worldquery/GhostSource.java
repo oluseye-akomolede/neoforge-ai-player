@@ -120,6 +120,17 @@ final class GhostSource {
         int pendingCount() { return pendingCount.get(); }
 
         /**
+         * Reads actually in flight on the IO worker (requested, not yet
+         * completed) — the tick line's {@code ghost_in_flight} (lead 22:16Z
+         * (a)). Unlike {@link #pendingCount()}, a never-generated column
+         * (ABSENT) drops out when its read completes: it is no longer a read,
+         * only an unknown mask.
+         */
+        private final AtomicInteger inFlight = new AtomicInteger();
+
+        int inFlightTotal() { return inFlight.get(); }
+
+        /**
          * Request the saved-data read of a column the build found unloaded and
          * not ready. The read runs off the server thread; nothing is waited
          * for here. A never-generated chunk returns {@code Optional.empty()}
@@ -130,6 +141,7 @@ final class GhostSource {
             AtomicColumn col = columns.computeIfAbsent(k, x -> new AtomicColumn());
             if (!col.requested.compareAndSet(false, true)) return; // already requested once
             pendingCount.incrementAndGet();
+            inFlight.incrementAndGet();
             String[] t = targets.clone();
             CompletableFuture<Optional<CompoundTag>> fut;
             try {
@@ -164,6 +176,7 @@ final class GhostSource {
                 }
             }
             col.state = s;
+            inFlight.decrementAndGet();
             if (failed) {
                 // A failed read leaves the column unknown (PENDING, never created). It
                 // is not re-requested (requested flag stays set) and nothing landed, but
@@ -207,6 +220,7 @@ final class GhostSource {
             columns.clear();
             landed.clear();
             pendingCount.set(0);
+            inFlight.set(0);
         }
 
         private static long key(int cx, int cz) {

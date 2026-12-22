@@ -52,6 +52,9 @@ public final class WorldQueryService {
     /** Live chunk columns fed by the steppers since the last tick accounting read (lead 17:54Z (b)). */
     private final java.util.concurrent.atomic.AtomicInteger liveColumnsRead = new java.util.concurrent.atomic.AtomicInteger();
 
+    /** Nanoseconds the steppers spent inside loaded-chunk section feeds since the last tick read (lead 22:16Z (a)). */
+    private final java.util.concurrent.atomic.AtomicLong liveColumnsReadNs = new java.util.concurrent.atomic.AtomicLong();
+
     private WorldQueryService() {}
 
     public static synchronized WorldQueryService get() {
@@ -88,6 +91,19 @@ public final class WorldQueryService {
     private long accMaxNs;
     private int accCubesBuilt;
     private int accColumnsRead;
+    // Phase split of the server-thread time in the window (lead 22:16Z (a)):
+    // ghost landing/drain (requeueUnknownCubes), build (tickBuild minus live
+    // reads), live reads (loaded-chunk section feeds inside the stepper),
+    // query answer (the walk, queryStore), and other (the rest of the tick
+    // body: the store loop, the counter drain). They add up to the tick time
+    // plus the walk time; build excludes live.
+    private long accDrainNs;
+    private long accBuildNs;
+    private long accLiveNs;
+    private long accQueryNs;
+    private long accOtherNs;
+    private int accPendingUnknown;
+    private int accGhostInFlight;
 
     /** One accounting line's numbers; the sink is the logger in production and a test recorder in tests. */
     static final class Accounting {
@@ -98,6 +114,13 @@ public final class WorldQueryService {
         int cubesBuilt;
         int columnsRead;
         int pending;
+        long drainNs;
+        long buildNs;
+        long liveNs;
+        long queryNs;
+        long otherNs;
+        int pendingUnknown;
+        int ghostInFlight;
     }
 
     private final java.util.List<Accounting> accountingLog = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -116,8 +139,27 @@ public final class WorldQueryService {
      * in the line, it does not make a tick active).
      */
     void recordTickAccounting(long elapsedNs, int cubesBuiltDelta, int columnsReadDelta, int pending, long nowNs) {
+        recordTickAccounting(elapsedNs, cubesBuiltDelta, columnsReadDelta, pending, 0L, elapsedNs, 0L, nowNs);
+    }
+
+    /**
+     * Record one server tick's worldquery work with its phase split (lead
+     * 22:16Z (a)): {@code drainNs} is the ghost landing/drain
+     * ({@code requeueUnknownCubes}), {@code buildNs} the whole
+     * {@code tickBuild} call and {@code liveNs} the loaded-chunk section feeds
+     * inside it (build excludes live in the line); {@code otherNs} is the rest
+     * of the tick body ({@code elapsedNs} minus drain and build).
+     */
+    void recordTickAccounting(long elapsedNs, int cubesBuiltDelta, int columnsReadDelta, int pending,
+                              long drainNs, long buildNs, long liveNs, long nowNs) {
         if (cubesBuiltDelta > 0 || columnsReadDelta > 0) {
             accumulateAccounting(elapsedNs, cubesBuiltDelta, columnsReadDelta);
+            long live = Math.max(0L, Math.min(liveNs, buildNs));
+            accDrainNs += Math.max(0L, drainNs);
+            accBuildNs += Math.max(0L, buildNs - live);
+            accLiveNs += live;
+            long other = elapsedNs - Math.max(0L, drainNs) - Math.max(0L, buildNs);
+            if (other > 0) accOtherNs += other;
         }
         flushAccounting(pending, nowNs);
     }
@@ -127,10 +169,12 @@ public final class WorldQueryService {
      * walk inside {@code dispatchWorldQuery}): one active event in the same
      * 5 s window, so a query tick that spent 90 ms in the walk shows up in
      * max_ms even when the tick built nothing. Pending is the store's queue
-     * depth at the walk (0 when the store is absent).
+     * depth at the walk (0 when the store is absent). The walk's wall time is
+     * the query-answer phase.
      */
     void recordSearchAccounting(long elapsedNs, int pending, long nowNs) {
         accumulateAccounting(elapsedNs, 0, 0);
+        if (elapsedNs > 0) accQueryNs += elapsedNs;
         flushAccounting(pending, nowNs);
     }
 
@@ -155,9 +199,19 @@ public final class WorldQueryService {
                 a.cubesBuilt = accCubesBuilt;
                 a.columnsRead = accColumnsRead;
                 a.pending = pending;
+                a.drainNs = accDrainNs;
+                a.buildNs = accBuildNs;
+                a.liveNs = accLiveNs;
+                a.queryNs = accQueryNs;
+                a.otherNs = accOtherNs;
+                a.pendingUnknown = pendingUnknownTotal();
+                a.ghostInFlight = ghostInFlightTotal();
                 accountingLog.add(a);
-                LOGGER.info("world_query tick accounting: active_ticks={} avg_ms={} max_ms={} cubes_built={} columns_read={} pending={}",
-                        a.activeTicks, a.avgNs / 1_000_000.0, a.maxNs / 1_000_000.0, a.cubesBuilt, a.columnsRead, a.pending);
+                LOGGER.info("world_query tick accounting: active_ticks={} avg_ms={} max_ms={} drain_ms={} build_ms={} live_ms={} query_ms={} other_ms={} cubes_built={} columns_read={} pending={} pending_unknown={} ghost_in_flight={}",
+                        a.activeTicks, a.avgNs / 1_000_000.0, a.maxNs / 1_000_000.0,
+                        a.drainNs / 1_000_000.0, a.buildNs / 1_000_000.0, a.liveNs / 1_000_000.0,
+                        a.queryNs / 1_000_000.0, a.otherNs / 1_000_000.0,
+                        a.cubesBuilt, a.columnsRead, a.pending, a.pendingUnknown, a.ghostInFlight);
                 if (accountingLog.size() > 64) accountingLog.remove(0);
             }
             accWindowStart = nowNs;
@@ -166,8 +220,30 @@ public final class WorldQueryService {
             accMaxNs = 0;
             accCubesBuilt = 0;
             accColumnsRead = 0;
+            accDrainNs = 0;
+            accBuildNs = 0;
+            accLiveNs = 0;
+            accQueryNs = 0;
+            accOtherNs = 0;
         }
     }
+
+    /** Built cubes parked on an unknown column (stale-unknown or built with unknown columns), all stores. */
+    private int pendingUnknownTotal() {
+        int n = 0;
+        for (WorldQueryStore s : stores.values()) n += s.pendingUnknownCount();
+        return n;
+    }
+
+    /** Saved-column reads in flight off the server thread, all column stores (requested, not yet completed). */
+    private int ghostInFlightTotal() {
+        int n = 0;
+        for (GhostSource.ColumnStore cs : columnStores.values()) n += cs.inFlightTotal();
+        return n;
+    }
+
+    /** Ghost reads actually in flight on the IO worker (test seam; the line reports {@link #ghostInFlightTotal}). */
+    static int ghostInFlightOf(GhostSource.ColumnStore cs) { return cs.inFlightTotal(); }
 
 
     /** Per-dimension ghost column stores (saved-NBT reads, task 3.2). */
@@ -195,7 +271,7 @@ public final class WorldQueryService {
                              WorldQueryStore.Clock clock) {
         return new WorldQueryStore(key,
                 WorldQueryService.columnsFor(view),
-                WorldQueryService.stepperFor(view, colStore, null, liveColumnsReadSink()),
+                WorldQueryService.stepperFor(view, colStore, null, liveColumnsReadSink(), liveColumnsReadNsSink()),
                 clock);
     }
 
@@ -205,6 +281,13 @@ public final class WorldQueryService {
      * accounting line drains into {@code columns_read}.
      */
     java.util.function.IntConsumer liveColumnsReadSink() { return liveColumnsRead::addAndGet; }
+
+    /**
+     * The production live-read time sink: nanoseconds the stepper spent inside
+     * loaded-chunk section feeds since the last tick, drained into the tick
+     * accounting line's {@code live_ms}.
+     */
+    java.util.function.LongConsumer liveColumnsReadNsSink() { return liveColumnsReadNs::addAndGet; }
 
     /**
      * The sink the stepper a store was built with reports live columns to
@@ -219,9 +302,17 @@ public final class WorldQueryService {
         return null;
     }
 
-    /** A stepper that knows the live-column sink it was built with. */
+    /** The live-read time sink of a store's stepper (null when built without one). */
+    static java.util.function.LongConsumer liveReadNsOf(WorldQueryStore store) {
+        WorldQueryStore.ResumableBuilder st = store.stepperForTest();
+        if (st instanceof SinkAware) return ((SinkAware) st).liveReadNs();
+        return null;
+    }
+
+    /** A stepper that knows the live-column sinks it was built with. */
     interface SinkAware {
         java.util.function.IntConsumer sink();
+        default java.util.function.LongConsumer liveReadNs() { return null; }
     }
 
     /**
@@ -434,26 +525,42 @@ public final class WorldQueryService {
     static WorldQueryStore.ResumableBuilder stepperFor(ColumnSource level, GhostSource.ColumnStore colStore,
                                                         CoarseQuery.Ticker ticker,
                                                         java.util.function.IntConsumer onColumnsRead) {
-        final CoarseQuery.Ticker clock = ticker != null ? ticker : System::nanoTime;
-        return new Stepper(level, colStore, clock, onColumnsRead);
+        return stepperFor(level, colStore, ticker, onColumnsRead, null);
     }
 
-    /** The production stepper: feeds section slots under the tick budget, knows its live-column sink. */
+    /**
+     * As above, also reporting the nanoseconds spent in loaded-chunk section
+     * feeds ({@code onLiveNs}, one value per step, summed over the step's
+     * live slots): the tick accounting line's {@code live_ms} (lead 22:16Z (a)).
+     */
+    static WorldQueryStore.ResumableBuilder stepperFor(ColumnSource level, GhostSource.ColumnStore colStore,
+                                                        CoarseQuery.Ticker ticker,
+                                                        java.util.function.IntConsumer onColumnsRead,
+                                                        java.util.function.LongConsumer onLiveNs) {
+        final CoarseQuery.Ticker clock = ticker != null ? ticker : System::nanoTime;
+        return new Stepper(level, colStore, clock, onColumnsRead, onLiveNs);
+    }
+
+    /** The production stepper: feeds section slots under the tick budget, knows its live-column sinks. */
     private static final class Stepper implements WorldQueryStore.ResumableBuilder, SinkAware {
         private final ColumnSource level;
         private final GhostSource.ColumnStore colStore;
         private final CoarseQuery.Ticker clock;
         private final java.util.function.IntConsumer onColumnsRead;
+        private final java.util.function.LongConsumer onLiveNs;
 
         Stepper(ColumnSource level, GhostSource.ColumnStore colStore, CoarseQuery.Ticker clock,
-                java.util.function.IntConsumer onColumnsRead) {
+                java.util.function.IntConsumer onColumnsRead, java.util.function.LongConsumer onLiveNs) {
             this.level = level;
             this.colStore = colStore;
             this.clock = clock;
             this.onColumnsRead = onColumnsRead;
+            this.onLiveNs = onLiveNs;
         }
 
         @Override public java.util.function.IntConsumer sink() { return onColumnsRead; }
+
+        @Override public java.util.function.LongConsumer liveReadNs() { return onLiveNs; }
 
             // Per-cube slice cursors, keyed by the cube instance: a restarted
             // cube is a fresh instance and must start from column 0. Keyed by
@@ -476,17 +583,25 @@ public final class WorldQueryService {
                 int next = cursor.getOrDefault(cube, 0);
                 if (next >= 64) next = 0;
                 int columnsRead = 0;
+                long liveNs = 0;
                 while (next < 64) {
                     if (next > 0 && clock.nanoTime() - start >= budgetNs) {
                         cursor.put(cube, next);
                         if (columnsRead > 0 && onColumnsRead != null) onColumnsRead.accept(columnsRead);
+                        if (liveNs > 0 && onLiveNs != null) onLiveNs.accept(liveNs);
                         return false;
                     }
-                    if (feedOneSectionSlot(level, cube, next >> 2, next & 3, colStore) && (next & 3) == 0) columnsRead++;
+                    long slotStart = clock.nanoTime();
+                    boolean live = feedOneSectionSlot(level, cube, next >> 2, next & 3, colStore);
+                    if (live) {
+                        liveNs += clock.nanoTime() - slotStart;
+                        if ((next & 3) == 0) columnsRead++;
+                    }
                     next++;
                 }
                 cursor.remove(cube);
                 if (columnsRead > 0 && onColumnsRead != null) onColumnsRead.accept(columnsRead);
+                if (liveNs > 0 && onLiveNs != null) onLiveNs.accept(liveNs);
                 return true;
         }
     }
@@ -722,30 +837,42 @@ public final class WorldQueryService {
         int cubesBuiltThisTick = 0;
         int columnsReadThisTick = 0;
         int pending = 0;
+        long drainNs = 0, buildNs = 0;
         for (Map.Entry<String, WorldQueryStore> e : stores.entrySet()) {
             WorldQueryStore store = e.getValue();
             // A saved-data read that landed since the last tick re-queues the
             // cubes holding an unknown column (task 3.2): the cube is rebuilt
             // with the ghost feed and stops being pending for that column.
             GhostSource.ColumnStore colStore = columnStores.get(e.getKey());
-            if (colStore != null) store.requeueUnknownCubes(colStore);
+            if (colStore != null) {
+                long d0 = System.nanoTime();
+                store.requeueUnknownCubes(colStore);
+                drainNs += System.nanoTime() - d0;
+            }
             if (store.queueDepth() == 0) continue;
             if (!hasLevel.test(net.minecraft.resources.ResourceKey.create(
                     net.minecraft.core.registries.Registries.DIMENSION,
                     net.minecraft.resources.ResourceLocation.tryParse(e.getKey())))) {
                 continue;
             }
+            long b0 = System.nanoTime();
             int built = store.tickBuild(Math.max(1, (int) Math.round(BUILD_MS_PER_TICK)));
+            buildNs += System.nanoTime() - b0;
             cubesBuiltThisTick += built;
             pending += store.queueDepth();
         }
         long elapsed = System.nanoTime() - workStart;
         columnsReadThisTick = liveColumnsRead.getAndSet(0);
-        recordTickAccounting(elapsed, cubesBuiltThisTick, columnsReadThisTick, pending, System.nanoTime());
+        long liveNs = liveColumnsReadNs.getAndSet(0);
+        recordTickAccounting(elapsed, cubesBuiltThisTick, columnsReadThisTick, pending,
+                drainNs, buildNs, liveNs, System.nanoTime());
     }
 
     /** Test seam: a store under its dimension key, as the route/build path registers it. */
     void putStoreForTest(String dimKey, WorldQueryStore store) { stores.put(dimKey, store); }
+
+    /** Test seam: a dimension's ghost column store, as the production level factory registers it. */
+    void putColumnStoreForTest(String dimKey, GhostSource.ColumnStore cs) { columnStores.put(dimKey, cs); }
 
 
 
