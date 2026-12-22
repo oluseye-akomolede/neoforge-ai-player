@@ -30,9 +30,19 @@ public final class CoarseQuery {
     /** One fine hit confirmed by the live block states. */
     public record Hit(int x, int y, int z, double dist, int shell) {}
 
-    /** One shell's answer for one target. */
+    /**
+     * One shell's answer for one target. {@code neverGenerated} is the number
+     * of cubes in the shell whose columns were never generated (no saved data):
+     * finished-and-empty, counted for the caller but not pending.
+     */
     public record ShellHit(int radius, Hit nearest, int hits, int unloaded, int unloadedMixed,
-                           long bytes, int ms, boolean built, boolean pending) {}
+                           long bytes, int ms, boolean built, boolean pending, int neverGenerated) {
+        /** Back-compat constructor without the never-generated count. */
+        public ShellHit(int radius, Hit nearest, int hits, int unloaded, int unloadedMixed,
+                        long bytes, int ms, boolean built, boolean pending) {
+            this(radius, nearest, hits, unloaded, unloadedMixed, bytes, ms, built, pending, 0);
+        }
+    }
 
     /** One target's whole answer. */
     public record TargetResult(String target, Hit nearest, int firstShell, int hits,
@@ -256,6 +266,7 @@ public final class CoarseQuery {
             List<CoarseCube> cubes = new ArrayList<>(ring.size());
             int unloaded = 0;
             int unloadedMixed = 0;
+            int neverGenerated = 0;
             for (int[] c : ring) {
                 if (boundNs > 0 && clock.nanoTime() - t0 >= boundNs) {
                     cutOff = true;
@@ -269,7 +280,15 @@ public final class CoarseQuery {
                     continue;
                 }
                 if (cube.noneLoaded()) {
-                    unloaded++;
+                    // A cube whose columns were never generated (no saved data)
+                    // is finished-and-empty world: it does not hold the shell
+                    // pending and is counted as never_generated, not unloaded
+                    // (unloaded is "may hold data not yet read").
+                    if (cube.neverGeneratedCount() > 0) {
+                        neverGenerated++;
+                    } else {
+                        unloaded++;
+                    }
                     continue;
                 }
                 if (cube.mixed()) {
@@ -289,7 +308,7 @@ public final class CoarseQuery {
                 if (shellPending) anyPending = true;
                 for (int t = 0; t < n; t++) {
                     shellList[t].add(new ShellHit(s, null, 0, unloaded, unloadedMixed,
-                            0, 0, false, true));
+                            0, 0, false, true, neverGenerated));
                 }
                 prev = s;
                 if (cutOff) break;
@@ -363,7 +382,7 @@ public final class CoarseQuery {
             for (int t = 0; t < n; t++) {
                 Hit hit = shellNearest[t];
                 shellList[t].add(new ShellHit(s, hit, shellHits[t], unloaded, unloadedMixed,
-                        shellBytes, (int) shellMs, !cutOff, false));
+                        shellBytes, (int) shellMs, !cutOff, false, neverGenerated));
                 totalHits[t] += shellHits[t];
                 if (hit != null && overall[t] == null) {
                     overall[t] = hit;

@@ -58,6 +58,7 @@ public final class WorldQueryJson {
         JsonArray shells = new JsonArray();
         int shellUnloaded = 0;
         int shellUnloadedMixed = 0;
+        int shellNeverGenerated = 0;
         int last = tr.shells().isEmpty() ? -1 : tr.shells().get(tr.shells().size() - 1).radius();
         for (CoarseQuery.ShellHit sh : tr.shells()) {
             JsonObject s = new JsonObject();
@@ -66,6 +67,7 @@ public final class WorldQueryJson {
                 s.add("nearest", JsonNull.INSTANCE);
                 s.addProperty("hits", 0);
                 s.addProperty("unloaded", sh.unloaded());
+                if (sh.neverGenerated() > 0) s.addProperty("never_generated", sh.neverGenerated());
                 s.addProperty("bytes", 0);
                 s.addProperty("ms", 0);
                 s.addProperty("built", false);
@@ -86,12 +88,14 @@ public final class WorldQueryJson {
             s.addProperty("hits", sh.hits());
             s.addProperty("unloaded", sh.unloaded());
             if (sh.unloadedMixed() > 0) s.addProperty("unloaded_mixed", sh.unloadedMixed());
+            if (sh.neverGenerated() > 0) s.addProperty("never_generated", sh.neverGenerated());
             s.addProperty("bytes", sh.bytes());
             s.addProperty("ms", sh.ms());
             s.addProperty("built", true);
             if (sh.radius() == last) {
                 shellUnloaded += sh.unloaded();
                 shellUnloadedMixed += sh.unloadedMixed();
+                shellNeverGenerated += sh.neverGenerated();
             }
             shells.add(s);
         }
@@ -99,6 +103,7 @@ public final class WorldQueryJson {
         // ring.unloaded is the last (widest) shell's unloaded count: the whole extent.
         o.addProperty("ring.unloaded", shellUnloaded);
         if (shellUnloadedMixed > 0) o.addProperty("ring.unloaded_mixed", shellUnloadedMixed);
+        if (shellNeverGenerated > 0) o.addProperty("ring.never_generated", shellNeverGenerated);
         o.addProperty("built", tr.built());
         return o;
     }

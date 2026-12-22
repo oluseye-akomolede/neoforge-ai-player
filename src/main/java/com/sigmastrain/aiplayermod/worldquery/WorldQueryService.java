@@ -341,10 +341,21 @@ public final class WorldQueryService {
             feedGhostColumn(cube, wx0, cubeY0, wz0, st.sections());
             return;
         }
-        if (st.status() == GhostSource.Status.PENDING) colStore.request(chunkX, chunkZ, cube.targets());
-        // PENDING: the read is open (a rebuild can still resolve it).
-        // ABSENT: never generated, settled (pending for the query, stable).
-        cube.markUnknownColumn(row * CoarseCube.COLUMNS + col, wx0, wz0); // ci = colZ * 4 + colX (B1)
+        if (st.status() == GhostSource.Status.PENDING) {
+            colStore.request(chunkX, chunkZ, cube.targets());
+            // PENDING: the read is open (a rebuild can still resolve it).
+            cube.markUnknownColumn(row * CoarseCube.COLUMNS + col, wx0, wz0); // ci = colZ * 4 + colX (B1)
+            return;
+        }
+        if (st.status() == GhostSource.Status.ABSENT) {
+            // ABSENT: never generated, finished-and-empty (settled, not pending),
+            // counted per shell as never_generated; nothing is created for it.
+            cube.markNeverGenerated(row * CoarseCube.COLUMNS + col, wx0, wz0);
+            return;
+        }
+        // An error status (unreadable/malformed) is treated as unknown: the read
+        // stays pending forever, never created.
+        cube.markUnknownColumn(row * CoarseCube.COLUMNS + col, wx0, wz0);
     }
 
     /** Feed the 4 sections of one chunk column from the loaded chunk (no loading getter). */

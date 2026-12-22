@@ -199,11 +199,12 @@ public class WorldQueryGhostLoadTest {
         src.land(i, savedChunk(1, 0, List.of(section(4, new String[]{STONE, OAK}, oneAt(pos(3, 6, 7), 0, 1)))));
 
         // Next slice: the READY column is fed from saved data (ghost bit at (19,70,7)),
-        // the never-generated columns stay unknown, and the cube is still pending.
+        // the other 15 columns' reads are still open (PENDING: unknown), so the cube
+        // stays pending for them.
         assertTrue(step.step(cube, 50_000_000L));
         assertEquals(1, cube.ghostCount(), "the saved column became a ghost column");
-        assertEquals(15, cube.unknownCount(), "the 15 never-generated columns stay unknown");
-        assertTrue(cube.hasUnknownColumns(), "cube stays pending for its unknown columns");
+        assertEquals(15, cube.unknownCount(), "the 15 unread columns stay unknown (their reads are open)");
+        assertTrue(cube.hasUnknownColumns(), "cube stays pending for its unread columns");
         int cell = ((19 >> 3) << 6) | ((7 >> 3) << 3) | ((70 - 64) >> 3);
         assertTrue(cube.hasBit(0, cell), "saved oak set the coarse bit");
         assertEquals(0, cube.loadedColumns(), "no loaded column was read");
@@ -376,9 +377,9 @@ public class WorldQueryGhostLoadTest {
         // Lead 15:03Z, "the index never completed": a built cube with an unknown column
         // that the ghost source answered ABSENT (never generated, nothing to read) was
         // re-queued by every cube() call and every requeueUnknownCubes tick, so the
-        // builder rebuilt it forever (2 ms/tick spin, queue never drained). It stays
-        // pending (authored rule: an ungenerated chunk is unknown), but it is not
-        // queued again until a read lands for one of its columns.
+        // builder rebuilt it forever (2 ms/tick spin, queue never drained). Under the
+        // lead's design call (spec "A never-generated chunk is finished-and-empty, never
+        // created") the column settles: the cube is not pending and never queued again.
         // Mutant: re-queue whenever hasUnknownColumns() -> queueDepth becomes 1.
         AtomicLong clock = new AtomicLong();
         TestSource src = new TestSource();
@@ -391,8 +392,10 @@ public class WorldQueryGhostLoadTest {
                     for (SavedSections.ParsedSection q : st.sections()) if (q.y() == 4 + sy) p = q;
                     cube.feedGhostSection(0, 64 + sy * 16, 0, p == null ? null : p.labels(), p == null ? null : p.codes());
                 }
+            } else if (st.status() == GhostSource.Status.ABSENT) {
+                cube.markNeverGenerated(0, 0, 0);
             } else {
-                if (st.status() == GhostSource.Status.PENDING) cs.request(0, 0, cube.targets());
+                cs.request(0, 0, cube.targets());
                 cube.markUnknownColumn(0, 0, 0);
             }
             for (int col = 0; col < 4; col++)
@@ -406,19 +409,21 @@ public class WorldQueryGhostLoadTest {
         assertNull(store.cube(0, 1, 0, targets()), "not built yet: the query queues the cube");
         assertEquals(1, store.tickBuildNanos(50_000_000), "built once, requesting the one saved read");
         assertTrue(store.pending(0, 1, 0, 64), "the unknown column keeps the cube pending");
-        // The read lands as "no such chunk": never generated, nothing to read, nothing created.
+        // The read lands as "no such chunk": never generated, finished-and-empty, nothing created.
         src.land(0, null);
         long deadline = System.nanoTime() + 2_000_000_000L;
         while (cs.state(0, 0).status() == GhostSource.Status.PENDING && System.nanoTime() < deadline) Thread.onSpinWait();
         assertEquals(GhostSource.Status.ABSENT, cs.state(0, 0).status(), "never generated: no saved data");
-        // Drain the landing, rebuild once with the settled unknown column, then hammer the
+        // Drain the landing, rebuild once with the settled column, then hammer the
         // query path: nothing new landed, so nothing may be queued again.
         store.requeueUnknownCubes(cs);
         assertEquals(1, store.queueDepth(), "the landing re-queues the cube for one rebuild");
         assertEquals(1, store.tickBuildNanos(50_000_000), "rebuilt with the settled column");
-        assertTrue(store.pending(0, 1, 0, 64), "still pending: never generated stays unknown");
+        assertFalse(store.pending(0, 1, 0, 64), "settled: never generated is finished-and-empty");
+        assertNotNull(store.cube(0, 1, 0, targets()), "the cube is built and served");
+        assertEquals(1, store.cube(0, 1, 0, targets()).neverGeneratedCount(), "the column is counted never generated");
         for (int i = 0; i < 50; i++) {
-            assertNull(store.cube(0, 1, 0, targets()), "pending, not re-queued");
+            assertNotNull(store.cube(0, 1, 0, targets()), "settled, not re-queued");
             store.requeueUnknownCubes(cs);
         }
         assertEquals(0, store.queueDepth(), "no spin: nothing landed, the cube is not queued again");
@@ -987,5 +992,94 @@ public class WorldQueryGhostLoadTest {
             assertTrue(sh.unloaded() > 0, "radius " + radius + ": ghost columns count unloaded, never absent");
             assertEquals(0, sh.unloadedMixed(), "radius " + radius + ": no loaded column in the first shell");
         }
+    }
+
+    // ── Lead 17:54Z design call (d): never generated is finished-and-empty ──
+
+    @Test
+    void a_never_generated_column_settles_the_cube_and_is_counted_per_shell() {
+        // Lead design call: a column with no saved data (never generated) is
+        // finished-and-empty for the query, not pending. Before this change the
+        // cube stayed pending for it, so a query over a partly generated world
+        // never settled. The shell now reports how many of its cubes were
+        // never-generated (never_generated).
+        AtomicLong clock = new AtomicLong();
+        TestSource src = new TestSource();
+        GhostSource.ColumnStore cs = src.store();
+        FakeColumnSource level = new FakeColumnSource();
+        WorldQueryStore.ResumableBuilder step = WorldQueryService.stepperFor(level, cs);
+        CoarseCube cube = CoarseCube.create(0, 1, 0, targets());
+        assertTrue(step.step(cube, 50_000_000L), "first slice requests the saved reads");
+        assertEquals(16, cube.unknownCount(), "every column is unread: unknown");
+        // Every saved read lands as "no such chunk": never generated, nothing created.
+        for (int i = 0; i < src.requested.size(); i++) src.land(i, null);
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (cs.pendingCount() > 0 && System.nanoTime() < deadline) Thread.onSpinWait();
+        assertTrue(step.step(cube, 50_000_000L));
+        assertEquals(0, cube.unknownCount(), "never-generated columns are not unknown");
+        assertFalse(cube.hasUnknownColumns(), "the cube is settled, not pending");
+        assertEquals(16, cube.neverGeneratedCount(), "all 16 columns are never generated");
+
+        // Serve the settled never-generated cube for the whole first ring.
+        CoarseQuery.Answer ans = CoarseQuery.run(16, 70, 0, targets(),
+                (cx, cy, cz, t) -> cube,
+                (x, y, z, t) -> false, (cx, cy, cz, s) -> false, 0L, null, null);
+        CoarseQuery.TargetResult tr = ans.targets().get(OAK);
+        assertTrue(tr.built(), "the shell is complete: never-generated columns are settled");
+        assertNull(tr.nearest(), "no hit in a never-generated world");
+        CoarseQuery.ShellHit sh = tr.shells().get(0);
+        assertTrue(sh.neverGenerated() >= 1, "the never-generated cube is counted in the shell, got " + sh.neverGenerated());
+        assertFalse(sh.pending(), "the shell is not pending");
+    }
+
+    @Test
+    void an_absent_target_over_a_partly_generated_world_settles_with_nearest_null_and_index_pending_zero() {
+        // The "index never completes" case: every saved read lands as
+        // never-generated (absent/null). After they land and the cube is
+        // rebuilt, the cube is settled (store.pending false) and the query
+        // answers built=true, nearest=null, pendingAny=false — so a caller can
+        // answer 200 absent instead of waiting until the 400 ms cap.
+        AtomicLong clock = new AtomicLong();
+        TestSource src = new TestSource();
+        GhostSource.ColumnStore cs = src.store();
+        FakeColumnSource level = new FakeColumnSource();
+        WorldQueryStore.ResumableBuilder step = WorldQueryService.stepperFor(level, cs);
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", null, step, clock::get);
+        String[] ts = targets();
+        assertNull(store.cube(0, 1, 0, ts), "the query queues the cube");
+        // Tick the builder; requests are made; none has landed yet.
+        for (int i = 0; i < 20 && store.hasPending(); i++) {
+            store.tickBuildNanos(50_000_000L);
+            store.requeueUnknownCubes(cs);
+        }
+        // Every read has now been requested. Land them all as empty (never generated).
+        int n;
+        synchronized (src.requested) { n = src.requested.size(); }
+        for (int i = 0; i < n; i++) src.land(i, null);
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (cs.pendingCount() > 0 && System.nanoTime() < deadline) Thread.onSpinWait();
+        // Settle the whole 32 box: answer every read as never generated and
+        // tick/requeue until no cube is pending and no shell is unanswered.
+        CoarseQuery.Answer ans = null;
+        int guard = 0;
+        while (guard++ < 4000) {
+            ans = CoarseQuery.run(0, 0, 32, ts,
+                    (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                    (x, y, z, t) -> false, store::pending, 0L, null, null);
+            if (ans.targets().get(OAK).built()) break;
+            store.requeueUnknownCubes(cs);
+            store.tickBuildNanos(5_000_000L);
+            synchronized (src.requested) { n = src.requested.size(); }
+            for (int i = 0; i < n; i++) src.land(i, null); // completing twice is harmless
+            deadline = System.nanoTime() + 2_000_000_000L;
+            while (cs.pendingCount() > 0 && System.nanoTime() < deadline) Thread.onSpinWait();
+        }
+        assertFalse(store.pending(0, 1, 0, 64), "the cube settled: never-generated columns are finished-and-empty");
+        assertFalse(store.hasPending(), "the index pending count is 0");
+        CoarseQuery.TargetResult tr = ans.targets().get(OAK);
+        assertTrue(tr.built(), "absent over a never-generated world is a complete answer");
+        assertNull(tr.nearest(), "nearest null: none found");
+        assertFalse(ans.pendingAny(), "no shell is pending: nothing to wait for");
+        assertFalse(ans.cutOff(), "not cut off by the bound");
     }
 }

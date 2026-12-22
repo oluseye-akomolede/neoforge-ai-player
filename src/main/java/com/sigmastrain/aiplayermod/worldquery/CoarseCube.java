@@ -44,13 +44,19 @@ public final class CoarseCube {
      */
     private final boolean[] ghostColumn = new boolean[COLUMNS * COLUMNS];
     /**
-     * Columns that are unloaded and have no usable saved data (still being
-     * read, or never generated): the cube stays pending for that column and
-     * nothing is created for it (spec "never-generated chunk is unknown").
-     * Only the ghost-loading builder sets this; a plain unloaded feed leaves
-     * it false (existing unloaded semantics, counted unloaded only).
+     * Columns that are unloaded and whose saved-data read is still open: the
+     * cube stays pending for that column and nothing is created for it. Only
+     * the ghost-loading builder sets this; a plain unloaded feed leaves it
+     * false (existing unloaded semantics, counted unloaded only).
      */
     private final boolean[] unknownColumn = new boolean[COLUMNS * COLUMNS];
+    /**
+     * Columns that are unloaded and have no saved data (never generated): the
+     * column is finished-and-empty for the query (spec "A never-generated chunk
+     * is finished-and-empty, never created"): it does not hold the cube
+     * pending, and the count is reported per shell as {@code never_generated}.
+     */
+    private final boolean[] neverGenerated = new boolean[COLUMNS * COLUMNS];
 
     private CoarseCube(int cx, int cy, int cz, String[] targets) {
         this.cx = cx;
@@ -129,6 +135,7 @@ public final class CoarseCube {
             if (!ghostColumn[ci]) {
                 ghostColumn[ci] = true;
                 unknownColumn[ci] = false; // saved data answered this column
+                neverGenerated[ci] = false;
             }
         }
         if (palette == null || palette.length == 0 || index == null || index.length == 0) return;
@@ -137,8 +144,8 @@ public final class CoarseCube {
 
     /**
      * Mark one of the 16 chunk columns (by {@code ci = colZ * 4 + colX}) as
-     * unknown: unloaded with no usable saved data (a pending ghost read or a
-     * never-generated chunk). The cube stays pending for that column.
+     * unknown: unloaded with its saved-data read still open (a pending ghost
+     * read). The cube stays pending for that column.
      */
     public void markUnknownColumn(int ci, int sx0, int sz0) {
         if (ci < 0 || ci >= COLUMNS * COLUMNS) return;
@@ -146,8 +153,26 @@ public final class CoarseCube {
             columnSeen[ci] = true;
             unloadedColumns++;
         }
-        if (!ghostColumn[ci]) {
+        if (!ghostColumn[ci] && !neverGenerated[ci]) {
             unknownColumn[ci] = true;
+        }
+    }
+
+    /**
+     * Mark one of the 16 chunk columns (by {@code ci = colZ * 4 + colX}) as
+     * never generated: unloaded with no saved data. The column is
+     * finished-and-empty (it does not hold the cube pending) and counted in
+     * the shell's {@code never_generated} count; nothing is created for it.
+     */
+    public void markNeverGenerated(int ci, int sx0, int sz0) {
+        if (ci < 0 || ci >= COLUMNS * COLUMNS) return;
+        if (!columnSeen[ci]) {
+            columnSeen[ci] = true;
+            unloadedColumns++;
+        }
+        if (!ghostColumn[ci]) {
+            neverGenerated[ci] = true;
+            unknownColumn[ci] = false;
         }
     }
 
@@ -199,23 +224,36 @@ public final class CoarseCube {
 
     /**
      * True when at least one chunk column of the cube is unknown: unloaded
-     * with no usable saved data (its read is still pending, or the chunk was
-     * never generated). The cube stays pending for that column (task 3.2).
+     * with its saved-data read still open (pending). The cube stays pending
+     * for that column (task 3.2). A never-generated column is NOT unknown: it
+     * is finished-and-empty (settled) and counted separately.
      */
     public boolean hasUnknownColumns() {
         for (boolean u : unknownColumn) if (u) return true;
         return false;
     }
 
-    /** Whether chunk column {@code ci = colZ * 4 + colX} of the cube is unknown. */
+    /** Whether chunk column {@code ci = colZ * 4 + colX} of the cube is unknown (read open). */
     public boolean columnUnknown(int ci) {
         return ci >= 0 && ci < COLUMNS * COLUMNS && unknownColumn[ci];
     }
 
-    /** Number of chunk columns of the cube whose saved data is not known yet. */
+    /** Number of chunk columns of the cube whose saved data is not known yet (read open). */
     public int unknownCount() {
         int n = 0;
         for (boolean u : unknownColumn) if (u) n++;
+        return n;
+    }
+
+    /** Whether chunk column {@code ci = colZ * 4 + colX} of the cube is never generated (finished-and-empty). */
+    public boolean columnNeverGenerated(int ci) {
+        return ci >= 0 && ci < COLUMNS * COLUMNS && neverGenerated[ci];
+    }
+
+    /** Number of chunk columns of the cube that are never generated (finished-and-empty). */
+    public int neverGeneratedCount() {
+        int n = 0;
+        for (boolean g : neverGenerated) if (g) n++;
         return n;
     }
 
