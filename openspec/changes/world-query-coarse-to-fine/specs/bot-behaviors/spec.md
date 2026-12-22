@@ -31,7 +31,9 @@ path: it is a bounded background task (≤ 2 ms per server tick), a call
 answers from the cubes already built (`pending` for shells not yet built),
 transient memory ≤ 4 MB (masks 0.44 MB plain + one chunk's sections at a
 time), and the call itself reads built masks in ≤ 50 ms on the server thread
-(400 ms hard cap). Two bounds apply: the
+for a 512 start (4 targets; larger extents scale with cube count — 3,750 at
+768, 6,534 at 1024 — and the 400 ms hard cap cuts an over-budget call off
+with 503). Two bounds apply: the
 **machine-readable query answer** (positions, distances, per-shell counters)
 is a compact JSON body of at most 16,384 bytes, and the **mask map** (the
 per-cube cache as a re-zipped, single-entry cache file, `/api/world_query/index`
@@ -113,7 +115,10 @@ extent past a hit while serving a call. The bounds are:
 - **Built masks only, bounded time**: a call reads the built masks of the
   shells in its extent; a shell not yet built answers `pending: true` without
   live block reads. One call reads built masks in ≤ 50 ms on the server
-  thread at 4 targets over the full 512 extent; the 400 ms hard cap is
+  thread at 4 targets over the full 512 extent (a larger extent — 768 or
+  1024 start — is the same bounded read over more cubes: ≤ 3,750 and 6,534
+  cubes in the box, 1,734 at 512; above the 50 ms read budget the 400 ms
+  cap cuts the call off with a 503, never a partial 200); the 400 ms hard cap is
   enforced by the route and an over-cap call is cut off by the bound, never
   answered with a partial 200.
 - **Settled**: the shell walk stops at the first shell that holds a hit; a
@@ -176,9 +181,10 @@ unknown (pending), never created.
   server tick never waits for disk.
 - **Unloaded chunks read off the server thread ("ghost load")**: for a chunk
   column the build finds not loaded, a background worker reads that chunk's
-  saved NBT from the region storage (the real 1.21.1 API — `ChunkStorage` /
-  `IOWorker` / whichever the found API is), parses the section palettes and
-  builds the coarse/fine entry, then discards it. Neither the chunk nor the
+  saved NBT from the region storage (the 1.21.1 API: `ChunkStorage.read` →
+  `IOWorker.loadAsync` → `RegionFileStorage.read`, design §9b), parses the
+  section palettes and builds the coarse mask entry for that column, then
+  discards it. Neither the chunk nor the
   region file is loaded on the server thread; the chunk is never loaded, ticked
   or generated. A chunk that has no saved data (never generated) is unknown:
   the cube stays pending for that column, and nothing is created.

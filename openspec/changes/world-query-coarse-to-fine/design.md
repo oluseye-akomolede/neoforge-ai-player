@@ -171,9 +171,13 @@ inner box is not counted again.
   the caller (MineBehavior) waits for the next tick's answer, and the
   existing `BlockScanCursor` remains the fallback the whole time. **Per-call
   time budget: ≤ 50 ms on the server thread reads the built coarse masks
-  only** (1,734 × ≤ 164 B = ≤ 278 KB of already-serialized bytes; the read
-  itself is a copy, ≪ 50 ms), and the api-http bound (400 ms hard cap → 503)
-  applies to that read, not to the build. Task 2.8 measures the build rate
+  only** for a 512 start (1,734 × ≤ 164 B = ≤ 278 KB of already-serialized
+  bytes; the read itself is a copy, ≪ 50 ms), and the api-http bound (400 ms
+  hard cap → 503) applies to that read, not to the build. A larger extent
+  (768: 3,750 cubes, 1024: 6,534 cubes) is the same bounded read scaled by
+  its cube count (4× and 3.8× the 512 box) and is cut off by the 400 ms cap
+  if it does not fit: the route answers 503 with the cap named, never a
+  partial 200, and the caller falls back to its scan. Task 2.8 measures the build rate
   on test and the read time at 64/128/256/512 and records both; the numbers
   above are the arithmetic the ceilings are derived from, not a measurement.
 - The per-shell answer is what makes the budget honest: the 512 shell is
@@ -205,11 +209,13 @@ POST /api/world_query
 
 - **Bounded**: at most 8 target ids per call (extra ids are **rejected**
   with 400, not clamped); radius above 1024 is **clamped to 1024** and the
-  answer reports `"radius_clamped": true`. The extent: when the start radius
-  is below 512 the ladder yields at most 6 shells (32, 64, 128, 256, 512
-  and the supplied radius if it is not on the ladder — 512 ceiling); when
-  the start radius is already ≥ 512 the single shell is that radius clamped
-  to 1024, so start 1024 yields 1024 alone. The **compact JSON answer** is
+  answer reports `"radius_clamped": true`. The extent: the ladder always
+  starts at 32 and climbs 32, 64, 128, 256, 512, then the supplied radius
+  if it is not on the ladder and is > 512 (clamped to 1024) — so start 512
+  yields 32, 64, 128, 256, 512 and start 1024 yields 32, 64, 128, 256, 512,
+  1024: at most 6 shells for every supplied radius. A large starting radius
+  therefore never misses a target a smaller radius would find (a hit in the
+  32 box is found at shell 32). The **compact JSON answer** is
   at most **16,384 bytes**, enforced by the route's own serializer with a
   hard **8-target limit per call**: even 8 targets × 6 shells (the maximum
   ladder length, when the supplied radius is off the ladder) × ~120 B per
@@ -228,7 +234,7 @@ POST /api/world_query
   never a 200 `partial` — and the caller (the behaviour) treats it as "query
   unavailable" and falls back to the existing scan (§8). No inline 5 ms slice
   and no resume protocol: the whole extent is answered within one
-  server-thread task inside the 50 ms budget (400 ms hard cap, §5), like the
+  server-thread task inside the 50 ms budget (400 ms hard cap; a larger extent is cut off by that cap), like the
   other observation handlers.
 - **Payload for a renderer (later)**: `?cells=1` adds the RLE of the
   coarse-hit cells; same bound; not consumed by this change.

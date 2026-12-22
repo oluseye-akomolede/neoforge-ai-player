@@ -17,3 +17,11 @@ in this change (2.8 is the lead's measurement run on test).
 - [x] 2.6 Agent: `api.world_query` client + `MineBehavior` caller first (query for the current `SEARCH_RADII` radius; `BlockScanCursor` fallback) + `WideSearchBehavior` caller (shell escalation via `shellSequence`, same fallback)
 - [x] 2.7 Agent tests: budgeted == unbudgeted answers on the existing wide-search fixtures; fallback path; unloaded cells reported
 - [ ] 2.8 Measure on test: query (read) ms and bytes at radius 64, 128, 256 and 512 (absent, rare-target and all-hit cases) plus the per-tick build rate (ms per cube) and the byte/time ceilings of §5; record in the change; budgets confirmed or revised before the code change is called done
+
+## 3. Changes for 1fe0285 defects (spec delta e27b3c1 + 9e17e84, lead direction 12:13Z/12:35Z/12:43Z)
+
+- [ ] 3.1 Ladder starts at 32 for any supplied radius ≥ 512 (512 → 32,64,128,256,512; 1024 → …1024); `ShellGeometry`/`WideSearchBehavior` mirror; tests updated
+- [ ] 3.2 Ghost load: load path (`hasChunk`/`getChunkNow`) never loads a chunk; unloaded columns read off-thread from saved NBT (`ChunkStorage.read` → `IOWorker.loadAsync`) and parsed from section `block_states`; never-generated chunk stays unknown/pending, nothing created
+- [ ] 3.3 Build ≤ 2 ms/tick: budget measured on every cube (no unconditional full cube past the cap); cheap per-section palette (no registry string per block); cube finished over later ticks, pending until whole
+- [ ] 3.4 Route enforces the 400 ms cap honestly: 503 only after the cap waited (50 ms direct bound maps to fallback, not a 400 ms timeout); file:line API evidence recorded in design §9b
+- [ ] 3.5 Failing-first tests + mutants: 512 ladder, empty-shell no block reads, 400 ms cap, unloaded chunks never loaded, build budget
