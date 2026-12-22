@@ -20,8 +20,8 @@ in this change (2.8 is the lead's measurement run on test).
 
 ## 3. Changes for 1fe0285 defects (spec delta e27b3c1 + 9e17e84, lead direction 12:13Z/12:35Z/12:43Z)
 
-- [ ] 3.1 Ladder starts at 32 for any supplied radius ≥ 512 (512 → 32,64,128,256,512; 1024 → …1024); `ShellGeometry`/`WideSearchBehavior` mirror; tests updated
-- [ ] 3.2 Ghost load: load path (`hasChunk`/`getChunkNow`) never loads a chunk; unloaded columns read off-thread from saved NBT (`ChunkStorage.read` → `IOWorker.loadAsync`) and parsed from section `block_states`; never-generated chunk stays unknown/pending, nothing created
-- [ ] 3.3 Build ≤ 2 ms/tick: budget measured on every cube (no unconditional full cube past the cap); cheap per-section palette (no registry string per block); cube finished over later ticks, pending until whole
-- [ ] 3.4 Route enforces the 400 ms cap honestly: 503 only after the cap waited (50 ms direct bound maps to fallback, not a 400 ms timeout); file:line API evidence recorded in design §9b
-- [ ] 3.5 Failing-first tests + mutants: 512 ladder, empty-shell no block reads, 400 ms cap, unloaded chunks never loaded, build budget
+- [x] 3.1 Ladder starts at 32 for any supplied radius ≥ 512 (512 → 32,64,128,256,512; 1024 → …1024); `ShellGeometry`/`WideSearchBehavior` mirror; tests updated
+- [x] 3.2 Ghost load: load path (`hasChunk`/`getChunkNow`) never loads a chunk; unloaded columns read off-thread from saved NBT (`ChunkStorage.read` → `IOWorker.loadAsync`) and parsed from section `block_states`; never-generated chunk stays unknown/pending, nothing created
+- [x] 3.3 Build ≤ 2 ms/tick: budget measured on every cube (no unconditional full cube past the cap); cheap per-section palette (no registry string per block); cube finished over later ticks, pending until whole
+- [x] 3.4 Route enforces the 400 ms cap honestly: 503 only after the cap waited (50 ms direct bound maps to fallback, not a 400 ms timeout); file:line API evidence recorded in design §9b
+- [x] 3.5 Failing-first tests + mutants: 512 ladder, empty-shell no block reads, 400 ms cap, unloaded chunks never loaded, build budget
