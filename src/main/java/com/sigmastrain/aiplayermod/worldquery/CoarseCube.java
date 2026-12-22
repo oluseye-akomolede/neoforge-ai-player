@@ -210,6 +210,13 @@ public final class CoarseCube {
         return ci >= 0 && ci < COLUMNS * COLUMNS && unknownColumn[ci];
     }
 
+    /** Number of chunk columns of the cube whose saved data is not known yet. */
+    public int unknownCount() {
+        int n = 0;
+        for (boolean u : unknownColumn) if (u) n++;
+        return n;
+    }
+
     public int cx() { return cx; }
     public int cy() { return cy; }
     public int cz() { return cz; }

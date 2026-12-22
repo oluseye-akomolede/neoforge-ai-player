@@ -146,14 +146,74 @@ public class WorldQueryGhostLoadTest {
 
     // ---------------------------------------------------------------- never loaded
 
-    /** A build through the ghost stepper over a fake already-loaded level: no loading getter exists on the seam. */
-    static final class FakeLevel {
-        final List<long[]> getChunkNowCalls = new ArrayList<>();
-        final List<Integer> fineReads = new ArrayList<>();
-        final java.util.Map<Long, String[]> fineBlocks = new java.util.HashMap<>();
+    /**
+     * The already-loaded chunk view a build reads its columns through: only the
+     * already-loaded getter exists (there is no loading getChunk(x, z) on this
+     * seam), so a test build over it cannot load or create anything.
+     */
+    static final class FakeColumnSource implements WorldQueryService.ColumnSource {
+        final List<long[]> chunkNowCalls = new ArrayList<>();
+        final java.util.Map<Long, net.minecraft.world.level.chunk.LevelChunk> loaded = new java.util.HashMap<>();
 
-        // Only the already-loaded view is exposed; there is no getChunk(x, z) to call.
+        @Override public net.minecraft.world.level.chunk.LevelChunk chunkNow(int chunkX, int chunkZ) {
+            chunkNowCalls.add(new long[]{chunkX, chunkZ});
+            return loaded.get(((long) chunkX << 32) ^ (chunkZ & 0xffffffffL));
+        }
+
+        @Override public int minSection() { return 4; }
     }
+
+    @Test
+    void the_real_ghost_stepper_builds_a_cube_from_its_saved_data_and_never_loads_a_chunk() {
+        // B2: drive the REAL production stepper (stepperFor + feedOneSection +
+        // feedUnloadedColumn) over a fake already-loaded ColumnSource with a real
+        // GhostSource.ColumnStore. Column (col=1,row=0) = chunk (1,0) carries a saved
+        // oak at (19, 70, 7); the other 15 columns are never generated (no saved
+        // data). The stepper must: read saved data off-thread for the unloaded
+        // columns, feed the ghost bit, and mark the never-generated columns unknown
+        // (pending) -- while calling ONLY the already-loaded getter, never loading
+        // or creating a chunk.
+        TestSource src = new TestSource();
+        GhostSource.ColumnStore cs = src.store();
+        FakeColumnSource level = new FakeColumnSource();
+        WorldQueryStore.ResumableBuilder step = WorldQueryService.stepperFor(level, cs);
+        CoarseCube cube = CoarseCube.create(0, 1, 0, targets());
+        assertTrue(step.step(cube, 50_000_000L), "no loaded chunk: all 16 columns are decided from saved data / unknown");
+        assertEquals(16, level.chunkNowCalls.size(), "one already-loaded lookup per column");
+        for (long[] call : level.chunkNowCalls) {
+            // cube (0,1,0) -> chunk columns (0..3, 0..3); every column was looked up in (0..3,0..3)
+            assertTrue(call[0] >= 0 && call[0] < 4 && call[1] >= 0 && call[1] < 4, "looked up its own cube columns");
+        }
+        assertEquals(16, src.requested.size(), "each unloaded column's saved read requested once");
+        boolean sawCol10 = false;
+        for (long[] r : src.requested) if (r[0] == 1 && r[1] == 0) sawCol10 = true;
+        assertTrue(sawCol10, "chunk (1,0) was requested");
+        // Before the saved read lands: every column is unknown, so the cube is pending.
+        assertTrue(cube.hasUnknownColumns());
+        assertEquals(16, cube.unknownCount());
+
+        // Land the saved data for chunk (1,0): one oak at world (19, 70, 7) in section Y=4.
+        int i = -1;
+        for (int j = 0; j < src.requested.size(); j++)
+            if (src.requested.get(j)[0] == 1 && src.requested.get(j)[1] == 0) i = j;
+        src.land(i, savedChunk(1, 0, List.of(section(4, new String[]{STONE, OAK}, oneAt(pos(3, 6, 7), 0, 1)))));
+
+        // Next slice: the READY column is fed from saved data (ghost bit at (19,70,7)),
+        // the never-generated columns stay unknown, and the cube is still pending.
+        assertTrue(step.step(cube, 50_000_000L));
+        assertEquals(1, cube.ghostCount(), "the saved column became a ghost column");
+        assertEquals(15, cube.unknownCount(), "the 15 never-generated columns stay unknown");
+        assertTrue(cube.hasUnknownColumns(), "cube stays pending for its unknown columns");
+        int cell = ((19 >> 3) << 6) | ((7 >> 3) << 3) | ((70 - 64) >> 3);
+        assertTrue(cube.hasBit(0, cell), "saved oak set the coarse bit");
+        assertEquals(0, cube.loadedColumns(), "no loaded column was read");
+        // The bit is a hint only: the fine probe over an already-loaded level finds nothing.
+        CoarseQuery.Answer ans = CoarseQuery.run(16, 70, 0, targets(),
+                (cx, cy, cz, t) -> (cx == 0 && cy == 1 && cz == 0) ? cube : CoarseCube.create(cx, cy, cz, t),
+                (x, y, z) -> null, (cx, cy, cz, s) -> false);
+        assertEquals(0, ans.targets().get(OAK).hits(), "a ghost bit is not a reported hit by itself");
+    }
+
 
     @Test
     void a_saved_chunk_is_read_off_the_server_thread_and_its_hit_is_confirmed_live() {
@@ -262,6 +322,56 @@ public class WorldQueryGhostLoadTest {
     }
 
     @Test
+    void a_landed_read_for_a_nonzero_column_requeues_the_cube_that_holds_it() {
+        // B1 (holdsLanded): the store matches a landed saved read against the cube's
+        // unknown column slot using ci = colZ * 4 + colX. Exercise a nonzero column:
+        // column (col=1, row=0) = chunk (1,0) of cube (0,1,0), ci = 1 (not 4).
+        AtomicLong clock = new AtomicLong();
+        TestSource src = new TestSource();
+        GhostSource.ColumnStore cs = src.store();
+        WorldQueryStore.ResumableBuilder stepper = (cube, budgetNs) -> {
+            GhostSource.State st = cs.state(1, 0);
+            if (st.status() == GhostSource.Status.READY) {
+                for (int sy = 0; sy < 4; sy++) {
+                    SavedSections.ParsedSection p = null;
+                    for (SavedSections.ParsedSection q : st.sections()) if (q.y() == 4 + sy) p = q;
+                    cube.feedGhostSection(16, 64 + sy * 16, 0, p == null ? null : p.labels(), p == null ? null : p.codes());
+                }
+            } else {
+                if (st.status() == GhostSource.Status.PENDING) cs.request(1, 0, cube.targets());
+                cube.markUnknownColumn(1, 16, 0); // ci = row*4 + col = 1 (ceiling: not 4)
+            }
+            for (int col = 0; col < 4; col++)
+                for (int row = 0; row < 4; row++) {
+                    if (col == 1 && row == 0) continue;
+                    for (int sy = 0; sy < 4; sy++) cube.feedSection(col * 16, 64 + sy * 16, row * 16, null, null, true);
+                }
+            return true;
+        };
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", null, stepper, clock::get);
+        assertNull(store.cube(0, 1, 0, targets()), "not built yet: the query queues the cube");
+        assertEquals(1, store.tickBuildNanos(50_000_000));
+        assertTrue(store.pending(0, 1, 0, 64), "the nonzero unknown column keeps the cube pending");
+        store.requeueUnknownCubes(cs);
+        assertEquals(0, store.queueDepth(), "nothing landed yet");
+        // The read for chunk (1,0) lands: the store must match it to ci = 1 and requeue.
+        src.land(0, savedChunk(1, 0, List.of(
+                new CompoundTag() {{ putByte("Y", (byte) 4); }},
+                new CompoundTag() {{ putByte("Y", (byte) 5); }},
+                new CompoundTag() {{ putByte("Y", (byte) 6); }},
+                new CompoundTag() {{ putByte("Y", (byte) 7); }})));
+        // Wait for the completion callback to record the landing, then let the store
+        // drain it: it must match chunk (1,0) to ci = row*4+col = 1 and requeue the cube.
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (cs.state(1, 0).status() != GhostSource.Status.READY && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        assertEquals(GhostSource.Status.READY, cs.state(1, 0).status(), "the saved read landed");
+        store.requeueUnknownCubes(cs);
+        assertEquals(1, store.queueDepth(), "the landed nonzero-column read re-queues the cube");
+    }
+
+    @Test
     void a_ghost_hit_is_only_a_hint_the_fine_probe_confirms_against_live_chunks() {
         // CoarseQuery: a ghost bit from saved data at an UNLOADED column produces no hit
         // (the fine probe returns false for an unloaded chunk), and the shell reports the
@@ -321,6 +431,58 @@ public class WorldQueryGhostLoadTest {
         assertEquals(1, reads.get(), "one saved-data read was attempted for the unknown column");
         assertTrue(store.pending(0, 1, 0, 64), "a failed read leaves the cube pending, never served");
         assertNull(store.cube(0, 1, 0, targets()), "and the cube is not served");
+    }
+
+    // ---------------------------------------------------------------- production decision, nonzero column
+
+    @Test
+    void the_production_decision_path_requests_ghost_and_marks_unknown_at_a_nonzero_column() {
+        // Task 3.5 / never-loads-a-chunk through the real decision code: drive
+        // WorldQueryService.feedUnloadedColumn with a real GhostSource.ColumnStore
+        // for column (col=1, row=0) = chunk (1,0) of cube (0,1,0) -- nonzero so the
+        // column-index convention (ci = colZ * 4 + colX = 1, not 4) is exercised (B1).
+        // Mutant: a column index built as colX * 4 + colZ would mark the wrong slot.
+        TestSource src = new TestSource();
+        GhostSource.ColumnStore cs = src.store();
+        CoarseCube cube = CoarseCube.create(0, 1, 0, targets());
+        int col = 1, row = 0;
+        WorldQueryService.feedUnloadedColumn(cs, cube, 1, 0, col, row, 16, 64, 0);
+        assertEquals(1, src.requested.size(), "the unknown column's saved read is requested once by the real decision");
+        assertEquals(1, src.requested.get(0)[0], "requested chunk x = 1");
+        assertEquals(0, src.requested.get(0)[1], "requested chunk z = 0");
+        assertEquals(1, cs.pendingCount(), "one unknown column pending");
+        assertTrue(cube.hasUnknownColumns());
+        assertEquals(1, cube.unknownCount(), "only the one nonzero column is unknown");
+        assertTrue(cube.columnUnknown(1), "ci = row * 4 + col = 1 is the unknown column");
+        assertFalse(cube.columnUnknown(4), "ci = col * 4 + row = 4 (the wrong convention) is NOT marked unknown");
+
+        // The saved read lands: the real decision feeds the ghost sections and clears the column.
+        CompoundTag hit = savedChunk(1, 0, List.of(
+                section(4, new String[]{OAK}, allOf(0))));
+        src.land(0, hit);
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (cs.state(1, 0).status() == GhostSource.Status.PENDING && System.nanoTime() < deadline) Thread.onSpinWait();
+        assertEquals(GhostSource.Status.READY, cs.state(1, 0).status(), "saved read landed");
+        WorldQueryService.feedUnloadedColumn(cs, cube, 1, 0, col, row, 16, 64, 0);
+        assertFalse(cube.hasUnknownColumns(), "the ghost feed cleared the unknown column");
+        assertEquals(1, cube.ghostCount(), "one ghost column");
+        assertEquals(0, cs.pendingCount(), "pending count back to zero");
+        assertEquals(0, src.requested.size() - 1, "no second request for the same column");
+    }
+
+    @Test
+    void a_throwing_saved_reader_does_not_leak_the_pending_count() {
+        // B3: the pending counter must not leak when the reader throws (it was
+        // incremented then returned without landing). It is the observable
+        // unknown_columns. A throwing read lands the column as failed (PENDING,
+        // never created) and the pending count returns to its starting value.
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> {
+            throw new IllegalStateException("disk on fire");
+        }, SavedSections::parse);
+        assertEquals(0, cs.pendingCount(), "nothing pending before a request");
+        cs.request(4, -3, targets());
+        assertEquals(0, cs.pendingCount(), "a throwing read lands as failed, so pending count does not leak");
+        assertEquals(GhostSource.Status.PENDING, cs.state(4, -3).status(), "the failed column stays unknown, never created");
     }
 
     // ---------------------------------------------------------------- budget with ghost

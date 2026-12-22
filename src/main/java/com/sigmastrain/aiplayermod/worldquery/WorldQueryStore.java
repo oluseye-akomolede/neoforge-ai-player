@@ -433,7 +433,7 @@ public final class WorldQueryStore {
             int col = landed[i] - k.cx() * 4;
             int row = landed[i + 1] - k.cz() * 4;
             if (col < 0 || col >= 4 || row < 0 || row >= 4) continue;
-            if (cube.columnUnknown(col * 4 + row)) return true;
+            if (cube.columnUnknown(row * 4 + col)) return true; // ci = colZ * 4 + colX (B1)
         }
         return false;
     }

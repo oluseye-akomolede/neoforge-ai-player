@@ -113,6 +113,29 @@ public final class WorldQueryService {
      * column that is not loaded reads as not loaded; its sections are never
      * obtained by a loading chunk getter.
      */
+    /**
+     * The already-loaded chunk view a build reads its columns through: only
+     * {@code ServerChunkCache.getChunkNow} (null = not loaded) and the
+     * dimension's minimum section. There is no loading getter here either.
+     */
+    interface ColumnSource {
+        /** The chunk column (chunkX, chunkZ) if it is already loaded, else null (never loads it). */
+        LevelChunk chunkNow(int chunkX, int chunkZ);
+
+        /** The dimension's minimum section index. */
+        int minSection();
+
+        /** The view of a {@link ServerLevel} (already-loaded chunks only). */
+        static ColumnSource of(ServerLevel level) {
+            return new ColumnSource() {
+                @Override public LevelChunk chunkNow(int chunkX, int chunkZ) {
+                    return level.getChunkSource().getChunkNow(chunkX, chunkZ);
+                }
+                @Override public int minSection() { return level.getMinSection(); }
+            };
+        }
+    }
+
     interface LoadedChunks {
         boolean columnLoaded(int col, int row);
 
@@ -235,6 +258,11 @@ public final class WorldQueryService {
      * the cubes that hold an unknown column when a saved read lands.
      */
     static WorldQueryStore.ResumableBuilder stepperFor(ServerLevel level, GhostSource.ColumnStore colStore) {
+        return stepperFor(ColumnSource.of(level), colStore);
+    }
+
+    /** The resumable ghost stepper over a {@link ColumnSource} (already-loaded view only). */
+    static WorldQueryStore.ResumableBuilder stepperFor(ColumnSource level, GhostSource.ColumnStore colStore) {
         WorldQueryService svc = get();
         return (cube, budgetNs) -> {
             long start = System.nanoTime();
@@ -274,24 +302,45 @@ public final class WorldQueryService {
      * </ul>
      */
     static void feedOneSection(ServerLevel level, CoarseCube cube, int index, GhostSource.ColumnStore colStore) {
+        feedOneSection(ColumnSource.of(level), cube, index, colStore);
+    }
+
+    /**
+     * Feed chunk column {@code index} (col*4+row) of {@code cube} from the
+     * already-loaded view, the ghost and unknown rules of task 3.2, or the old
+     * plain unloaded behaviour when {@code colStore} is null.
+     */
+    static void feedOneSection(ColumnSource level, CoarseCube cube, int index, GhostSource.ColumnStore colStore) {
         if (colStore == null) { feedOneSection(level, cube, index); return; }
         int col = index >> 2, row = index & 3;
         int chunkX = cube.cx() * 4 + col, chunkZ = cube.cz() * 4 + row;
         int wx0 = chunkX * 16;
         int wz0 = chunkZ * 16;
         int cubeY0 = cube.cy() * ShellGeometry.CUBE;
-        LevelChunk chunk = level.getChunkSource().getChunkNow(chunkX, chunkZ);
+        LevelChunk chunk = level.chunkNow(chunkX, chunkZ);
         if (chunk != null) {
-            feedLiveColumn(cube, wx0, cubeY0, wz0, chunk, level.getMinSection());
+            feedLiveColumn(cube, wx0, cubeY0, wz0, chunk, level.minSection());
             return;
         }
+        feedUnloadedColumn(colStore, cube, chunkX, chunkZ, col, row, wx0, cubeY0, wz0);
+    }
+
+    /**
+     * The production ghost decision for one chunk column: a ghost-ready
+     * column's saved sections become coarse hint bits; an unknown column is
+     * requested once and stays unknown (the cube is pending for it); nothing
+     * is loaded or created. Shared by {@link #feedOneSection} and the tests so
+     * the real decision code is what gets driven.
+     */
+    static void feedUnloadedColumn(GhostSource.ColumnStore colStore, CoarseCube cube,
+                                   int chunkX, int chunkZ, int col, int row, int wx0, int cubeY0, int wz0) {
         GhostSource.State st = colStore.state(chunkX, chunkZ);
         if (st.status() == GhostSource.Status.READY) {
             feedGhostColumn(cube, wx0, cubeY0, wz0, st.sections());
             return;
         }
         if (st.status() == GhostSource.Status.PENDING) colStore.request(chunkX, chunkZ, cube.targets());
-        cube.markUnknownColumn(col * CoarseCube.COLUMNS + row, wx0, wz0);
+        cube.markUnknownColumn(row * CoarseCube.COLUMNS + col, wx0, wz0); // ci = colZ * 4 + colX (B1)
     }
 
     /** Feed the 4 sections of one chunk column from the loaded chunk (no loading getter). */
@@ -342,19 +391,24 @@ public final class WorldQueryService {
      * loaded (unknown, counted unloaded only).
      */
     static void feedOneSection(ServerLevel level, CoarseCube cube, int index) {
+        feedOneSection(ColumnSource.of(level), cube, index);
+    }
+
+    /** The plain loaded/unloaded feed (no ghost load): an unloaded column counts unloaded only. */
+    static void feedOneSection(ColumnSource level, CoarseCube cube, int index) {
         int col = index >> 2, row = index & 3;
         int cubeY0 = cube.cy() * ShellGeometry.CUBE;
         int chunkX = cube.cx() * 4 + col, chunkZ = cube.cz() * 4 + row;
         int wx0 = chunkX * 16;
         int wz0 = chunkZ * 16;
-        LevelChunk chunk = level.getChunkSource().getChunkNow(chunkX, chunkZ);
+        LevelChunk chunk = level.chunkNow(chunkX, chunkZ);
         if (chunk == null) {
             for (int sy = 0; sy < 4; sy++) {
                 cube.feedSection(wx0, cubeY0 + sy * 16, wz0, null, null, false);
             }
             return;
         }
-        feedLiveColumn(cube, wx0, cubeY0, wz0, chunk, level.getMinSection());
+        feedLiveColumn(cube, wx0, cubeY0, wz0, chunk, level.minSection());
     }
 
     /**

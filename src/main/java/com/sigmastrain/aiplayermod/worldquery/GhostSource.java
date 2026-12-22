@@ -17,6 +17,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -94,7 +95,7 @@ final class GhostSource {
         /** Keys (int[2] pairs) of columns whose read landed since the last drain (server thread). */
         private final ArrayDeque<long[]> landed = new ArrayDeque<>();
         /** Columns with a read in flight or a PENDING state (never-generated included). */
-        private int pendingCount;
+        private final AtomicInteger pendingCount = new AtomicInteger();
 
         ColumnStore(SavedReader reader, SavedParser parser) {
             this.reader = reader;
@@ -116,7 +117,7 @@ final class GhostSource {
         }
 
         /** Number of columns whose saved data is not known yet (PENDING or in flight). */
-        int pendingCount() { return pendingCount; }
+        int pendingCount() { return pendingCount.get(); }
 
         /**
          * Request the saved-data read of a column the build found unloaded and
@@ -128,36 +129,48 @@ final class GhostSource {
             long k = key(cx, cz);
             AtomicColumn col = columns.computeIfAbsent(k, x -> new AtomicColumn());
             if (!col.requested.compareAndSet(false, true)) return; // already requested once
-            pendingCount++;
+            pendingCount.incrementAndGet();
             String[] t = targets.clone();
             CompletableFuture<Optional<CompoundTag>> fut;
             try {
                 fut = reader.read(cx, cz);
             } catch (RuntimeException ex) {
-                // A failed read leaves the column unknown (PENDING), never created.
+                // A failed read leaves the column unknown (PENDING), never created;
+                // land it so pendingCount is decremented too.
+                land(k, col, Optional.empty(), ex, t);
                 return;
             }
             if (fut == null) { land(k, col, Optional.empty(), null, t); return; }
             fut.whenComplete((opt, err) -> land(k, col, opt, err, t));
         }
 
-        /** Completion of one saved-data read (worker thread). */
+        /** Completion of one saved-data read (worker thread): the read is no longer in flight. */
         private void land(long k, AtomicColumn col, Optional<CompoundTag> opt, Throwable err, String[] targets) {
             State s;
+            boolean failed;
             if (err != null) {
                 s = State.PENDING; // unreadable: unknown, never created
+                failed = true;
             } else if (opt == null || opt.isEmpty()) {
                 s = State.ABSENT;  // no saved data: never generated, unknown
+                failed = false;
             } else {
                 try {
                     s = new State(Status.READY, parser.parse(opt.get(), targets));
+                    failed = false;
                 } catch (RuntimeException ex) {
                     s = State.PENDING; // malformed: unknown, never created
+                    failed = true;
                 }
             }
             col.state = s;
-            if (s.status() != Status.PENDING) {
-                pendingCount--;
+            if (failed) {
+                // A failed read leaves the column unknown (PENDING, never created). It
+                // is not re-requested (requested flag stays set) and nothing landed, but
+                // it is no longer in flight: release its pending slot.
+                pendingCount.decrementAndGet();
+            } else {
+                pendingCount.decrementAndGet();
                 landed.add(new long[]{k});
             }
         }
@@ -184,7 +197,7 @@ final class GhostSource {
         void clear() {
             columns.clear();
             landed.clear();
-            pendingCount = 0;
+            pendingCount.set(0);
         }
 
         private static long key(int cx, int cz) {
