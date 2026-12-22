@@ -25,3 +25,11 @@ in this change (2.8 is the lead's measurement run on test).
 - [x] 3.3 Build ≤ 2 ms/tick: budget measured on every cube (no unconditional full cube past the cap); cheap per-section palette (no registry string per block); cube finished over later ticks, pending until whole
 - [x] 3.4 Route enforces the 400 ms cap honestly: 503 only after the cap waited (50 ms direct bound maps to fallback, not a 400 ms timeout); file:line API evidence recorded in design §9b
 - [x] 3.5 Failing-first tests + mutants: 512 ladder, empty-shell no block reads, 400 ms cap, unloaded chunks never loaded, build budget
+
+## 4. Changes for 02d902b 4th task-2.8 defects (spec delta on 02d902b, lead row 2fa5c9db 17:54Z)
+
+- [ ] 4.1 Tick accounting: log once per 5 s while a build/search is active ("worldquery tick ms avg/max, cubes built, columns read") (lead ask b)
+- [ ] 4.2 Hold the 2 ms/tick budget for real: timing seam failing if any single tick's worldquery work exceeds budget + small slack, driven over a realistic 512-ladder cube count (lead ask c)
+- [ ] 4.3 Never-generated chunk is finished-and-empty (settled), not pending; count per shell `never_generated`; index settles over a partly-generated world (lead ask d — spec delta first)
+- [ ] 4.4 Absent answers 200 with nearest none once the extent is complete; 503 only while pending past 400 ms (lead ask e)
+- [ ] 4.5 Failing-first tests on 02d902b for 4.1–4.4 + code + mutants + reviewer PASS; answer (a) top frames from code/profile

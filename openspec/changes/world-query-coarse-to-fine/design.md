@@ -328,7 +328,9 @@ from its saved data on the real 1.21.1 API:
   mailbox (`Util.ioPool()`, `IOWorker.java:42`). No chunk is loaded. A present
   `pendingWrites` entry is returned first (`IOWorker.java:140`), so a not-yet-
   flushed chunk still reads. `Optional.empty()` means no saved data (never
-  generated) → unknown/pending, nothing created.
+  generated): nothing is in it to find, so the column is finished-and-empty
+  (settled, not pending), counted per shell in `never_generated`, and nothing
+  is created for it (lead design call, 17:54Z row 2fa5c9db).
 - Parse: only the section `block_states` NBT is needed. `ChunkSerializer.read`
   is public (`ChunkSerializer.java:85`) but does far more (light engine,
   POI check, events, entities, heightmaps) and must run where the light engine
