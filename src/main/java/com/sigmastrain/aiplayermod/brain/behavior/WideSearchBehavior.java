@@ -758,30 +758,47 @@ public class WideSearchBehavior implements Behavior {
     /**
      * The shells a search starting at {@code startRadius} will sweep, in order.
      *
-     * <p>The supplied radius is the STARTING radius, not a ceiling. The first
-     * shell is {@code startRadius} itself (clamped to [1, MAX_RADIUS]), then
-     * every ladder value strictly greater than it up to a ceiling equal to the
-     * supplied radius when it is above the default ceiling, else the default
-     * ceiling (512):
+     * <p>The supplied radius is the STARTING radius, not a ceiling. A start at
+     * or below the default ceiling (512) begins at itself and walks the ladder
+     * up to 512; a start above 512 walks the whole ladder from 32 and ends at
+     * the start (lead ruling &gt;2.8-1fe0285, so a large radius never misses a
+     * target a smaller radius finds):
      * <ul>
      *   <li>start 16  → 16, 32, 64, 128, 256, 512</li>
      *   <li>start 64  → 64, 128, 256, 512</li>
-     *   <li>start 512 → 512 (one shell)</li>
-     *   <li>start 1024 → 1024 (one shell; at MAX_RADIUS there is no ladder above)</li>
+     *   <li>start 512 → 32, 64, 128, 256, 512</li>
+     *   <li>start 1024 → 32, 64, 128, 256, 512, 1024</li>
      * </ul>
-     * A supplied radius below 512 escalates at most to 512; a supplied radius
-     * at or above 512 is its own single shell. The sequence strictly increases
-     * so the escalation loop always terminates.
+     * The sequence strictly increases so the escalation loop always terminates.
      */
     static int[] shellSequence(int startRadius) {
+        // Mirrors ShellGeometry.shellSequence exactly (lead ruling
+        // >2.8-1fe0285): below 32 the supplied radius itself then the ladder
+        // (R<64 semantics unchanged); at or above 512 the ladder from 32 to
+        // the supplied radius (clamped to 1024).
         int start = Math.max(1, Math.min(startRadius, MAX_RADIUS));
-        int ceiling = Math.min(start >= DEFAULT_RADIUS ? start : DEFAULT_RADIUS, MAX_RADIUS);
-        int[] buf = new int[SHELL_RADII.length + 1];
+        int[] ladder = {32, 64, 128, 256, 512};
+        int ceiling = Math.min(Math.max(start, ladder[ladder.length - 1]), MAX_RADIUS);
+        int[] buf = new int[ladder.length + 2];
         int n = 0;
-        buf[n++] = start;
-        for (int ladder : SHELL_RADII) {
-            if (ladder > start && ladder <= ceiling) {
-                buf[n++] = ladder;
+        if (start < ladder[0]) {
+            buf[n++] = start;
+            for (int r : ladder) {
+                if (r <= ceiling) buf[n++] = r;
+            }
+        } else if (start >= ladder[ladder.length - 1]) {
+            for (int r : ladder) {
+                if (r <= ceiling) buf[n++] = r;
+            }
+            if (start > ladder[ladder.length - 1]) buf[n++] = start;
+        } else {
+            boolean onLadder = false;
+            for (int r : ladder) {
+                if (r == start) onLadder = true;
+            }
+            if (!onLadder) buf[n++] = start;
+            for (int r : ladder) {
+                if (r >= start && r <= ceiling) buf[n++] = r;
             }
         }
         return Arrays.copyOf(buf, n);

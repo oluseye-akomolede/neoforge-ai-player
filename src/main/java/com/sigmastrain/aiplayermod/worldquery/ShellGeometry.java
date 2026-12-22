@@ -37,20 +37,47 @@ public final class ShellGeometry {
      * <ul>
      *   <li>start 16  → 16, 32, 64, 128, 256, 512</li>
      *   <li>start 64  → 64, 128, 256, 512</li>
-     *   <li>start 512 → 512 (one shell)</li>
-     *   <li>start 1024 → 1024 (one shell)</li>
+     *   <li>start 512 → 32, 64, 128, 256, 512</li>
+     *   <li>start 768 → 32, 64, 128, 256, 512, 768</li>
+     *   <li>start 1024 → 32, 64, 128, 256, 512, 1024</li>
      * </ul>
-     * A supplied radius below 512 escalates at most to 512; a supplied radius
-     * at or above 512 is its own single shell (clamped to 1024).
+     * A supplied radius below 512 escalates at most to 512. Lead ruling
+     * (&gt;2.8-1fe0285): a supplied radius at or above 512 walks the ladder up
+     * from 32 to the supplied radius (clamped to 1024), so a large radius
+     * never misses a target a smaller radius would find (box(32) gives a hit
+     * only within 32; the walk is the same ladder, started at its first
+     * value). The sequence strictly increases so the escalation terminates.
      */
     public static int[] shellSequence(int startRadius) {
         int start = clampRadius(startRadius);
-        int ceiling = Math.min(start >= 512 ? start : 512, MAX_RADIUS);
-        int[] buf = new int[LADDER.length + 1];
+        int ceiling = Math.min(Math.max(start, LADDER[LADDER.length - 1]), MAX_RADIUS);
+        int[] buf = new int[LADDER.length + 2];
         int n = 0;
-        buf[n++] = start;
-        for (int ladder : LADDER) {
-            if (ladder > start && ladder <= ceiling) buf[n++] = ladder;
+        if (start < LADDER[0]) {
+            // Below the ladder's first value (R<64 semantics unchanged): the
+            // supplied radius itself, then the whole ladder to the 512 ceiling.
+            buf[n++] = start;
+            for (int ladder : LADDER) {
+                if (ladder <= ceiling) buf[n++] = ladder;
+            }
+        } else if (start >= LADDER[LADDER.length - 1]) {
+            // At or above the top ladder value: walk the ladder up from 32 to
+            // the supplied radius (clamped to 1024), so a large radius never
+            // misses a target a smaller radius would find (lead ruling
+            // >2.8-1fe0285).
+            for (int ladder : LADDER) {
+                if (ladder <= ceiling) buf[n++] = ladder;
+            }
+            if (start > LADDER[LADDER.length - 1]) buf[n++] = start;
+        } else {
+            boolean onLadder = false;
+            for (int ladder : LADDER) {
+                if (ladder == start) onLadder = true;
+            }
+            if (!onLadder) buf[n++] = start;
+            for (int ladder : LADDER) {
+                if (ladder >= start && ladder <= ceiling) buf[n++] = ladder;
+            }
         }
         return Arrays.copyOf(buf, n);
     }

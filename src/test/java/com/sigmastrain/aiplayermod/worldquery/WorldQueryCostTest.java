@@ -43,6 +43,68 @@ class WorldQueryCostTest {
         for (int i = 0; i < max && store.hasPending(); i++) store.tickBuild(60_000);
     }
 
+    // ── >2.8-1fe0285 F3: a start at or above 512 walks the ladder from 32 ────
+
+    @Test
+    void a_512_start_finds_a_target_at_47_the_way_a_64_start_does() {
+        // F3: at 1fe0285 shellSequence(512) was {512}, so a target 47 blocks
+        // east of the origin was never read (nearest: null, 200 pending).
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(47, 70, 0, OAK);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] targets = {OAK};
+        query(store, world, 0, 0, 512, targets, null);
+        buildAll(store, 5000);
+
+        CoarseQuery.Answer ans = query(store, world, 0, 0, 512, targets, null);
+        CoarseQuery.TargetResult r = ans.targets().get(OAK);
+        assertNotNull(r.nearest(), "a target at 47 inside the 512 box is found, not nearest: null");
+        assertEquals(47, r.nearest().x());
+        assertEquals(64, r.nearest().shell(), "the hit is reported in the 64 shell, its own shell");
+        assertEquals(5, r.shells().size(), "the 512 ladder is 32, 64, 128, 256, 512");
+        assertEquals(32, r.shells().get(0).radius());
+        assertEquals(512, r.shells().get(4).radius());
+    }
+
+    // ── >2.8-1fe0285 F5: the build queue drains ──────────────────────────────
+
+    @Test
+    void a_cold_512_box_index_settles_within_its_reverify_interval() {
+        // F4: at 1fe0285 the index never settled (pending stayed 3/3 after
+        // 20 s). The queue of the 512 box (1,734 cubes) must drain within the
+        // 100-tick re-verify interval, so a steady state re-queues only a
+        // slice per tick and the index reaches pending 0.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(47, 70, 0, OAK);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] targets = {OAK};
+        query(store, world, 0, 0, 512, targets, null);
+        int cold = store.queueDepth();
+        assertEquals(1734, cold, "the 512 box is the 1,734-cube cold box");
+
+        int ticks = 0;
+        int maxPerTick = 0;
+        while (store.hasPending() && ticks < WorldQueryStore.REVERIFY_TICKS) {
+            int before = store.queueDepth();
+            store.tickBuild(100_000); // build until the queue is empty, one tick's worth at most
+            int done = before - store.queueDepth();
+            if (done > maxPerTick) maxPerTick = done;
+            ticks++;
+        }
+        assertFalse(store.hasPending(),
+                "the cold 512 box must settle (pending 0) before the re-verify interval: "
+                        + store.queueDepth() + " still queued after " + ticks + " ticks");
+        // Each cube costs at most ~50 us of build work here, so 2 ms/tick is
+        // at least ~40 cubes; the limit is generous so a slower box still passes.
+        assertTrue(maxPerTick >= 8, "the tick budget builds a batch per tick, saw " + maxPerTick);
+        assertTrue(ticks < WorldQueryStore.REVERIFY_TICKS,
+                "1,734 cubes must not take the full re-verify interval: " + ticks + " ticks");
+    }
+
     // ── 3a: a query never deflates ───────────────────────────────────────────
 
     @Test
@@ -91,6 +153,54 @@ class WorldQueryCostTest {
         CoarseCube.resetDeflateCount();
         query(store, world, 0, 0, 32, targets, null);
         assertEquals(0, CoarseCube.deflateCount());
+    }
+
+    // ── >2.8-1fe0285 F2: the route query is bounded by the 400 ms cap ────────
+
+    @Test
+    void the_route_query_bound_is_the_400_ms_cap_not_the_50_ms_direct_bound() {
+        // F2: HttpApiServer.queryFuture called the 4-arg query() (50 ms direct
+        // bound); a cut-off there became BoundedWait.Timeout(400) at ~90 ms
+        // wall. The route path resolves its bound through boundMsFor(true) =
+        // WORLD_QUERY_CAP_MS (400); the behaviour path stays at DIRECT_BOUND_MS
+        // (50) and a zero/negative bound is never "no bound" on the route.
+        assertEquals(50L, WorldQueryService.DIRECT_BOUND_MS);
+        assertEquals(WorldQueryService.ROUTE_BOUND_MS, WorldQueryService.boundMsFor(true, 0),
+                "route path: the 400 ms cap, not 50");
+        assertEquals(50L, WorldQueryService.boundMsFor(false, 0),
+                "behaviour path: the 50 ms direct bound");
+        assertEquals(400L, WorldQueryService.boundMsFor(true, -1), "negative: the route cap");
+        assertEquals(50L, WorldQueryService.boundMsFor(false, -1), "negative: the direct bound");
+        assertEquals(400L, WorldQueryService.boundMsFor(true, 400));
+        // The constant the route uses is the route's own cap.
+        assertEquals(400L, WorldQueryService.ROUTE_BOUND_MS);
+    }
+
+    // ── >2.8-1fe0285 F4: a built shell with no target bit reads no blocks ────
+
+    @Test
+    void an_empty_shell_does_not_read_fine_blocks_beyond_its_own_bits() {
+        // F4: on a cold store the 512 shell is pending and answers built:false.
+        // Once the shell is built with a target bit in one cube, the fine
+        // layer is only read for that target's candidate cells — never for the
+        // cubes whose mask has no bit for it.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(47, 70, 0, OAK);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        String[] targets = {OAK};
+        query(store, world, 0, 0, 64, targets, null);
+        buildAll(store, 5000);
+
+        CoarseQuery.Stats stats = new CoarseQuery.Stats();
+        CoarseQuery.Answer ans = query(store, world, 0, 0, 64, targets, stats);
+        assertNotNull(ans.targets().get(OAK).nearest());
+        // One 8³ cell holds at most 512 positions; the nearest-first stop ends
+        // the scan at the first hit cell. At 1fe0285 every candidate cell of
+        // every cube in the shell was read.
+        assertTrue(stats.blockReads() <= 512,
+                "one hit cell: at most 512 fine reads, saw " + stats.blockReads());
     }
 
     // ── 3b: fine reads are nearest-first and stop at the best hit ────────────

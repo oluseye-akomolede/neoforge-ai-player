@@ -2423,11 +2423,17 @@ public class HttpApiServer {
             try {
                 // Fan in: the call reads the built masks of the extent and
                 // queues the rest for the background builder; it never builds
-                // synchronously. A null answer means the call's own wall-clock
-                // bound ended the walk.
+                // synchronously. The route's own bound is the 400 ms cap
+                // (route=true), not the 50 ms direct-path bound: a null answer
+                // here means the 400 ms cap itself ended the walk, so the
+                // 503 the handler raises afterwards names a true 400 ms
+                // timeout (1fe0285: the route called the 4-arg query, cut at
+                // 50 ms, and still reported "timeout_ms": 400 at ~90 ms).
                 future.complete(java.util.Optional.ofNullable(
                         com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
-                                .query(level, fOx, fOz, fRadius, fTargets)));
+                                .query(level, fOx, fOz, fRadius, fTargets,
+                                        com.sigmastrain.aiplayermod.worldquery.WorldQueryService.ROUTE_BOUND_MS,
+                                        true)));
             } catch (Exception e) {
                 future.completeExceptionally(e);
             }

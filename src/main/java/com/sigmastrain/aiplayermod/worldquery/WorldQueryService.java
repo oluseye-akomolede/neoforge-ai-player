@@ -6,11 +6,11 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -71,8 +71,121 @@ public final class WorldQueryService {
     private WorldQueryStore store(ServerLevel level) {
         String key = dimKey(level);
         return stores.computeIfAbsent(key, k -> new WorldQueryStore(k,
-                cube -> fill(level, cube),
+                WorldQueryService.columnsFor(level),
                 () -> level.getServer().getTickCount()));
+    }
+
+    /**
+     * The already-loaded view of a level the world query reads through. The
+     * build and the query use only the in-memory view of the chunks that are
+     * already loaded — {@code ServerChunkCache.getChunkNow} (null = not
+     * loaded) and {@code ServerLevel.hasChunk} (false = not loaded) — and
+     * never a loading chunk getter: a chunk outside the loaded area is recorded
+     * unloaded, not paged in from disk or generated on the server thread.
+     */
+    interface LoadedLevel {
+        /** Whether the chunk column (cx, cz) is already loaded (never loads it). */
+        boolean isChunkLoaded(int chunkX, int chunkZ);
+
+        /** Whether the block at (x, y, z) is air; an unloaded column reads as air. */
+        boolean isAirAt(int x, int y, int z);
+
+        /** The dimension's minimum section index. */
+        int minSection();
+    }
+
+    /**
+     * The already-loaded view of the 4×4 chunk columns of one 64³ cube. A
+     * column that is not loaded reads as not loaded; its sections are never
+     * obtained by a loading chunk getter.
+     */
+    interface LoadedChunks {
+        boolean columnLoaded(int col, int row);
+
+        /** The section at (col, row, sectionIndex), or null when not available. */
+        LevelChunkSection section(int col, int row, int sectionIndex);
+
+        int minSection();
+    }
+
+    /**
+     * Builds a cube from the already-loaded chunk view: a {@link
+     * WorldQueryStore.CubeBuilder} that obtains the cube's {@link LoadedChunks}
+     * and fills it ({@link #fillCube(LoadedChunks, CoarseCube)}).
+     */
+    @FunctionalInterface
+    interface LoadedColumns {
+        LoadedChunks forCube(int cx, int cy, int cz);
+    }
+
+    /**
+     * The already-loaded view of a level the query reads through. The build
+     * and the query use only the in-memory view — {@code getChunkNow} (a null
+     * result means the chunk is not loaded) and {@code hasChunk} (a false
+     * means not loaded) — and never a loading chunk getter: a chunk outside
+     * the loaded area is recorded unloaded, not paged in from disk or generated
+     * on the server thread.
+     */
+    static LoadedLevel viewOf(ServerLevel level) {
+        int minSection = level.getMinSection();
+        return new LoadedLevel() {
+            @Override
+            public boolean isChunkLoaded(int chunkX, int chunkZ) {
+                return level.hasChunk(chunkX, chunkZ);
+            }
+
+            @Override
+            public boolean isAirAt(int x, int y, int z) {
+                if (!level.hasChunk(x >> 4, z >> 4)) return true;
+                return level.getBlockState(new BlockPos(x, y, z)).isAir();
+            }
+
+            @Override
+            public int minSection() { return minSection; }
+        };
+    }
+
+    /** The already-loaded view of the chunks of one cube's 4×4 columns. */
+    static final class CubeChunks implements LoadedChunks {
+        private final LevelChunk[][] chunks = new LevelChunk[4][4];
+        private final int minSection;
+
+        CubeChunks(ServerLevel level, int cx, int cy, int cz) {
+            this.minSection = level.getMinSection();
+            int baseChunkX = cx * 4, baseChunkZ = cz * 4;
+            for (int col = 0; col < 4; col++) {
+                for (int row = 0; row < 4; row++) {
+                    chunks[col][row] = level.getChunkSource().getChunkNow(baseChunkX + col, baseChunkZ + row);
+                }
+            }
+        }
+
+        /** For tests and a view not backed by a level: an explicit 4×4 column table. */
+        CubeChunks(LevelChunk[][] chunks, int minSection) {
+            this.minSection = minSection;
+            for (int col = 0; col < 4; col++) {
+                for (int row = 0; row < 4; row++) this.chunks[col][row] = chunks[col][row];
+            }
+        }
+
+        @Override
+        public boolean columnLoaded(int col, int row) { return chunks[col][row] != null; }
+
+        @Override
+        public LevelChunkSection section(int col, int row, int sectionIndex) {
+            LevelChunk chunk = chunks[col][row];
+            if (chunk == null || sectionIndex < 0 || sectionIndex >= chunk.getSectionsCount()) return null;
+            return chunk.getSection(sectionIndex);
+        }
+
+        @Override
+        public int minSection() { return minSection; }
+    }
+
+    /** The per-cube already-loaded chunk view of {@code level}: the builder the store consumes. */
+    static WorldQueryStore.CubeBuilder columnsFor(ServerLevel level) {
+        LoadedColumns columns = (cx, cy, cz) -> new CubeChunks(level, cx, cy, cz);
+        return cube -> fillCube(columns.forCube(cube.cx(), cube.cy(), cube.cz()), cube);
     }
 
     /**
@@ -120,23 +233,40 @@ public final class WorldQueryService {
 
     // ---------------------------------------------------------------- build
 
+    /** Blocks per section along one axis (16³ = 4096 positions). */
+    static final int SECTION_BLOCKS = 16;
+
+    /** A section reduced to palette labels (one per distinct block) and a per-position code. */
+    static final class SectionData {
+        final String[] labels; // slot 0 = air (""), slot k+1 = label of distinct block k
+        final int[] codes;     // per position i (x | z<<4 | y<<8): 0 air, k+1 block k
+        final int nonAir;
+
+        SectionData(String[] labels, int[] codes, int nonAir) {
+            this.labels = labels;
+            this.codes = codes;
+            this.nonAir = nonAir;
+        }
+    }
+
     /**
-     * Fill {@code cube} from the level's chunk sections: 4×4 chunk columns,
-     * 4 vertical sections per column. An unloaded column (chunk not loaded)
-     * is fed as not loaded; a loaded column feeds its sections' palettes.
+     * Fill {@code cube} from an already-loaded chunk view: 4×4 chunk columns,
+     * 4 vertical sections per column. An unloaded column (chunk not loaded) is
+     * fed as not loaded; a loaded column feeds its sections. The section is
+     * read once per position; each distinct block gets one palette slot whose
+     * label is resolved once per slot — never a registry-key string per block
+     * position.
      */
-    private static void fill(ServerLevel level, CoarseCube cube) {
+    static void fillCube(LoadedChunks columns, CoarseCube cube) {
         int cubeX0 = cube.cx() * ShellGeometry.CUBE;
         int cubeY0 = cube.cy() * ShellGeometry.CUBE;
         int cubeZ0 = cube.cz() * ShellGeometry.CUBE;
-        int minSection = level.getMinSection();
+        int minSection = columns.minSection();
         for (int col = 0; col < 4; col++) {
             for (int row = 0; row < 4; row++) {
                 int wx0 = cubeX0 + col * 16;
                 int wz0 = cubeZ0 + row * 16;
-                LevelChunk chunk = level.getChunkSource().getChunkNow(wx0 >> 4, wz0 >> 4);
-                if (chunk == null) {
-                    // Unloaded chunk: every section of the column is unloaded.
+                if (!columns.columnLoaded(col, row)) {
                     for (int sy = 0; sy < 4; sy++) {
                         cube.feedSection(wx0, cubeY0 + sy * 16, wz0, null, null, false);
                     }
@@ -144,49 +274,51 @@ public final class WorldQueryService {
                 }
                 for (int sy = 0; sy < 4; sy++) {
                     int wy0 = cubeY0 + sy * 16;
-                    int sectionIndex = (wy0 >> 4) - minSection;
-                    LevelChunkSection section = sectionIndex >= 0 && sectionIndex < chunk.getSectionsCount()
-                            ? chunk.getSection(sectionIndex) : null;
+                    LevelChunkSection section = columns.section(col, row, (wy0 >> 4) - minSection);
                     if (section == null || section.hasOnlyAir()) {
                         cube.feedSection(wx0, wy0, wz0, null, null, true);
                         continue;
                     }
-                    String[] palette;
-                    int[] index = new int[4096];
-                    PalettedContainer<BlockState> states = section.getStates();
-                    List<String> pal = new ArrayList<>();
-                    Map<String, Integer> palIdx = new java.util.HashMap<>();
-                    boolean any = false;
-                    for (int i = 0; i < 4096; i++) {
-                        // PalettedContainer quirk: get(x,y,z), layout x|z<<4|y<<8
-                        BlockState st = states.get(i & 15, (i >> 8) & 15, (i >> 4) & 15);
-                        int p;
-                        if (st.isAir()) {
-                            p = 0; // palette slot 0 is air
-                        } else {
-                            String id = BuiltInRegistries.BLOCK.getKey(st.getBlock()).toString();
-                            Integer had = palIdx.get(id);
-                            if (had == null) {
-                                had = pal.size() + 1;
-                                palIdx.put(id, had);
-                                pal.add(id);
-                            }
-                            p = had;
-                            any = true;
-                        }
-                        index[i] = p;
-                    }
-                    if (!any) {
+                    SectionData sd = sectionData(section);
+                    if (sd.nonAir == 0) {
                         cube.feedSection(wx0, wy0, wz0, null, null, true);
                         continue;
                     }
-                    palette = new String[pal.size() + 1];
-                    palette[0] = "";
-                    for (int i = 0; i < pal.size(); i++) palette[i + 1] = pal.get(i);
-                    cube.feedSection(wx0, wy0, wz0, palette, index, true);
+                    cube.feedSection(wx0, wy0, wz0, sd.labels, sd.codes, true);
                 }
             }
         }
+    }
+
+    /**
+     * Read a section once: each distinct {@link net.minecraft.world.level.block.Block}
+     * gets one palette slot, its registry-key label resolved once per slot (a
+     * section has a handful of entries), never per block position.
+     */
+    static SectionData sectionData(LevelChunkSection section) {
+        PalettedContainer<BlockState> states = section.getStates();
+        java.util.IdentityHashMap<Object, Integer> slotOf = new java.util.IdentityHashMap<>();
+        java.util.ArrayList<String> labels = new java.util.ArrayList<>();
+        int[] codes = new int[4096];
+        int nonAir = 0;
+        for (int i = 0; i < 4096; i++) {
+            // PalettedContainer quirk: get(x,y,z), layout x|z<<4|y<<8
+            BlockState st = states.get(i & 15, (i >> 8) & 15, (i >> 4) & 15);
+            if (st.isAir()) { codes[i] = 0; continue; }
+            Object block = st.getBlock();
+            Integer slot = slotOf.get(block);
+            if (slot == null) {
+                slot = labels.size() + 1;
+                slotOf.put(block, slot);
+                labels.add(BuiltInRegistries.BLOCK.getKey(st.getBlock()).toString());
+            }
+            codes[i] = slot;
+            nonAir++;
+        }
+        String[] pal = new String[labels.size() + 1];
+        pal[0] = "";
+        for (int i = 0; i < labels.size(); i++) pal[i + 1] = labels.get(i);
+        return new SectionData(pal, codes, nonAir);
     }
 
     // ---------------------------------------------------------------- query
@@ -199,6 +331,28 @@ public final class WorldQueryService {
      * cap.
      */
     public static final long DIRECT_BOUND_MS = 50;
+
+    /**
+     * The HTTP route's hard cap (spec "The 400 ms cap is enforced"): the route
+     * waits at most this long for the server thread — the route's own bound,
+     * not the 50 ms direct-path bound. Past it the route answers the documented
+     * 503 (naming timeout_ms 400), never a partial 200.
+     */
+    public static final long ROUTE_BOUND_MS = 400;
+
+    /**
+     * Resolve the time bound for a query path: the route path (HTTP) uses
+     * {@link #ROUTE_BOUND_MS} (400 ms); the behaviour direct path uses
+     * {@link #DIRECT_BOUND_MS} (50 ms). An explicit positive bound is honoured
+     * as given; a zero/negative bound means "use the path's default", never
+     * "no bound" (a bound of 0 must not disable the cap — the 1fe0285 defect
+     * let the route's call end at the 50 ms direct bound and still report a
+     * 400 ms timeout).
+     */
+    static long boundMsFor(boolean route, long boundMs) {
+        long pathDefault = route ? ROUTE_BOUND_MS : DIRECT_BOUND_MS;
+        return boundMs > 0 ? boundMs : pathDefault;
+    }
 
     /**
      * Run a query on the server thread for {@code level}, at block
@@ -222,9 +376,21 @@ public final class WorldQueryService {
      */
     public CoarseQuery.Answer query(ServerLevel level, int originX, int originZ, int radius,
                                     String[] targets, long boundMs) {
+        return query(level, originX, originZ, radius, targets, boundMs, false);
+    }
+
+    /**
+     * Run a query with an explicit bound and path selection: {@code route}
+     * true is the HTTP route (bound resolves to {@link #ROUTE_BOUND_MS}
+     * when none is given), false is the behaviour direct path
+     * ({@link #DIRECT_BOUND_MS}). Returns {@code null} when the bound ended
+     * the walk.
+     */
+    public CoarseQuery.Answer query(ServerLevel level, int originX, int originZ, int radius,
+                                    String[] targets, long boundMs, boolean route) {
         WorldQueryStore store = store(level);
         return runBounded(store, matchedFine(level, targets), originX, originZ, radius, targets,
-                directBoundMs(boundMs), null);
+                boundMsFor(route, boundMs), null);
     }
 
     /**
@@ -233,7 +399,7 @@ public final class WorldQueryService {
      * default", never "no bound" on the behaviour path.
      */
     static long directBoundMs(long boundMs) {
-        return boundMs > 0 ? boundMs : DIRECT_BOUND_MS;
+        return boundMsFor(false, boundMs);
     }
 
     /**

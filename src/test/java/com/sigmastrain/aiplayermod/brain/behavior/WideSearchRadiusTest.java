@@ -111,24 +111,24 @@ class WideSearchRadiusTest {
     }
 
     @Test
-    void the_wide_search_tool_default_radius_is_a_single_512_shell() {
-        // The wide_search tool always sends extra.radius, default "512"; the
-        // top-level 256 default is overridden by it.
+    void the_wide_search_tool_default_radius_walks_the_ladder_from_32() {
+        // Lead ruling >2.8-1fe0285: a start at or above 512 walks the ladder
+        // up from 32 (box(32) gives a hit only within 32; the walk is the same
+        // ladder, started at its first value), so a 512 search finds a target
+        // a 64 search finds. The wide_search tool always sends extra.radius,
+        // default "512".
         int start = WideSearchBehavior.resolveStartRadius("512", 256);
-        assertArrayEquals(new int[]{512}, WideSearchBehavior.shellSequence(start),
-                "512 is the default ceiling, so there is no ladder above it");
+        assertArrayEquals(new int[]{32, 64, 128, 256, 512}, WideSearchBehavior.shellSequence(start));
     }
 
     @Test
-    void a_radius_above_the_default_ceiling_is_its_own_single_shell() {
-        // The lead's ruling: supplied >= 512 is its own single shell, clamped
-        // to MAX_RADIUS.
-        assertArrayEquals(new int[]{768},
+    void a_radius_above_the_default_ceiling_walks_the_ladder_from_32_to_the_clamped_radius() {
+        assertArrayEquals(new int[]{32, 64, 128, 256, 512, 768},
                 WideSearchBehavior.shellSequence(WideSearchBehavior.resolveStartRadius("768", 256)));
-        assertArrayEquals(new int[]{1024},
+        assertArrayEquals(new int[]{32, 64, 128, 256, 512, 1024},
                 WideSearchBehavior.shellSequence(
                         WideSearchBehavior.resolveStartRadius("4096", 256)));
-        assertArrayEquals(new int[]{1024},
+        assertArrayEquals(new int[]{32, 64, 128, 256, 512, 1024},
                 WideSearchBehavior.shellSequence(
                         WideSearchBehavior.resolveStartRadius("1024", 256)));
     }

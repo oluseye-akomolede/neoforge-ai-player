@@ -117,9 +117,13 @@ public class WorldQueryCoreTest {
         // off-ladder supplied radius is its own first shell, then the ladder above
         assertArrayEquals(new int[]{100, 128, 256, 512}, ShellGeometry.shellSequence(100));
         // supplied >= 512 is a single shell; clamped at 1024
-        assertArrayEquals(new int[]{1024}, ShellGeometry.shellSequence(1024));
-        assertArrayEquals(new int[]{512}, ShellGeometry.shellSequence(512));
-        assertArrayEquals(new int[]{1024}, ShellGeometry.shellSequence(4096));
+        // Lead ruling >2.8-1fe0285: a start at or above 512 walks the ladder
+        // up from 32, so a large radius never misses a target a smaller one finds.
+        assertArrayEquals(new int[]{32, 64, 128, 256, 512, 1024}, ShellGeometry.shellSequence(1024));
+        assertArrayEquals(new int[]{32, 64, 128, 256, 512}, ShellGeometry.shellSequence(512));
+        assertArrayEquals(new int[]{32, 64, 128, 256, 512, 768}, ShellGeometry.shellSequence(768));
+        // A radius above 1024 clamps to 1024 and walks the ladder to it like a 1024 start.
+        assertArrayEquals(new int[]{32, 64, 128, 256, 512, 1024}, ShellGeometry.shellSequence(4096));
         assertEquals(1024, ShellGeometry.clampRadius(5000));
         assertTrue(ShellGeometry.radiusClamped(4096));
         assertFalse(ShellGeometry.radiusClamped(512));
@@ -695,7 +699,10 @@ public class WorldQueryCoreTest {
                 world::fillCube, clock::get, 8192);
         CoarseQuery.Answer ans = run(store, world, 0, 0, 4096, List.of(OAK));
         assertTrue(ans.radiusClamped());
-        assertEquals(1024, ans.targets().get(OAK).shells().get(0).radius());
+        // The clamped extent is the last shell of the ladder (a 1024 walk starts at 32).
+        var shells = ans.targets().get(OAK).shells();
+        assertEquals(1024, shells.get(shells.size() - 1).radius());
+        for (var sh : shells) assertTrue(sh.radius() <= 1024);
     }
 
     // ── Second-round mutant coverage: each assertion below kills one mutant ──
