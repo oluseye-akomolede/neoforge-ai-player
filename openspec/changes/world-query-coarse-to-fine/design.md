@@ -298,6 +298,40 @@ the search, not a precondition.
 Later consumers (dashboard 3-D view, glasses map) are not in this estimate:
 they reuse the format and add their own rendering work.
 
+## 9b. Unloaded columns: ghost load (1.21.1 API)
+
+The query and the build never load, tick or generate a chunk. A loaded chunk is
+read live (call: `hasChunk` then `getBlockState`; build: `getChunkNow` at
+`ChunkSource.getChunkNow`). An unloaded column is read off the server thread
+from its saved data on the real 1.21.1 API:
+
+- Region read: `ServerLevel.getChunkSource().chunkMap` is a public field
+  (`ServerChunkCache.java:55`) and `ChunkMap extends ChunkStorage`
+  (`ChunkMap.java:101`); `ChunkStorage.read(ChunkPos)` is public
+  (`ChunkStorage.java:105`) and returns `CompletableFuture<Optional<CompoundTag>>`
+  from `IOWorker.loadAsync` (`IOWorker.java:137`), which runs
+  `RegionFileStorage.read` (`RegionFileStorage.java:53`) on the `IOWorker`
+  mailbox (`Util.ioPool()`, `IOWorker.java:42`). No chunk is loaded. A present
+  `pendingWrites` entry is returned first (`IOWorker.java:140`), so a not-yet-
+  flushed chunk still reads. `Optional.empty()` means no saved data (never
+  generated) → unknown/pending, nothing created.
+- Parse: only the section `block_states` NBT is needed. `ChunkSerializer.read`
+  is public (`ChunkSerializer.java:85`) but does far more (light engine,
+  POI check, events, entities, heightmaps) and must run where the light engine
+  and chunk source expect the server thread; the ghost read parses only the
+  `sections` list's `Y` byte and `block_states` compound through the same
+  `PalettedContainer.codecRW` codec (`ChunkSerializer.java:70-71`), on the
+  worker, and builds the mask from the resulting paletted container (a
+  `BlockState` per palette entry, one label per slot — never per block). The
+  `RegionStorageInfo` for parsing (`new RegionStorageInfo(level.getServer()
+  ... )`) is `(levelStorageAccess.getLevelId(), dimension, "chunk")`
+  (`ChunkMap.java:173`); the per-level id is the level's storage name
+  (`ChunkMap.getStorageName()` / `level.getServer()...`).
+- Staleness: an unloaded column's disk copy is a hint (coarse mask only); a
+  fine hit in an unloaded column is not reported without a loaded read, and a
+  column that becomes loaded is re-read live. The chunk is discarded after the
+  cube is built.
+
 ## 10. Risks
 
 - **Chunk build cost** on first query of a new radius: 16×16×384 palette +
