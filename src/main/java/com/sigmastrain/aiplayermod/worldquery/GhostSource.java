@@ -9,13 +9,13 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 
 import java.io.IOException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -92,8 +92,8 @@ final class GhostSource {
 
         /** Column key (cx, cz) → state. Read on the server thread; PENDING checked first so a completed state is never overwritten. */
         private final Map<Long, AtomicColumn> columns = new ConcurrentHashMap<>();
-        /** Keys (int[2] pairs) of columns whose read landed since the last drain (server thread). */
-        private final ArrayDeque<long[]> landed = new ArrayDeque<>();
+        /** Column keys whose read landed since the last drain. Concurrent: the IO worker adds while the server thread drains. */
+        private final ConcurrentLinkedQueue<Long> landed = new ConcurrentLinkedQueue<>();
         /** Columns with a read in flight or a PENDING state (never-generated included). */
         private final AtomicInteger pendingCount = new AtomicInteger();
 
@@ -171,7 +171,7 @@ final class GhostSource {
                 pendingCount.decrementAndGet();
             } else {
                 pendingCount.decrementAndGet();
-                landed.add(new long[]{k});
+                landed.add(k);
             }
         }
 
@@ -179,16 +179,25 @@ final class GhostSource {
          * Drain the columns whose read landed since the last call: pairs
          * {@code (chunkX, chunkZ)} as ints. Called on the server thread.
          */
+        /** Test seam: run once after the drain sizes its output, to land a key mid-drain. */
+        Runnable beforePoll = null;
+
         @Override
         public int[] drainLanded() {
+            // The IO worker adds while this loop runs, so never size from a
+            // snapshot of the queue: poll at most the entries seen at the start
+            // (a streaming producer could otherwise keep the loop unbounded on
+            // the server tick).
             int n = landed.size();
             if (n == 0) return new int[0];
             int[] out = new int[n * 2];
             int i = 0;
-            long[] k;
-            while ((k = landed.poll()) != null) {
-                out[i++] = (int) (k[0] >> 32);
-                out[i++] = (int) k[0];
+            Runnable hook = beforePoll;
+            if (hook != null) hook.run(); // a read landing after the size snapshot
+            Long k;
+            for (int taken = 0; taken < n && (k = landed.poll()) != null; taken++) {
+                out[i++] = (int) (k >> 32);
+                out[i++] = (int) (long) k;
             }
             return java.util.Arrays.copyOf(out, i);
         }

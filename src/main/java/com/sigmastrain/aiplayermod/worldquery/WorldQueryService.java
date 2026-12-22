@@ -39,6 +39,9 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class WorldQueryService {
 
+    private static final org.slf4j.Logger LOGGER =
+            org.slf4j.LoggerFactory.getLogger("aiplayermod.worldquery");
+
     /** Per-tick build budget (design §5: ≤ 2 ms, about one 16³ section). */
     public static final double BUILD_MS_PER_TICK = 2.0;
 
@@ -416,6 +419,17 @@ public final class WorldQueryService {
      * {@code AIPlayerMod.onServerTick} on the server thread.
      */
     public void tick(MinecraftServer server) {
+        // A world-query bug must never take down the server tick (2.8 crash):
+        // guard the whole tick and log the failure instead of throwing out of
+        // onServerTick.
+        try {
+            tickUnguarded(server);
+        } catch (RuntimeException ex) {
+            LOGGER.error("world query tick failed (guarded)", ex);
+        }
+    }
+
+    private void tickUnguarded(MinecraftServer server) {
         if (stores.isEmpty()) return;
         for (Map.Entry<String, WorldQueryStore> e : stores.entrySet()) {
             WorldQueryStore store = e.getValue();

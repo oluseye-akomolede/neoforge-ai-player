@@ -485,6 +485,87 @@ public class WorldQueryGhostLoadTest {
         assertEquals(GhostSource.Status.PENDING, cs.state(4, -3).status(), "the failed column stays unknown, never created");
     }
 
+    // ---------------------------------------------------------------- drainLanded race (2.8 crash)
+
+    /** A reader that lands synchronously: every request completes with saved data. */
+    static GhostSource.ColumnStore landingStore() {
+        return new GhostSource.ColumnStore((cx, cz) -> {
+            CompoundTag tag = savedChunk(cx, cz, java.util.List.of(
+                    section(0, new String[]{STONE, OAK}, oneAt(0, 0, 1))));
+            return CompletableFuture.completedFuture(Optional.of(tag));
+        }, SavedSections::parse);
+    }
+
+    @Test
+    void drainLanded_tolerates_a_read_landing_after_it_sizes_its_output() {
+        // Deterministic reproduction of the 2.8 crash at 4735c83: drainLanded
+        // sized out[] from landed.size(), then the IO worker landed more keys
+        // before the loop ended, so out[i++] overran (ArrayIndexOutOfBounds).
+        // The seam lands one more key after drainLanded sizes its output; the
+        // fixed drain polls at most the entries it counted and returns.
+        GhostSource.ColumnStore cs = landingStore();
+        cs.request(0, 0, targets()); // lands READY, one key in the queue
+        assertEquals(2, cs.drainLanded().length, "one key before the seam");
+        cs.request(1, 0, targets()); // one landed key, queued
+        cs.beforePoll = () -> cs.request(2, 0, targets()); // lands mid-drain
+        int[] d = cs.drainLanded(); // must not throw
+        assertEquals(2, d.length, "the drain returns the entries it counted (one key), not the late arrival");
+        int[] rest = cs.drainLanded();
+        assertEquals(2, rest.length, "the late arrival is drained on the next pass");
+        assertEquals(1, d[0], "first key chunkX");
+    }
+
+    @Test
+    void drainLanded_tolerates_reads_landing_while_it_runs() throws Exception {
+        // Stress: reader threads land saved reads continuously while the server
+        // thread drains in a tight loop. No exception, no key drained twice, and
+        // every landed key comes out exactly once across the drains. At 4735c83
+        // the queue was an ArrayDeque polled until empty after sizing out[] from
+        // landed.size(), so a read landing inside the loop overran out[] (the
+        // 14:57:30Z server crash: Index 136 out of bounds for length 136).
+        int producers = 4;
+        int perProducer = 3000;
+        GhostSource.ColumnStore cs = landingStore();
+        java.util.Set<Long> produced = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        java.util.Set<Long> seen = new java.util.HashSet<>();
+        Thread[] threads = new Thread[producers];
+        for (int p = 0; p < producers; p++) {
+            final int pp = p;
+            threads[p] = new Thread(() -> {
+                for (int i = 0; i < perProducer; i++) {
+                    int cx = (pp * 4096 + i) / 4, cz = i % 4;
+                    produced.add(((long) cx << 32) | (cz & 0xffffffffL));
+                    cs.request(cx, cz, targets());
+                }
+            }, "ghost-producer-" + p);
+        }
+        for (Thread t : threads) t.start();
+        long deadline = System.nanoTime() + 30_000_000_000L;
+        boolean done = false;
+        int drains = 0;
+        while (!done && System.nanoTime() < deadline) {
+            int[] d = cs.drainLanded(); // must never throw
+            drains++;
+            for (int i = 0; i + 1 < d.length; i += 2) {
+                long key = ((long) d[i] << 32) | (d[i + 1] & 0xffffffffL);
+                assertTrue(seen.add(key), "a landed key drained twice: " + d[i] + "," + d[i + 1]);
+            }
+            done = d.length == 0;
+            if (done) {
+                for (Thread t : threads) if (t.isAlive()) { done = false; break; }
+            }
+        }
+        for (Thread t : threads) t.join();
+        int[] last = cs.drainLanded();
+        for (int i = 0; i + 1 < last.length; i += 2) {
+            long key = ((long) last[i] << 32) | (last[i + 1] & 0xffffffffL);
+            assertTrue(seen.add(key), "a landed key drained twice");
+        }
+        assertTrue(done, "all producer reads drained within the deadline");
+        assertEquals(producers * perProducer, seen.size(), "every landed column drained exactly once");
+        assertEquals(produced, seen);
+    }
+
     // ---------------------------------------------------------------- budget with ghost
 
     @Test
