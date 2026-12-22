@@ -43,6 +43,20 @@ public final class WorldQueryStore {
         void build(CoarseCube cube);
     }
 
+    /**
+     * A builder that can stop at the tick budget and resume later (task 3.3):
+     * a cube is built over one or more slices of at most its budget, never a
+     * whole cube past the cap.
+     */
+    public interface ResumableBuilder {
+        /**
+         * One slice of work on {@code cube}'s build. Returns true once the cube
+         * has been fed whole; false means the slice ended inside the budget and
+         * the build is continued on a later tick (the cube is still pending).
+         */
+        boolean step(CoarseCube cube, long budgetNs);
+    }
+
     /** Current server tick. */
     @FunctionalInterface
     public interface Clock {
@@ -58,6 +72,12 @@ public final class WorldQueryStore {
 
     private final String dimension;
     private final CubeBuilder builder;
+    /** Optional resumable form of {@link #builder}; when non-null, ticks use it. */
+    private final ResumableBuilder stepper;
+    /** The cube being built over several ticks, with its queued targets. */
+    private Key inProgressKey;
+    private CoarseCube inProgressCube;
+    private String[] inProgressTargets;
     private final Clock clock;
     private final int maxCubes;
 
@@ -90,8 +110,19 @@ public final class WorldQueryStore {
     }
 
     public WorldQueryStore(String dimension, CubeBuilder builder, Clock clock, int maxCubes) {
+        this(dimension, builder, null, clock, maxCubes);
+    }
+
+    /** A store whose builder can be driven in slices (see {@link ResumableBuilder}). */
+    public WorldQueryStore(String dimension, CubeBuilder builder, ResumableBuilder stepper, Clock clock) {
+        this(dimension, builder, stepper, clock, MAX_CUBES);
+    }
+
+    public WorldQueryStore(String dimension, CubeBuilder builder, ResumableBuilder stepper,
+                           Clock clock, int maxCubes) {
         this.dimension = dimension;
         this.builder = builder;
+        this.stepper = stepper;
         this.clock = clock;
         this.maxCubes = maxCubes;
     }
@@ -156,6 +187,7 @@ public final class WorldQueryStore {
      */
     public CoarseCube cube(int cx, int cy, int cz, String[] targets) {
         Key k = Key.of(dimension, cx, cy, cz);
+        if (k.equals(inProgressKey)) return null; // cut off mid-build: not whole yet
         Entry e = built.get(k);
         if (e == null) {
             queue(k, targets);
@@ -187,6 +219,7 @@ public final class WorldQueryStore {
      */
     public boolean pending(int cx, int cy, int cz, int shellRadius) {
         Key k = Key.of(dimension, cx, cy, cz);
+        if (k.equals(inProgressKey)) return true; // a cube cut off mid-build is not whole
         String[] queuedTargets = queued.get(k);
         Entry e = built.get(k);
         if (e == null) return queuedTargets != null; // never built: waiting for the first build
@@ -274,31 +307,66 @@ public final class WorldQueryStore {
     }
 
     /**
-     * Drain the build queue for up to {@code budgetNs} nanoseconds. One cube
-     * is always built per call when the queue is non-empty, so a zero or tiny
-     * budget still makes progress (one cube per tick at worst).
+     * Drain the build queue for up to {@code budgetNs} nanoseconds. The budget
+     * is measured on every cube: a cube (or a reminder of it) is only finished
+     * while time remains, never a whole cube past the cap (task 3.3). A cube
+     * that the budget cuts off is continued on the next tick and stays pending
+     * (its {@link #pending} is true) until it is whole. When the store has a
+     * {@link ResumableBuilder} the cube is fed in slices; otherwise a cube
+     * starts only when the whole budget is still ahead.
      */
     public int tickBuildNanos(long budgetNs) {
-        if (queued.isEmpty()) return 0;
+        if (queued.isEmpty() && inProgressKey == null) return 0;
         long start = System.nanoTime();
         int builtNow = 0;
+        // 1. Continue a cube cut off by an earlier tick's budget.
+        if (inProgressKey != null) {
+            long remaining = budgetNs - (System.nanoTime() - start);
+            boolean done = continueInProgress(Math.max(0, remaining));
+            if (done) builtNow++;
+            else { publish(); return builtNow; }
+        }
         Iterator<Map.Entry<Key, String[]>> it = queued.entrySet().iterator();
         while (it.hasNext()) {
-            if (builtNow > 0 && System.nanoTime() - start >= budgetNs) break;
+            if (System.nanoTime() - start >= budgetNs) break;
             Map.Entry<Key, String[]> en = it.next();
-            it.remove();
             Key k = en.getKey();
-            if (!k.dimension().equals(dimension)) continue;
+            if (!k.dimension().equals(dimension)) { it.remove(); continue; }
             String[] targets = en.getValue();
-            CoarseCube c = CoarseCube.create(k.cx(), k.cy(), k.cz(), targets);
-            builder.build(c);
-            put(k, new Entry(c, targets, clock.tick()));
-            builtNow++;
+            if (stepper != null) {
+                it.remove();
+                inProgressKey = k;
+                inProgressCube = CoarseCube.create(k.cx(), k.cy(), k.cz(), targets);
+                inProgressTargets = targets;
+                long remaining = budgetNs - (System.nanoTime() - start);
+                if (continueInProgress(Math.max(0, remaining))) builtNow++;
+                else break; // the slice ended inside the budget: continue next tick
+            } else {
+                it.remove();
+                CoarseCube c = CoarseCube.create(k.cx(), k.cy(), k.cz(), targets);
+                builder.build(c);
+                put(k, new Entry(c, targets, clock.tick()));
+                builtNow++;
+            }
         }
         publish();
         return builtNow;
     }
 
+    /** One slice on the in-progress cube; true when it is now whole (and stored). */
+    private boolean continueInProgress(long budgetNs) {
+        boolean done = stepper.step(inProgressCube, budgetNs);
+        if (done) {
+            put(inProgressKey, new Entry(inProgressCube, inProgressTargets, clock.tick()));
+            inProgressKey = null;
+            inProgressCube = null;
+            inProgressTargets = null;
+        }
+        return done;
+    }
+
+    /** True when a cube is being built over ticks (pending until whole). */
+    boolean hasInProgress() { return inProgressKey != null; }
 
     private void put(Key k, Entry e) {
         Entry old = built.put(k, e);
@@ -317,6 +385,9 @@ public final class WorldQueryStore {
     public void clear() {
         built.clear();
         queued.clear();
+        inProgressKey = null;
+        inProgressCube = null;
+        inProgressTargets = null;
         builtBytes = 0;
         publish();
     }

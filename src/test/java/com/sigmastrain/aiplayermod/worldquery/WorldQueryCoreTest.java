@@ -304,20 +304,24 @@ public class WorldQueryCoreTest {
     }
 
     @Test
-    void tick_budget_builds_one_cube_at_least_and_stops_when_spent() {
+    void tick_budget_stops_when_spent_and_resumes_next_tick() {
+        // Task 3.3: the budget is measured on every cube — a zero budget does not
+        // build a whole cube. A resumable build makes progress in slices and
+        // resumes on the next tick; a whole cube is only stored when it is whole.
         FakeWorld world = new FakeWorld();
-        // a builder that eats the budget: each cube sleeps past a 0 ns budget
         AtomicLong clock = new AtomicLong();
+        int[] slices = {0};
         WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
-                cube -> { world.fillCube(cube); },
-                clock::get, WorldQueryStore.MAX_CUBES);
+                world::fillCube,
+                (cube, budgetNs) -> { slices[0]++; return slices[0] >= 2; },
+                clock::get);
         List<String> targets = List.of(OAK);
         run(store, world, 0, 0, 32, targets);
-        int first = store.tickBuildNanos(0);
-        assertEquals(1, first, "a zero budget still builds one cube");
-        int second = store.tickBuildNanos(0);
-        assertEquals(1, second);
         assertTrue(store.hasPending());
+        assertEquals(0, store.tickBuildNanos(1_000_000), "the first slice is not the whole cube");
+        assertEquals(1, slices[0], "the budget let one slice start");
+        assertTrue(store.tickBuildNanos(1_000_000) >= 1, "the next slice finishes the cube");
+        assertTrue(slices[0] >= 2, "the builder was stepped in slices: " + slices[0]);
     }
 
     // ── Query answer and wire shape (tasks 2.3, 2.4) ──
@@ -1014,5 +1018,41 @@ public class WorldQueryCoreTest {
         }
         buildAll(store, 5000);
         assertEquals(2, store.size(), "ceiling of 2 built cubes");
+    }
+
+    @Test
+    void the_build_budget_is_measured_on_every_cube_and_a_cube_finishes_over_ticks() {
+        // Task 3.3, spec "The build stays within its per-tick budget and the index
+        // settles": a spent budget starts no second slice in the same tick, the
+        // cut-off cube stays pending and unserved, and later ticks continue it.
+        // Mutants: the old "always build one full cube per call" (then all three
+        // slices would happen in one tick); a builder that never resumes.
+        FakeWorld world = new FakeWorld();
+        world.put(10, 70, 0, OAK);
+        AtomicLong clock = new AtomicLong();
+        int[] slices = {0};
+        long spin = 2_000_000L; // 2 ms per slice
+        WorldQueryStore.ResumableBuilder stepper = (cube, budgetNs) -> {
+            slices[0]++;
+            long until = System.nanoTime() + spin;
+            while (System.nanoTime() < until) { /* spin */ }
+            if (slices[0] < 3) return false;   // first two slices are not the whole cube
+            world.fillCube(cube);
+            return true;
+        };
+        long budget = 3_000_000L; // 3 ms: room for one 2 ms slice, not two
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", world::fillCube,
+                stepper, clock::get, 64);
+        assertNull(store.cube(0, 1, 0, new String[]{OAK}), "absent cube queues a build");
+        assertEquals(0, store.tickBuildNanos(budget), "the slice ended inside the budget: no whole cube");
+        assertEquals(1, slices[0], "a spent budget starts no second slice in the same tick");
+        assertTrue(store.pending(0, 1, 0, 64), "a cube cut off mid-build is still pending");
+        assertNull(store.cube(0, 1, 0, new String[]{OAK}), "a cut-off cube is not served");
+        assertEquals(0, store.tickBuildNanos(budget));
+        assertEquals(2, slices[0], "the next tick continues the same cube");
+        assertEquals(1, store.tickBuildNanos(budget), "the third slice makes the cube whole");
+        assertEquals(3, slices[0], "three slices in total, then the cube is stored");
+        assertNotNull(store.cube(0, 1, 0, new String[]{OAK}), "the whole cube is now served");
+        assertFalse(store.pending(0, 1, 0, 64), "a whole cube is no longer pending");
     }
 }

@@ -72,6 +72,7 @@ public final class WorldQueryService {
         String key = dimKey(level);
         return stores.computeIfAbsent(key, k -> new WorldQueryStore(k,
                 WorldQueryService.columnsFor(level),
+                WorldQueryService.stepperFor(level),
                 () -> level.getServer().getTickCount()));
     }
 
@@ -186,6 +187,58 @@ public final class WorldQueryService {
     static WorldQueryStore.CubeBuilder columnsFor(ServerLevel level) {
         LoadedColumns columns = (cx, cy, cz) -> new CubeChunks(level, cx, cy, cz);
         return cube -> fillCube(columns.forCube(cube.cx(), cube.cy(), cube.cz()), cube);
+    }
+
+    /**
+     * The resumable form of {@link #columnsFor(ServerLevel)} (task 3.3): the
+     * store hands it the tick budget and the cube is fed one 16³ section per
+     * step until the budget runs out; it returns false (not whole yet) and the
+     * store continues next tick. The cube stays pending until the last section.
+     */
+    static WorldQueryStore.ResumableBuilder stepperFor(ServerLevel level) {
+        return (cube, budgetNs) -> {
+            long start = System.nanoTime();
+            int next = 0;
+            while (next < 16) {
+                if (next > 0 && System.nanoTime() - start >= budgetNs) return false;
+                feedOneSection(level, cube, next++);
+            }
+            return true;
+        };
+    }
+
+    /** The {@code index}-th of the cube's 16 chunk columns (col*4+row). */
+    static void feedOneSection(ServerLevel level, CoarseCube cube, int index) {
+        int col = index >> 2, row = index & 3;
+        int cubeX0 = cube.cx() * ShellGeometry.CUBE;
+        int cubeY0 = cube.cy() * ShellGeometry.CUBE;
+        int cubeZ0 = cube.cz() * ShellGeometry.CUBE;
+        int wx0 = cubeX0 + col * 16;
+        int wz0 = cubeZ0 + row * 16;
+        LevelChunk chunk = level.getChunkSource().getChunkNow((wx0) >> 4, (wz0) >> 4);
+        if (chunk == null) {
+            for (int sy = 0; sy < 4; sy++) {
+                cube.feedSection(wx0, cubeY0 + sy * 16, wz0, null, null, false);
+            }
+            return;
+        }
+        int minSection = level.getMinSection();
+        for (int sy = 0; sy < 4; sy++) {
+            int wy0 = cubeY0 + sy * 16;
+            int sectionIndex = (wy0 >> 4) - minSection;
+            LevelChunkSection section = (sectionIndex < 0 || sectionIndex >= chunk.getSectionsCount())
+                    ? null : chunk.getSection(sectionIndex);
+            if (section == null || section.hasOnlyAir()) {
+                cube.feedSection(wx0, wy0, wz0, null, null, true);
+                continue;
+            }
+            SectionData sd = sectionData(section);
+            if (sd.nonAir == 0) {
+                cube.feedSection(wx0, wy0, wz0, null, null, true);
+                continue;
+            }
+            cube.feedSection(wx0, wy0, wz0, sd.labels, sd.codes, true);
+        }
     }
 
     /**
