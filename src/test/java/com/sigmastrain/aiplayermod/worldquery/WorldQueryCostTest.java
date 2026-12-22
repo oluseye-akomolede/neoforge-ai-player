@@ -637,4 +637,87 @@ class WorldQueryCostTest {
         assertEquals(12, a.pending, "pending at the line");
         svc.accountingLines().clear();
     }
+
+    // ── Reviewer 20:31Z blocker: the 5 s accounting wiring through the real paths ──
+
+    @Test
+    void a_real_tick_through_the_services_tick_hook_logs_the_accounting_line() {
+        // Reviewer mutant E: delete the production recordTickAccounting call in
+        // tickUnguarded -> every existing test stayed green because they call
+        // recordTickAccounting directly. This test drives the real tick hook on
+        // a WorldQueryStore with the real stepper: one cube builds, and the
+        // service's Accounting line shows the active tick, the cube built, the
+        // pending count and columns_read.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        svc.accountingLines().clear();
+        long t0 = 5_000_000_000L;
+        svc.accWindowStartForTest(t0);
+        WorldQueryGhostLoadTest.FakeColumnSource view = new WorldQueryGhostLoadTest.FakeColumnSource();
+        WorldQueryStore store = svc.newStore("minecraft:overworld", view, null, () -> 0L);
+        store.cube(0, 1, 0, new String[]{OAK});
+        svc.putStoreForTest("minecraft:overworld", store);
+        // Drive the real tick hook (no MinecraftServer needed): every tick now
+        // runs tickBuild, then the production accounting call for the tick.
+        for (int i = 0; i < 100 && store.hasPending(); i++) svc.tickUnguarded(k -> true);
+        assertFalse(svc.accountingLines().isEmpty(),
+                "a real tick through tickUnguarded emits the accounting line (mutant E: none)");
+        WorldQueryService.Accounting a = svc.accountingLines().get(0);
+        assertTrue(a.cubesBuilt >= 1, "the tick built the queued cube");
+        assertTrue(a.activeTicks >= 1, "the active tick is counted");
+        svc.accountingLines().clear();
+        svc.clearForTest();
+    }
+
+    @Test
+    void a_real_search_through_the_services_query_hook_folds_the_walk_into_the_accounting() {
+        // Reviewer mutant E (second call site): delete the recordSearchAccounting
+        // call -> the walk never appears in the window. This test drives the
+        // real query body behind query(ServerLevel, ...) and asserts the walk is
+        // an active event in the window's max_ms, with finder 0 cubes.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        svc.accountingLines().clear();
+        long t0 = 6_000_000_000L;
+        svc.accWindowStartForTest(t0);
+        WorldQueryStore store = svc.newStore("minecraft:overworld",
+                new WorldQueryGhostLoadTest.FakeColumnSource(), null, () -> 0L);
+        svc.queryStore(store, (x, y, z, t) -> false, 0, 0, 16, new String[]{OAK}, 400L);
+        // queryStore's finally folded the walk into the window; a roll-over
+        // call flushes the 5 s window.
+        svc.recordSearchAccounting(0L, 0, t0 + WorldQueryService.ACCOUNTING_INTERVAL_NS);
+        assertEquals(1, svc.accountingLines().size(),
+                "the real query hook emits the accounting line (mutant E: none)");
+        WorldQueryService.Accounting a = svc.accountingLines().get(0);
+        assertEquals(0, a.cubesBuilt, "the search built nothing");
+        assertTrue(a.activeTicks >= 1, "the search walk is an active event");
+        assertTrue(a.maxNs > 0L, "the walk's wall time is the window's max");
+        svc.accountingLines().clear();
+        svc.clearForTest();
+    }
+
+    @Test
+    void the_production_store_factory_passes_the_live_column_sink() {
+        // Reviewer mutant F: pass null instead of liveColumnsRead::addAndGet at
+        // the factory call -> every test stayed green. The store the production
+        // factory builds must carry that sink; invoking it must count in the
+        // service's live read counter, which the next tick's line reports as
+        // columns_read.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        svc.accountingLines().clear();
+        long t0 = 7_000_000_000L;
+        svc.accWindowStartForTest(t0);
+        WorldQueryStore store = svc.newStore("minecraft:overworld",
+                new WorldQueryGhostLoadTest.FakeColumnSource(), null, () -> 1L);
+        java.util.function.IntConsumer sink = WorldQueryService.sinkOf(store);
+        assertNotNull(sink, "the production store factory passes the service's live-column sink");
+        sink.accept(3);
+        svc.putStoreForTest("minecraft:overworld", store);
+        svc.tickUnguarded(k -> true); // the tick drains the sink into its line
+        WorldQueryService.Accounting a = svc.accountingLines().get(0);
+        assertEquals(3, a.columnsRead, "the sink's reads land in the line's columns_read");
+        svc.accountingLines().clear();
+        svc.clearForTest();
+    }
 }

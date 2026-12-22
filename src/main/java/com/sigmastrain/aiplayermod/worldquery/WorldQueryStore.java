@@ -83,6 +83,11 @@ public final class WorldQueryStore {
     private final CubeBuilder builder;
     /** Optional resumable form of {@link #builder}; when non-null, ticks use it. */
     private final ResumableBuilder stepper;
+
+    /** Package-private: the stepper this store was built with (wiring tests). */
+    ResumableBuilder stepperForTest() {
+        return stepper;
+    }
     /** The cube being built over several ticks, with its queued targets. */
     private Key inProgressKey;
     private CoarseCube inProgressCube;

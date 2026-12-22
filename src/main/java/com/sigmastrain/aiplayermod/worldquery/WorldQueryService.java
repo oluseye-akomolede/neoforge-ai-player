@@ -181,13 +181,47 @@ public final class WorldQueryService {
     /** The store for a dimension, creating it with a level-backed builder. */
     private WorldQueryStore store(ServerLevel level) {
         String key = dimKey(level);
-        return stores.computeIfAbsent(key, k -> {
-            GhostSource.ColumnStore colStore = columnStore(level);
-            return new WorldQueryStore(k,
-                    WorldQueryService.columnsFor(level),
-                    WorldQueryService.stepperFor(ColumnSource.of(level), colStore, null, liveColumnsRead::addAndGet),
-                    () -> level.getServer().getTickCount());
-        });
+        return stores.computeIfAbsent(key, k ->
+                newStore(k, ColumnSource.of(level), columnStore(level), () -> level.getServer().getTickCount()));
+    }
+
+    /**
+     * The one place a store and its builder are wired: the production
+     * columnsFor + stepperFor with the service's live-column sink, the exact
+     * code the level factory uses. Package-private so the wiring test drives
+     * the same factory (and a mutant nulling the sink here turns it red).
+     */
+    WorldQueryStore newStore(String key, ColumnSource view, GhostSource.ColumnStore colStore,
+                             WorldQueryStore.Clock clock) {
+        return new WorldQueryStore(key,
+                WorldQueryService.columnsFor(view),
+                WorldQueryService.stepperFor(view, colStore, null, liveColumnsReadSink()),
+                clock);
+    }
+
+    /**
+     * The production live-column sink a store's stepper reports a loaded
+     * chunk column read to: the service's live read counter that the tick's
+     * accounting line drains into {@code columns_read}.
+     */
+    java.util.function.IntConsumer liveColumnsReadSink() { return liveColumnsRead::addAndGet; }
+
+    /**
+     * The sink the stepper a store was built with reports live columns to
+     * (null when the stepper was built without one, as the ghost-load tests
+     * do). Package-private so the wiring test reaches the sink the production
+     * store factory passed in, and a mutant nulling that argument turns the
+     * sink test red.
+     */
+    static java.util.function.IntConsumer sinkOf(WorldQueryStore store) {
+        WorldQueryStore.ResumableBuilder st = store.stepperForTest();
+        if (st instanceof SinkAware) return ((SinkAware) st).sink();
+        return null;
+    }
+
+    /** A stepper that knows the live-column sink it was built with. */
+    interface SinkAware {
+        java.util.function.IntConsumer sink();
     }
 
     /**
@@ -306,6 +340,17 @@ public final class WorldQueryService {
             }
         }
 
+        /** The same over a {@link ColumnSource} (already-loaded lookup only). */
+        CubeChunks(ColumnSource view, int cx, int cy, int cz) {
+            this.minSection = view.minSection();
+            int baseChunkX = cx * 4, baseChunkZ = cz * 4;
+            for (int col = 0; col < 4; col++) {
+                for (int row = 0; row < 4; row++) {
+                    chunks[col][row] = view.chunkNow(baseChunkX + col, baseChunkZ + row);
+                }
+            }
+        }
+
         @Override
         public boolean columnLoaded(int col, int row) { return chunks[col][row] != null; }
 
@@ -322,7 +367,12 @@ public final class WorldQueryService {
 
     /** The per-cube already-loaded chunk view of {@code level}: the builder the store consumes. */
     static WorldQueryStore.CubeBuilder columnsFor(ServerLevel level) {
-        LoadedColumns columns = (cx, cy, cz) -> new CubeChunks(level, cx, cy, cz);
+        return columnsFor(ColumnSource.of(level));
+    }
+
+    /** The same builder over a {@link ColumnSource} (already-loaded view only): the tests' seam. */
+    static WorldQueryStore.CubeBuilder columnsFor(ColumnSource view) {
+        LoadedColumns columns = (cx, cy, cz) -> new CubeChunks(view, cx, cy, cz);
         return cube -> fillCube(columns.forCube(cube.cx(), cube.cy(), cube.cz()), cube);
     }
 
@@ -385,7 +435,26 @@ public final class WorldQueryService {
                                                         CoarseQuery.Ticker ticker,
                                                         java.util.function.IntConsumer onColumnsRead) {
         final CoarseQuery.Ticker clock = ticker != null ? ticker : System::nanoTime;
-        return new WorldQueryStore.ResumableBuilder() {
+        return new Stepper(level, colStore, clock, onColumnsRead);
+    }
+
+    /** The production stepper: feeds section slots under the tick budget, knows its live-column sink. */
+    private static final class Stepper implements WorldQueryStore.ResumableBuilder, SinkAware {
+        private final ColumnSource level;
+        private final GhostSource.ColumnStore colStore;
+        private final CoarseQuery.Ticker clock;
+        private final java.util.function.IntConsumer onColumnsRead;
+
+        Stepper(ColumnSource level, GhostSource.ColumnStore colStore, CoarseQuery.Ticker clock,
+                java.util.function.IntConsumer onColumnsRead) {
+            this.level = level;
+            this.colStore = colStore;
+            this.clock = clock;
+            this.onColumnsRead = onColumnsRead;
+        }
+
+        @Override public java.util.function.IntConsumer sink() { return onColumnsRead; }
+
             // Per-cube slice cursors, keyed by the cube instance: a restarted
             // cube is a fresh instance and must start from column 0. Keyed by
             // position a restart would resume at the old cursor and never feed
@@ -419,8 +488,7 @@ public final class WorldQueryService {
                 cursor.remove(cube);
                 if (columnsRead > 0 && onColumnsRead != null) onColumnsRead.accept(columnsRead);
                 return true;
-            }
-        };
+        }
     }
 
     /**
@@ -638,6 +706,17 @@ public final class WorldQueryService {
     }
 
     private void tickUnguarded(MinecraftServer server) {
+        tickUnguarded(key -> server.getLevel(key) != null);
+    }
+
+    /**
+     * The body of the tick hook: every store drained under the per-tick budget
+     * when the server has its dimension ({@code hasLevel} answers whether the
+     * dimension lookup found a level). Package-private so the tests drive the
+     * exact production accounting wiring ({@link #recordTickAccounting} at the
+     * end of the tick) without a {@code MinecraftServer}/{@code ServerLevel}.
+     */
+    void tickUnguarded(java.util.function.Predicate<net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>> hasLevel) {
         if (stores.isEmpty()) return;
         long workStart = System.nanoTime();
         int cubesBuiltThisTick = 0;
@@ -651,10 +730,11 @@ public final class WorldQueryService {
             GhostSource.ColumnStore colStore = columnStores.get(e.getKey());
             if (colStore != null) store.requeueUnknownCubes(colStore);
             if (store.queueDepth() == 0) continue;
-            ServerLevel level = server.getLevel(net.minecraft.resources.ResourceKey.create(
+            if (!hasLevel.test(net.minecraft.resources.ResourceKey.create(
                     net.minecraft.core.registries.Registries.DIMENSION,
-                    net.minecraft.resources.ResourceLocation.tryParse(e.getKey())));
-            if (level == null) continue;
+                    net.minecraft.resources.ResourceLocation.tryParse(e.getKey())))) {
+                continue;
+            }
             int built = store.tickBuild(Math.max(1, (int) Math.round(BUILD_MS_PER_TICK)));
             cubesBuiltThisTick += built;
             pending += store.queueDepth();
@@ -663,6 +743,14 @@ public final class WorldQueryService {
         columnsReadThisTick = liveColumnsRead.getAndSet(0);
         recordTickAccounting(elapsed, cubesBuiltThisTick, columnsReadThisTick, pending, System.nanoTime());
     }
+
+    /** Test seam: a store under its dimension key, as the route/build path registers it. */
+    void putStoreForTest(String dimKey, WorldQueryStore store) { stores.put(dimKey, store); }
+
+
+
+    /** Test seam: empty the service's stores/column stores without nulling the singleton. */
+    void clearForTest() { stores.clear(); columnStores.clear(); }
 
     // ---------------------------------------------------------------- dirty
 
@@ -848,10 +936,22 @@ public final class WorldQueryService {
     public CoarseQuery.Answer query(ServerLevel level, int originX, int originZ, int radius,
                                     String[] targets, long boundMs, boolean route) {
         WorldQueryStore store = store(level);
+        return queryStore(store, matchedFine(level, targets), originX, originZ, radius, targets,
+                boundMsFor(route, boundMs));
+    }
+
+    /**
+     * The body of the server-thread query: a bounded walk over an existing
+     * store and fine reader, with the walk's wall time folded into the 5 s
+     * tick accounting ({@link #recordSearchAccounting}) even when the bound
+     * cut it off. Package-private so the tests drive the exact production
+     * accounting wiring without a {@code ServerLevel}.
+     */
+    CoarseQuery.Answer queryStore(WorldQueryStore store, CoarseQuery.FineMatch fine, int originX, int originZ,
+                                  int radius, String[] targets, long resolvedBoundMs) {
         long walkStart = System.nanoTime();
         try {
-            return runBounded(store, matchedFine(level, targets), originX, originZ, radius, targets,
-                    boundMsFor(route, boundMs), null);
+            return runBounded(store, fine, originX, originZ, radius, targets, resolvedBoundMs, null);
         } finally {
             // The walk runs on the server thread (the route's server.execute);
             // fold its wall time into the 5 s tick accounting so a lagging
