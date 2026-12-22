@@ -150,6 +150,8 @@ extent past a hit while serving a call. The bounds are:
 - **THEN** that shell answers `built: false, pending: true` with no live
   block reads and no cube builds triggered by the call; the shells that are
   built answer normally; the call returns within the 50 ms read budget
+  (at a 512 start; larger extents scale with cube count and the 400 ms cap
+  cuts them off, see the scenario above)
 
 #### Scenario: The 400 ms cap is enforced
 

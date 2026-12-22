@@ -174,11 +174,16 @@ inner box is not counted again.
   only** for a 512 start (1,734 × ≤ 164 B = ≤ 278 KB of already-serialized
   bytes; the read itself is a copy, ≪ 50 ms), and the api-http bound (400 ms
   hard cap → 503) applies to that read, not to the build. A larger extent
-  (768: 3,750 cubes, 1024: 6,534 cubes) is the same bounded read scaled by
-  its cube count (4× and 3.8× the 512 box) and is cut off by the 400 ms cap
-  if it does not fit: the route answers 503 with the cap named, never a
-  partial 200, and the caller falls back to its scan. Task 2.8 measures the build rate
-  on test and the read time at 64/128/256/512 and records both; the numbers
+  (768: 3,750 cubes, 1024: 6,534 cubes) reads the same way; the 512 box is
+  1,734 cubes, so 768 is 2.2× and 1024 is 3.8× its cube count:
+  3,750 × 164 B = ≤ 615 KB and 6,534 × 164 B = ≤ 1.07 MB of masks at 4
+  targets. Those are arithmetic, not measurements: task 2.8 is extended to
+  measure 768 and 1024 too (read time and bytes, worst hit, all hit, all
+  absent). Until that measurement the rule is the cap, not a promise:
+  above 512 the box is expected to exceed the 400 ms cap and the route
+  answers 503 with the cap named — never a partial 200 — and the caller
+  falls back to its scan. Task 2.8 measures the build rate on test and the
+  read time at 64/128/256/512 and 768/1024 and records both; the numbers
   above are the arithmetic the ceilings are derived from, not a measurement.
 - The per-shell answer is what makes the budget honest: the 512 shell is
   covered in the same call (once built), its bytes and ms are reported next
@@ -209,13 +214,16 @@ POST /api/world_query
 
 - **Bounded**: at most 8 target ids per call (extra ids are **rejected**
   with 400, not clamped); radius above 1024 is **clamped to 1024** and the
-  answer reports `"radius_clamped": true`. The extent: the ladder always
-  starts at 32 and climbs 32, 64, 128, 256, 512, then the supplied radius
-  if it is not on the ladder and is > 512 (clamped to 1024) — so start 512
-  yields 32, 64, 128, 256, 512 and start 1024 yields 32, 64, 128, 256, 512,
-  1024: at most 6 shells for every supplied radius. A large starting radius
-  therefore never misses a target a smaller radius would find (a hit in the
-  32 box is found at shell 32). The **compact JSON answer** is
+  answer reports `"radius_clamped": true`. The extent (R = the supplied
+  radius clamped to 1..1024): the shell set is `{32, 64, 128, 256, 512}`
+  with `s ≤ R`, plus `R` itself when R is not one of those five and
+  `R ≤ 1024` (R < 32 → R alone; e.g. 768 and 896 are not ladder radii, so
+  768 yields 32, 64, 128, 256, 512, 768 and 896 yields the same with 896;
+  start 512 yields 32, 64, 128, 256, 512; start 1024 yields 32, 64, 128,
+  256, 512, 1024). The six-shell maximum is a consequence: five ladder
+  radii plus at most one off-ladder R. A large starting radius therefore
+  never misses a target a smaller radius would find (a hit in the 32 box is
+  found at shell 32). The **compact JSON answer** is
   at most **16,384 bytes**, enforced by the route's own serializer with a
   hard **8-target limit per call**: even 8 targets × 6 shells (the maximum
   ladder length, when the supplied radius is off the ladder) × ~120 B per
