@@ -192,13 +192,34 @@ public final class CoarseCube {
         return out;
     }
 
+    /**
+     * Cached per-target zlib sizes (defect 3a of the live-thread send-back):
+     * the masks never change after the cube is built, so the whole-cube byte
+     * count is computed once and reused by every query and by the index.
+     * {@code null} until the first {@link #cachedBytesAll()}; {@code -1} in a
+     * slot until that target's size is measured.
+     */
+    private int[] zlibBytesCache;
+
     /** Zlib size in bytes of the plain mask of target {@code t}. */
     public int zlibBytes(int t) {
-        return zlibSize(maskBytesPlain(t));
+        if (t < 0 || t >= targets.length) return 0;
+        if (zlibBytesCache == null) zlibBytesCache = new int[targets.length];
+        int cached = zlibBytesCache[t];
+        if (cached <= 0) {
+            cached = zlibSize(maskBytesPlain(t));
+            zlibBytesCache[t] = cached;
+        }
+        return cached;
     }
 
-    /** The cube's coarse mask bytes over all targets (sum of {@link #zlibBytes}). */
+    /** The cube's coarse mask bytes over all targets (cached; sum of {@link #zlibBytes}). */
     public long zlibBytesAll() {
+        return cachedBytesAll();
+    }
+
+    /** Cached total mask bytes for the cube; measured once per cube. */
+    public long cachedBytesAll() {
         long sum = 0;
         for (int t = 0; t < targets.length; t++) sum += zlibBytes(t);
         return sum;

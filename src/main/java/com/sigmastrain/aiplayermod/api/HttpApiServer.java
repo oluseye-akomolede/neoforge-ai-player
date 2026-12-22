@@ -2247,6 +2247,27 @@ public class HttpApiServer {
      */
     private void handleWorldQuery(HttpExchange exchange) throws IOException {
         if (!checkAuth(exchange)) return;
+        // Every request gets a status: an unexpected failure is a 500 JSON
+        // error body, never a dropped connection or a hang (the send-back at
+        // 94396a8: a dimension-named request threw inside the handler and the
+        // client hung). The handler's own 4xx/5xx answers are sent before any
+        // throw, so only a genuinely unexpected exception reaches here.
+        try {
+            handleWorldQueryInner(exchange);
+        } catch (IOException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            AIPlayerMod.LOGGER.warn("world_query handler failed: {}", e.toString());
+            try {
+                sendJson(exchange, 500, Map.of("error", "internal_error",
+                        "message", String.valueOf(e.getMessage())));
+            } catch (IOException | RuntimeException unanswered) {
+                AIPlayerMod.LOGGER.debug("world_query error reply could not be sent: {}", unanswered.toString());
+            }
+        }
+    }
+
+    private void handleWorldQueryInner(HttpExchange exchange) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             sendJson(exchange, 405, Map.of("error", "Method not allowed"));
             return;
@@ -2296,8 +2317,11 @@ public class HttpApiServer {
         // CoarseQuery clamps the radius itself (shellSequence -> clampRadius)
         // and reports radius_clamped from the requested value; pass the
         // requested radius through so a clamped request is reported as such.
+        // The dimension is the request's `dimension` field (a JSON string),
+        // not the body object: at 94396a8 body.getAsString() threw on an
+        // object, so every request answered from minecraft:overworld or hung.
         String dimension = body.has("dimension") && body.get("dimension").isJsonPrimitive()
-                ? body.getAsString() : "minecraft:overworld";
+                ? body.get("dimension").getAsString() : "minecraft:overworld";
 
         var server = BotManager.getServer();
         if (server == null) {

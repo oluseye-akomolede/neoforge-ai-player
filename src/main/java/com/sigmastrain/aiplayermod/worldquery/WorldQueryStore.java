@@ -188,6 +188,7 @@ public final class WorldQueryStore {
         } else if (!containsAll(existing, targets)) {
             queued.put(k, union(existing, targets));
         }
+        publish();
     }
 
     private static boolean containsAll(String[] have, String[] want) {
@@ -225,6 +226,28 @@ public final class WorldQueryStore {
         return total;
     }
 
+    /** An immutable counters snapshot safe to read from any thread. */
+    public record Snapshot(int cubes, int pending, long bytes) {}
+
+    /**
+     * Published counters, written on the server thread by {@link #publish()}
+     * (called after every mutation) and read from the HTTP thread by the
+     * index route. At 94396a8 the route read the live {@code built} and
+     * {@code queued} maps while the tick thread mutated them, raising
+     * ConcurrentModificationException; this volatile snapshot is the fix.
+     */
+    private volatile Snapshot snapshot = new Snapshot(0, 0, 0);
+
+    /** Recompute and publish the index counters; call on the server thread. */
+    public void publish() {
+        long b = 0;
+        for (Entry e : built.values()) b += e.cube.cachedBytesAll();
+        snapshot = new Snapshot(built.size(), queued.size(), b);
+    }
+
+    /** The last published counters; safe to call from any thread. */
+    public Snapshot snapshot() { return snapshot; }
+
     /**
      * Drain the build queue for up to {@code budgetMs} milliseconds of wall
      * time: build cubes until the budget is spent, then stop (the rest waits
@@ -257,8 +280,10 @@ public final class WorldQueryStore {
             put(k, new Entry(c, targets, clock.tick()));
             builtNow++;
         }
+        publish();
         return builtNow;
     }
+
 
     private void put(Key k, Entry e) {
         built.put(k, e);
@@ -274,5 +299,6 @@ public final class WorldQueryStore {
     public void clear() {
         built.clear();
         queued.clear();
+        publish();
     }
 }

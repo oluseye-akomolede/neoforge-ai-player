@@ -223,13 +223,14 @@ public final class WorldQueryService {
         int cubes = 0;
         for (Map.Entry<String, WorldQueryStore> e : stores.entrySet()) {
             WorldQueryStore s = e.getValue();
-            long b = s.maskBytes();
-            int c = s.size();
+            WorldQueryStore.Snapshot snap = s.snapshot();
+            long b = snap.bytes();
+            int c = snap.cubes();
             total += b;
             cubes += c;
             Map<String, Object> d = new java.util.LinkedHashMap<>();
             d.put("cubes", c);
-            d.put("pending", s.queueDepth());
+            d.put("pending", snap.pending());
             d.put("bytes", b);
             dims.put(e.getKey(), d);
         }
