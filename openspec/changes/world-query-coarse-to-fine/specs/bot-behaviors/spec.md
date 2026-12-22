@@ -9,9 +9,11 @@ coarse cells that can hold the target. The query is consumed by bot code; the
 consumer learns only the answers the behaviour reports (for example a found
 position), not a world-state cube. The route answers over the **full search
 extent in one call**: `R` is the radius the caller searches (1..1024, clamped
-to 1024 with `radius_clamped: true`), covered by `shellSequence` (32, 64, 128,
-256, 512, and the supplied radius if it is not on the ladder; a starting
-radius at or above 512 is that radius alone). The answer is per shell: for
+to 1024 with `radius_clamped: true`), covered by `shellSequence` (the ladder 32, 64, 128, 256, 512 and the supplied
+radius when it is not on the ladder; a starting radius at or above 512 walks
+the ladder up from 32 to its own radius, so a large radius never misses a
+target a smaller radius finds: start 512 → 32, 64, 128, 256, 512; start 768 →
+32, 64, 128, 256, 512, 768; start 1024 → 32, 64, 128, 256, 512, 1024). The answer is per shell: for
 each shell in the extent the nearest hit and the shell's own bytes, time and
 unloaded cube count — the whole ring 128, 256 or 512 is covered, not just the
 first 64. The work a call may do is fixed and advertised in the answer as
@@ -117,6 +119,9 @@ extent past a hit while serving a call. The bounds are:
 - **Settled**: the shell walk stops at the first shell that holds a hit; a
   shell after a hit is not scanned for hits (the answer reports the first
   hit shell and no later hit), so a near hit does not pay for the far shells.
+- **No block reads for an empty shell**: in a built shell that holds no
+  target bit, no candidate cell exists and the fine layer is not called; the
+  work is iterating the shell's built masks, never a scan of the blocks.
 
 #### Scenario: A call costs the same on the second run and never deflates
 
@@ -145,7 +150,53 @@ extent past a hit while serving a call. The bounds are:
 
 - **WHEN** a call does not complete within the 400 ms cap
 - **THEN** the route answers the documented HTTP 503 error body (never a 200
-  with a partial answer), and the caller runs its scan fallback
+  with a partial answer), and the caller runs its scan fallback; the 503 is
+  sent only after the route has actually waited the 400 ms cap — a call that
+  ends sooner with no answer is not reported as a 400 ms timeout
+
+#### Scenario: A large starting radius never misses a target a smaller radius finds
+
+- **WHEN** a query is issued with a starting radius at or above 512 (for
+  example 512 or 1024) and a target lies within 64 blocks of the origin
+- **THEN** the shell walk starts at 32 and ascends the ladder (32, 64, 128,
+  256, 512, and the supplied radius when it is above 512), so the nearest hit
+  inside the smaller shells is found in its own shell and is never reported as
+  `nearest: null` because only the outer ring was scanned
+
+### Requirement: World Query Build Never Loads Chunks
+
+The background index build and the query read path MUST NOT load, generate or
+block on a chunk: they read only chunks that are already loaded and in memory.
+
+- **Loaded chunks only**: the build reads a chunk column through the chunk
+  source's already-loaded view (`getChunkNow`) and the fine layer checks a
+  chunk is loaded (`hasChunk`) before reading a block state. An unloaded chunk
+  is recorded as not loaded (unknown), never loaded on demand, paged in from
+  disk or generated on the server thread.
+- **Bounded per tick**: the build runs at most ≤ 2 ms of work on the server
+  thread per tick, measured on every cube it builds; a cube is built from at
+  most that much work per tick (a cube too large for one tick is finished
+  over later ticks and stays pending until whole), so no tick builds past the
+  budget and no query call builds on the call path.
+- **Cheap per block**: the build reads a section's palette and indexes it per
+  palette entry, not once per block position, so no registry-key string is
+  formatted per block.
+
+#### Scenario: An unloaded chunk is never loaded by the query or the build
+
+- **WHEN** a query's extent reaches a chunk that is not loaded (a 512 block
+  radius commonly does)
+- **THEN** neither the call nor the background build calls a loading chunk
+  getter for it; the cube is built with that column counted unloaded, and the
+  shell reports its unloaded cube count rather than a hit or absence
+
+#### Scenario: The build stays within its per-tick budget
+
+- **WHEN** the build queue holds cubes to build and the server ticks
+- **THEN** the work the tick hook does for the query index is bounded by the
+  per-tick budget (≤ 2 ms of build work per tick), a cube needing more time
+  is continued on the following ticks (still pending until complete), and the
+  query index settles (pending returns to 0) once the queued cubes are built
 
 #### Scenario: The direct behaviour path is time-bounded
 

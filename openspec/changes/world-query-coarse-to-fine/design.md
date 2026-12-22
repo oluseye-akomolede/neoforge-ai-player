@@ -58,9 +58,10 @@ section); the chunk column of 12 sections is 16×16×384 blocks.
 
 The cubes a bot's search extent covers: the square of half-side `R` around
 the origin, where `R` is the caller's radius (1..1024, clamped to 1024 with
-`radius_clamped: true`), resolved into the shells of `shellSequence` (32, 64,
-128, 256, 512, and the supplied radius if it is not on the ladder; a start
-radius at or above 512 is that radius alone). **One call answers the whole
+`radius_clamped: true`), resolved into the shells of `shellSequence` (the
+ladder 32, 64, 128, 256, 512 and the supplied radius when it is not on the
+ladder; a start radius at or above 512 walks the ladder up from 32, e.g. 512
+→ 32, 64, 128, 256, 512, 1024 → 32, 64, 128, 256, 512, 1024). **One call answers the whole
 extent** — every shell of it, not the first 64 block square. No world-wide
 index is built; a chunk is built once and kept while loaded (bounded LRU,
 §2).
