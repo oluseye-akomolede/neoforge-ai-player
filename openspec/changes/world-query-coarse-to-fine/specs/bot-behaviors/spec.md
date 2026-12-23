@@ -522,11 +522,15 @@ asks for SHALL be built from a priority queue before background cubes.
 
 The world_query store SHALL NOT rebuild a cube that a live walk already
 caused to be built: `applyQueueRequests` SHALL skip a key whose `built`
-entry is fresh and covers the requested targets, and SHALL return the
-skipped keys so `applyRequests` drops them from the walk's request map —
-the walk's request map SHALL hold only keys the walk still needs work for
-(absent, dirty/stale, not covering the targets) and the per-tick hand-back
-only those. A candidate cell's fine reads SHALL be posted as one batch to
+entry is healthy (not dirty, no rebuild pending, no unknown columns) and
+covers the requested targets — fresh or past `REVERIFY_TICKS` alike, since
+a stale mask is still served (stale-while-revalidate) — and SHALL return
+the skipped keys so `applyRequests` drops them from the walk's request map
+— the walk's request map SHALL hold only keys the walk still needs work
+for (absent, dirty, unknown, not covering the targets) and the per-tick
+hand-back only those. The store's own stale read (`cube()` past
+`REVERIFY_TICKS`) still re-queues the cube for `re-verify` in the
+background; a walk hand-back never counts it. A candidate cell's fine reads SHALL be posted as one batch to
 the server thread and the tick SHALL drain as many reads as fit in the
 per-tick budget (`FINE_READ_MS_PER_TICK = 2` ms) — reads per tick are
 bounded by the budget, never by a count of 1 — resuming a batch that hits
@@ -541,9 +545,10 @@ and `pending` SHALL fall to 0 with no block changes.
 
 #### Scenario: A built cube is not re-queued by a walk that keeps running
 
-- **WHEN** a walk requested a cube, the cube is built (fresh, covering the
-  targets), and the walk's next tick hand-back runs while the walk is
-  still alive waiting on fine reads or a later shell
+- **WHEN** a walk requested a cube, the cube is built (healthy and
+  covering the targets — fresh, or already past `REVERIFY_TICKS` when the
+  walk waited long enough on fine reads or a later shell), and the walk's
+  next tick hand-back runs while the walk is still alive
 - **THEN** `applyQueueRequests` skips the key, `cubes_requeued` does not
   count it, the cube is built once, and `pending` falls monotonically to 0
   after queries stop with no block changes

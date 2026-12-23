@@ -808,10 +808,15 @@ is the `pending_unknown` 1-2 in the idle tail (not the 555 of 12d.1).
   `walk-requested` (`cube()` new key `:242`, target union `:269`, and
   `applyQueueRequests` `:539`, `:749`), `unknown-landed`
   (`requeueUnknownSliced`, `:713`), and `re-verify` (`cube()` stale
-  `:273`). A first build is `walk-requested` (the walk asked for a key
-  that is not built yet) — it is not a re-queue and is counted separately
-  as `cubes_first_built`; only a `queue()` call on a key that was already
-  built increments `cubes_requeued` under one of the four reasons.
+  `:273`). A hand-back on a built cube that is dirty or has a rebuild
+  pending is counted under `dirty`; a hand-back on an otherwise healthy
+  cube that does not cover the requested targets is `walk-requested`; a
+  hand-back on a healthy cube that covers the targets (fresh or stale) is
+  skipped and counted under nothing. A first build is `walk-requested`
+  (the walk asked for a key that is not built yet) — it is not a re-queue
+  and is counted separately as `cubes_first_built`; only a `queue()` call
+  on a key that was already built increments `cubes_requeued` under one of
+  the four reasons.
   `other_ms` is the residual of the window identity already defined above
   (nothing new is measured into it); the line reports it as that residual.
 - **Pending-query shell priority** (lead ask b, reviewer B1/N1): a cube
@@ -820,17 +825,28 @@ is the `pending_unknown` 1-2 in the idle tail (not the 555 of 12d.1).
   built ahead of background cubes. The queue is no longer one FIFO map
   order: `queued` keeps insertion order for background cubes and a
   separate priority queue (the pending query's shell) is drained first;
-  `priority_builds` counts cubes built from it. A 64 shell is 54 cubes and
-  answers within a few seconds behind a large background queue.
+  `priority_builds` counts cubes built from it. `tickBuildNanos` runs two
+  passes each tick: first the priority keys present in `queued`, in queue
+  order (a snapshot, so pass 1 never starts an iterator that pass 0
+  removes from), then the background pass skipping keys the priority pass
+  already visited (`wasPriority`), each bounded by the same 2 ms budget.
+  A shell cube is fed in slices like any other (continuing an in-progress
+  cube first). A 64 shell is 54 cubes and answers within a few seconds
+  behind a large background queue.
 - **No re-add of a built cube** (12d.1): `applyQueueRequests` skips a key
-  that is already in `built` with a fresh mask covering its targets — a
-  walk asking again for a cube that is built and not stale is a no-op, not
-  a rebuild — and returns the skipped keys to the caller: `applyRequests`
+  that is already in `built` with a healthy mask covering its targets (not
+  dirty, no rebuild pending, no unknown columns — fresh or past
+  `REVERIFY_TICKS` alike: a stale mask is still served, stale-while-
+  revalidate, `cube()` :281-283, so a walk asking again for it is a no-op,
+  not a rebuild) and returns the skipped keys to the caller: `applyRequests`
   drops them from the walk's `Requests.queue`, and the walk no longer
   re-sends them on later ticks (the walk never reads `built`; the store
-  tells it, reviewer N2). A key that was absent, dirty/stale, or not
+  tells it, reviewer N2). A key that was absent, dirty, unknown, or not
   covering the targets stays in the map and is re-sent until the cube is
-  fresh or the walk ends. The per-tick hand-back is therefore only the
+  built or the walk ends. The store's own stale read (`cube()` on a cube
+  past `REVERIFY_TICKS`) still re-queues it for `re-verify` in the
+  background; a hand-back on a dirty cube is counted under `dirty`, one on
+  an otherwise healthy but not-covering cube under `walk-requested`. The per-tick hand-back is therefore only the
   keys still needed; `tickBuild`'s budget goes to cubes that are genuinely
   missing, and `pending` reaches 0 once the last needed cube is built and
   the errored columns have settled (12d.3).
