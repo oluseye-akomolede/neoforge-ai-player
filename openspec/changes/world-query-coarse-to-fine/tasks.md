@@ -33,3 +33,11 @@ in this change (2.8 is the lead's measurement run on test).
 - [x] 4.3 Never-generated chunk is finished-and-empty (settled), not pending; count per shell `never_generated`; index settles over a partly-generated world (lead ask d — spec delta first)
 - [x] 4.4 Absent answers 200 with nearest none once the extent is complete; 503 only while pending past 400 ms (lead ask e)
 - [x] 4.5 Failing-first tests on 02d902b for 4.1–4.4 + code + mutants + reviewer PASS; answer (a) top frames from code/profile
+
+## 5. Changes for 888d987 (measured query = 93 % of mod time) — lead row qitem-20261223052754-298e3e890a68ea04 05:27Z
+
+- [ ] 5.1 Spec delta first (this section + design §11): the query walk runs off the server thread; callers keep the synchronous bounded API (wait up to the bound); coarse work on the worker, fine reads (`hasChunk`/`getBlockState`) deferred back to the server thread; answer/cut-off semantics unchanged; accounting split `query_ms` (wait) vs `walk_ms` (worker wall time); one walk at a time per store — reviewer PASS on the delta before code
+- [ ] 5.2 Walk on a worker thread: enqueue the walk (`CoarseQuery.run` over the published snapshot) on a worker, serve the caller by waiting for its future up to the caller's bound (route 400 ms cap; direct path 50 ms; on expiry the same cut-off as today: 503-after-cap / `null` fallback) — the tick never runs the walk's coarse work
+- [ ] 5.3 Deferred fine reads: the walk never calls `ServerLevel.getBlockState`/`hasChunk` from the worker; it defers the fine read to a server-thread continuation that performs the live reads and resumes the walk with its answer; a deferred walk is in-progress (not cut off, not "none"); a cut-off cancels the deferred read (no dangling continuation)
+- [ ] 5.4 Accounting: `query_ms` measures the server-thread wait on the walk; add `walk_ms` (worker-side wall time) to the 5 s tick line; the line still balances (`drain+build+live+query+other == max`)
+- [ ] 5.5 Failing-first tests + mutants: a walk whose worker is slow does not hold the tick past the bound; no `ServerLevel` read from the worker; deferred fine read resumes to the answer and stays in-progress while deferred; cut-off/in-progress answers unchanged; `query_ms`/`walk_ms` split; mutants (walk left on the server thread; fine read on the worker) bite; reviewer PASS

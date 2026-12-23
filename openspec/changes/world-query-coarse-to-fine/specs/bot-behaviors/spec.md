@@ -264,6 +264,61 @@ finished-and-empty (settled, reported as a count), never created.
   falls back to its existing `BlockScanCursor` scan / cell scan; the tick
   thread is never held past the bound by a query
 
+### Requirement: The Query Walk Runs Off the Server Thread
+
+The query walk (the coarse-to-fine search over the built cubes, from the
+ladder to the fine read of hit cells) MUST NOT run its work on the server
+tick thread. Callers keep the synchronous, bounded API they have today: a
+call enqueues the walk on a worker thread and waits from the server thread
+for its answer up to the caller's bound (the 400 ms route cap; the direct
+behaviour path's 50 ms bound), and never blocks the tick past that bound.
+
+- **Coarse work runs on the worker**: reading the built coarse masks and
+  walking the ladder shells read the published store snapshot and mutate no
+  store state; they MUST be safe off the server thread.
+- **Fine reads are deferred to the server thread**: a live block-state read
+  (`hasChunk` / `getBlockState`) is never called from the worker. A walk
+  needing a fine read defers it to a server-thread continuation (the next
+  tick hook or the caller's turn) and resumes with its answer; while a fine
+  read is deferred the walk is in-progress, not cut off and not "none".
+- **Answer and cut-off semantics are unchanged**: a walk cut off by the
+  bound is still a cut-off (`null` direct path / 503-after-the-cap route),
+  never "none"; a walk waiting on a deferred fine read is in-progress, never
+  a cut-off.
+- **The tick accounting shows the split**: `query_ms` is the server-thread
+  wait time on the walk (not the walk's own wall time), with the walk's own
+  wall time reported separately (`walk_ms`, worker-side), so the tick line
+  still balances (`drain + build + live + query + other == max`).
+- **One walk at a time per dimension store**: a new call while a walk is in
+  progress joins or supersedes it as today; no walk is started for a shell
+  whose cubes are still pending.
+
+#### Scenario: A query's walk does not run on the server tick thread
+
+- **WHEN** a query is issued (route or direct behaviour path) while the
+  server ticks
+- **THEN** the coarse-to-fine walk runs on the worker thread, the server
+  thread only waits for the answer up to the caller's bound, and the tick's
+  `query_ms` is the wait (not the walk's wall time); no tick is held past the
+  bound by a walk
+
+#### Scenario: A fine read is performed on the server thread, never on the worker
+
+- **WHEN** the walk reaches a coarse hit cell and needs a live block-state
+  read (`hasChunk` / `getBlockState`)
+- **THEN** the worker defers the fine read instead of calling the level, the
+  server-thread continuation performs it, and the walk resumes with the
+  answer; the walk stays in-progress (not cut off, not "none") until the fine
+  read is done
+
+#### Scenario: Cut-off and in-progress answers are unchanged
+
+- **WHEN** the caller's bound expires before the walk answers, or while a
+  fine read is deferred
+- **THEN** a cut-off answer is `null` on the direct path and a 503 after the
+  route's cap, never `nearest: null`; a deferred fine read leaves the walk
+  in-progress and a 503 on the route after the cap, never a cut-off
+
 ### Requirement: World Query Route Inputs Are Robust
 
 The route MUST honour the request's `dimension` field and answer every
