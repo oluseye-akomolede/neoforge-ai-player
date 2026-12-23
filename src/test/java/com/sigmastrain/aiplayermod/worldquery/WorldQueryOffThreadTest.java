@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -92,16 +93,26 @@ class WorldQueryOffThreadTest {
         // Apply requests through a probe that records which thread applies.
         Thread caller = Thread.currentThread();
         Thread[] applyThread = new Thread[1];
+        // B1 pin: the worker reads ONLY the published snapshot and publishes
+        // nothing. Before the caller's apply the store's published snapshot is
+        // the same instance (no queue/publish happened on the worker). A mutant
+        // whose walk calls the live store.cube(...) queues and republishes on
+        // the worker -> the instance changes -> this reddens.
+        WorldQueryStore.MaskSnapshot before = store.maskSnapshot();
+        WorldQueryStore.MaskSnapshot[] seenAtApply = new WorldQueryStore.MaskSnapshot[1];
         QueryEngine.Outcome out = QueryEngine.run(store,
                 (x, y, z, t) -> OAK.equals(world.fineAt(x, y, z)),
                 0, 0, 32, new String[]{OAK}, 400L, null,
                 reqs -> {
+                    seenAtApply[0] = store.maskSnapshot();
                     applyThread[0] = Thread.currentThread();
                     if (Thread.currentThread() != caller) offThreadMutations.incrementAndGet();
                     store.applyQueueRequests(reqs);
                 });
         assertNotNull(out.answer(), "the walk answers (pending shells)");
         assertNotNull(applyThread[0], "the walk's queue requests were applied");
+        assertSame(before, seenAtApply[0],
+                "the worker published nothing: the store's snapshot is unchanged until the caller's apply (worker read only the snapshot, never the live store)");
         assertEquals(0, offThreadMutations.get(), "queue requests applied on the caller's server thread, never the worker");
         assertEquals(caller, applyThread[0], "the apply ran on the caller's thread");
     }
