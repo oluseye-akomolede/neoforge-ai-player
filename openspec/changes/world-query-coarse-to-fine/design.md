@@ -674,34 +674,100 @@ include the fine drain because `elapsed` starts at `fineStart`).
   `drain + build + live + query + other == elapsed` holds with
   `other = elapsed - fine - drain - build ≥ 0`.
 
-## 12d. Run 8: an errored column read is never retried; the index churns (lead, 12-23 16:59Z)
+## 12d. Run 8: no query answers, the index churns, the tick is over budget (lead, 12-23 16:59Z; round 3 from lead 18:32Z)
 
 **Symptom (run 8, `wq_measure5.py` on `2440bfc`)**: the run-7 CME is gone
 (0 in the log), `query_ms` is non-zero, server time per query is 1-3 ms —
 but no query answers at any radius or spot (`nearest: null`, every shell
-`pending: true` after a 60 s settle), and the index never settles: in the
-idle tail (16:56:58-16:58:13, no queries running) `pending` sits flat at
-~555 while every 5 s ~133-230 cubes are rebuilt and ~449-966 columns are
-read live, `pending_unknown` creeps down slowly (4802 → 4409) and
-`ghost_in_flight` is 0. An ~200-cube re-queue cycle with no queries running
-is the churn.
+`pending: true` after a 60 s settle, 503 `in_progress` at ~400 ms for all
+R512/R1024 and many R64/R128/R256), and the index never settles: during
+the run `pending` stays ~1400-1800 with spikes to ~6300, and in the idle
+tail (16:56:58-16:58:13, no queries running) `pending` sits flat at ~555
+while every 5 s ~133-230 cubes are rebuilt and ~449-966 columns are read
+live, `pending_unknown` is 1-2 and `ghost_in_flight` is 0. Tick avg is
+6-12 ms (build ~3-5 ms, `other_ms` 190-290 per 5 s).
 
-**Root cause**: `GhostSource.ColumnStore.request(cx, cz, targets)`
-(`GhostSource.java:144-155`) sets the one-shot `AtomicColumn.requested`
-flag before the read (`compareAndSet(false, true)`, `:147`) and returns
-early if it is already set (`:148`). On a read error `land`
-(`:165-190`) sets `s = State.PENDING` (`:169`) and decrements
-`pendingCount` / `inFlight`, but never clears `requested`, so the column
-is never re-requested. A cube holding that column rebuilds, the build finds
-the column unloaded and still PENDING (`state() == State.PENDING`), the
-cube stays unknown and pending (`pending()` returns true for unknown
-columns, `WorldQueryStore.java:291`, and `cube()` returns null for
-`hasUnknownColumns`, `:258-266`). The cube is re-queued by re-verify
-(100 ticks, `REVERIFY_TICKS`, the stale re-queue at `:272-275`) or by the
-next query; its rebuild finds the column PENDING again, the read is never
-tried again, and the cube is pending forever — the run-8 idle tail
-(`pending_unknown` sits at 1-2 once the ghost reads land, `ghost_in_flight`
-0, while ~200 cubes/5 s are rebuilt).
+### 12d.1 Root cause A — the churn: one alive unbounded walk re-adds its
+append-only request map every tick
+
+- **The re-add path**: `startStoreOffThread` (`WorldQueryService.java:1448-1458`)
+  starts every walk with `boundMs` 0L. `tickUnguarded` (`:1088-1096`)
+  calls `QueryEngine.applyRequests(store, walk)` for every non-done walk
+  **every tick**; `applyRequests` (`QueryEngine.java:264-267`) hands the
+  walk's `reqs.queueMap()` to `WorldQueryStore.applyQueueRequests`
+  (`:539-556`), which does `existing = queued.get(k); if (existing == null)
+  queued.put(k, targets)` — **no check against `built`**. The walk's
+  `Requests.queue` (`QueryEngine.java:50-77`) is an append-only
+  `LinkedHashMap` for the walk's whole lifetime; `staleTargets` (re-verify,
+  `QueryEngine.java:282`) only adds keys to it. `tickBuild` builds a cube
+  and `it.remove()`s it from `queued`; the next tick the walk's map re-adds
+  the key and the cube is built again: build → remove → re-add forever.
+  The 555 is `|reqs.queue|` — every cube the walk ever requested while the
+  earlier shells were pending (the ~6389 spikes are one whole R1024 shell,
+  6534 cubes).
+- **Why the walk never ends**: with `boundMs` 0, `boundNs` is 0
+  (`CoarseQuery.java:225`) and the walk ends only by finishing. On a loaded
+  area `nearestInCellMatched` (`CoarseQuery.java:427-442`) calls
+  `fine.isTarget` up to 512 times per 8³ cell; in off-thread mode `fine` is
+  `QueryEngine.deferred` (`QueryEngine.java:288-302`), which posts **one**
+  `FineTask` and parks in `awaitAnswer` until the tick drains that task.
+  That task is the only work the worker can post next, so the drain
+  answers **one fine read per tick**: 50 ms/tick → ~25 s per cell → a
+  walk lives hours. `query_ms` 0.05-0.08 ms/tick (1 drained read per tick)
+  is this; `walk_ms` reads 0 only because walk time is recorded on
+  completion. This is why run 8 got zero answers inside 400 ms.
+- **Not the causes**: drain (`drain_ms` ~0.06; `requeueUnknownSliced`
+  early-returns with no landed read), ghost (`ghost_in_flight` 0),
+  `pending_unknown` 1-2 (the errored-read columns of 12d.3), dirty (a flag
+  only; a dirty cube is re-queued only by a walk's `cube()` call) — an
+  alive walk is necessarily the re-adder.
+- **`other_ms`** ~2.6 ms/tick is the cost of `applyRequests` over the
+  ~555-key map plus `publish()` (each changed apply copies `built` entry
+  by entry into a new `LinkedHashMap`); cutting the re-adds cuts it.
+
+### 12d.2 Root cause B — the fine-read pace: reads per tick bounded by time, not by count 1
+
+`FineReadQueue.drain(budgetNs)` (`QueryEngine.java:159-171`) already
+drains until the 2 ms budget or an empty queue; the one-per-tick pace is
+not the drain's, it is the walk's: the worker posts one `FineTask`, parks,
+and cannot post the next until the answer arrives. Fix, two parts:
+
+- **Batch per cell**: `nearestInCellMatched` asks for the cell's candidate
+  positions as one batch where the fine layer supports it (a
+  `FineBatch`/`FineMatch.batch` capability: the walk hands the whole
+  cell's candidate list — up to 512 positions — to one `FineTask` on the
+  server thread; the drain runs all of the cell's reads in that one task,
+  in the tick's 2 ms budget, and returns the hit indices to the worker in
+  one answer). The cell's reads therefore complete in one (or, if the
+  2 ms budget ends inside the batch, the following) tick instead of one
+  per tick. Reads per tick are bounded by `FINE_READ_MS_PER_TICK` (2 ms)
+  alone, never by a count of 1: a batch whose reads exceed 2 ms stops at
+  the budget and resumes next tick from the position reached (the task
+  keeps its cursor). The single-read `FineMatch.isTarget` path stays for
+  callers that do not batch.
+- **Walk bound**: `startStoreOffThread` passes the walk's bound (the
+  route's bound = the api-http single configured handler await; the direct
+  path's `DIRECT_BOUND_MS`) instead of 0L, so the walk returns a cut-off
+  by itself when its bound passes — a walk never lives on after its
+  caller's await. The route's handler await still decides 200 vs 503; the
+  walk's own bound makes sure no walk (and no walk's reqs map) outlives
+  its query. A walk whose caller is gone (`expire()` / cancelled) is
+  finished and removed from the active-walk set on the next tick: it stops
+  applying requests.
+
+### 12d.3 Root cause C — the errored saved-data read: retried, bounded, then SETTLED
+
+`GhostSource.ColumnStore.request(cx, cz, targets)` (`GhostSource.java:144-155`)
+sets the one-shot `AtomicColumn.requested` flag before the read
+(`compareAndSet(false, true)`, `:147`) and returns early if it is already
+set (`:148`). On a read error `land` (`:165-190`) sets `s = State.PENDING`
+(`:169`) and decrements `pendingCount` / `inFlight`, but never clears
+`requested`, so the column is never re-requested. A cube holding that
+column rebuilds, the build finds the column still PENDING, the cube stays
+unknown and pending (`pending()` returns true for unknown columns,
+`WorldQueryStore.java:291`, and `cube()` returns null for
+`hasUnknownColumns`, `:258-266`), and it is pending forever. In run 8 this
+is the `pending_unknown` 1-2 in the idle tail (not the 555 of 12d.1).
 
 **Fix — retry the errored read, bounded, then SETTLE the column**:
 - **Retry**: an errored read records the error class and message (logged
@@ -743,6 +809,26 @@ tried again, and the cube is pending forever — the run-8 idle tail
   separate priority queue (the pending query's shell) is drained first;
   `priority_builds` counts cubes built from it. A 64 shell is 54 cubes and
   answers within a few seconds behind a large background queue.
+- **No re-add of a built cube** (12d.1): `applyQueueRequests` skips a key
+  that is already in `built` with a fresh mask covering its targets — a
+  walk asking again for a cube that is built and not stale is a no-op, not
+  a rebuild. `Requests` records only keys the walk actually needs work
+  for (absent, dirty/stale, not covering the targets) and prunes a key
+  once it is applied and the cube is fresh; the walk's per-tick hand-back
+  is bounded to the keys whose state changed. `tickBuild`'s budget then
+  goes to cubes that are genuinely missing, and `pending` reaches 0 once
+  the last needed cube is built.
+- **Fine reads are batched per cell and bounded by time** (12d.2): a
+  candidate cell's fine reads go to the server thread as one batch task
+  and the drain runs as many as fit in the 2 ms/tick budget; reads per
+  tick are limited by the budget, not by a count of 1; a batch that hits
+  the budget resumes next tick from its cursor.
+- **Every walk ends** (12d.2): a walk started off-thread carries its
+  caller's bound (route: the api-http single configured handler await;
+  direct: `DIRECT_BOUND_MS`) and returns a cut-off when it passes; an
+  expired or cancelled walk is removed from the active-walk set on the
+  next tick and applies no further requests. After queries stop no walk
+  is alive and no tick re-applies a request map.
 
 ### Requirements
 
@@ -771,6 +857,20 @@ tried again, and the cube is pending forever — the run-8 idle tail
 - **other_ms is the residual category**: `other_ms` stays the residual of
   the window identity already defined (`elapsed - fine - drain - build -
   live`), reported as that residual, with no new measurement into it.
+- **A built cube is not rebuilt by a walk that already asked for it**:
+  `applyQueueRequests` does not re-enqueue a key whose `built` entry is
+  fresh and covers the requested targets, and a pruned `Requests` map
+  stops re-sending it; queued cubes are built once, and once queries stop
+  `pending` falls to 0 (no block changes, no dirty events) instead of
+  settling at a flat floor.
+- **Fine reads drain at the budget, not one per tick**: a candidate cell's
+  fine reads are one batch on the server thread and the tick drains as
+  many reads as fit in the 2 ms budget (all of a cell's reads in one tick
+  when they fit), never one read per tick.
+- **A walk ends with its caller**: an off-thread walk carries its caller's
+  bound and ends (answers or returns cut-off) when the bound passes; an
+  expired walk is dropped from the active set and stops applying requests,
+  so no walk outlives its query.
 
 ### Scenario: an errored column read is retried and the cube settles
 
@@ -801,6 +901,44 @@ tried again, and the cube is pending forever — the run-8 idle tail
 - **THEN** the cubes that shell asks for are built from the priority queue
   before background cubes, `priority_builds` counts them, and the R64
   shell answers within a few seconds
+
+### Scenario: a built cube is not re-queued by a walk that keeps running
+
+- **WHEN** a walk requested a cube, the cube is built (fresh, covering the
+  targets), and the walk's next tick hand-back runs while the walk is
+  still alive (waiting on fine reads or on a later shell)
+- **THEN** `applyQueueRequests` skips the key (the cube is in `built`,
+  fresh, covering), `cubes_requeued` does not count it, the cube is built
+  once, and `pending` falls monotonically to 0 after queries stop with no
+  block changes
+
+### Scenario: a cell's fine reads drain at the 2 ms budget, not one per tick
+
+- **WHEN** a candidate 8³ cell has 512 candidate positions and the walk
+  posts them as the cell's batch
+- **THEN** the tick's drain runs the cell's reads until the 2 ms budget
+  is spent (all 512 in one tick when they fit) and returns the answers in
+  one reply to the worker; reads per tick are bounded by `FINE_READ_MS_PER_TICK`
+  alone, never by a count of 1; a batch that hits the budget resumes next
+  tick from the position reached
+
+### Scenario: a walk ends after queries stop
+
+- **WHEN** a route query's handler await expires, or a direct query's
+  bound passes, and no further queries are issued
+- **THEN** the walk carries its caller's bound (not 0), returns cut-off
+  (or its answer) when the bound passes, is removed from the active-walk
+  set on the next tick, and applies no further requests; no walk stays
+  alive or re-adds cubes after queries stop
+
+### Scenario: a common block near spawn answers 200 with a hit inside the handler await
+
+- **WHEN** a query for a common block (stone or dirt) near spawn runs on a
+  loaded area (chunks loaded, a large background queue pending)
+- **THEN** the route answers 200 with the hit (`nearest` non-null) inside
+  the configured api-http handler await (400 ms), because the shell's
+  cubes build first and the cell's fine reads drain in one tick at the
+  2 ms budget
 
 ## 12. Alternatives considered
 

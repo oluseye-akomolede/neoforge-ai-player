@@ -513,6 +513,60 @@ asks for SHALL be built from a priority queue before background cubes.
   before background cubes, `priority_builds` counts them, and the R64 shell
   answers within a few seconds
 
+### Requirement: A Walk Does Not Re-Queue Built Cubes, Drains at the Budget, and Ends With Its Caller
+
+The world_query store SHALL NOT rebuild a cube that a live walk already
+caused to be built: `applyQueueRequests` SHALL skip a key whose `built`
+entry is fresh and covers the requested targets, and the walk's request
+map SHALL hold only keys the walk still needs work for. A candidate cell's
+fine reads SHALL be posted as one batch to the server thread and the tick
+SHALL drain as many reads as fit in the per-tick budget
+(`FINE_READ_MS_PER_TICK = 2` ms) — reads per tick are bounded by the
+budget, never by a count of 1 — resuming a batch that hits the budget from
+the position reached. A walk started off the server thread SHALL carry its
+caller's bound (the route's bound is the configured api-http handler
+await; the direct path's is `DIRECT_BOUND_MS`) and SHALL end (answer or
+cut-off) when the bound passes; an expired walk SHALL be removed from the
+active-walk set on the next tick and apply no further requests. After
+queries stop, no walk stays alive and `pending` SHALL fall to 0 with no
+block changes.
+
+#### Scenario: A built cube is not re-queued by a walk that keeps running
+
+- **WHEN** a walk requested a cube, the cube is built (fresh, covering the
+  targets), and the walk's next tick hand-back runs while the walk is
+  still alive waiting on fine reads or a later shell
+- **THEN** `applyQueueRequests` skips the key, `cubes_requeued` does not
+  count it, the cube is built once, and `pending` falls monotonically to 0
+  after queries stop with no block changes
+
+#### Scenario: A cell's fine reads drain at the 2 ms budget, not one per tick
+
+- **WHEN** a candidate 8³ cell has 512 candidate positions and the walk
+  posts them as the cell's batch
+- **THEN** the tick's drain runs the cell's reads until the 2 ms budget is
+  spent (all 512 in one tick when they fit) and returns the answers in one
+  reply to the worker; reads per tick are bounded by
+  `FINE_READ_MS_PER_TICK` alone, never by a count of 1; a batch that hits
+  the budget resumes next tick from the position reached
+
+#### Scenario: A common block near spawn answers 200 with a hit inside the handler await
+
+- **WHEN** a query for a common block (stone or dirt) near spawn runs on a
+  loaded area with a large background queue pending
+- **THEN** the route answers 200 with `nearest` non-null inside the
+  configured api-http handler await (400 ms): the shell's cubes build
+  first and the cell's fine reads drain at the budget
+
+#### Scenario: A walk ends after queries stop
+
+- **WHEN** a route query's handler await expires, or a direct query's
+  bound passes, and no further queries are issued
+- **THEN** the walk carries its caller's bound (not 0), ends (cut-off or
+  answer) when the bound passes, is removed from the active-walk set on
+  the next tick, and applies no further requests; no walk stays alive or
+  re-adds cubes after queries stop
+
 ### Requirement: World Query Route Inputs Are Robust
 
 The route MUST honour the request's `dimension` field and answer every
