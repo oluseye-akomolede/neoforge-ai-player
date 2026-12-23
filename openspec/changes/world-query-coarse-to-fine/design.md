@@ -555,12 +555,15 @@ and the fine-read pump ran on the caller's server-thread task.
   caller falls back to its scan.** The rule, stated once in outcome terms: a route
   walk answers 200 inside the configured await if and only if its fine-read
   work fits the await's budget slices (await ÷ 50 ms ticks of the shared
-  ≤ 2 ms/tick budget). A walk with zero fine reads — every cube already
-  built and settled, no candidate cell — is the fit-with-zero-fine-reads
-  member of that rule. A walk whose cubes are not yet built answers
-  `pending: true` (not `in_progress`): the drain/rebuild that builds them is
-  budgeted per tick and resumes on later ticks, so it is not an in-await
-  case. Every walk that hits a coarse bit does its nearest-first fine reads
+  ≤ 2 ms/tick budget). A walk that needs no fine read — its cubes are
+  settled, its coarse scan yields no candidate cell to confirm (e.g. a
+  never-generated box) — is the fit-with-zero-fine-reads member of that
+  rule; the ordinary absent case does produce candidate cells and does its
+  fine reads like any walk. A walk still waiting on queued fine-read tasks
+  at the await expiry is `in_progress` (including one the per-tick budget
+  has not reached yet); a returned 200 may carry `pending: true` for a shell
+  whose cubes are not all built (the walk completed inside the await).
+  Every walk that hits a coarse bit does its nearest-first fine reads
   (each budget slice is ≤ 2 ms per 50 ms tick), so a hit belongs to the rule
   like any walk; a walk whose fine reads do not fit is 503 `in_progress` at
   the await. The extent size (a 512 start: 1,734 cubes in the box, 3,750 at
