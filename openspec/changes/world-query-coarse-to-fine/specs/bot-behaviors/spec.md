@@ -273,51 +273,78 @@ call enqueues the walk on a worker thread and waits from the server thread
 for its answer up to the caller's bound (the 400 ms route cap; the direct
 behaviour path's 50 ms bound), and never blocks the tick past that bound.
 
-- **Coarse work runs on the worker**: reading the built coarse masks and
-  walking the ladder shells read the published store snapshot and mutate no
-  store state; they MUST be safe off the server thread.
-- **Fine reads are deferred to the server thread**: a live block-state read
-  (`hasChunk` / `getBlockState`) is never called from the worker. A walk
-  needing a fine read defers it to a server-thread continuation (the next
-  tick hook or the caller's turn) and resumes with its answer; while a fine
-  read is deferred the walk is in-progress, not cut off and not "none".
-- **Answer and cut-off semantics are unchanged**: a walk cut off by the
-  bound is still a cut-off (`null` direct path / 503-after-the-cap route),
-  never "none"; a walk waiting on a deferred fine read is in-progress, never
-  a cut-off.
+- **The worker never reads or mutates the live store**: the walk reads the
+  coarse masks from a **published, immutable coarse-mask snapshot** (an
+  immutable map of built `CoarseCube` masks plus each key's pending flag,
+  published by the store's `publish()`; the walk reads only that snapshot).
+  The walk MUST NOT call the live `WorldQueryStore.cube(...)` or
+  `WorldQueryStore.pending(...)` (those mutate `queued`/`dirty`/`rebuildPending`
+  and read the live unsynchronised maps), and must not mutate any store
+  state. The side effects a walk needs — queueing an unbuilt or dirty/stale
+  cube for its targets, and the `pending` answer — are handed back to the
+  server thread as requests and applied there through the existing store
+  calls in the caller's own server-thread turn.
+- **Fine reads are deferred to the caller's server-thread task**: a live
+  block-state read (`hasChunk` / `getBlockState`) is never called from the
+  worker. A walk needing a fine read defers it as a request to the server
+  thread; **the caller's own server-thread task** (the route's
+  `server.execute` task, or the direct behaviour call on the tick thread)
+  pumps the deferred fine reads within its wait — it performs the
+  `hasChunk`/`getBlockState` reads on that task's server-thread turn and
+  resumes the worker walk with the answers — so a query with a hit still
+  answers synchronously inside the caller's bound, and the continuation is
+  never left to a later tick hook. A deferred fine read the bound cuts off
+  is cancelled with the walk.
+- **Answer and cut-off semantics are unchanged, and the two 503s are
+  distinguishable**: a walk cut off by the bound is still a cut-off (`null`
+  direct path / 503-after-the-cap route), never "none"; a walk waiting on a
+  deferred fine read is in-progress, never a cut-off. The route's 503 body
+  names which: `"reason": "cut_off"` for a walk the bound ended,
+  `"reason": "in_progress"` for a walk still waiting on a deferred fine read
+  or worker reply, never a `nearest: null`.
 - **The tick accounting shows the split**: `query_ms` is the server-thread
-  wait time on the walk (not the walk's own wall time), with the walk's own
-  wall time reported separately (`walk_ms`, worker-side), so the tick line
-  still balances (`drain + build + live + query + other == max`).
-- **One walk at a time per dimension store**: a new call while a walk is in
-  progress joins or supersedes it as today; no walk is started for a shell
-  whose cubes are still pending.
+  wait time on the walk (not the walk's own wall time); the walk's own wall
+  time is reported separately (`walk_ms`, worker-side, not tick cost and
+  outside the tick identity). The identity the cost test pins is on the
+  **sums across the window's active events**: the sums of
+  `drain + build + live + query + other` equal the sum of the active events'
+  elapsed, not a single line's `max_ms`.
+- **Each call runs its own walk (no serialization is added)**: a worker pool
+  runs a walk per caller (today each caller runs its own walk; `queryStore`
+  has no lock or singleton, and none is added); no walk is started for a
+  shell whose cubes are still pending (the walk reads the pending flag from
+  the snapshot and the answer carries it).
 
 #### Scenario: A query's walk does not run on the server tick thread
 
 - **WHEN** a query is issued (route or direct behaviour path) while the
   server ticks
-- **THEN** the coarse-to-fine walk runs on the worker thread, the server
-  thread only waits for the answer up to the caller's bound, and the tick's
-  `query_ms` is the wait (not the walk's wall time); no tick is held past the
-  bound by a walk
+- **THEN** the coarse walk runs on the worker thread over the immutable mask
+  snapshot, never calling the live `store.cube(...)`/`store.pending(...)` or
+  mutating the store; the server thread only waits for the answer up to the
+  caller's bound (pumping deferred fine reads); the tick's `query_ms` is the
+  wait (not the walk's wall time); no tick is held past the bound by a walk
 
 #### Scenario: A fine read is performed on the server thread, never on the worker
 
 - **WHEN** the walk reaches a coarse hit cell and needs a live block-state
   read (`hasChunk` / `getBlockState`)
-- **THEN** the worker defers the fine read instead of calling the level, the
-  server-thread continuation performs it, and the walk resumes with the
-  answer; the walk stays in-progress (not cut off, not "none") until the fine
-  read is done
+- **THEN** the worker defers the fine read instead of calling the level; the
+  caller's own server-thread task performs the read within its wait and
+  resumes the walk with the answer, so a query with a hit still answers
+  synchronously inside the bound and is never deferred to a later tick; the
+  walk stays in-progress (not cut off, not "none") until the fine read is
+  done
 
-#### Scenario: Cut-off and in-progress answers are unchanged
+#### Scenario: Cut-off and in-progress answers are unchanged and distinguishable
 
 - **WHEN** the caller's bound expires before the walk answers, or while a
   fine read is deferred
 - **THEN** a cut-off answer is `null` on the direct path and a 503 after the
-  route's cap, never `nearest: null`; a deferred fine read leaves the walk
-  in-progress and a 503 on the route after the cap, never a cut-off
+  route's cap with `"reason": "cut_off"` in the error body, never
+  `nearest: null`; a deferred fine read leaves the walk in-progress and a 503
+  on the route after the cap with `"reason": "in_progress"` — the two 503s
+  are distinguished by the body, never a cut-off
 
 ### Requirement: World Query Route Inputs Are Robust
 

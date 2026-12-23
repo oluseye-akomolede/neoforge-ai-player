@@ -388,82 +388,134 @@ coarse masks for each candidate, and for hit cells calls the `FineMatch`
 (`matchedFine(level, targets)` — `level.hasChunk` + `level.getBlockState`).
 Two kinds of work are in it:
 
-1. **Pure compute** over the in-memory `WorldQueryStore` snapshot
-   (`store.cube(cx,cy,cz,t)`, `store.pending`) and the coarse masks. It reads
-   no live world state and mutates no store state.
+1. **The coarse walk**: for each candidate cube, the `CubeProvider` call
+   (`store.cube(cx, cy, cz, targets)` → `CoarseCube`) and the `pending`
+   predicate (`store.pending(cx, cy, cz, shellRadius)`), then the mask read
+   over the immutable `CoarseCube`.
 2. **Fine reads** (`FineMatch`): reads a live `ServerLevel` block state
-   (`hasChunk`, `getBlockState`). **Minecraft 1.21.1's `ServerLevel` is not
-   thread-safe** for block-state reads away from the tick thread; that is
-   the one thing here that must stay on the server thread.
+   (`hasChunk`, `getBlockState`) for each candidate cell's block positions
+   (`ShellGeometry.inBlockRing`, `nearestInCellMatched`). **Minecraft 1.21.1's
+   `ServerLevel` is not thread-safe** for block-state reads away from the
+   tick thread; that is the one thing here that must stay on the server
+   thread.
+
+### What the store does today (why the walk cannot simply move)
+
+`store.cube(..)` (`WorldQueryStore.java:222-267`) is **not a snapshot read**:
+it mutates the store — `queue(k, targets)` (`:227`, `:235`, `:254`, `:258`;
+`queued.put` + `publish()` at `:281-289`), sets `e.dirty = false;
+e.rebuildPending = true` (`:233-234`), reads `inProgressKey` (`:224`).
+`store.pending(cx, cy, cz, shellRadius)` (`:269-279`) reads the live `built` /
+`queued` `LinkedHashMap`s (`:99-100`) and `inProgressKey`, unsynchronised.
+The only off-thread-safe view today is the `volatile Snapshot` record
+(`:356-365`, three counters), which `GET /api/world_query/index` reads
+(`WorldQueryService.java:1330-1334`); it holds no masks. So running the
+existing `store.cube`/`store.pending` on a worker would put a concurrent
+`queued.put` / map read against the tick thread's `tickBuild` iteration and
+reintroduce the `ConcurrentModificationException` the `94396a8` snapshot
+fixed.
 
 ### The design decision
 
-The walk runs on a **worker thread** (the existing `Util.ioPool()` / a
-dedicated single worker for the query walk, daemon, bounded queue); the
-server-thread API contract is unchanged for callers:
+Three parts, each stated as a requirement on the code:
 
-- **Caller API stays synchronous and bounded.** `query(...)` (route and
-  direct behaviour path) keeps its contract: it enqueues a walk on the worker
-  and **waits from the server thread for its future up to the caller's bound**
-  (route: the 400 ms cap; direct path: `DIRECT_BOUND_MS` 50 ms). On the
-  bound expiring the caller returns the same answer it returns today (503 on
-  the route after the cap, `null` and fallback on the direct path). The
-  caller therefore never blocks past its bound, and the walk's wall time is
-  no longer server-thread time: it runs while the tick continues.
-- **Coarse masks are read from the published snapshot** — the walk already
-  reads `store.cube(...)` / `store.pending(...)`; those are safe off-thread
-  for the same reason `GET /api/world_query/index` is (a published snapshot,
-  never the live maps). A walk therefore **does not mutate the store**.
-- **Fine reads are deferred back to the server thread.** A walk that needs a
-  fine read (a hit cell's 8×8×8 block positions) does not call
-  `ServerLevel.getBlockState` from the worker. It **defers** the fine read:
-  the walk yields the candidate positions to a server-thread continuation
-  (the next tick hook or the next caller's turn), which performs the
-  `hasChunk`/`getBlockState` reads and resumes the walk with the answer. Until
-  the fine read is done the walk is **in progress**, not cut off and not
-  "none".
-- **Answer / cut-off semantics are unchanged.** A walk that the bound cuts
-  off is still a cut-off (`null` / 503-after-cap), never "none". A walk that
-  is waiting on a deferred fine read is in-progress (503 on the route after
-  the cap; the direct path falls back), never a cut-off.
-- **One walk at a time per dimension store** (a queue bounded to 1-2): a new
-  call while a walk is in progress joins or supersedes it as today; no walk
-  is started for a shell whose cubes are still pending (the walk reads
-  `pending` and the answer carries it, as today).
+1. **The worker reads a published, immutable mask snapshot — never the live
+   store.** The store gets a **coarse-mask snapshot**: an immutable map (one
+   published `volatile` reference, replaced on each build/publish, not the
+   live `built`/`queued` maps) of `Key → CoarseCube` (the `CoarseCube` masks
+   are immutable once built) plus the per-key pending flag, published with
+   the same `publish()` that already maintains `Snapshot`. The walk's
+   `CubeProvider` reads **only** that snapshot; a walk never calls the live
+   `store.cube(...)`/`store.pending(...)` and **never mutates the store**.
+   The **side effects** the walk needs — queueing a cube that is not built
+   yet or is dirty/stale, and the `pending` answer — are **handed back to the
+   server thread as requests** (the walk returns "queue these keys for
+   targets T; these keys are pending"), which the server thread applies
+   through the existing `store.cube(...)`/`pending(...)` in the caller's
+   own server-thread turn (before or after the worker walk's reply). The
+   worker therefore does pure reads of the immutable snapshot plus pure
+   compute; every mutation of `WorldQueryStore` stays on the server thread.
+2. **Fine reads are deferred to the caller's own server-thread task.** A walk
+   that reaches a hit cell does not call `ServerLevel.getBlockState` from the
+   worker. It **defers** the fine read as a request to the server thread and
+   yields. The **caller's task** — the route's `server.execute` lambda
+   (`HttpApiServer.java:2422-2440`) or the direct behaviour call
+   (`MineBehavior.java:348`) — is the server-thread task that is already
+   waiting for the walk; within its wait it **pumps** the deferred fine
+   reads (does the `hasChunk`/`getBlockState` reads on the caller's
+   server-thread turn) and resumes the walk on the worker with the answers.
+   The pump and the wait happen in the **same** server-thread task; the
+   continuation is never left to "a later tick hook", so a query with a hit
+   still answers synchronously inside the 400 ms cap (the route) or the 50 ms
+   bound (the direct path). A deferred fine read that the bound cuts off is
+   cancelled with the walk (no dangling read).
+3. **The caller API stays synchronous and bounded.** `query(...)` (route and
+   direct behaviour path) keeps its contract: the caller on the server
+   thread waits for the walk's answer up to its bound (route: the 400 ms
+   cap; direct path: `DIRECT_BOUND_MS` 50 ms), pumping deferred fine reads in
+   that wait. On the bound expiring the caller returns the same answer as
+   today: the route a 503 after the cap, the direct path `null` and
+   fallback. The caller never blocks past its bound, and the walk's coarse
+   work runs on the worker while the tick continues.
+
+**Answer / cut-off semantics are unchanged, and the two 503s are
+distinguished.** A walk cut off by the bound is a cut-off: the direct path
+returns `null`, the route returns 503 after the cap. A walk waiting on a
+deferred fine read is **in-progress**, not cut off and not "none": within
+the caller's task the deferred read is resolved and the walk answers; a
+route that still reaches its cap while the walk is in-progress returns 503
+with a distinct reason from the cut-off 503 (the JSON error body names the
+state: `"reason": "in_progress"` for a walk still waiting on a deferred fine
+read / worker reply, `"reason": "cut_off"` for a walk the bound ended) so the
+two are distinguishable by the body, never a `nearest: null`.
+
+**No serialization is added.** Today each caller runs its own walk
+(`queryStore` has no lock/singleton); the worker pool runs a walk per
+caller (a bounded pool sized to the concurrent callers — the route is one
+`server.execute` task at a time, the direct path is the tick thread), and a
+call still starts its own walk. A walk is never started for a shell whose
+cubes are still pending: the walk reads the pending flag from the snapshot
+and the answer carries it.
 
 ### Accounting
 
 `query_ms` in the 5 s line is the server-thread **wait** time on the walk
-(today it is the walk's own wall time). The walk's own wall time is reported
-separately as `walk_ms` (worker-side, not tick cost), so the tick line keeps
-`drain+build+live+query+other == max` with `query` now the server-thread wait
-and the off-thread walk visible next to it. The design target after this
-change is `query_ms` under ~10 % of the tick (the route cap's wait only when
-a walk is slow) and `walk_ms` showing the walk's real cost.
+(today `recordSearchAccounting` adds the walk's own wall time,
+`WorldQueryService.java:175-179`). The walk's own wall time is reported
+separately as `walk_ms` (worker-side, **not** tick cost, outside the tick
+identity). The identity the cost test pins (`WorldQueryCostTest.java:918`) is
+on the **sums across the window's active events**: the sums of the phases
+(`drain + build + live + query + other`) equal the sum of the active events'
+elapsed (`maxNs`) — not a single line's `max_ms`; `query` is now the
+server-thread wait slice inside the tick and `walk_ms` is reported next to
+it, outside the identity. The design target after this change is `query_ms`
+under ~10 % of the tick (the wait only when a walk is slow) and `walk_ms`
+showing the walk's real cost.
 
 ### Cost / budget
 
-- The route still answers within the 400 ms cap (it waits up to the cap; the
-  wait is what `query_ms` now measures) and the direct path within its 50 ms
-  bound.
+- The route still answers within the 400 ms cap (it waits up to the cap,
+  pumping deferred fine reads in its own server task; the wait is what
+  `query_ms` now measures) and the direct path within its 50 ms bound.
 - The tick no longer pays the walk: the 93 % of mod time measured on test is
   the walk's wall time; off-thread it overlaps ticks.
-- Fine reads are a bounded number of block reads (the hit cells only, as
-  today) and are performed on the server thread in a burst the caller's
-  bound / the fine-read budget limits.
+- Fine reads are a bounded number of block reads (the candidate cells only,
+  as today) and are performed on the server thread in the caller's own task.
 
 ### Risks
 
-- **Stale coarse during a walk**: a walk reads the published snapshot; a
-  build finishing mid-walk is seen on the next walk (same as today's
-  snapshot-based index route). Fine reads re-verify the loaded state before
-  any hit is reported (as today).
+- **Stale coarse during a walk**: the walk reads the published immutable
+  mask snapshot; a build that completes mid-walk is seen on the next
+  **publish** (the snapshot is republished by the same `publish()` that
+  maintains the `Snapshot` record; a walk reads the snapshot reference it
+  took). Fine reads re-verify the loaded state before any hit is reported (as
+  today).
 - **Deferred fine read lifetime**: a walk cut off while a fine read is
-  deferred must still leave the server-thread continuation able to drop it
-  (no dangling read); a deferred fine read is cancelled with the walk.
-- **One worker**: a very long walk occupies the worker; a new walk waits
-  for it or is queued behind the bound (the caller's bound still ends the
-  wait — it never blocks the tick past the bound).
+  deferred cancels the pending read with the walk (no dangling continuation);
+  the caller's task owns the pump for the life of its walk.
+- **Worker pool**: a very long walk occupies a worker; a new caller's walk
+  runs on a pool worker or waits for one, and the caller's bound still ends
+  the wait — it never blocks the tick past the bound.
 
 ## 12. Alternatives considered
 
