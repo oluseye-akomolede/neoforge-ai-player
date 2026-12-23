@@ -118,16 +118,20 @@ extent past a hit while serving a call. The bounds are:
   shells in its extent; a shell not yet built answers `pending: true` without
   live block reads. The walk runs on a worker thread; the server thread
   spends at most the shared per-tick query budget (≤ 2 ms) on the call's
-  fine-read tasks, never a waited budget. A walk whose fine reads all drain inside the route's configured api-http
-  handler await — the settled-absent case (every cube built and settled, no
-  candidate cell, no fine read), or a walk with fine reads that fit the
-  await's budget slices (await ÷ 50 ms ticks of the shared ≤ 2 ms/tick
-  budget) — reaches its answer inside the await at 4 targets over the full
-  512 extent (a larger extent — 768 or 1024 start — is the same read over
-  more cubes: ≤ 3,750 and 6,534 cubes in the box, 1,734 at 512). A route
-  walk that needs more fine-read budget than fits in the configured await
-  cannot answer 200: the await expires first, the route answers 503
-  `"reason": "in_progress"`, and the caller falls back to its scan. The configured api-http handler
+  fine-read tasks, never a waited budget. Outcome rule for a route walk: it answers 200 inside the configured
+  api-http handler await if and only if its fine-read work fits the await's
+  budget slices (await ÷ 50 ms ticks of the shared ≤ 2 ms/tick budget) — a
+  walk with zero fine reads (every cube already built and settled, no
+  candidate cell) is the fit-with-zero-fine-reads member of that rule, not a
+  separate case. A route walk whose fine reads exceed what fits cannot
+  answer 200: the await expires first, the route answers 503 `"reason":
+  "in_progress"`, and the caller falls back to its scan. A walk whose cubes
+  are not yet built answers `pending: true` (not `in_progress`): the drain
+  and rebuild that builds them runs under the same per-tick budget and
+  resumes on later ticks, so it is not an in-await case. The extent size
+  (4 targets over the full 512 extent, 1,734 cubes; 768 or 1024 start:
+  ≤ 3,750 and 6,534 cubes) enters through how many fine reads the walk
+  needs, not as a separate guarantee. The configured api-http handler
   await is enforced on the HTTP handler thread; an over-await call is
   answered with the documented 503, never a partial 200.
 - **Settled**: the shell walk stops at the first shell that holds a hit; a

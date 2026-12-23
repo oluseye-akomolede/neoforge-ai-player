@@ -552,14 +552,20 @@ and the fine-read pump ran on the caller's server-thread task.
   route walk that needs more fine-read budget than fits in the configured
   await (await ÷ 50 ms ticks of the shared ≤ 2 ms/tick) cannot answer 200:
   the await expires first and the route answers 503 `in_progress`, and the
-  caller falls back to its scan.** A walk completes inside the await at 4 targets
-  over the full 512 extent in two cases: (i) the settled-absent case (every
-  cube built and settled, no candidate cell, so no fine read at all), and
-  (ii) a walk whose fine reads all drain within the await — each budget
-  slice is ≤ 2 ms per 50 ms tick. A walk that hits a coarse bit still does
-  its nearest-first fine reads to confirm the cell; a fine-layer walk over that extent is capped-route
-  `in_progress` whenever its fine budget does not fit (a 512 start: 1,734
-  cubes in the box, 3,750 at 768, 6,534 at 1024).
+  caller falls back to its scan.** The rule, stated once in outcome terms: a route
+  walk answers 200 inside the configured await if and only if its fine-read
+  work fits the await's budget slices (await ÷ 50 ms ticks of the shared
+  ≤ 2 ms/tick budget). A walk with zero fine reads — every cube already
+  built and settled, no candidate cell — is the fit-with-zero-fine-reads
+  member of that rule. A walk whose cubes are not yet built answers
+  `pending: true` (not `in_progress`): the drain/rebuild that builds them is
+  budgeted per tick and resumes on later ticks, so it is not an in-await
+  case. Every walk that hits a coarse bit does its nearest-first fine reads
+  (each budget slice is ≤ 2 ms per 50 ms tick), so a hit belongs to the rule
+  like any walk; a walk whose fine reads do not fit is 503 `in_progress` at
+  the await. The extent size (a 512 start: 1,734 cubes in the box, 3,750 at
+  768, 6,534 at 1024) enters through the cube ledger and the fine-read count,
+  not as a separate in-await guarantee.
 - **Direct path (MineBehavior/WideSearchBehavior)**: the call issues the
   query and returns at once; the answer is read on a later tick (`pending`
   → the existing scan fallback). No in-tick wait and no timeout of its own:
