@@ -283,6 +283,42 @@ finished-and-empty (settled, reported as a count), never created.
   existing `BlockScanCursor` scan / cell scan; the tick thread is never held
   or waited on by a query (no 50 ms in-tick wait)
 
+### Requirement: The World Query Store Has One Owner Thread
+
+The live store maps (`built`, `queued`, `masks`, `dirty`, `queuedTick`) MUST
+be touched only on the server (tick) thread. A dirty or unload event that
+arrives on any other thread — a block break fired on a region-engine worker,
+a chunk load/unload event fired on a chunk-worker thread, a level unload —
+MUST only enqueue a request into a thread-safe queue, drained by the tick on
+the server thread before its drain/rebuild and build slices. A store `get`
+(the `built` map is access-ordered, so every `get` is structural) MUST NOT
+race the server thread's `publish()` iteration. The walk worker reads only
+the published immutable snapshot, the clock and the dimension string.
+
+The tick accounting MUST count the per-tick fine-read drain time in
+`query_ms` on every tick (not only when no store is registered), including
+ticks with no built cubes, and the identity
+`drain + build + live + query + other` MUST include it.
+
+#### Scenario: A dirty event from a foreign thread never races publish
+
+- **WHEN** a block-break or chunk event arrives on a worker thread while
+  the server thread's tick is iterating the store's `built` map in
+  `publish()`
+- **THEN** the worker thread only enqueues a dirty request (no store map
+  access), the tick drains it on the server thread before building and
+  publishing, and no `ConcurrentModificationException` is thrown; cubes are
+  built and walks answer
+
+#### Scenario: The fine-read drain is counted in query_ms on a normal tick
+
+- **WHEN** a tick with a registered store drains one or more queued
+  fine-read tasks
+- **THEN** the fine-read drain's elapsed time is added to `query_ms` for
+  that tick, the tick counts as active even if it built no cubes, and the
+  identity `drain + build + live + query + other` still equals the tick's
+  elapsed time
+
 ### Requirement: The Server Thread Never Waits on a Query
 
 The server tick thread MUST NOT wait, poll or spin for a query's walk or

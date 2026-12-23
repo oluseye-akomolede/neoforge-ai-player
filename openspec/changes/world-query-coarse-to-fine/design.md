@@ -601,6 +601,62 @@ and the fine-read pump ran on the caller's server-thread task.
   returns immediately and the submitted handler future is unresolved until
   the wake/cap.
 
+## 12c. Run 7: the store's live maps have one owner thread (lead, 12-23 14:52Z)
+
+**Symptom (run 7, `wq_measure5.py` on `dc2e790`)**: 349
+`ConcurrentModificationException`s in `WorldQueryStore.publish` at the
+`for (Entry e : built.entrySet())` loop. Each one aborts the rest of that
+tick (before the builds/requeue slice), so no cube is ever built, no walk
+ever answers (`nearest: null`, `pending: true`), and `query_ms`/`walk_ms`
+stay 0. Server-thread query cost stayed 1-3 ms per request (the run-6
+goal holds).
+
+**Root cause**: `built` is an access-ordered `LinkedHashMap`
+(`new LinkedHashMap<>(256, 0.75f, true)`), so `built.get(k)` is a
+structural modification (`afterNodeAccess`). `markDirty` /
+`markColumnDirty` do `built.get(k)`, and they are called from `onBlockChange`
+/ `onChunkChange`, which are event listeners: `BlockEvent.BreakEvent` is
+fired on the `region-engine-worker` thread (sigma-region-engine), and chunk
+events can fire off the server thread too (c2me). Those `get`s race with the
+server thread's `publish()` iterating `built.entrySet()` → CME. There is no
+synchronisation in the store today.
+
+**Fix (one owner thread)**: the store's live maps (`built`, `queued`,
+`masks`, `dirty`, `queuedTick`) are touched only by the server (tick)
+thread. `onBlockChange`/`onChunkChange` no longer call the store from
+whatever thread the event arrives on: they enqueue a dirty request into a
+thread-safe queue on the service, drained at the start of `tickUnguarded`
+on the server thread before the drain/rebuild and build slices.
+`onLevelUnload` also defers `s.clear()` to the tick thread (the store is
+removed from `stores` immediately). The walk worker reads only the published
+immutable snapshot (`maskSnapshot()`), the clock and the dimension string;
+the HTTP/tick threads never touch the live maps off the server thread.
+
+**Second, independent defect (why `query_ms` stayed 0)**: on the normal
+tick path (stores present), the per-tick fine-read drain time (`fineNs`)
+was never added to the accounting: `recordTickAccounting` has no `fineNs`
+parameter and only `stores.isEmpty()` passed `fineNs` to
+`recordSearchAccounting`. So `query_ms` was 0 in every tick even when no CME
+threw. Fix: pass `fineNs` into `recordTickAccounting`, add it to
+`accQueryNs`, count the tick as active when `fineNs > 0` (even with no
+built cubes), and include it in the identity (`other = elapsed - fine -
+drain - build`).
+
+### Requirements
+
+- **One owner thread, never a foreign-thread store call**: every touch of
+  the live store maps (`built`, `queued`, `masks`, `dirty`, `queuedTick`)
+  is made on the server (tick) thread. Event listeners on any thread
+  (block break, chunk load/unload, level unload) only enqueue requests
+  into a thread-safe queue; the tick drains them before its drain/rebuild
+  and build slices.
+- **The published snapshot stays the walk's only store read**: the worker
+  reads `maskSnapshot()`, `nowTick()`, `dimension()` only.
+- **`query_ms` counts the fine-read drain on every tick**: the elapsed of
+  the fine-read drain (`fineNs`) is added to `query_ms` in
+  `recordTickAccounting`, active-tier included, and is part of the
+  identity (`other` subtracts it).
+
 ## 12. Alternatives considered
 
 - **Full-cube RLE per query** (design C): works, 10 KB median per cube, 50×
