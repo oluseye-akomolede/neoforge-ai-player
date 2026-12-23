@@ -225,7 +225,9 @@ final class GhostSource {
             // Settled columns (ABSENT, READY, UNREADABLE) are never re-requested.
             State cur = col.state;
             if (cur != null && cur.status() != Status.PENDING) return;
-            if (col.attempts.get() >= MAX_COLUMN_READ_ATTEMPTS) return; // cap reached: settled by sweep
+            // A cap-reached column with no read in flight can still be settled by land() (in the
+            // instant between the last failing read and land()'s write); never re-request past the cap.
+            if (col.attempts.get() >= MAX_COLUMN_READ_ATTEMPTS) return;
             if (!col.requested.compareAndSet(false, true)) return; // a read is in flight/queued
             issueRead(cx, cz, k, col, targets);
         }
@@ -267,15 +269,13 @@ final class GhostSource {
                 if (col.state != State.PENDING) continue;
                 long errTick = col.lastErrorTick;
                 if (errTick < 0) continue;                     // never failed: in flight or never requested
-                if (col.attempts.get() >= MAX_COLUMN_READ_ATTEMPTS) {
-                    // Cap reached on the last failed read: settle UNREADABLE.
-                    if (col.requested.compareAndSet(true, false)) {
-                        col.state = State.UNREADABLE;
-                        unreadableCount.incrementAndGet();
-                        settled.add(en.getKey());
-                    }
-                    continue;
-                }
+                // A cap-reached column whose last read is still in flight is NOT
+                // settled here: land()'s failure path settles it once, when the
+                // attempt actually fails (reviewer B1 — settling while the 3rd
+                // read is in flight would settle twice and mark the column
+                // UNREADABLE before its last attempt failed).
+                if (col.requested.get()) continue;             // a read is already in flight/queued
+                if (col.attempts.get() >= MAX_COLUMN_READ_ATTEMPTS) continue; // settled by land() on its failure
                 if (now - errTick < COLUMN_RETRY_TICKS) continue;
                 if (!col.requested.compareAndSet(false, true)) continue;
                 long k = en.getKey();
@@ -331,8 +331,10 @@ final class GhostSource {
                 if (col.attempts.get() >= MAX_COLUMN_READ_ATTEMPTS) {
                     // Cap reached: settle UNREADABLE (never re-requested; the holding cube
                     // stops pending and rebuilds to carry the unreadable count).
+                    // The single settle point: requested stays false and the state
+                    // is UNREADABLE, so request() (status != PENDING), the sweep
+                    // (state != PENDING) and re-request paths all skip it.
                     col.state = State.UNREADABLE;
-                    col.requested.set(true);
                     unreadableCount.incrementAndGet();
                     settled.add(k);
                 } else {

@@ -744,22 +744,36 @@ public final class WorldQueryStore {
     /**
      * Re-queue every built cube holding an unreadable-settled column once
      * (design §12d.3, task 8.2): the cube rebuilds, its unreadable column is
-     * marked settled (not unknown), and it is no longer pending. Bounded slice
-     * mirroring {@link #requeueUnknownSliced}; {@code settled[2i]} is chunkX,
-     * {@code settled[2i+1]} chunkZ. Returns the cubes touched.
+     * marked settled (not unknown), and it is no longer pending. Bounded and
+     * resumable like {@link #requeueUnknownSliced}: the drained settled
+     * columns are held in {@link #drainCursor} with a column / vertical-cube
+     * position, so a slice that stops at the budget resumes on the next tick
+     * and a settled column is never left behind. {@code settled[2i]} is
+     * chunkX, {@code settled[2i+1]} chunkZ. Returns the cubes touched in this
+     * slice.
      */
     public int requeueSettledSliced(int[] settled, long budgetNs) {
-        if (settled == null || settled.length < 2) return 0;
-        long start = System.nanoTime();
-        int cols = settled.length / 2;
         boolean changed = false;
         int touched = 0;
+        // Resume a settled pass already in progress (the drained array is held
+        // in the cursor); otherwise take the newly settled columns queued since
+        // the last drain.
+        if (drainCursor.settled == null) {
+            if (settled == null || settled.length < 2) return 0;
+            drainCursor.settled = settled;
+            drainCursor.settledCol = 0;
+            drainCursor.settledCy = 0;
+        }
+        long start = System.nanoTime();
+        int cols = drainCursor.settled.length / 2;
+        int[] s = drainCursor.settled;
         outer:
-        for (int i = 0; i < cols; i++) {
-            int lx = settled[i * 2];
-            int lz = settled[i * 2 + 1];
+        while (drainCursor.settledCol < cols) {
+            int lx = s[drainCursor.settledCol * 2];
+            int lz = s[drainCursor.settledCol * 2 + 1];
             int ccx = lx >> 2, ccz = lz >> 2;
-            for (int cy = 0; cy < ShellGeometry.Y_CUBES; cy++) {
+            while (drainCursor.settledCy < ShellGeometry.Y_CUBES) {
+                int cy = drainCursor.settledCy;
                 Key k = Key.of(dimension, ccx, cy, ccz);
                 Entry e = built.get(k);
                 if (e != null && (e.staleUnknown || e.cube.hasUnknownColumns())
@@ -769,9 +783,23 @@ public final class WorldQueryStore {
                     changed = true;
                     touched++;
                 }
+                drainCursor.settledCy++;
+                if (budgetNs != Long.MAX_VALUE && System.nanoTime() - start >= budgetNs) {
+                    if (drainCursor.settledCy >= ShellGeometry.Y_CUBES) {
+                        drainCursor.settledCy = 0;
+                        drainCursor.settledCol++;
+                    }
+                    break outer;
+                }
             }
-            if (budgetNs != Long.MAX_VALUE && System.nanoTime() - start >= budgetNs) break;
+            if (drainCursor.settledCy >= ShellGeometry.Y_CUBES) {
+                drainCursor.settledCy = 0;
+                drainCursor.settledCol++;
+            } else {
+                break;
+            }
         }
+        if (drainCursor.settledCol >= cols) drainCursor.settled = null; // pass complete
         if (changed) publish();
         return touched;
     }
@@ -798,7 +826,14 @@ public final class WorldQueryStore {
         int[] landed;
         int col;   // next chunk column index (pair offset i = col * 2)
         int cy;    // next vertical cube index within that cube column
-        void clear() { landed = null; col = 0; cy = 0; }
+        // Settled (UNREADABLE) columns awaiting their holding cube's re-queue:
+        // the same resumable shape as the landed pass (reviewer B2). The
+        // drained array is held here, so a slice that stops at the budget
+        // resumes on the next tick and no settled column is ever dropped.
+        int[] settled;
+        int settledCol;
+        int settledCy;
+        void clear() { landed = null; col = 0; cy = 0; settled = null; settledCol = 0; settledCy = 0; }
     }
 
     private final DrainCursor drainCursor = new DrainCursor();
@@ -895,12 +930,12 @@ public final class WorldQueryStore {
 
     /** Whether a resumable drain/rebuild pass is in progress (must keep the store ticked until it finishes). */
     public boolean drainInProgress() {
-        return drainCursor.landed != null;
+        return drainCursor.landed != null || drainCursor.settled != null;
     }
 
     /** Test seam: whether a resumable drain pass is in progress. */
     boolean drainInProgressForTest() {
-        return drainCursor.landed != null;
+        return drainCursor.landed != null || drainCursor.settled != null;
     }
 
     // ── Run 8 §12d.1/§12d.3 accounting (task 8.3): who re-queued a cube ──

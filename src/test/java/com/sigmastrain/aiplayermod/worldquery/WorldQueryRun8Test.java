@@ -545,4 +545,132 @@ class WorldQueryRun8Test {
         assertTrue(sh.unreadable() >= 1, "the settled-unreadable cube is counted in the shell, got " + sh.unreadable());
         assertEquals(0, sh.unloaded(), "an unreadable cube is not counted unloaded");
     }
+
+    // ---- code review 195b0ff B1: a column is settled once, after its last attempt fails ----
+
+    @Test
+    void the_cap_settles_only_after_the_last_read_lands_and_never_twice() {
+        // Reviewer B1 (REVIEW-code-195b0ff.md): the tick sweep must not settle a
+        // cap-reached column while its 3rd read is still in flight. The 3rd
+        // read's failure is the single settle point: one unreadable count, one
+        // settled entry.
+        AtomicInteger reads = new AtomicInteger();
+        List<CompletableFuture<Optional<CompoundTag>>> pending = new ArrayList<>();
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> {
+            reads.incrementAndGet();
+            CompletableFuture<Optional<CompoundTag>> f = new CompletableFuture<>();
+            synchronized (pending) { pending.add(f); }
+            return f;
+        }, SavedSections::parse);
+        // Complete the in-flight read (the latest one) with an error.
+        java.util.function.Consumer<String> failLatest = why -> {
+            CompletableFuture<Optional<CompoundTag>> f;
+            synchronized (pending) { f = pending.get(pending.size() - 1); }
+            f.completeExceptionally(new IllegalStateException(why));
+        };
+
+        AtomicLong tick = new AtomicLong();
+        cs.tickRetry(tick.get());
+        cs.request(1, 2, new String[0]);
+        failLatest.accept("attempt 1 failed");
+        for (int attempt = 2; attempt <= GhostSource.ColumnStore.MAX_COLUMN_READ_ATTEMPTS; attempt++) {
+            // The sweep re-issues the read after the backoff, but every tick in
+            // between sees it still in flight (the 3rd read is NOT completed).
+            tick.addAndGet(GhostSource.ColumnStore.COLUMN_RETRY_TICKS - 1);
+            cs.tickRetry(tick.get());
+            assertEquals(attempt - 1, reads.get(), "backoff holds before attempt " + attempt);
+            tick.addAndGet(1);
+            cs.tickRetry(tick.get());
+            assertEquals(attempt, reads.get(), "attempt " + attempt + " issued");
+            if (attempt < GhostSource.ColumnStore.MAX_COLUMN_READ_ATTEMPTS) {
+                // The read in flight fails; the next attempt waits for its backoff.
+                failLatest.accept("attempt " + attempt + " failed");
+            }
+        }
+        assertEquals(GhostSource.ColumnStore.MAX_COLUMN_READ_ATTEMPTS, reads.get());
+        assertEquals(0, cs.unreadableTotal(), "no settle while the last read is still in flight");
+        assertEquals(GhostSource.Status.PENDING, cs.state(1, 2).status());
+
+        // Ticks while the 3rd read is still in flight: still not settled.
+        tick.addAndGet(1);
+        assertEquals(0, cs.tickRetry(tick.get()), "nothing to re-issue while the cap read is in flight");
+        tick.addAndGet(GhostSource.ColumnStore.COLUMN_RETRY_TICKS * 3);
+        cs.tickRetry(tick.get());
+        assertEquals(GhostSource.ColumnStore.MAX_COLUMN_READ_ATTEMPTS, reads.get(),
+                "a cap-reached column is never re-requested while its last read is in flight");
+        assertEquals(0, cs.unreadableTotal(), "still not settled before the last attempt fails");
+        assertEquals(0, cs.drainSettled().length, "nothing settled yet");
+
+        // The last read fails: the single settle (count 1, one settled entry).
+        failLatest.accept("attempt 3 failed");
+        assertEquals(1, cs.unreadableTotal(), "the column settles UNREADABLE exactly once");
+        assertEquals(GhostSource.Status.UNREADABLE, cs.state(1, 2).status());
+        int[] settled = cs.drainSettled();
+        assertEquals(2, settled.length, "the settled column is handed to the drain once, got " + settled.length);
+        assertEquals(1, settled[0]);
+        assertEquals(2, settled[1]);
+
+        // Further ticks and requests neither re-issue nor re-settle.
+        tick.addAndGet(GhostSource.ColumnStore.COLUMN_RETRY_TICKS * 10);
+        cs.tickRetry(tick.get());
+        cs.request(1, 2, new String[0]);
+        assertEquals(GhostSource.ColumnStore.MAX_COLUMN_READ_ATTEMPTS, reads.get());
+        assertEquals(1, cs.unreadableTotal());
+        assertEquals(0, cs.drainSettled().length, "no second settle entry");
+    }
+
+    @Test
+    void the_settled_requeue_is_resumable_across_ticks_and_drops_nothing() {
+        // Reviewer B2 (REVIEW-code-195b0ff.md): a budget break in the settled
+        // pass must resume next tick (held cursor), not drop the rest.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        String oak = WorldQueryCoreTest.OAK;
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                cube -> {
+                    int bx = cube.cx() * 4, bz = cube.cz() * 4;
+                    for (int col = 0; col < 16; col++) {
+                        int chX = bx + (col & 3), chZ = bz + (col >> 2);
+                        if (world.unloadedColumns.contains(WorldQueryCoreTest.FakeWorld.columnKey(chX, chZ))) {
+                            cube.markUnknownColumn(col, 0, 0);
+                        }
+                    }
+                }, clock::get, 8192);
+        // Many built cubes, each holding an unknown column.
+        for (int cx = -2; cx <= 2; cx++) for (int cz = -2; cz <= 2; cz++) {
+            world.unloadedColumns.add(WorldQueryCoreTest.FakeWorld.columnKey(cx * 4, cz * 4));
+            world.unloadedColumns.add(WorldQueryCoreTest.FakeWorld.columnKey(cx * 4 + 1, cz * 4));
+            for (int cy = 0; cy < ShellGeometry.Y_CUBES; cy++) store.cube(cx, cy, cz, new String[]{oak});
+        }
+        for (int i = 0; i < 200 && store.hasPending(); i++) store.tickBuild(60_000);
+        // Settled columns for the whole 5x5 chunk region (2 columns each).
+        int[] settledAll = new int[25 * 2 * 2];
+        int p = 0;
+        for (int cx = -2; cx <= 2; cx++) for (int cz = -2; cz <= 2; cz++) {
+            settledAll[p++] = cx * 4; settledAll[p++] = cz * 4;
+            settledAll[p++] = cx * 4 + 1; settledAll[p++] = cz * 4;
+        }
+        // First slice under a spent budget: touches at most one cube, the pass
+        // stays in progress with the rest of the drained array held.
+        int first = store.requeueSettledSliced(settledAll, 1L);
+        assertTrue(store.drainInProgress(), "the slice stopped on the budget: the settled pass resumes next tick");
+        assertTrue(first >= 1, "the first slice re-queued at least one holding cube, got " + first);
+        int total = first;
+        int slices = 0;
+        for (int i = 0; i < 4000 && store.drainInProgress(); i++) {
+            total += store.requeueSettledSliced(new int[0], 1L);
+            slices++;
+        }
+        assertFalse(store.drainInProgress(), "the settled pass finishes after resuming across ticks");
+        assertTrue(slices > 1, "the pass took more than one slice, got " + slices);
+        assertTrue(total > first, "later slices touched the remaining cubes (first=" + first
+                + " total=" + total + " slices=" + slices + ")");
+        // 50 settled chunk columns x 6 vertical cubes = 300 holding (cube, column)
+        // matches; each of the 150 cubes is queued once (queue() is idempotent).
+        assertEquals(300, total, "every holding cube is re-queued, none dropped (got " + total + ")");
+        assertEquals(150, store.queueDepth(), "all 150 cubes holding a settled column are queued");
+        // A fresh pass with an empty array is a no-op.
+        assertEquals(0, store.requeueSettledSliced(new int[0], 1L));
+        assertFalse(store.drainInProgress());
+    }
 }

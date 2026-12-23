@@ -1073,8 +1073,11 @@ public class WorldQueryCoreTest {
                 restarting, () -> 0L, 64);
         assertNull(store.cube(0, 0, 0, new String[]{OAK}), "absent cube queues a build");
         for (int i = 0; i < 8; i++) assertEquals(0, store.tickBuildNanos(1_000L));
+        // The stepper is fed the cut-off cube every tick (call[0] counts the slices); it
+        // never completes, so the cube is never stored and stays in progress.
+        assertTrue(call[0] >= 2, "the cut-off cube is continued on the following ticks, slices=" + call[0]);
         assertEquals(0, store.size(), "a restarting stepper never completes the cube");
-        assertEquals(0, lastFed[0], "the mutant never advances past column 0");
+        assertEquals(0, lastFed[0], "the mutant always starts again at column 0");
         assertTrue(store.hasInProgress(), "the cube stays in progress and pending");
         assertNull(store.cube(0, 0, 0, new String[]{OAK}), "an unfinished cube is never served");
     }
