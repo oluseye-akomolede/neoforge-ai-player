@@ -466,35 +466,52 @@ route search.
   an unloaded column; the shell's `never_generated` count carries the
   never-generated columns and holds nothing pending
 
-### Requirement: Errored Column Reads Are Retried Bounded, and Churn Is Visible
+### Requirement: Errored Column Reads Are Retried Bounded, Then Settle Unreadable
 
 The world_query index SHALL not stall on a saved-data read that errors. A
-column whose read fails SHALL stay PENDING (unknown, never created), and a
-later build of a cube holding that column SHALL retry it after a backoff, at
-most a capped number of attempts; a read that then succeeds SHALL settle the
-column and the cube, and a column that exhausts the cap SHALL stay unknown
-and SHALL NOT be re-requested. The 5 s tick accounting line SHALL carry
-`cubes_requeued` (by reason) and `priority_builds`, so a re-queue cycle is
-visible next run.
+column whose read fails SHALL stay PENDING (unknown, never created) and SHALL
+record its exception class and message once per distinct cause, counted in
+the 5 s tick accounting line. A later build of a cube holding that column
+SHALL retry the read after `COLUMN_RETRY_TICKS = 100` ticks, at most
+`MAX_COLUMN_READ_ATTEMPTS = 3` reads per column; a read that then succeeds
+SHALL settle the column and the cube. After the last attempt fails the
+column SHALL be marked UNREADABLE — not PENDING — so it is never re-requested,
+the holding cube is no longer pending and can finish, and the shell answer
+carries the unreadable column count. The 5 s line SHALL carry
+`cubes_requeued` (every `queue()` that enqueues an already-built cube, by
+the path that made it: `dirty`, `walk-requested`, `unknown-landed`,
+`re-verify`), `cubes_first_built`, `priority_builds`, `column_read_errors`
+(by cause) and `unreadable`. While a query is pending, the cubes its walk
+asks for SHALL be built from a priority queue before background cubes.
 
 #### Scenario: An errored column read is retried and the cube settles
 
 - **WHEN** a cube's build requests the saved-data read of an unloaded column,
   the read errors, and a later build of a cube holding that column runs after
-  `COLUMN_RETRY_TICKS`
-- **THEN** the first read leaves the column PENDING and not in flight; the
+  `COLUMN_RETRY_TICKS = 100` ticks
+- **THEN** the first read leaves the column PENDING and not in flight, the
+  error class and message are logged once per distinct cause and counted; the
   later build re-requests it; a succeeding read settles the column (ABSENT
   for no saved data, READY for parsed data) and the cube is no longer
-  pending; after `MAX_COLUMN_READ_ATTEMPTS` the column stays PENDING and is
-  not read again
+  pending
 
-#### Scenario: A permanently unreadable column stops being retried
+#### Scenario: A column that exhausts the retry cap settles as unreadable
 
 - **WHEN** a column's saved-data read errors on every attempt and a cube
   holding it is rebuilt repeatedly
-- **THEN** the column is read at most `MAX_COLUMN_READ_ATTEMPTS` times, at a
-  spacing of at least `COLUMN_RETRY_TICKS`; after the cap the column stays
-  PENDING (unknown, never created) and is never re-requested
+- **THEN** the column is read at most `MAX_COLUMN_READ_ATTEMPTS = 3` times,
+  at a spacing of at least `COLUMN_RETRY_TICKS = 100` ticks; after the cap
+  the column is marked UNREADABLE (never PENDING, never re-requested), the
+  holding cube is no longer pending and finishes, and the shell answer
+  carries the `unreadable` column count alongside `never_generated`
+
+#### Scenario: A pending query's shell builds ahead of the background queue
+
+- **WHEN** a query is pending for an R64 shell while the background queue
+  holds a large number of cubes
+- **THEN** the cubes that shell asks for are built from the priority queue
+  before background cubes, `priority_builds` counts them, and the R64 shell
+  answers within a few seconds
 
 ### Requirement: World Query Route Inputs Are Robust
 

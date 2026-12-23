@@ -687,64 +687,120 @@ read live, `pending_unknown` creeps down slowly (4802 → 4409) and
 is the churn.
 
 **Root cause**: `GhostSource.ColumnStore.request(cx, cz, targets)`
-(`GhostSource.java:145-155`) sets the one-shot `AtomicColumn.requested`
-flag before the read (`compareAndSet(false, true)`, `:148`) and returns
-early if it is already set (`:148`). On a read error, `land`
-(`:165-190`) sets `s = State.PENDING` and decrements `pendingCount` /
-`inFlight`, but never clears `requested`, so the column is never
-re-requested. A cube holding that column rebuilds, the build finds the
-column unloaded and still PENDING (`state() == State.PENDING`), the cube
-stays unknown and pending; every re-verify (100 ticks, `REVERIFY_TICKS`)
-re-queues it and rebuilds it, the column's read is never tried again, and
-the cube is pending forever — the run-8 idle tail.
+(`GhostSource.java:144-155`) sets the one-shot `AtomicColumn.requested`
+flag before the read (`compareAndSet(false, true)`, `:147`) and returns
+early if it is already set (`:148`). On a read error `land`
+(`:165-190`) sets `s = State.PENDING` (`:169`) and decrements
+`pendingCount` / `inFlight`, but never clears `requested`, so the column
+is never re-requested. A cube holding that column rebuilds, the build finds
+the column unloaded and still PENDING (`state() == State.PENDING`), the
+cube stays unknown and pending (`pending()` returns true for unknown
+columns, `WorldQueryStore.java:291`, and `cube()` returns null for
+`hasUnknownColumns`, `:258-266`). The cube is re-queued by re-verify
+(100 ticks, `REVERIFY_TICKS`, the stale re-queue at `:272-275`) or by the
+next query; its rebuild finds the column PENDING again, the read is never
+tried again, and the cube is pending forever — the run-8 idle tail
+(`pending_unknown` sits at 1-2 once the ghost reads land, `ghost_in_flight`
+0, while ~200 cubes/5 s are rebuilt).
 
-**Fix (retry the errored read, bounded, then leave it unknown)**: an errored
-column read clears the flag so a later build retries it, but not on the
-same tick: a per-column backoff (`COLUMN_RETRY_TICKS`) and a cap
-(`MAX_COLUMN_READ_ATTEMPTS`). The retry waits in the tick clock; after the
-cap the column stays PENDING (unknown, never created). A permanently
-unreadable column (locked/corrupt region file) therefore takes a bounded
-number of reads and then stops being re-requested and leaves the cube
-settled as unknown-pending per the existing rule — it does not become an
-unbounded read storm.
-
-**The ledger fields the run-8 accounting line needs** (lead ask f): the 5 s
-tick line adds `cubes_requeued` (by reason: dirty, unknown-landed,
-re-verify) and `priority_builds` (cubes built for a pending query's shell
-before background cubes, lead ask b). The `other_ms` component is the
-per-tick per-active-walk `applyRequests` + store events + fine-read queue
-bookkeeping outside the measured build/live/drain categories; it is bounded
-by the same per-tick budget accounting as the rest and reported so the next
-run can see whatever is left of it (lead ask c).
+**Fix — retry the errored read, bounded, then SETTLE the column**:
+- **Retry**: an errored read records the error class and message (logged
+  once per distinct cause, counted as `column_read_errors` in the 5 s
+  line — lead ask (1): if the error is systematic, e.g. a parse fault,
+  the count shows it at once instead of the retry hiding it). The column
+  is retried there: the retry waits in the tick clock, spacing
+  `COLUMN_RETRY_TICKS = 100` ticks (the same 5 s re-verify cadence), and
+  each column is read at most `MAX_COLUMN_READ_ATTEMPTS = 3` times
+  (`request` → read → error, then up to two retries). A read that succeeds
+  (`Optional.empty()` → ABSENT, or READY) settles the column and the cube
+  as before.
+- **Settle after the cap** (lead ask (2)): after the last attempt fails
+  the column is marked UNREADABLE — a terminal state like ABSENT. It is
+  not PENDING, the cube no longer counts it as an unknown column, it is
+  never re-requested, and the cube finishes and can answer like the
+  never-generated case; the shell's answer carries the unreadable column
+  count (`unreadable`, alongside `never_generated`). So a corrupt region
+  does not wedge the whole shell pending forever.
+- **Churn accounting**: the 5 s tick line adds `column_read_errors`
+  (errored saved-data reads, by cause), `unreadable` (columns settled
+  UNREADABLE), `cubes_requeued` — the count of every `queue()` call that
+  actually enqueues a cube, classified at the call site by the path that
+  made it: `dirty` (`cube()` on a dirty entry, `WorldQueryStore.java:250`),
+  `walk-requested` (`cube()` new key `:242`, target union `:269`, and
+  `applyQueueRequests` `:539`, `:749`), `unknown-landed`
+  (`requeueUnknownSliced`, `:713`), and `re-verify` (`cube()` stale
+  `:273`). A first build is `walk-requested` (the walk asked for a key
+  that is not built yet) — it is not a re-queue and is counted separately
+  as `cubes_first_built`; only a `queue()` call on a key that was already
+  built increments `cubes_requeued` under one of the four reasons.
+  `other_ms` is the residual of the window identity already defined above
+  (nothing new is measured into it); the line reports it as that residual.
+- **Pending-query shell priority** (lead ask b, reviewer B1/N1): a cube
+  the walk asks for while a query is pending (the `cube()`/`pending()`
+  path for a query in flight, `applyQueueRequests` `:539`/`:749`) is
+  built ahead of background cubes. The queue is no longer one FIFO map
+  order: `queued` keeps insertion order for background cubes and a
+  separate priority queue (the pending query's shell) is drained first;
+  `priority_builds` counts cubes built from it. A 64 shell is 54 cubes and
+  answers within a few seconds behind a large background queue.
 
 ### Requirements
 
-- **An errored column read is retried, bounded**: a column read that
-  errors leaves the column PENDING (`unknown`, never created), and a later
-  build of a cube holding that column re-requests it — not on the same
-  tick, but after `COLUMN_RETRY_TICKS`, and at most
-  `MAX_COLUMN_READ_ATTEMPTS` reads per column. A read that then succeeds
-  (`Optional.empty()` → ABSENT, or READY) settles the column and the
-  holding cube. A column that exhausts the cap stays PENDING (unknown,
-  never created) and is not re-requested again.
+- **An errored column read is retried, bounded, then settles**: a column
+  read that errors leaves the column PENDING (`unknown`, never created)
+  and logs its exception class and message once per distinct cause,
+  counted in the 5 s line. A later build of a cube holding that column
+  re-requests it — not on the same tick, but after
+  `COLUMN_RETRY_TICKS = 100` ticks — and at most
+  `MAX_COLUMN_READ_ATTEMPTS = 3` reads per column. A read that then
+  succeeds (`Optional.empty()` → ABSENT, or READY) settles the column and
+  the holding cube. After the cap the column is marked UNREADABLE, not
+  PENDING: it is never re-requested, the cube is no longer pending and can
+  finish, and the shell answer carries the `unreadable` count.
 - **The accounting line shows churn and priority**: the 5 s tick line
-  carries `cubes_requeued` (a count per reason: dirty, unknown-landed,
-  re-verify) and `priority_builds` (cubes built ahead of background cubes
-  for a pending query's shell), so a re-queue cycle is visible without a
-  profile, and the tick-budget bound covers `other_ms` as a reported
-  category.
+  carries `cubes_requeued` (every `queue()` that enqueues an already-built
+  cube, by the path that made it: `dirty`, `walk-requested`,
+  `unknown-landed`, `re-verify`), `cubes_first_built`, `priority_builds`
+  (cubes built ahead of background cubes for a pending query's shell),
+  `column_read_errors` (by cause) and `unreadable`, so a re-queue cycle is
+  visible without a profile.
+- **A pending query's shell is built first**: while a query is pending,
+  the cubes its walk asks for are built before background cubes from the
+  priority queue; `priority_builds` counts them, so an R64 shell answers
+  within a few seconds behind a large background queue.
+- **other_ms is the residual category**: `other_ms` stays the residual of
+  the window identity already defined (`elapsed - fine - drain - build -
+  live`), reported as that residual, with no new measurement into it.
 
 ### Scenario: an errored column read is retried and the cube settles
 
 - **WHEN** a cube's build requests the saved-data read of an unloaded
   column, the read errors (the future completes exceptionally or the reader
   throws), and a later build of a cube holding that column runs after
-  `COLUMN_RETRY_TICKS`
+  `COLUMN_RETRY_TICKS = 100` ticks
 - **THEN** the first read leaves the column PENDING (unknown) and not in
-  flight; the later build issues the read again; a read that succeeds
-  settles the column (ABSENT for no saved data, READY for parsed data) and
-  the cube is no longer pending; a column that exhausts the cap stays
-  PENDING and is not read again
+  flight, the error class and message are logged once and counted; the
+  later build issues the read again; a read that succeeds settles the
+  column (ABSENT for no saved data, READY for parsed data) and the cube is
+  no longer pending
+
+### Scenario: a column that exhausts the retry cap settles as unreadable
+
+- **WHEN** a column's saved-data read errors on every attempt and a cube
+  holding it is rebuilt repeatedly
+- **THEN** the column is read at most `MAX_COLUMN_READ_ATTEMPTS = 3` times,
+  at a spacing of at least `COLUMN_RETRY_TICKS = 100` ticks; after the cap
+  the column is marked UNREADABLE (never PENDING, never re-requested), the
+  holding cube is no longer pending and finishes, and the shell answer
+  carries the `unreadable` column count alongside `never_generated`
+
+### Scenario: a pending query's shell builds ahead of the background queue
+
+- **WHEN** a query is pending for an R64 shell while the background queue
+  holds a large number of cubes
+- **THEN** the cubes that shell asks for are built from the priority queue
+  before background cubes, `priority_builds` counts them, and the R64
+  shell answers within a few seconds
 
 ## 12. Alternatives considered
 
