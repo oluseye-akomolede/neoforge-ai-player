@@ -30,10 +30,11 @@ hit); 256 is ≤ 53.8 KB; 64 is ≤ 4.8 KB. The mask build is never on the call
 path: it is a bounded background task (≤ 2 ms per server tick), a call
 answers from the cubes already built (`pending` for shells not yet built),
 transient memory ≤ 4 MB (masks 0.44 MB plain + one chunk's sections at a
-time), and the call itself reads built masks in ≤ 50 ms on the server thread
-for a 512 start (4 targets; larger extents scale with cube count — 3,750 at
-768, 6,534 at 1024 — and the 400 ms hard cap cuts an over-budget call off
-with 503). Two bounds apply: the
+time), and the call's walk answers for a 512 start (4 targets; larger extents
+scale with cube count — 3,750 at 768, 6,534 at 1024 — and the 400 ms hard cap
+cuts an over-budget call off with 503); the server thread does not wait for
+the walk (the walk runs on a worker; the server thread spends only fine-read
+tasks, inside the shared per-tick budget). Two bounds apply: the
 **machine-readable query answer** (positions, distances, per-shell counters)
 is a compact JSON body of at most 16,384 bytes, and the **mask map** (the
 per-cube cache as a re-zipped, single-entry cache file, `/api/world_query/index`
@@ -44,9 +45,10 @@ re-zipping as one blob) it is refused with HTTP 413 — k=8 is the coarse level
 already, so the caller narrows the box or asks fewer targets. At most 8 target ids per
 call (more are rejected with 400). The route is an **observation** endpoint
 under the existing `api-http` Thread Safety and Timeouts requirements: the
-query runs inside `server.execute()` on the main server thread, the handler
-blocks via a bounded `CompletableFuture.join()`, and an expired bound returns
-the documented HTTP 503 error body — never a 200 with a partial body. The
+route's `server.execute()` task only issues the query and returns at once;
+the HTTP handler thread awaits the walk's result up to the 400 ms cap, and an
+expired cap returns the documented HTTP 503 error body — never a 200 with a
+partial body. The
 measured reference is one 64³ cube: coarse 37 B + fine 368 B = 384 B (pooled
 median of 9 hits), worst single hit 1,587 B; a full 64³ RLE cube is 10,066 B
 median (worst 37,947 B).
@@ -95,8 +97,8 @@ median (worst 37,947 B).
 
 #### Scenario: Limits are enforced
 
-- **WHEN** a call names more than 8 targets, or a search radius above 1024, or the server thread does not answer within the configured timeout
-- **THEN** more than 8 targets are rejected with HTTP 400, a radius above 1024 is clamped to 1024 and the answer carries `radius_clamped: true`, and an expired wait returns the HTTP 503 error body the caller falls back on
+- **WHEN** a call names more than 8 targets, or a search radius above 1024, or the call does not answer within the configured timeout
+- **THEN** more than 8 targets are rejected with HTTP 400, a radius above 1024 is clamped to 1024 and the answer carries `radius_clamped: true`, and an expired wait (on the HTTP handler thread) returns the HTTP 503 error body the caller falls back on
 
 ### Requirement: World Query Read Cost Is Bounded
 
@@ -114,12 +116,13 @@ extent past a hit while serving a call. The bounds are:
   formatted registry-key string per block position.
 - **Built masks only, bounded time**: a call reads the built masks of the
   shells in its extent; a shell not yet built answers `pending: true` without
-  live block reads. One call reads built masks in ≤ 50 ms on the server
-  thread at 4 targets over the full 512 extent (a larger extent — 768 or
-  1024 start — is the same bounded read over more cubes: ≤ 3,750 and 6,534
-  cubes in the box, 1,734 at 512; above the 50 ms read budget the 400 ms
-  cap cuts the call off with a 503, never a partial 200); the 400 ms hard cap is
-  enforced by the route and an over-cap call is cut off by the bound, never
+  live block reads. The walk runs on a worker thread; the server thread
+  spends at most the shared per-tick query budget (≤ 2 ms) on the call's
+  fine-read tasks, never a waited budget. One call's walk reaches its answer
+  inside the 400 ms cap at 4 targets over the full 512 extent (a larger
+  extent — 768 or 1024 start — is the same read over more cubes: ≤ 3,750 and
+  6,534 cubes in the box, 1,734 at 512); the 400 ms hard cap is enforced on
+  the HTTP handler thread and an over-cap call is cut off with a 503, never
   answered with a partial 200.
 - **Settled**: the shell walk stops at the first shell that holds a hit; a
   shell after a hit is not scanned for hits (the answer reports the first
@@ -149,9 +152,9 @@ extent past a hit while serving a call. The bounds are:
   yet by the background builder
 - **THEN** that shell answers `built: false, pending: true` with no live
   block reads and no cube builds triggered by the call; the shells that are
-  built answer normally; the call returns within the 50 ms read budget
-  (at a 512 start; larger extents scale with cube count and the 400 ms cap
-  cuts them off, see the scenario above)
+  built answer normally; the call answers within its own walk and the 400 ms
+  cap applies on the HTTP handler thread (at a 512 start; larger extents
+  scale with cube count, see the scenario above)
 
 #### Scenario: The 400 ms cap is enforced
 
@@ -243,7 +246,10 @@ finished-and-empty (settled, reported as a count), never created.
 - **THEN** the work the tick hook does for the query index is bounded by the
   per-tick budget (≤ 2 ms per tick), a cube needing more time is continued on
   the following ticks (still pending until complete), and the query index
-  settles (pending returns to 0) once the queued cubes are built — a
+  settles (pending returns to 0) once the queued cubes are built; a
+  drain/rebuild of many cubes (for example 1,010 cubes, measured 2.2 s) is
+  run the same way: a bounded slice per tick, resuming on later ticks, never
+  to completion inside one tick — a
   never-generated column does not hold a cube pending, so the index can settle
   over a partly-generated world
 
@@ -258,96 +264,104 @@ finished-and-empty (settled, reported as a count), never created.
 #### Scenario: The direct behaviour path is time-bounded
 
 - **WHEN** `MineBehavior` or `WideSearchBehavior` calls the query directly
-  (tick thread, not the HTTP route) and the call does not finish within the
-  bound
-- **THEN** the call ends at the bound without an answer and the behaviour
-  falls back to its existing `BlockScanCursor` scan / cell scan; the tick
-  thread is never held past the bound by a query
+  (tick thread, not the HTTP route)
+- **THEN** the call returns at once without waiting for the walk; the answer
+  is read on a later tick, and while it is pending the behaviour uses its
+  existing `BlockScanCursor` scan / cell scan; the tick thread is never held
+  or waited on by a query (no 50 ms in-tick wait)
 
-### Requirement: The Query Walk Runs Off the Server Thread
+### Requirement: The Server Thread Never Waits on a Query
 
-The query walk (the coarse-to-fine search over the built cubes, from the
-ladder to the fine read of hit cells) MUST NOT run its work on the server
-tick thread. Callers keep the synchronous, bounded API they have today: a
-call enqueues the walk on a worker thread and waits from the server thread
-for its answer up to the caller's bound (the 400 ms route cap; the direct
-behaviour path's 50 ms bound), and never blocks the tick past that bound.
+The server tick thread MUST NOT wait, poll or spin for a query's walk or
+for a deferred fine read — not for the route's walk, not for a direct
+behaviour call, and not to finish a build or a rebuild/drain. Measured on
+run 6 (build `c9b5427`): the server thread still waited up to 400 ms per
+route search.
 
+- **The route walk is waited on by the HTTP handler thread**: the route's
+  `server.execute` task only issues the query (one server-thread step; it
+  runs the walk off the server thread and returns) and returns its result
+  answerable later; the HTTP handler thread runs or awaits the walk up to
+  the route's 400 ms cap — the cap is HTTP-thread wall time, not server-thread
+  time. The handler's answer comes from the walk's result
+  future; the server thread is not joined by the handler's wait.
+- **Fine reads hop to the server thread as small tasks and share one
+  per-tick budget**: a walk needing a live block-state read
+  (`hasChunk` / `getBlockState`) posts a small server-thread task; the
+  server thread drains those tasks in the tick under **one shared per-tick
+  budget** (all queries together, ≤ 2 ms/tick), not per query and not
+  unbounded. The worker resumes with each answer and keeps walking; a fine
+  read the per-tick budget did not reach stays queued for the next tick, and
+  the walk stays in-progress (never a cut-off) until it is answered or the
+  HTTP cap expires.
+- **The direct behaviour path does not wait in the tick**: `MineBehavior` /
+  `WideSearchBehavior` (on the server thread) issue the query and return
+  without waiting; the answer is read on a later tick (pending → the
+  existing scan fallback, never a 50 ms in-tick wait). No bound is waited
+  on the server thread.
+- **Absent targets are answered "none" from the index**: wherever the index
+  says no candidate cube lies in the extent, the answer is `none` (never a
+  cut-off or pending), and a finished-empty extent (a cube that is
+  finished and marked never-generated) is `none` too.
+- **Build and drain/rebuild paths are budgeted and resumable**: the
+  drain/rebuild path (`requeueUnknownCubes` / a 1010-cube rebuild, measured
+  2.2 s) runs under the tick's per-tick budget and resumes on later ticks
+  instead of running to completion inside one tick; the build path keeps its
+  per-store per-tick budget.
 - **The worker never reads or mutates the live store**: the walk reads the
-  coarse masks from a **published, immutable coarse-mask snapshot** (an
-  immutable map of built `CoarseCube` masks plus each key's pending flag,
-  published by the store's `publish()`; the walk reads only that snapshot).
-  The walk MUST NOT call the live `WorldQueryStore.cube(...)` or
-  `WorldQueryStore.pending(...)` (those mutate `queued`/`dirty`/`rebuildPending`
-  and read the live unsynchronised maps), and must not mutate any store
-  state. The side effects a walk needs — queueing an unbuilt or dirty/stale
-  cube for its targets, and the `pending` answer — are handed back to the
-  server thread as requests and applied there through the existing store
-  calls in the caller's own server-thread turn.
-- **Fine reads are deferred to the caller's server-thread task**: a live
-  block-state read (`hasChunk` / `getBlockState`) is never called from the
-  worker. A walk needing a fine read defers it as a request to the server
-  thread; **the caller's own server-thread task** (the route's
-  `server.execute` task, or the direct behaviour call on the tick thread)
-  pumps the deferred fine reads within its wait — it performs the
-  `hasChunk`/`getBlockState` reads on that task's server-thread turn and
-  resumes the worker walk with the answers — so a query with a hit still
-  answers synchronously inside the caller's bound, and the continuation is
-  never left to a later tick hook. A deferred fine read the bound cuts off
-  is cancelled with the walk.
+  coarse masks from a **published, immutable coarse-mask snapshot**; it
+  never calls the live `WorldQueryStore.cube(...)` / `pending(...)` and
+  mutates nothing. Queueing an unbuilt, dirty or stale cube and the
+  `pending` answer are handed back to the server thread as requests applied
+  there; a cube past `REVERIFY_TICKS` still answers from the snapshot and is
+  re-queued on the server thread (stale-while-revalidate).
 - **Answer and cut-off semantics are unchanged, and the two 503s are
-  distinguishable**: a walk cut off by the bound is still a cut-off (`null`
-  direct path / 503-after-the-cap route), never "none"; a walk waiting on a
-  deferred fine read is in-progress, never a cut-off. The route's 503 body
-  names which: `"reason": "cut_off"` for a walk the bound ended,
-  `"reason": "in_progress"` for a walk still waiting on a deferred fine read
-  or worker reply, never a `nearest: null`.
-- **The tick accounting shows the split**: `query_ms` is the server-thread
-  wait time on the walk (not the walk's own wall time); the walk's own wall
-  time is reported separately (`walk_ms`, worker-side, not tick cost and
-  outside the tick identity). The identity the cost test pins is on the
-  **sums across the window's active events**: the sums of
-  `drain + build + live + query + other` equal the sum of the active events'
-  elapsed, not a single line's `max_ms`.
+  distinguishable**: the route's 503 body names `"reason": "cut_off"` for a
+  walk the cap ended and `"reason": "in_progress"` for a walk still waiting
+  on a fine read or worker reply; never a `nearest: null`; a cut-off is
+  never "none".
+- **The tick accounting shows the split**: `query_ms` is only the
+  server-thread time actually spent on query work (the fine-read tasks);
+  the walk's own wall time is reported separately (`walk_ms`, worker-side,
+  outside the identity); `drain + build + live + query + other` equals the
+  sum of the active events' elapsed on the sums across the window, not a
+  single line's `max_ms`.
 - **Each call runs its own walk (no serialization is added)**: a worker pool
-  runs a walk per caller (today each caller runs its own walk; `queryStore`
-  has no lock or singleton, and none is added); no walk is started for a
-  shell whose cubes are still pending (the walk reads the pending flag from
-  the snapshot and the answer carries it).
+  runs a walk per caller; no walk is started for a shell whose cubes are
+  still pending.
 
-#### Scenario: A query's walk does not run on the server tick thread
+#### Scenario: The server thread does not block on a query
 
-- **WHEN** a query is issued (route or direct behaviour path) while the
-  server ticks
-- **THEN** the coarse walk runs on the worker thread over the immutable mask
-  snapshot, never calling the live `store.cube(...)`/`store.pending(...)` or
-  mutating the store; a cube past its `REVERIFY_TICKS` stamp still answers
-  from the snapshot and its re-verify request is queued on the server thread
-  (stale-while-revalidate); the server thread only waits for the answer up to
-  the caller's bound (pumping deferred fine reads); the tick's `query_ms` is
-  the wait (not the walk's wall time); no tick is held past the bound by a
-  walk
+- **WHEN** the route handler issues a query through its server-thread
+  task, and a walk that is slow (or a long fine-read queue) is running
+- **THEN** the server-thread task returns control immediately after issuing
+  the query; the handler thread awaits the walk's result up to the 400 ms
+  cap; the server thread is never joined, waited or spun on by the walk or
+  the handler; the tick's `query_ms` is at most the fine-read work the tick
+  did (≤ the per-tick budget), not the walk time
 
-#### Scenario: A fine read is performed on the server thread, never on the worker
+#### Scenario: During N concurrent searches, per-tick server-thread query time stays inside the budget
 
-- **WHEN** the walk reaches a coarse hit cell and needs a live block-state
-  read (`hasChunk` / `getBlockState`)
-- **THEN** the worker defers the fine read instead of calling the level; the
-  caller's own server-thread task performs the read within its wait and
-  resumes the walk with the answer, so a query with a hit still answers
-  synchronously inside the bound and is never deferred to a later tick; the
-  walk stays in-progress (not cut off, not "none") until the fine read is
-  done
+- **WHEN** N concurrent route searches are running at the same time
+- **THEN** in every tick the server thread spends at most the shared
+  per-tick query budget (≤ 2 ms) across all of them on fine-read tasks; a
+  fine read the tick did not reach stays queued, the walk stays in-progress,
+  and no search is cut off by the budget
 
-#### Scenario: Cut-off and in-progress answers are unchanged and distinguishable
+#### Scenario: The direct behaviour path returns without waiting
 
-- **WHEN** the caller's bound expires before the walk answers, or while a
-  fine read is deferred
-- **THEN** a cut-off answer is `null` on the direct path and a 503 after the
-  route's cap with `"reason": "cut_off"` in the error body, never
-  `nearest: null`; a deferred fine read leaves the walk in-progress and a 503
-  on the route after the cap with `"reason": "in_progress"` — the two 503s
-  are distinguished by the body, never a cut-off
+- **WHEN** `MineBehavior` or `WideSearchBehavior` issues a query on the
+  server tick thread
+- **THEN** the call returns at once without waiting for the walk or a fine
+  read; the answer is read on a later tick, and while it is pending the
+  caller uses the existing scan fallback; no 50 ms in-tick wait occurs
+
+#### Scenario: Absent and never-generated targets answer none from the index
+
+- **WHEN** the index holds no candidate cube for the extent, or the extent's
+  cube is finished and marked never-generated
+- **THEN** the answer is `none`, never a cut-off, pending or `nearest:
+  null`
 
 ### Requirement: World Query Route Inputs Are Robust
 

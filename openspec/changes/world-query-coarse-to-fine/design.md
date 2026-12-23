@@ -517,6 +517,51 @@ showing the walk's real cost.
   runs on a pool worker or waits for one, and the caller's bound still ends
   the wait — it never blocks the tick past the bound.
 
+## 12b. Run 6: the server thread never waits on a query (lead, 12-23 12:00Z)
+
+Run 6 measured `c9b5427`: the server thread still waited up to 400 ms per
+route search and up to 50 ms per direct call, because the walk's sync wait
+and the fine-read pump ran on the caller's server-thread task.
+
+### What changes
+
+- **Route**: the `server.execute` task only **issues** the walk (one
+  server-thread step; the walk runs on the worker pool) and returns; the
+  **HTTP handler thread** awaits the walk's result up to the 400 ms cap.
+  The cap is handler-thread wall time; the server thread is never joined by
+  it. The handler's answer is the completed future's value or, at the cap,
+  the documented 503 (`"reason": "cut_off" | "in_progress"`).
+- **Fine reads hop to the server thread as small tasks under one shared
+  per-tick budget**: a walk needing `hasChunk`/`getBlockState` posts a small
+  server-thread task (the read plus the resume of the worker with the
+  answer). The tick hook drains those tasks in one shared budget
+  (≤ 2 ms/tick across all queries), resumed on the next tick if not reached.
+  The tick's `query_ms` is that drained fine-read work only — never the walk.
+- **Direct path (MineBehavior/WideSearchBehavior)**: the call issues the
+  query and returns at once; the answer is read on a later tick (`pending`
+  → the existing scan fallback). No in-tick wait.
+- **Absent / never-generated**: answered `none` from the index wherever the
+  index says no candidate cube lies in the extent; a finished empty cube
+  (never-generated columns) settles `none`.
+- **Drain/rebuild under the budget**: `requeueUnknownCubes` / a large
+  rebuild (1,010 cubes, measured 2.2 s) runs in bounded slices per tick and
+  resumes on later ticks, never to completion inside one tick.
+- **Accounting**: `query_ms` counts only server-thread time spent on query
+  work (the fine-read tasks) and the per-tick shared budget bounds it; the
+  walk wall time stays `walk_ms`, outside the sums identity.
+
+### Consequences
+
+- A route call for a pending/unbuilt extent can no longer answer inside the
+  tick's own turn; it answers when the walk's result arrives (≤ 400 ms
+  handler cap) or 503 at the cap.
+- The direct path never blocks the tick; a caller that wanted a synchronous
+  answer now gets `pending` on that tick and its fallback on the next.
+- A probe proving the server thread does not block: call the route with a
+  walk that sleeps longer than the tick, assert the server-thread task
+  returns immediately and the submitted handler future is unresolved until
+  the wake/cap.
+
 ## 12. Alternatives considered
 
 - **Full-cube RLE per query** (design C): works, 10 KB median per cube, 50×
