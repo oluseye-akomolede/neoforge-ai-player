@@ -59,9 +59,11 @@ public final class BoundedHandler implements HttpHandler {
             // Name the bound that expired: a route-specific cap (world_query's
             // 400 ms) raises Timeout(400) through the same wrapper.
             long expiredMs = e.timeoutMs() > 0 ? e.timeoutMs() : joinTimeoutMs;
-            byte[] body = gson.toJson(Map.of(
-                    "error", "server thread did not respond within " + expiredMs + " ms",
-                    "timeout_ms", expiredMs)).getBytes(StandardCharsets.UTF_8);
+            java.util.Map<String, Object> bodyMap = new java.util.LinkedHashMap<>();
+            bodyMap.put("error", "server thread did not respond within " + expiredMs + " ms");
+            bodyMap.put("timeout_ms", expiredMs);
+            bodyMap.put("reason", e.reason());
+            byte[] body = gson.toJson(bodyMap).getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(503, body.length);
             try (OutputStream os = exchange.getResponseBody()) {

@@ -356,6 +356,84 @@ public final class WorldQueryStore {
     public record Snapshot(int cubes, int pending, long bytes) {}
 
     /**
+     * The published immutable view of one key the query walk reads off the
+     * server thread (design §11, B1): the built cube when it is answerable
+     * (not dirty, no stale-unknown, no unknown columns, and covering all the
+     * targets the walk asks for — a cube with fewer targets has a null
+     * {@code cube} here so the walk queues the union), and the pending flag
+     * exactly as {@link #pending} would report it. {@code cube} is the
+     * immutable {@link CoarseCube} instance (its masks never change once
+     * built); the walk never sees the live {@code built}/{@code queued} maps
+     * and never mutates the store.
+     */
+    public record Mask(String[] targets, CoarseCube cube, boolean pending) {}
+
+    /**
+     * The published coarse-mask snapshot (design §11, B1): an immutable map
+     * from {@link Key} to {@link Mask}, rebuilt on {@link #publish()} and
+     * swapped behind a volatile reference. The walk reads this snapshot only;
+     * it never calls the live {@code store.cube}/{#pending} and every mutation
+     * (queuing, dirty clear, rebuild pending) stays on the server thread via
+     * {@link #applyQueueRequests}.
+     */
+    public static final class MaskSnapshot {
+        private final String dimension;
+        private final Map<Key, Mask> masks;
+        private final Key inProgress;
+
+        MaskSnapshot(String dimension, Map<Key, Mask> masks, Key inProgress) {
+            this.dimension = dimension;
+            this.masks = masks;
+            this.inProgress = inProgress;
+        }
+
+        /**
+         * The cube at {@code (cx, cy, cz)} when the snapshot has one answerable
+         * for {@code targets}; null otherwise (not built, dirty, unknown
+         * columns, targets not covered, or in progress) — the walk queues the
+         * request on the server thread and reports the shell pending. Never
+         * mutates, never consults the live store.
+         */
+        public CoarseCube cube(int cx, int cy, int cz, String[] targets) {
+            Key k = Key.of(dimension, cx, cy, cz);
+            Mask m = masks.get(k);
+            if (m == null) return null;
+            if (m.pending()) return null;
+            if (m.cube() == null) return null;
+            if (!coversTargets(m.targets(), targets)) return null;
+            return m.cube();
+        }
+
+        /**
+         * Whether the cube is pending: an in-progress build, a queued
+         * first/union build, a dirty rebuild, or an unknown column's saved
+         * data (exactly {@link WorldQueryStore#pending} on the published
+         * state).
+         */
+        public boolean pending(int cx, int cy, int cz, int shellRadius) {
+            Key k = Key.of(dimension, cx, cy, cz);
+            if (k.equals(inProgress)) return true;
+            Mask m = masks.get(k);
+            return m != null && m.pending();
+        }
+
+        private static boolean coversTargets(String[] have, String[] want) {
+            for (String w : want) {
+                boolean found = false;
+                for (String h : have) if (h.equals(w)) { found = true; break; }
+                if (!found) return false;
+            }
+            return true;
+        }
+    }
+
+    /** The published coarse-mask snapshot; republished by {@link #publish()}. */
+    private volatile MaskSnapshot maskSnapshot = new MaskSnapshot("", Map.of(), null);
+
+    /** The last published coarse-mask snapshot; safe to call from any thread. */
+    public MaskSnapshot maskSnapshot() { return maskSnapshot; }
+
+    /**
      * Published counters, written on the server thread by {@link #publish()}
      * (after every mutation) and read from the HTTP thread by the index
      * route. At 94396a8 the route read the live {@code built} and
@@ -371,6 +449,57 @@ public final class WorldQueryStore {
      */
     public void publish() {
         snapshot = new Snapshot(built.size(), queued.size(), builtBytes);
+        // Rebuild the immutable coarse-mask snapshot off the same publish: the
+        // map is fresh each time and immutable once built (immutable CoarseCube
+        // masks; targets arrays cloned; pending computed from the state just
+        // written). The walk reads only this reference.
+        Map<Key, Mask> masks = new LinkedHashMap<>();
+        for (Map.Entry<Key, Entry> en : built.entrySet()) {
+            Key k = en.getKey();
+            Entry e = en.getValue();
+            boolean isPending = isPendingState(k, e);
+            boolean answerable = !e.dirty && !e.staleUnknown && !e.cube.hasUnknownColumns();
+            masks.put(k, new Mask(e.targets.clone(), answerable ? e.cube : null, isPending));
+        }
+        for (Key k : queued.keySet()) {
+            if (!masks.containsKey(k)) masks.put(k, new Mask(new String[0], null, true));
+        }
+        maskSnapshot = new MaskSnapshot(dimension, java.util.Collections.unmodifiableMap(masks), inProgressKey);
+    }
+
+    /** Pending decision by the same rules as {@link #pending} (used by publish). */
+    private boolean isPendingState(Key k, Entry e) {
+        if (k.equals(inProgressKey)) return true;
+        String[] queuedTargets = queued.get(k);
+        if (e == null) return queuedTargets != null;
+        if (e.dirty || e.rebuildPending) return queuedTargets != null && containsAll(queuedTargets, e.targets);
+        if (e.staleUnknown || e.cube.hasUnknownColumns()) return true;
+        if (queuedTargets != null && !covers(e, queuedTargets)) return true;
+        return false;
+    }
+
+    /**
+     * Apply the queue/pending requests the walk returned, on the server
+     * thread in the caller's own turn (design §11 part 1): for each requested
+     * key, queue it for the requested targets (the union) through the live
+     * store. The walk itself never mutated the store.
+     */
+    public void applyQueueRequests(Map<Key, String[]> requests) {
+        if (requests == null || requests.isEmpty()) return;
+        boolean changed = false;
+        for (Map.Entry<Key, String[]> r : requests.entrySet()) {
+            Key k = r.getKey();
+            if (!k.dimension().equals(dimension)) continue;
+            String[] existing = queued.get(k);
+            if (existing == null) {
+                queued.put(k, r.getValue().clone());
+                changed = true;
+            } else if (!containsAll(existing, r.getValue())) {
+                queued.put(k, union(existing, r.getValue()));
+                changed = true;
+            }
+        }
+        if (changed) publish();
     }
 
     /** The last published counters; safe to call from any thread. */

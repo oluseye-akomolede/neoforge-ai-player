@@ -46,15 +46,31 @@ public final class BoundedWait {
      */
     public static final class Timeout extends RuntimeException {
         private final long timeoutMs;
+        private final String reason;
 
         public Timeout(long timeoutMs) {
+            this(timeoutMs, "cut_off");
+        }
+
+        /**
+         * A timeout carrying the route's reason: {@code "cut_off"} when the
+         * bound ended the walk, or {@code "in_progress"} when a deferred live
+         * read was still pending at expiry (design §11: the two 503s are
+         * distinguishable in the body).
+         */
+        public Timeout(long timeoutMs, String reason) {
             super("timed out after " + timeoutMs + " ms waiting for the server thread",
                     null, false, false);
             this.timeoutMs = timeoutMs;
+            this.reason = reason == null ? "cut_off" : reason;
         }
 
         public long timeoutMs() {
             return timeoutMs;
+        }
+
+        public String reason() {
+            return reason;
         }
     }
 

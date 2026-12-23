@@ -2387,7 +2387,11 @@ public class HttpApiServer {
         var answer = opt == null ? null : opt.orElse(null);
         if (answer == null) {
             // The server thread's bound ended the walk: no partial answer, 503.
-            throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS);
+            // Name the reason: "in_progress" when a deferred live read was
+            // still pending at expiry, else "cut_off" (design §11).
+            boolean inProgress = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
+                    .lastQueryInProgress();
+            throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS, inProgress ? "in_progress" : "cut_off");
         }
         writeWorldQueryAnswer(exchange, answer);
     }

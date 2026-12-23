@@ -101,6 +101,7 @@ public final class WorldQueryService {
     private long accBuildNs;
     private long accLiveNs;
     private long accQueryNs;
+    private long accWalkNs;
     private long accOtherNs;
     private int accPendingUnknown;
     private int accGhostInFlight;
@@ -118,6 +119,7 @@ public final class WorldQueryService {
         long buildNs;
         long liveNs;
         long queryNs;
+        long walkNs;
         long otherNs;
         int pendingUnknown;
         int ghostInFlight;
@@ -173,8 +175,19 @@ public final class WorldQueryService {
      * the query-answer phase.
      */
     void recordSearchAccounting(long elapsedNs, int pending, long nowNs) {
+        recordSearchAccounting(elapsedNs, 0L, pending, nowNs);
+    }
+
+    /**
+     * The off-thread variant (design §11): {@code elapsedNs} is the caller's
+     * server-thread wait (query_ms, inside the tick), {@code walkNs} the
+     * worker's walk wall time (walk_ms, outside the per-tick identity — the
+     * walk no longer runs on the server thread).
+     */
+    void recordSearchAccounting(long elapsedNs, long walkNs, int pending, long nowNs) {
         accumulateAccounting(elapsedNs, 0, 0);
         if (elapsedNs > 0) accQueryNs += elapsedNs;
+        if (walkNs > 0) accWalkNs += walkNs;
         flushAccounting(pending, nowNs);
     }
 
@@ -203,14 +216,15 @@ public final class WorldQueryService {
                 a.buildNs = accBuildNs;
                 a.liveNs = accLiveNs;
                 a.queryNs = accQueryNs;
+                a.walkNs = accWalkNs;
                 a.otherNs = accOtherNs;
                 a.pendingUnknown = pendingUnknownTotal();
                 a.ghostInFlight = ghostInFlightTotal();
                 accountingLog.add(a);
-                LOGGER.info("world_query tick accounting: active_ticks={} avg_ms={} max_ms={} drain_ms={} build_ms={} live_ms={} query_ms={} other_ms={} cubes_built={} columns_read={} pending={} pending_unknown={} ghost_in_flight={}",
+                LOGGER.info("world_query tick accounting: active_ticks={} avg_ms={} max_ms={} drain_ms={} build_ms={} live_ms={} query_ms={} walk_ms={} other_ms={} cubes_built={} columns_read={} pending={} pending_unknown={} ghost_in_flight={}",
                         a.activeTicks, a.avgNs / 1_000_000.0, a.maxNs / 1_000_000.0,
                         a.drainNs / 1_000_000.0, a.buildNs / 1_000_000.0, a.liveNs / 1_000_000.0,
-                        a.queryNs / 1_000_000.0, a.otherNs / 1_000_000.0,
+                        a.queryNs / 1_000_000.0, a.walkNs / 1_000_000.0, a.otherNs / 1_000_000.0,
                         a.cubesBuilt, a.columnsRead, a.pending, a.pendingUnknown, a.ghostInFlight);
                 if (accountingLog.size() > 64) accountingLog.remove(0);
             }
@@ -224,6 +238,7 @@ public final class WorldQueryService {
             accBuildNs = 0;
             accLiveNs = 0;
             accQueryNs = 0;
+            accWalkNs = 0;
             accOtherNs = 0;
         }
     }
@@ -1052,6 +1067,7 @@ public final class WorldQueryService {
         accBuildNs = 0;
         accLiveNs = 0;
         accQueryNs = 0;
+        accWalkNs = 0;
         accOtherNs = 0;
         liveColumnsRead.set(0);
         liveColumnsReadNs.set(0);
@@ -1254,14 +1270,42 @@ public final class WorldQueryService {
      */
     CoarseQuery.Answer queryStore(WorldQueryStore store, CoarseQuery.FineMatch fine, int originX, int originZ,
                                   int radius, String[] targets, long resolvedBoundMs) {
-        long walkStart = System.nanoTime();
+        QueryEngine.Outcome out = queryStoreOffThread(store, fine, originX, originZ, radius, targets,
+                resolvedBoundMs, null);
+        return out.answer();
+    }
+
+    /**
+     * The off-thread walk (design §11): the walk runs on a worker over the
+     * store's published {@link WorldQueryStore.MaskSnapshot}; this (the
+     * caller's server-thread) task pumps the deferred fine reads and applies
+     * the walk's queue/pending requests in its own turn, waiting at most the
+     * bound. The accounting split records the caller's server-thread wait as
+     * {@code query_ms} and the worker's walk wall time as {@code walk_ms}
+     * (outside the per-tick identity: the walk is no longer tick time).
+     */
+    /** Whether the last off-thread query was cut off with a deferred fine read still pending (503 reason "in_progress"). */
+    private volatile boolean lastQueryInProgress;
+
+    /** Whether the last off-thread query cut off while awaiting a deferred fine read. */
+    public boolean lastQueryInProgress() {
+        return lastQueryInProgress;
+    }
+
+    QueryEngine.Outcome queryStoreOffThread(WorldQueryStore store, CoarseQuery.FineMatch fine,
+                                            int originX, int originZ, int radius, String[] targets,
+                                            long resolvedBoundMs, CoarseQuery.Ticker ticker) {
+        long bound = boundMsFor(false, resolvedBoundMs);
+        long waitStart = System.nanoTime();
+        QueryEngine.Outcome out = null;
         try {
-            return runBounded(store, fine, originX, originZ, radius, targets, resolvedBoundMs, null);
+            out = QueryEngine.run(store, fine, originX, originZ, radius, targets, bound, ticker,
+                    reqs -> store.applyQueueRequests(reqs));
+            return out;
         } finally {
-            // The walk runs on the server thread (the route's server.execute);
-            // fold its wall time into the 5 s tick accounting so a lagging
-            // query tick shows up in max_ms, cubes_built=0 when it built nothing.
-            recordSearchAccounting(System.nanoTime() - walkStart, store.queueDepth(), System.nanoTime());
+            lastQueryInProgress = out != null && out.answer() == null && out.inProgress();
+            recordSearchAccounting(System.nanoTime() - waitStart,
+                    out == null ? 0L : out.walkNs(), store.queueDepth(), System.nanoTime());
         }
     }
 
