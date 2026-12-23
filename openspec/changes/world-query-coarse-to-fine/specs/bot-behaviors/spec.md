@@ -118,15 +118,16 @@ extent past a hit while serving a call. The bounds are:
   shells in its extent; a shell not yet built answers `pending: true` without
   live block reads. The walk runs on a worker thread; the server thread
   spends at most the shared per-tick query budget (≤ 2 ms) on the call's
-  fine-read tasks, never a waited budget. The coarse-only walk (every cube
-  answers from the snapshot without a fine read) reaches its answer inside
-  the route's configured api-http handler await at 4 targets over the full
+  fine-read tasks, never a waited budget. A walk whose fine reads all drain inside the route's configured api-http
+  handler await — the settled-absent case (every cube built and settled, no
+  candidate cell, no fine read), or a walk with fine reads that fit the
+  await's budget slices (await ÷ 50 ms ticks of the shared ≤ 2 ms/tick
+  budget) — reaches its answer inside the await at 4 targets over the full
   512 extent (a larger extent — 768 or 1024 start — is the same read over
   more cubes: ≤ 3,750 and 6,534 cubes in the box, 1,734 at 512). A route
   walk that needs more fine-read budget than fits in the configured await
-  (await ÷ 50 ms ticks of the shared ≤ 2 ms/tick budget) cannot answer 200:
-  the await expires first, the route answers 503 `"reason": "in_progress"`,
-  and the caller falls back to its scan. The configured api-http handler
+  cannot answer 200: the await expires first, the route answers 503
+  `"reason": "in_progress"`, and the caller falls back to its scan. The configured api-http handler
   await is enforced on the HTTP handler thread; an over-await call is
   answered with the documented 503, never a partial 200.
 - **Settled**: the shell walk stops at the first shell that holds a hit; a

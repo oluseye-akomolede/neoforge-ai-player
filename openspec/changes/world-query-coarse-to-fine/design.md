@@ -179,8 +179,9 @@ inner box is not counted again.
   fine reads pays for them out of the shared ≤ 2 ms/tick fine-read budget
   (§12b), so a route walk whose fine reads do not all drain within the
   configured await answers 503 `in_progress` at that await — never a partial
-  200 — and the caller falls back to its scan; the walk is never cut off A larger extent (768: 3,750 cubes, 1024: 6,534
-  cubes) reads the same way; the 512 box is 1,734 cubes, so 768 is 2.2× and
+  200 — and the caller falls back to its scan; the budget (not the await) never
+  ends the walk. A larger extent (768: 3,750 cubes, 1024: 6,534 cubes) reads
+  the same way; the 512 box is 1,734 cubes, so 768 is 2.2× and
   1024 is 3.8× its cube count: 3,750 × 164 B = ≤ 615 KB and 6,534 × 164 B =
   ≤ 1.07 MB of masks at 4 targets. Those are arithmetic, not measurements:
   task 2.8 is extended to measure 768 and 1024 too (read time and bytes,
@@ -260,11 +261,14 @@ POST /api/world_query
   (reads world state). Its `server.execute()` wrap issues the walk, and the
   handler thread awaits the walk's future (not a join on the server thread)
   under the single configured api-http timeout value; expiry is the
-  documented 503. The api-http delta (`specs/api-http/spec.md`) states the
-  world_query await as its own Thread Safety requirement (ADDED "World Query
-  Route Thread Safety") — the live `server.execute()` +
-  `CompletableFuture.join()` clause does not apply to this route (the wrap
-  issues the walk; the wait is on the walk's future); the Mod API
+  documented 503. The api-http delta (`specs/api-http/spec.md`) carries a
+  MODIFIED **Thread Safety** requirement whose opening paragraph, with its
+  new scenario "World query issues its walk and awaits the walk future",
+  carves `/api/world_query` out of the `server.execute()` +
+  `CompletableFuture.join()` clause: the wrap issues the walk, the handler
+  awaits the walk's future. The live `join()` clause and its scenario are
+  restated in that MODIFIED block with the exclusion, so after archive the
+  two requirements do not disagree about `/api/world_query`. The Mod API
   Endpoint Categories table in `openspec/specs/api-http/spec.md` is updated
   in the code change that adds the route, not by this spec-only change.
 - **No planner**: the world_query route is a bot-code API. The planner's
@@ -548,10 +552,12 @@ and the fine-read pump ran on the caller's server-thread task.
   route walk that needs more fine-read budget than fits in the configured
   await (await ÷ 50 ms ticks of the shared ≤ 2 ms/tick) cannot answer 200:
   the await expires first and the route answers 503 `in_progress`, and the
-  caller falls back to its scan.** The coarse-only read (a walk whose cubes
-  all answer from the snapshot with no fine read — e.g. a cube already built
-  and hit) is the case that completes inside the await at 4 targets over the
-  full 512 extent; a fine-layer walk over that extent is capped-route
+  caller falls back to its scan.** A walk completes inside the await at 4 targets
+  over the full 512 extent in two cases: (i) the settled-absent case (every
+  cube built and settled, no candidate cell, so no fine read at all), and
+  (ii) a walk whose fine reads all drain within the await — each budget
+  slice is ≤ 2 ms per 50 ms tick. A walk that hits a coarse bit still does
+  its nearest-first fine reads to confirm the cell; a fine-layer walk over that extent is capped-route
   `in_progress` whenever its fine budget does not fit (a 512 start: 1,734
   cubes in the box, 3,750 at 768, 6,534 at 1024).
 - **Direct path (MineBehavior/WideSearchBehavior)**: the call issues the

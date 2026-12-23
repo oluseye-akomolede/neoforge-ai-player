@@ -42,21 +42,51 @@ documented 503 (`"reason": "cut_off" | "in_progress"`).
   the single configured timeout value (no per-route literal)
 - AND `GET /api/world_query/index` reports the mask-map bytes only
 
-## ADDED Requirements
+## MODIFIED Requirements
 
-### Requirement: World Query Route Thread Safety
-`POST /api/world_query` MUST satisfy Thread Safety through a modified clause:
-its `server.execute()` wrap issues the query walk (the server-thread step)
-and returns; the HTTP handler thread would then await the walk's result
-future bounded by the single configured api-http timeout value, in place of
-the `CompletableFuture.join()` on the server thread. The handler MUST NOT
-join or wait on the main server thread for the walk; the walk runs off the
-server thread, and the only server-thread work it causes is its fine-read
-tasks drained under the shared per-tick budget.
+### Requirement: Thread Safety
+Observation endpoints that read world state MUST be wrapped in `server.execute()` + `CompletableFuture.join()` to run on the main server thread. `POST /api/world_query` is an Observation endpoint that reads the walk's published snapshot off the server thread: its `server.execute()` task MUST only issue the query walk and return, and the HTTP handler thread MUST await the walk's result future bounded by the single configured api-http timeout value instead of joining on the server thread; expiry is the documented 503 (`"reason": "cut_off" | "in_progress"`). The only server-thread work a world_query walk causes is its fine-read tasks, drained by the tick under the shared per-tick budget.
 
-#### Scenario: World query does not join the server thread
+Every blocking wait for the main server thread MUST be bounded. A handler MUST NOT
+wait on that thread indefinitely, and the bound MUST hold even when the server thread
+never resumes.
+
+The HTTP API is served from a fixed pool of four threads shared by every registered
+route. A wait that never completes holds its pool thread, and four such waits occupy
+the whole pool, at which point every other route queues behind them. The requester then
+sees no answer at all — not a slow answer, not an error — which is strictly worse than
+a failure for a caller that has its own timeout.
+
+The bound MUST end the wait with a specific outcome the client can act on: the
+timeout error response defined in *Timeouts MUST be bounded and reported*.
+It MUST NOT be expressed as the request eventually being answered, and it MUST NOT be
+implemented by silently returning a partial or default body.
+
+The change MUST NOT alter which work runs on the server thread. Work that must happen
+on the server thread still happens there; only the caller's willingness to wait for it
+without limit is removed.
+
+#### Scenario: Observation endpoint runs on server thread
+- GIVEN the agent requests GET /bot/{name}/status
+- WHEN the HTTP handler processes the request
+- THEN the world state read MUST execute inside server.execute() on the main server thread
+- AND the handler MUST block via CompletableFuture.join(), bounded, until the result is available
+
+#### Scenario: World query issues its walk and awaits the walk future
 - GIVEN the agent POSTs a query to `/api/world_query`
 - WHEN the handler processes the request
 - THEN the `server.execute()` task MUST issue the walk and return
 - AND the handler MUST await the walk's future, bounded by the single configured timeout value, not join the server thread
 - AND expiry MUST return the documented 503 (`"reason": "cut_off" | "in_progress"`)
+
+#### Scenario: A blocked handler releases its pool thread at the bound
+- GIVEN fewer than four requests are in flight and the server thread is stalled
+- WHEN a handler that hops to the server thread waits past the configured bound
+- THEN the handler MUST stop waiting
+- AND the pool thread MUST be reused for other requests without waiting for the server thread to resume
+
+#### Scenario: Four blocked handlers no longer hold the pool open-endedly
+- GIVEN four handlers are waiting on a stalled server thread
+- WHEN the configured bound expires for those waits
+- THEN all four pool threads MUST become available again within the bound
+- AND the four requests MUST each receive the timeout outcome rather than an open connection
