@@ -21,9 +21,13 @@ The mod MUST expose endpoints across all listed categories to provide full bot c
 `POST /api/world_query` and `GET /api/world_query/index` are Observation
 endpoints under the existing Thread Safety / Timeouts contract. The route's
 `server.execute()` task only issues the query walk and returns; the HTTP
-handler thread awaits the walk's result up to the 400 ms cap (the cap is
-handler-thread wall time, not server-thread time), and expiry is the
-documented 503 (`"reason": "cut_off" | "in_progress"`).
+handler thread awaits the walk's result future, not a join on the server
+thread — the existing `server.execute()` + `CompletableFuture.join()` clause
+is satisfied by the wrap on the issue task, and the await is on the walk's
+future (handler-thread wall time, not server-thread time). The await is
+bounded by the single configured api-http timeout value (the same one
+configured in its one place that every bounded wait uses, not a per-handler
+literal); expiry is the documented 503 (`"reason": "cut_off" | "in_progress"`).
 
 #### Scenario: Agent creates a bot via lifecycle endpoint
 - GIVEN the mod API is running
@@ -35,6 +39,7 @@ documented 503 (`"reason": "cut_off" | "in_progress"`).
 - GIVEN the mod API is running
 - WHEN the agent POSTs a query to `/api/world_query` for loaded chunks
 - THEN the answer is the compact JSON of the `world_query` requirement and is
-  produced on the server thread behind the same bounded join as the other
-  observation routes
+  produced by the walk off the server thread (the `server.execute()` wrap
+  only issues the walk); the handler thread awaits the walk's future under
+  the single configured timeout value (no per-route literal)
 - AND `GET /api/world_query/index` reports the mask-map bytes only

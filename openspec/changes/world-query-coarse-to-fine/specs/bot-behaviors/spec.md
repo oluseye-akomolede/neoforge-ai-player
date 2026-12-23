@@ -31,8 +31,8 @@ path: it is a bounded background task (≤ 2 ms per server tick), a call
 answers from the cubes already built (`pending` for shells not yet built),
 transient memory ≤ 4 MB (masks 0.44 MB plain + one chunk's sections at a
 time), and the call's walk answers for a 512 start (4 targets; larger extents
-scale with cube count — 3,750 at 768, 6,534 at 1024 — and the 400 ms hard cap
-cuts an over-budget call off with 503); the server thread does not wait for
+scale with cube count — 3,750 at 768, 6,534 at 1024 — and the route's configured api-http handler await
+cuts a call it does not finish off with 503); the server thread does not wait for
 the walk (the walk runs on a worker; the server thread spends only fine-read
 tasks, inside the shared per-tick budget). Two bounds apply: the
 **machine-readable query answer** (positions, distances, per-shell counters)
@@ -46,8 +46,8 @@ already, so the caller narrows the box or asks fewer targets. At most 8 target i
 call (more are rejected with 400). The route is an **observation** endpoint
 under the existing `api-http` Thread Safety and Timeouts requirements: the
 route's `server.execute()` task only issues the query and returns at once;
-the HTTP handler thread awaits the walk's result up to the 400 ms cap, and an
-expired cap returns the documented HTTP 503 error body — never a 200 with a
+the HTTP handler thread awaits the walk's result future under the api-http
+single configured timeout value, and an expired await returns the documented HTTP 503 error body — never a 200 with a
 partial body. The
 measured reference is one 64³ cube: coarse 37 B + fine 368 B = 384 B (pooled
 median of 9 hits), worst single hit 1,587 B; a full 64³ RLE cube is 10,066 B
@@ -119,9 +119,9 @@ extent past a hit while serving a call. The bounds are:
   live block reads. The walk runs on a worker thread; the server thread
   spends at most the shared per-tick query budget (≤ 2 ms) on the call's
   fine-read tasks, never a waited budget. One call's walk reaches its answer
-  inside the 400 ms cap at 4 targets over the full 512 extent (a larger
+  inside the route's configured api-http handler await at 4 targets over the full 512 extent (a larger
   extent — 768 or 1024 start — is the same read over more cubes: ≤ 3,750 and
-  6,534 cubes in the box, 1,734 at 512); the 400 ms hard cap is enforced on
+  6,534 cubes in the box, 1,734 at 512); the configured api-http handler await is enforced on
   the HTTP handler thread and an over-cap call is cut off with a 503, never
   answered with a partial 200.
 - **Settled**: the shell walk stops at the first shell that holds a hit; a
@@ -152,17 +152,17 @@ extent past a hit while serving a call. The bounds are:
   yet by the background builder
 - **THEN** that shell answers `built: false, pending: true` with no live
   block reads and no cube builds triggered by the call; the shells that are
-  built answer normally; the call answers within its own walk and the 400 ms
-  cap applies on the HTTP handler thread (at a 512 start; larger extents
+  built answer normally; the call answers within its own walk and the api-http configured
+  handler await applies on the HTTP handler thread (at a 512 start; larger extents
   scale with cube count, see the scenario above)
 
-#### Scenario: The 400 ms cap is enforced
+#### Scenario: The configured handler await is enforced
 
-- **WHEN** a call does not complete within the 400 ms cap
+- **WHEN** a call does not complete within the route's configured api-http handler await
 - **THEN** the route answers the documented HTTP 503 error body (never a 200
   with a partial answer), and the caller runs its scan fallback; the 503 is
-  sent only after the route has actually waited the 400 ms cap — a call that
-  ends sooner with no answer is not reported as a 400 ms timeout
+  sent only after the route has actually waited the configured await — a call that
+  ends sooner with no answer is not reported as a timeout
 
 #### Scenario: A large starting radius never misses a target a smaller radius finds
 
@@ -259,7 +259,7 @@ finished-and-empty (settled, reported as a count), never created.
   that extent has settled (built, never-generated columns counted as empty)
 - **THEN** the answer is 200 with `nearest: null` (none found), not a 503; a
   503 is returned only while a cube of the extent is still pending when the
-  400 ms cap expires
+  route's configured handler await expires
 
 #### Scenario: The direct behaviour path is time-bounded
 
@@ -280,31 +280,46 @@ route search.
 
 - **The route walk is waited on by the HTTP handler thread**: the route's
   `server.execute` task only issues the query (one server-thread step; it
-  runs the walk off the server thread and returns) and returns its result
-  answerable later; the HTTP handler thread runs or awaits the walk up to
-  the route's 400 ms cap — the cap is HTTP-thread wall time, not server-thread
-  time. The handler's answer comes from the walk's result
-  future; the server thread is not joined by the handler's wait.
+  starts the walk off the server thread and returns) and returns its result
+  answerable later; the HTTP handler thread awaits the walk's future up to
+  the route's handler await, which is the api-http single configured timeout
+  value (the same value every bounded observation wait uses, not a
+  per-route literal) — the await is HTTP-thread wall time, not server-thread
+  time. The handler's answer comes from the walk's result future; the
+  server thread is not joined by the handler's wait.
 - **Fine reads hop to the server thread as small tasks and share one
-  per-tick budget**: a walk needing a live block-state read
-  (`hasChunk` / `getBlockState`) posts a small server-thread task (the
+  per-tick budget** (the one mechanism): a walk needing a live block-state
+  read (`hasChunk` / `getBlockState`) posts a small server-thread task (the
   read and the resume of the worker with its answer) and yields. The tick
   hook drains those tasks in the tick under **one shared per-tick budget**
-  (all queries together, ≤ 2 ms/tick), not per query and not unbounded; a
-  task the budget did not reach stays queued for the next tick and the walk
-  stays in-progress (never a cut-off, never `none`). Server-level reads are
-  only ever done on the server thread, never on the HTTP handler thread or
-  the worker. If the route's 400 ms handler-thread cap expires before the
-  queued task is answered the route answers the documented 503 with
-  `"reason": "in_progress"` (the walk was still waiting on a queued fine
-  read or a worker reply); a walk the cap ended for another reason (the
-  worker was still walking, no fine read pending) is `"reason": "cut_off"`.
+  (all queries together, ≤ 2 ms/tick), not per query and not unbounded. A
+  fine read the budget did not reach stays queued for the next tick — the
+  walk is still **in-progress** (waiting on its fine-read task), never a
+  cut-off, never `none`. Server-level reads are only ever done by this
+  server-thread task, never on the HTTP handler thread and never on the
+  worker. What happens to an in-progress walk depends only on its caller:
+  - the **route** awaits its walk future up to the route's handler await,
+    which is the api-http single configured timeout value (no per-handler
+    literal); if that expires while the walk is still waiting on a queued
+    fine-read task or a worker reply, the route answers the documented 503
+    with `"reason": "in_progress"`. The queued task stays queued and is
+    drained under the budget on a later tick; the walk is never ended by the
+    budget, only by its own caller's timeout (a walk the timeout ended with
+    no fine read pending — the worker still walking — is `"reason":
+    "cut_off"`). An in-progress walk is never reported as `none`.
+  - the **direct behaviour path** has no caller timeout: its walk stays
+    in-progress for as long as its fine read is queued, and the behaviour
+    keeps using its existing scan fallback the whole time (see the next
+    bullet).
 - **The direct behaviour path does not wait in the tick**: `MineBehavior` /
   `WideSearchBehavior` (on the server thread) issue the query and return
   without waiting; the answer is read on a later tick (pending → the
   existing scan fallback, never a 50 ms in-tick wait). No bound is waited
-  on the server thread; the direct call's result is consumed only after a
-  later tick's fine-read drain has resumed the walk.
+  on the server thread and the direct path has no timeout of its own: its
+  walk's answer is consumed only after a later tick's fine-read drain has
+  resumed the walk (the caller polls the walk's result on later ticks), and
+  until then the caller uses its existing scan/cell fallback — a fine read
+  the budget has not reached simply means the caller keeps falling back.
 - **Absent and never-generated targets settle as `none`**: a shell whose
   candidate cubes are all built (the snapshot's `Mask` is answerable, not
   pending) and yield no hit answers `nearest: null` (none) — a finished
@@ -337,10 +352,11 @@ route search.
   re-queued on the server thread (stale-while-revalidate).
 - **Answer and cut-off semantics are unchanged, and the two 503s are
   distinguishable**: the route's 503 body names `"reason": "cut_off"` when
-  the 400 ms handler-thread cap expired while the worker was still walking
-  with no fine read pending, and `"reason": "in_progress"` when the cap
-  expired while the walk was still waiting on a queued fine-read task or a
-  worker reply; never a `nearest: null`; a cut-off is never "none".
+  the route's handler await expired while the worker was still walking with
+  no fine read pending, and `"reason": "in_progress"` when it expired while
+  the walk was still waiting on a queued fine-read task (one the per-tick
+  budget has not drained yet) or a worker reply; never a `nearest: null`; a
+  cut-off is never "none".
 - **The tick accounting shows the split**: `query_ms` is only the
   server-thread time actually spent on query work (the fine-read tasks);
   the walk's own wall time is reported separately (`walk_ms`, worker-side,
@@ -356,10 +372,11 @@ route search.
 - **WHEN** the route handler issues a query through its server-thread
   task, and a walk that is slow (or a long fine-read queue) is running
 - **THEN** the server-thread task returns control immediately after issuing
-  the query; the handler thread awaits the walk's result up to the 400 ms
-  cap; the server thread is never joined, waited or spun on by the walk or
-  the handler; the tick's `query_ms` is at most the fine-read work the tick
-  did (≤ the per-tick budget), not the walk time
+  the query; the handler thread awaits the walk's result up to the route's
+  configured handler await (the api-http single timeout value); the server
+  thread is never joined, waited or spun on by the walk or the handler; the
+  tick's `query_ms` is at most the fine-read work the tick did (≤ the
+  per-tick budget), not the walk time
 
 #### Scenario: During N concurrent searches, per-tick server-thread query time stays inside the budget
 
@@ -367,8 +384,10 @@ route search.
 - **THEN** in every tick the server thread spends at most the shared
   per-tick query budget (≤ 2 ms) across all of them on fine-read tasks; a
   fine read the tick did not reach stays queued for the next tick and its
-  walk stays in-progress; no walk is cut off by the budget (a walk is only
-  cut off by its own caller's cap)
+  walk stays in-progress (never ended by the budget; a walk's caller decides
+  what an in-progress walk answers: the route's documented 503
+  `"reason": "in_progress"` when its handler await expires, the direct
+  path's scan fallback)
 
 #### Scenario: The direct behaviour path returns without waiting
 
@@ -380,8 +399,9 @@ route search.
 
 #### Scenario: Absent and never-generated targets settle as none
 
-- **WHEN** a shell's candidate cubes are all built and yield no hit, or a
-  cube's columns are finished-and-empty and marked never-generated
+- **WHEN** every cube of a shell's extent has settled (built, with
+  never-generated columns counted as empty) and yields no hit, or a cube's
+  columns are finished-and-empty and marked never-generated
 - **THEN** the answer is `nearest: null` (none), never a cut-off, pending or
   an unloaded column; the shell's `never_generated` count carries the
   never-generated columns and holds nothing pending

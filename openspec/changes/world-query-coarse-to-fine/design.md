@@ -170,21 +170,22 @@ inner box is not counted again.
   therefore answered over the built shells and the remainder as pending;
   the caller (MineBehavior) waits for the next tick's answer, and the
   existing `BlockScanCursor` remains the fallback the whole time. **Per-call
-  time budget: ≤ 50 ms on the server thread reads the built coarse masks
-  only** for a 512 start (1,734 × ≤ 164 B = ≤ 278 KB of already-serialized
-  bytes; the read itself is a copy, ≪ 50 ms), and the api-http bound (400 ms
-  hard cap → 503) applies to that read, not to the build. A larger extent
-  (768: 3,750 cubes, 1024: 6,534 cubes) reads the same way; the 512 box is
-  1,734 cubes, so 768 is 2.2× and 1024 is 3.8× its cube count:
-  3,750 × 164 B = ≤ 615 KB and 6,534 × 164 B = ≤ 1.07 MB of masks at 4
-  targets. Those are arithmetic, not measurements: task 2.8 is extended to
-  measure 768 and 1024 too (read time and bytes, worst hit, all hit, all
-  absent). Until that measurement the rule is the cap, not a promise:
-  above 512 the box is expected to exceed the 400 ms cap and the route
-  answers 503 with the cap named — never a partial 200 — and the caller
-  falls back to its scan. Task 2.8 measures the build rate on test and the
-  read time at 64/128/256/512 and 768/1024 and records both; the numbers
-  above are the arithmetic the ceilings are derived from, not a measurement.
+  time budget: the walk runs off the server thread (§12b); the server thread
+  pays only the fine-read slice ≤ the shared per-tick query budget (2 ms)**.
+  The built coarse masks are read from the published snapshot by the walk
+  (a 512 start: 1,734 × ≤ 164 B = ≤ 278 KB of already-serialized bytes; the
+  read itself is a copy). The route's handler await is the api-http single
+  configured timeout value (no per-route literal); when it expires the route
+  answers 503 naming that timeout — never a partial 200 — and the caller
+  falls back to its scan. A larger extent (768: 3,750 cubes, 1024: 6,534
+  cubes) reads the same way; the 512 box is 1,734 cubes, so 768 is 2.2× and
+  1024 is 3.8× its cube count: 3,750 × 164 B = ≤ 615 KB and 6,534 × 164 B =
+  ≤ 1.07 MB of masks at 4 targets. Those are arithmetic, not measurements:
+  task 2.8 is extended to measure 768 and 1024 too (read time and bytes,
+  worst hit, all hit, all absent). Task 2.8 measures the build rate on test
+  and the read time at 64/128/256/512 and 768/1024 and records both; the
+  numbers above are the arithmetic the ceilings are derived from, not a
+  measurement.
 - The per-shell answer is what makes the budget honest: the 512 shell is
   covered in the same call (once built), its bytes and ms are reported next
   to the cheap shells, and the 16,384-byte bound applies to the compact JSON
@@ -193,8 +194,10 @@ inner box is not counted again.
 
 ## 6. Wire format and the HTTP API
 
-A new **synchronous** route on the mod HTTP API (the `HttpApiServer` that
-already serves the agent; `api.world_query`):
+A new route on the mod HTTP API (the `HttpApiServer` that already serves
+the agent; `api.world_query`); the handler answers from the walk's result
+future, awaited on the HTTP handler thread (§12b), not a server-thread
+join:
 
 ```
 POST /api/world_query
@@ -234,29 +237,28 @@ POST /api/world_query
   the cap is refused with HTTP 413 (there is no coarser layer to drop to:
   k=8 is the coarse level; the caller narrows the box or asks fewer
   targets).
-- **Latency — the existing api-http contract, not a slice**: the query runs
-  inside `server.execute()` on the main thread and the handler blocks with
-  `CompletableFuture.join()` under the shared configured timeout, like every
-  other world-state observation (`api-http` Thread Safety, Timeouts). When
-  that bound expires the client gets the documented **503 error body** —
-  never a 200 `partial` — and the caller (the behaviour) treats it as "query
+- **Latency — the existing api-http contract, not a slice**: the route's
+  `server.execute()` task only issues the walk (one server-thread step, then
+  returns); the HTTP handler thread awaits the walk's future bounded by the
+  api-http single configured timeout value (`api-http` Thread Safety,
+  Timeouts; §12b). When that bound expires the client gets the documented
+  **503 error body** (`"reason": "cut_off" | "in_progress"`) — never a 200
+  `partial` — and the caller (the behaviour) treats it as "query
   unavailable" and falls back to the existing scan (§8). No inline 5 ms slice
-  and no resume protocol: the whole extent is answered within one
-  server-thread task inside the 50 ms budget (400 ms hard cap; a larger extent is cut off by that cap), like the
-  other observation handlers.
+  and no resume protocol; no wait on the server thread.
 - **Payload for a renderer (later)**: `?cells=1` adds the RLE of the
   coarse-hit cells; same bound; not consumed by this change.
 - **Spec naming**: the 16,384-byte bound is stated in the bot-behaviors
   delta and enforced by this route's own serializer (8 targets, 16,384 B,
   503 on expiry); it is independent of the dashboard's payload bound.
 - **Contract with api-http**: the route is one more **observation** endpoint
-  (reads world state) that obeys the live Thread Safety and Timeouts
-  requirements unchanged (server-thread task, bounded join, 503 on expiry).
-  No api-http requirement is modified by this change, so the change carries
-  no api-http delta. The Mod API Endpoint Categories table in
-  `openspec/specs/api-http/spec.md` is updated in the code change that adds
-  the route (as an api-http delta at that time), not by this spec-only
-  change.
+  (reads world state). Its `server.execute()` wrap issues the walk, and the
+  handler thread awaits the walk's future (not a join on the server thread)
+  under the single configured api-http timeout value; expiry is the
+  documented 503. This change carries an api-http delta
+  (`specs/api-http/spec.md`) for that world_query statement; the Mod API
+  Endpoint Categories table in `openspec/specs/api-http/spec.md` is updated
+  in the code change that adds the route, not by this spec-only change.
 - **No planner**: the world_query route is a bot-code API. The planner's
   `BotPlayer.getNearbyBlocks` terrain line and the 40-tick refresh are
   unchanged.
@@ -372,13 +374,13 @@ from its saved data on the real 1.21.1 API:
 ## 11. The query walk off the server thread (lead design call 05:27Z) — SUPERSEDED by §12b
 
 > **Superseded (run 6, 12-23 12:00Z):** the synchronous server-thread wait
-> and the caller's-task fine-read pump described in this section (the 400 ms
-> route wait and 50 ms direct bound on the server thread) were rejected by
-> run 6's measurement. The live contract is §12b: the server thread never
-> waits on a query; fine reads are small tasks under a shared per-tick
-> budget. The parts of this section still in force (the coarse-mask
-> snapshot, the worker-side walk, the 503 reason split, no serialization)
-> are restated in §12b.
+> and the caller's-task fine-read pump described in this section — **including
+> its Accounting, Cost / budget and Risks subsections below**, which restate
+> the removed wait+pump (the 400 ms route wait and 50 ms direct bound on the
+> server thread) — were rejected by run 6's measurement. The live contract is
+> §12b: the server thread never waits on a query; fine reads are small tasks
+> under a shared per-tick budget. The parts of this section still in force
+> (the coarse-mask snapshot, the worker-side walk) are restated in §12b.
 
 On test (lead row `qitem-20261223052754-298e3e890a68ea04`, 2026-12-23 05:27Z)
 the measured tick accounting at `888d987` showed the build part within budget
@@ -444,39 +446,22 @@ Three parts, each stated as a requirement on the code:
    own server-thread turn (before or after the worker walk's reply). The
    worker therefore does pure reads of the immutable snapshot plus pure
    compute; every mutation of `WorldQueryStore` stays on the server thread.
-2. **Fine reads are deferred to the caller's own server-thread task.** A walk
-   that reaches a hit cell does not call `ServerLevel.getBlockState` from the
-   worker. It **defers** the fine read as a request to the server thread and
-   yields. The **caller's task** — the route's `server.execute` lambda
-   (`HttpApiServer.java:2422-2440`) or the direct behaviour call
-   (`MineBehavior.java:348`) — is the server-thread task that is already
-   waiting for the walk; within its wait it **pumps** the deferred fine
-   reads (does the `hasChunk`/`getBlockState` reads on the caller's
-   server-thread turn) and resumes the walk on the worker with the answers.
-   The pump and the wait happen in the **same** server-thread task; the
-   continuation is never left to "a later tick hook", so a query with a hit
-   still answers synchronously inside the 400 ms cap (the route) or the 50 ms
-   bound (the direct path). A deferred fine read that the bound cuts off is
-   cancelled with the walk (no dangling read).
-3. **The caller API stays synchronous and bounded.** `query(...)` (route and
-   direct behaviour path) keeps its contract: the caller on the server
-   thread waits for the walk's answer up to its bound (route: the 400 ms
-   cap; direct path: `DIRECT_BOUND_MS` 50 ms), pumping deferred fine reads in
-   that wait. On the bound expiring the caller returns the same answer as
-   today: the route a 503 after the cap, the direct path `null` and
-   fallback. The caller never blocks past its bound, and the walk's coarse
-   work runs on the worker while the tick continues.
+2. **(Removed by §12b — fine reads are no longer pumped in the caller's
+   server-thread task.)** Fine reads are posted as small server-thread tasks
+   drained by the tick hook under one shared per-tick budget; see §12b.
+3. **(Removed by §12b — the caller API is no longer a synchronous
+   server-thread wait.)** The route's server task only issues the walk and
+   returns; the HTTP handler thread awaits the walk's future under the single
+   configured api-http timeout; the direct path returns at once and reads the
+   answer on a later tick (pending → scan fallback); see §12b.
 
 **Answer / cut-off semantics are unchanged, and the two 503s are
-distinguished.** A walk cut off by the bound is a cut-off: the direct path
-returns `null`, the route returns 503 after the cap. A walk waiting on a
-deferred fine read is **in-progress**, not cut off and not "none": within
-the caller's task the deferred read is resolved and the walk answers; a
-route that still reaches its cap while the walk is in-progress returns 503
-with a distinct reason from the cut-off 503 (the JSON error body names the
-state: `"reason": "in_progress"` for a walk still waiting on a deferred fine
-read / worker reply, `"reason": "cut_off"` for a walk the bound ended) so the
-two are distinguishable by the body, never a `nearest: null`.
+distinguished** (§12b). A walk the route's handler await ended with no fine
+read pending (the worker still walking) is `"reason": "cut_off"`; a walk
+still waiting on a queued fine-read task or a worker reply at the await's
+expiry is `"reason": "in_progress"`; never a `nearest: null`. The direct path
+has no timeout of its own: its walk stays in-progress while a fine read is
+queued and the caller keeps using its scan fallback.
 
 **No serialization is added.** Today each caller runs its own walk
 (`queryStore` has no lock/singleton); the worker pool runs a walk per
@@ -488,28 +473,26 @@ and the answer carries it.
 
 ### Accounting
 
-`query_ms` in the 5 s line is the server-thread **wait** time on the walk
-(today `recordSearchAccounting` adds the walk's own wall time,
-`WorldQueryService.java:175-179`). The walk's own wall time is reported
-separately as `walk_ms` (worker-side, **not** tick cost, outside the tick
-identity). The identity the cost test pins (`WorldQueryCostTest.java:918`) is
-on the **sums across the window's active events**: the sums of the phases
-(`drain + build + live + query + other`) equal the sum of the active events'
-elapsed (`maxNs`) — not a single line's `max_ms`; `query` is now the
-server-thread wait slice inside the tick and `walk_ms` is reported next to
-it, outside the identity. The design target after this change is `query_ms`
-under ~10 % of the tick (the wait only when a walk is slow) and `walk_ms`
-showing the walk's real cost.
+**Superseded by §12b.** `query_ms` in the 5 s line is the server-thread time
+spent on query work — the drained fine-read tasks (≤ the shared per-tick
+budget; never the walk's wait). The walk's own wall time is `walk_ms`
+(worker-side, **not** tick cost, outside the tick identity). The identity the
+cost test pins (`WorldQueryCostTest.java:918`) is on the **sums across the
+window's active events**: the sums of the phases (`drain + build + live +
+query + other`) equal the sum of the active events' elapsed (`maxNs`) — not a
+single line's `max_ms`.
 
 ### Cost / budget
 
-- The route still answers within the 400 ms cap (it waits up to the cap,
-  pumping deferred fine reads in its own server task; the wait is what
-  `query_ms` now measures) and the direct path within its 50 ms bound.
+**Superseded by §12b.**
+
 - The tick no longer pays the walk: the 93 % of mod time measured on test is
   the walk's wall time; off-thread it overlaps ticks.
 - Fine reads are a bounded number of block reads (the candidate cells only,
-  as today) and are performed on the server thread in the caller's own task.
+  as today) performed by the tick-hook's drained server-thread tasks under
+  the one shared ≤ 2 ms/tick budget; the route's handler await is the
+  api-http single configured timeout value; the direct path has no bound and
+  falls back to its scan while pending.
 
 ### Risks
 
@@ -519,12 +502,13 @@ showing the walk's real cost.
   maintains the `Snapshot` record; a walk reads the snapshot reference it
   took). Fine reads re-verify the loaded state before any hit is reported (as
   today).
-- **Deferred fine read lifetime**: a walk cut off while a fine read is
-  deferred cancels the pending read with the walk (no dangling continuation);
-  the caller's task owns the pump for the life of its walk.
+- **Fine read lifetime**: a fine read the budget has not reached stays queued
+  for the next tick; the walk stays in-progress, never ended by the budget
+  (the route's timeout answers 503 `in_progress`; the direct path keeps its
+  scan fallback).
 - **Worker pool**: a very long walk occupies a worker; a new caller's walk
-  runs on a pool worker or waits for one, and the caller's bound still ends
-  the wait — it never blocks the tick past the bound.
+  runs on a pool worker or waits for one, and the route's handler-thread
+  await still ends the wait — the server thread is never blocked.
 
 ## 12b. Run 6: the server thread never waits on a query (lead, 12-23 12:00Z)
 
@@ -536,19 +520,27 @@ and the fine-read pump ran on the caller's server-thread task.
 
 - **Route**: the `server.execute` task only **issues** the walk (one
   server-thread step; the walk runs on the worker pool) and returns; the
-  **HTTP handler thread** awaits the walk's result up to the 400 ms cap.
-  The cap is handler-thread wall time; the server thread is never joined by
-  it. The handler's answer is the completed future's value or, at the cap,
-  the documented 503 (`"reason": "cut_off" | "in_progress"`).
+  **HTTP handler thread** awaits the walk's result future, bounded by the
+  single configured api-http timeout value (no per-handler literal; §6's
+  Timeouts contract). That await is handler-thread wall time; the server
+  thread is never joined by it. The handler's answer is the completed
+  future's value or, at the timeout, the documented 503 (`"reason":
+  "cut_off" | "in_progress"`).
 - **Fine reads hop to the server thread as small tasks under one shared
-  per-tick budget**: a walk needing `hasChunk`/`getBlockState` posts a small
-  server-thread task (the read plus the resume of the worker with the
-  answer). The tick hook drains those tasks in one shared budget
-  (≤ 2 ms/tick across all queries), resumed on the next tick if not reached.
-  The tick's `query_ms` is that drained fine-read work only — never the walk.
+  per-tick budget** (the one mechanism): a walk needing
+  `hasChunk`/`getBlockState` posts a small server-thread task (the read plus
+  the resume of the worker with the answer). The tick hook drains those tasks
+  in one shared budget (≤ 2 ms/tick across all queries), resumed on the next
+  tick if not reached. A fine read the budget did not reach stays queued and
+  the walk stays in-progress — the budget never ends a walk. What an
+  in-progress walk answers is the caller's: the route's handler await expiring
+  gives 503 `"reason": "in_progress"` (a walk the await ended with no fine
+  read pending is `"cut_off"`); the direct path keeps its scan fallback. The
+  tick's `query_ms` is that drained fine-read work only — never the walk.
 - **Direct path (MineBehavior/WideSearchBehavior)**: the call issues the
   query and returns at once; the answer is read on a later tick (`pending`
-  → the existing scan fallback). No in-tick wait.
+  → the existing scan fallback). No in-tick wait and no timeout of its own:
+  while its walk waits on a queued fine read the caller keeps falling back.
 - **Absent / never-generated**: a shell whose built candidate cubes yield no
   hit answers `nearest: null` (none); a finished empty cube (columns marked
   never-generated by `markNeverGenerated`) does not hold the shell pending
@@ -564,8 +556,11 @@ and the fine-read pump ran on the caller's server-thread task.
 ### Consequences
 
 - A route call for a pending/unbuilt extent can no longer answer inside the
-  tick's own turn; it answers when the walk's result arrives (≤ 400 ms
-  handler cap) or 503 at the cap.
+  tick's own turn; it answers when the walk arrives (the walk's result future
+  completes), or 503 at the configured api-http timeout (`"reason":
+  "cut_off"` when the worker was still walking with no fine read pending,
+  `"in_progress"` when the walk was still waiting on a queued fine-read task
+  or a worker reply).
 - The direct path never blocks the tick; a caller that wanted a synchronous
   answer now gets `pending` on that tick and its fallback on the next.
 - A probe proving the server thread does not block: call the route with a
