@@ -46,7 +46,7 @@ public final class QueryEngine {
     public static final class Requests {
         private final Map<WorldQueryStore.Key, String[]> queue = new LinkedHashMap<>();
 
-        void queue(WorldQueryStore.Key k, String[] targets) {
+        synchronized void queue(WorldQueryStore.Key k, String[] targets) {
             String[] existing = queue.get(k);
             if (existing == null) {
                 queue.put(k, targets.clone());
@@ -67,8 +67,15 @@ public final class QueryEngine {
             }
         }
 
-        Map<WorldQueryStore.Key, String[]> queueMap() {
-            return queue;
+        /**
+         * A consistent snapshot of the recorded requests. The worker may still
+         * be walking after the caller cancels at its bound (it calls
+         * {@code queue} from its own thread), so the map is copied under this
+         * object's monitor instead of handing back the live map for the
+         * caller to iterate.
+         */
+        synchronized Map<WorldQueryStore.Key, String[]> queueMap() {
+            return new LinkedHashMap<>(queue);
         }
     }
 
@@ -79,12 +86,14 @@ public final class QueryEngine {
         // the walk reads these on the worker thread
         final String dimension;
         final WorldQueryStore.MaskSnapshot snap;
+        final long nowTick;
         final Requests reqs = new Requests();
         final FineChannel fine;
 
-        World(String dimension, WorldQueryStore.MaskSnapshot snap, FineChannel fine) {
+        World(String dimension, WorldQueryStore.MaskSnapshot snap, long nowTick, FineChannel fine) {
             this.dimension = dimension;
             this.snap = snap;
+            this.nowTick = nowTick;
             this.fine = fine;
         }
 
@@ -94,7 +103,16 @@ public final class QueryEngine {
             try {
                 CoarseQuery.CubeProvider provider = (cx, cy, cz, ts) -> {
                     CoarseCube c = snap.cube(cx, cy, cz, ts);
-                    if (c == null) reqs.queue(WorldQueryStore.Key.of(dimension, cx, cy, cz), ts);
+                    WorldQueryStore.Key key = WorldQueryStore.Key.of(dimension, cx, cy, cz);
+                    if (c == null) {
+                        reqs.queue(key, ts);
+                    } else {
+                        // Reveal-while-stale: a cube past its re-verify stamp
+                        // is re-queued silently and keeps answering from the
+                        // snapshot, exactly as live WorldQueryStore.cube() did.
+                        String[] stale = snap.staleTargets(cx, cy, cz, nowTick);
+                        if (stale != null) reqs.queue(key, stale);
+                    }
                     return c;
                 };
                 CoarseQuery.PendingProbe pending = (cx, cy, cz, s) -> snap.pending(cx, cy, cz, s);
@@ -195,8 +213,9 @@ public final class QueryEngine {
                               java.util.function.Consumer<Map<WorldQueryStore.Key, String[]>> applyRequests) {
         long waitStart = System.nanoTime();
         WorldQueryStore.MaskSnapshot snap = store.maskSnapshot();
+        long nowTick = store.nowTick();
         FineChannel channel = new FineChannel();
-        World world = new World(store.dimension(), snap, channel);
+        World world = new World(store.dimension(), snap, nowTick, channel);
         WalkResult result = new WalkResult();
         AtomicLong walkNs = new AtomicLong();
         WORKERS.execute(() -> {

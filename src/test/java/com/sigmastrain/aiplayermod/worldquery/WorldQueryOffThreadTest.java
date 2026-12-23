@@ -177,4 +177,37 @@ class WorldQueryOffThreadTest {
         assertEquals("in_progress", new com.sigmastrain.aiplayermod.api.BoundedWait.Timeout(400, "in_progress").reason());
         assertEquals("cut_off", new com.sigmastrain.aiplayermod.api.BoundedWait.Timeout(400).reason());
     }
+
+    @Test
+    void a_stale_cube_queried_off_thread_is_re_queued_for_re_verify() {
+        // The off-thread walk reads only the snapshot and must still
+        // re-verify a cube past its REVERIFY_TICKS stamp (spec: re-verify
+        // when lastVerified is older than 100 ticks), stale-while-revalidate:
+        // build, advance the clock past REVERIFY_TICKS, query through the
+        // production queryStoreOffThread path -> the cube must be queued
+        // again (the live store.cube() re-queue used to be the only trigger).
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(3, 70, 0, OAK);
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        // Build the cube through the production off-thread path (queues on the
+        // caller's apply), then tick until the build lands.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        CoarseQuery.FineMatch fine = (x, y, z, t) -> OAK.equals(world.fineAt(x, y, z));
+        svc.queryStoreOffThread(store, fine, 0, 0, 32, new String[]{OAK}, 400L, null);
+        for (int i = 0; i < 200 && store.hasPending(); i++) store.tickBuild(60_000);
+        assertEquals(0, store.queueDepth(), "the cube built and the queue drained");
+        assertTrue(store.cube(0, 1, 0, new String[]{OAK}) != null, "the cube is built for OAK");
+
+        // Advance the clock past the re-verify stamp (100 ticks).
+        clock.set(WorldQueryStore.REVERIFY_TICKS + 1);
+        CoarseQuery.Answer stale = svc.queryStoreOffThread(store, fine, 0, 0, 32,
+                new String[]{OAK}, 400L, null).answer();
+        assertNotNull(stale, "the stale cube still answers from the snapshot (stale-while-revalidate)");
+        assertTrue(store.queueDepth() > 0,
+                "a cube past REVERIFY_TICKS is re-queued for re-verify by the off-thread query");
+        svc.clearForTest();
+    }
 }

@@ -321,9 +321,12 @@ behaviour path's 50 ms bound), and never blocks the tick past that bound.
   server ticks
 - **THEN** the coarse walk runs on the worker thread over the immutable mask
   snapshot, never calling the live `store.cube(...)`/`store.pending(...)` or
-  mutating the store; the server thread only waits for the answer up to the
-  caller's bound (pumping deferred fine reads); the tick's `query_ms` is the
-  wait (not the walk's wall time); no tick is held past the bound by a walk
+  mutating the store; a cube past its `REVERIFY_TICKS` stamp still answers
+  from the snapshot and its re-verify request is queued on the server thread
+  (stale-while-revalidate); the server thread only waits for the answer up to
+  the caller's bound (pumping deferred fine reads); the tick's `query_ms` is
+  the wait (not the walk's wall time); no tick is held past the bound by a
+  walk
 
 #### Scenario: A fine read is performed on the server thread, never on the worker
 

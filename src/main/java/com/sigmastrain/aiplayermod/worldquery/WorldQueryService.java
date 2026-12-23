@@ -1071,6 +1071,7 @@ public final class WorldQueryService {
         accOtherNs = 0;
         liveColumnsRead.set(0);
         liveColumnsReadNs.set(0);
+        accountingLog.clear();
     }
 
     // ---------------------------------------------------------------- dirty

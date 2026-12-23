@@ -366,7 +366,7 @@ public final class WorldQueryStore {
      * built); the walk never sees the live {@code built}/{@code queued} maps
      * and never mutates the store.
      */
-    public record Mask(String[] targets, CoarseCube cube, boolean pending) {}
+    public record Mask(String[] targets, CoarseCube cube, boolean pending, long builtTick) {}
 
     /**
      * The published coarse-mask snapshot (design §11, B1): an immutable map
@@ -417,6 +417,24 @@ public final class WorldQueryStore {
             return m != null && m.pending();
         }
 
+        /**
+         * The re-verify request for the cube at {@code (cx, cy, cz)}: the
+         * mask's own targets when the published cube is answerable but past
+         * its {@link WorldQueryStore#REVERIFY_TICKS} stamp ({@code nowTick}
+         * captured at the call's start); null otherwise (no mask, not
+         * answerable, or fresh). The walk queues this request through
+         * {@link #applyQueueRequests} so the stale cube is rebuilt
+         * stale-while-revalidate (the mask still answers meanwhile) exactly as
+         * the live {@link WorldQueryStore#cube} did. Never mutates.
+         */
+        public String[] staleTargets(int cx, int cy, int cz, long nowTick) {
+            Key k = Key.of(dimension, cx, cy, cz);
+            Mask m = masks.get(k);
+            if (m == null || m.pending() || m.cube() == null) return null;
+            if (nowTick - m.builtTick() < REVERIFY_TICKS) return null;
+            return m.targets();
+        }
+
         private static boolean coversTargets(String[] have, String[] want) {
             for (String w : want) {
                 boolean found = false;
@@ -432,6 +450,13 @@ public final class WorldQueryStore {
 
     /** The last published coarse-mask snapshot; safe to call from any thread. */
     public MaskSnapshot maskSnapshot() { return maskSnapshot; }
+
+    /**
+     * The store clock's current tick (the re-verify stamp's "now"). A plain
+     * read of the clock, no store mutation; the caller captures it once at the
+     * start of an off-thread query so the walk can test snapshot staleness.
+     */
+    public long nowTick() { return clock.tick(); }
 
     /**
      * Published counters, written on the server thread by {@link #publish()}
@@ -459,10 +484,10 @@ public final class WorldQueryStore {
             Entry e = en.getValue();
             boolean isPending = isPendingState(k, e);
             boolean answerable = !e.dirty && !e.staleUnknown && !e.cube.hasUnknownColumns();
-            masks.put(k, new Mask(e.targets.clone(), answerable ? e.cube : null, isPending));
+            masks.put(k, new Mask(e.targets.clone(), answerable ? e.cube : null, isPending, e.builtTick));
         }
         for (Key k : queued.keySet()) {
-            if (!masks.containsKey(k)) masks.put(k, new Mask(new String[0], null, true));
+            if (!masks.containsKey(k)) masks.put(k, new Mask(new String[0], null, true, -1L));
         }
         maskSnapshot = new MaskSnapshot(dimension, java.util.Collections.unmodifiableMap(masks), inProgressKey);
     }
