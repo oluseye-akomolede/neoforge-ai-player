@@ -19,8 +19,11 @@ The mod MUST expose endpoints across all listed categories to provide full bot c
 | Server | 3 | /health, /server/dimensions, /server/players |
 
 `POST /api/world_query` and `GET /api/world_query/index` are Observation
-endpoints under the existing Thread Safety / Timeouts contract (a
-`server.execute()` hop with a bounded join; expiry is the documented 503).
+endpoints under the existing Thread Safety / Timeouts contract. The route's
+`server.execute()` task only issues the query walk and returns; the HTTP
+handler thread awaits the walk's result up to the 400 ms cap (the cap is
+handler-thread wall time, not server-thread time), and expiry is the
+documented 503 (`"reason": "cut_off" | "in_progress"`).
 
 #### Scenario: Agent creates a bot via lifecycle endpoint
 - GIVEN the mod API is running

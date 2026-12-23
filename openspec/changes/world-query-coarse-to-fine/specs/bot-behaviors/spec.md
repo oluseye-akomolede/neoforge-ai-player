@@ -287,27 +287,47 @@ route search.
   future; the server thread is not joined by the handler's wait.
 - **Fine reads hop to the server thread as small tasks and share one
   per-tick budget**: a walk needing a live block-state read
-  (`hasChunk` / `getBlockState`) posts a small server-thread task; the
-  server thread drains those tasks in the tick under **one shared per-tick
-  budget** (all queries together, ≤ 2 ms/tick), not per query and not
-  unbounded. The worker resumes with each answer and keeps walking; a fine
-  read the per-tick budget did not reach stays queued for the next tick, and
-  the walk stays in-progress (never a cut-off) until it is answered or the
-  HTTP cap expires.
+  (`hasChunk` / `getBlockState`) posts a small server-thread task (the
+  read and the resume of the worker with its answer) and yields. The tick
+  hook drains those tasks in the tick under **one shared per-tick budget**
+  (all queries together, ≤ 2 ms/tick), not per query and not unbounded; a
+  task the budget did not reach stays queued for the next tick and the walk
+  stays in-progress (never a cut-off, never `none`). Server-level reads are
+  only ever done on the server thread, never on the HTTP handler thread or
+  the worker. If the route's 400 ms handler-thread cap expires before the
+  queued task is answered the route answers the documented 503 with
+  `"reason": "in_progress"` (the walk was still waiting on a queued fine
+  read or a worker reply); a walk the cap ended for another reason (the
+  worker was still walking, no fine read pending) is `"reason": "cut_off"`.
 - **The direct behaviour path does not wait in the tick**: `MineBehavior` /
   `WideSearchBehavior` (on the server thread) issue the query and return
   without waiting; the answer is read on a later tick (pending → the
   existing scan fallback, never a 50 ms in-tick wait). No bound is waited
-  on the server thread.
-- **Absent targets are answered "none" from the index**: wherever the index
-  says no candidate cube lies in the extent, the answer is `none` (never a
-  cut-off or pending), and a finished-empty extent (a cube that is
-  finished and marked never-generated) is `none` too.
+  on the server thread; the direct call's result is consumed only after a
+  later tick's fine-read drain has resumed the walk.
+- **Absent and never-generated targets settle as `none`**: a shell whose
+  candidate cubes are all built (the snapshot's `Mask` is answerable, not
+  pending) and yield no hit answers `nearest: null` (none) — a finished
+  extent with nothing in it is a final `none`, not a cut-off or pending.
+  A cube whose columns are finished-and-empty (`CoarseCube.noneLoaded()`
+  with `neverGeneratedCount() > 0`, marked by `markNeverGenerated` when a
+  column read finds no saved data) does not hold the shell pending, is
+  counted per shell as `never_generated`, and contributes no hit. There is
+  no separate index answering "no candidate cube": the answer comes from the
+  walk over the published mask snapshot (built cubes' coarse occupancy) and
+  the per-cube never-generated flags it carries.
 - **Build and drain/rebuild paths are budgeted and resumable**: the
-  drain/rebuild path (`requeueUnknownCubes` / a 1010-cube rebuild, measured
-  2.2 s) runs under the tick's per-tick budget and resumes on later ticks
-  instead of running to completion inside one tick; the build path keeps its
-  per-store per-tick budget.
+  drain/rebuild path (`WorldQueryStore.requeueUnknownCubes`, called from
+  `WorldQueryService.tickUnguarded` before the build slice; measured 1010
+  landed cubes → 2.2 s in one tick) runs in bounded slices under the tick's
+  per-tick budget instead of to completion inside one tick; the slice cursor
+  (the landed-column index and cube index reached) is held by the tick's
+  drain state (the store/tick-unguarded side, not per call), the drain
+  resumes from it on the next tick, and a slice that stops between cubes
+  leaves later cubes' `staleUnknown` unset and unqueued until the resume —
+  the write path for a landed column is idempotent (`staleUnknown` is
+  already true) so a resumed slice never double-queues; the build path keeps
+  its per-store per-tick budget.
 - **The worker never reads or mutates the live store**: the walk reads the
   coarse masks from a **published, immutable coarse-mask snapshot**; it
   never calls the live `WorldQueryStore.cube(...)` / `pending(...)` and
@@ -316,10 +336,11 @@ route search.
   there; a cube past `REVERIFY_TICKS` still answers from the snapshot and is
   re-queued on the server thread (stale-while-revalidate).
 - **Answer and cut-off semantics are unchanged, and the two 503s are
-  distinguishable**: the route's 503 body names `"reason": "cut_off"` for a
-  walk the cap ended and `"reason": "in_progress"` for a walk still waiting
-  on a fine read or worker reply; never a `nearest: null`; a cut-off is
-  never "none".
+  distinguishable**: the route's 503 body names `"reason": "cut_off"` when
+  the 400 ms handler-thread cap expired while the worker was still walking
+  with no fine read pending, and `"reason": "in_progress"` when the cap
+  expired while the walk was still waiting on a queued fine-read task or a
+  worker reply; never a `nearest: null`; a cut-off is never "none".
 - **The tick accounting shows the split**: `query_ms` is only the
   server-thread time actually spent on query work (the fine-read tasks);
   the walk's own wall time is reported separately (`walk_ms`, worker-side,
@@ -342,11 +363,12 @@ route search.
 
 #### Scenario: During N concurrent searches, per-tick server-thread query time stays inside the budget
 
-- **WHEN** N concurrent route searches are running at the same time
+- **WHEN** N concurrent route searches each have a fine read queued at the same time
 - **THEN** in every tick the server thread spends at most the shared
   per-tick query budget (≤ 2 ms) across all of them on fine-read tasks; a
-  fine read the tick did not reach stays queued, the walk stays in-progress,
-  and no search is cut off by the budget
+  fine read the tick did not reach stays queued for the next tick and its
+  walk stays in-progress; no walk is cut off by the budget (a walk is only
+  cut off by its own caller's cap)
 
 #### Scenario: The direct behaviour path returns without waiting
 
@@ -356,12 +378,13 @@ route search.
   read; the answer is read on a later tick, and while it is pending the
   caller uses the existing scan fallback; no 50 ms in-tick wait occurs
 
-#### Scenario: Absent and never-generated targets answer none from the index
+#### Scenario: Absent and never-generated targets settle as none
 
-- **WHEN** the index holds no candidate cube for the extent, or the extent's
-  cube is finished and marked never-generated
-- **THEN** the answer is `none`, never a cut-off, pending or `nearest:
-  null`
+- **WHEN** a shell's candidate cubes are all built and yield no hit, or a
+  cube's columns are finished-and-empty and marked never-generated
+- **THEN** the answer is `nearest: null` (none), never a cut-off, pending or
+  an unloaded column; the shell's `never_generated` count carries the
+  never-generated columns and holds nothing pending
 
 ### Requirement: World Query Route Inputs Are Robust
 
