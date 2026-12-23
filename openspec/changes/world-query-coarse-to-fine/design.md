@@ -770,23 +770,36 @@ unknown and pending (`pending()` returns true for unknown columns,
 is the `pending_unknown` 1-2 in the idle tail (not the 555 of 12d.1).
 
 **Fix — retry the errored read, bounded, then SETTLE the column**:
-- **Retry**: an errored read records the error class and message (logged
-  once per distinct cause, counted as `column_read_errors` in the 5 s
-  line — lead ask (1): if the error is systematic, e.g. a parse fault,
-  the count shows it at once instead of the retry hiding it). The column
-  is retried there: the retry waits in the tick clock, spacing
-  `COLUMN_RETRY_TICKS = 100` ticks (the same 5 s re-verify cadence), and
-  each column is read at most `MAX_COLUMN_READ_ATTEMPTS = 3` times
+- **Retry, driven by the tick (not by a walk)**: an errored read records
+  the error class and message (logged once per distinct cause, counted as
+  `column_read_errors` in the 5 s line — lead ask (1): if the error is
+  systematic, e.g. a parse fault, the count shows it at once instead of
+  the retry hiding it). The column is retried by a tick-driven sweep, not
+  by "a later build": with the 12d.1 skip, a cube holding an errored
+  column is fresh in `built` while a walk is alive, and with queries
+  stopped there is no walk at all, so no rebuild would ever re-request it
+  (reviewer B1). Each tick, `tickUnguarded` hands `ColumnStore` the tick
+  clock; a column whose retry is due (last error at least
+  `COLUMN_RETRY_TICKS = 100` ticks ago on the tick clock — the same 5 s
+  re-verify cadence — and attempts < `MAX_COLUMN_READ_ATTEMPTS`) has its
+  one-shot `requested` flag cleared and its saved-data read re-issued;
+  the column is read at most `MAX_COLUMN_READ_ATTEMPTS = 3` times
   (`request` → read → error, then up to two retries). A read that succeeds
-  (`Optional.empty()` → ABSENT, or READY) settles the column and the cube
-  as before.
+  (`Optional.empty()` → ABSENT, or READY) settles the column; the holding
+  cube is marked unknown-landed (re-queued via `requeueUnknownSliced`,
+  reason `unknown-landed`) and rebuilds on a later tick, with no walk
+  needed.
 - **Settle after the cap** (lead ask (2)): after the last attempt fails
   the column is marked UNREADABLE — a terminal state like ABSENT. It is
   not PENDING, the cube no longer counts it as an unknown column, it is
-  never re-requested, and the cube finishes and can answer like the
+  never re-requested, and the cube is re-queued once (reason
+  `unknown-landed`) and rebuilds to finish and answer like the
   never-generated case; the shell's answer carries the unreadable column
   count (`unreadable`, alongside `never_generated`). So a corrupt region
-  does not wedge the whole shell pending forever.
+  does not wedge the whole shell pending forever, and the settle happens
+  with queries stopped too: one errored column takes at most
+  `COLUMN_RETRY_TICKS` spacing × two retries before the sweep settles it
+  and the holding cube's rebuild clears `pending` to 0.
 - **Churn accounting**: the 5 s tick line adds `column_read_errors`
   (errored saved-data reads, by cause), `unreadable` (columns settled
   UNREADABLE), `cubes_requeued` — the count of every `queue()` call that
@@ -812,37 +825,41 @@ is the `pending_unknown` 1-2 in the idle tail (not the 555 of 12d.1).
 - **No re-add of a built cube** (12d.1): `applyQueueRequests` skips a key
   that is already in `built` with a fresh mask covering its targets — a
   walk asking again for a cube that is built and not stale is a no-op, not
-  a rebuild. `Requests` records only keys the walk actually needs work
-  for (absent, dirty/stale, not covering the targets) and prunes a key
-  once it is applied and the cube is fresh; the walk's per-tick hand-back
-  is bounded to the keys whose state changed. `tickBuild`'s budget then
-  goes to cubes that are genuinely missing, and `pending` reaches 0 once
-  the last needed cube is built.
+  a rebuild — and returns the skipped keys to the caller: `applyRequests`
+  drops them from the walk's `Requests.queue`, and the walk no longer
+  re-sends them on later ticks (the walk never reads `built`; the store
+  tells it, reviewer N2). A key that was absent, dirty/stale, or not
+  covering the targets stays in the map and is re-sent until the cube is
+  fresh or the walk ends. The per-tick hand-back is therefore only the
+  keys still needed; `tickBuild`'s budget goes to cubes that are genuinely
+  missing, and `pending` reaches 0 once the last needed cube is built and
+  the errored columns have settled (12d.3).
 - **Fine reads are batched per cell and bounded by time** (12d.2): a
   candidate cell's fine reads go to the server thread as one batch task
   and the drain runs as many as fit in the 2 ms/tick budget; reads per
   tick are limited by the budget, not by a count of 1; a batch that hits
   the budget resumes next tick from its cursor.
 - **Every walk ends** (12d.2): a walk started off-thread carries its
-  caller's bound (route: the api-http single configured handler await;
-  direct: `DIRECT_BOUND_MS`) and returns a cut-off when it passes; an
-  expired or cancelled walk is removed from the active-walk set on the
-  next tick and applies no further requests. After queries stop no walk
-  is alive and no tick re-applies a request map.
+  caller's bound (route: `ROUTE_BOUND_MS = 400`, the value the api-http
+  handler awaits as `WORLD_QUERY_CAP_MS`; direct: `DIRECT_BOUND_MS = 50`,
+  `WorldQueryService.java:1344/1352` — reviewer N1) and returns a cut-off
+  when it passes; an expired or cancelled walk is removed from the
+  active-walk set on the next tick and applies no further requests. After
+  queries stop no walk is alive and no tick re-applies a request map.
 
 ### Requirements
 
 - **An errored column read is retried, bounded, then settles**: a column
   read that errors leaves the column PENDING (`unknown`, never created)
   and logs its exception class and message once per distinct cause,
-  counted in the 5 s line. A later build of a cube holding that column
-  re-requests it — not on the same tick, but after
-  `COLUMN_RETRY_TICKS = 100` ticks — and at most
-  `MAX_COLUMN_READ_ATTEMPTS = 3` reads per column. A read that then
-  succeeds (`Optional.empty()` → ABSENT, or READY) settles the column and
-  the holding cube. After the cap the column is marked UNREADABLE, not
-  PENDING: it is never re-requested, the cube is no longer pending and can
-  finish, and the shell answer carries the `unreadable` count.
+  counted in the 5 s line. The tick's column-retry sweep re-issues the
+  read after `COLUMN_RETRY_TICKS = 100` ticks on the tick clock and at
+  most `MAX_COLUMN_READ_ATTEMPTS = 3` reads per column, with or without a
+  walk alive. A read that then succeeds (`Optional.empty()` → ABSENT, or
+  READY) settles the column; the holding cube rebuilds (unknown-landed).
+  After the cap the column is marked UNREADABLE, not PENDING: it is never
+  re-requested, the holding cube is re-queued once, rebuilds and is no
+  longer pending, and the shell answer carries the `unreadable` count.
 - **The accounting line shows churn and priority**: the 5 s tick line
   carries `cubes_requeued` (every `queue()` that enqueues an already-built
   cube, by the path that made it: `dirty`, `walk-requested`,
@@ -859,10 +876,11 @@ is the `pending_unknown` 1-2 in the idle tail (not the 555 of 12d.1).
   live`), reported as that residual, with no new measurement into it.
 - **A built cube is not rebuilt by a walk that already asked for it**:
   `applyQueueRequests` does not re-enqueue a key whose `built` entry is
-  fresh and covers the requested targets, and a pruned `Requests` map
-  stops re-sending it; queued cubes are built once, and once queries stop
-  `pending` falls to 0 (no block changes, no dirty events) instead of
-  settling at a flat floor.
+  fresh and covers the requested targets, and returns it as skipped so
+  `applyRequests` drops it from the walk's `Requests` map; queued cubes
+  are built once, the errored columns settle via the 12d.3 sweep, and once
+  queries stop `pending` falls to 0 (no block changes, no dirty events)
+  instead of settling at a flat floor.
 - **Fine reads drain at the budget, not one per tick**: a candidate cell's
   fine reads are one batch on the server thread and the tick drains as
   many reads as fit in the 2 ms budget (all of a cell's reads in one tick
@@ -876,23 +894,26 @@ is the `pending_unknown` 1-2 in the idle tail (not the 555 of 12d.1).
 
 - **WHEN** a cube's build requests the saved-data read of an unloaded
   column, the read errors (the future completes exceptionally or the reader
-  throws), and a later build of a cube holding that column runs after
-  `COLUMN_RETRY_TICKS = 100` ticks
+  throws), and `COLUMN_RETRY_TICKS = 100` ticks pass on the tick clock with
+  no query and no walk alive
 - **THEN** the first read leaves the column PENDING (unknown) and not in
   flight, the error class and message are logged once and counted; the
-  later build issues the read again; a read that succeeds settles the
-  column (ABSENT for no saved data, READY for parsed data) and the cube is
-  no longer pending
+  tick's retry sweep issues the read again (the cube does not need a walk
+  or a rebuild to trigger it); a read that succeeds settles the column
+  (ABSENT for no saved data, READY for parsed data), the holding cube is
+  re-queued via unknown-landed and rebuilds to a non-pending state
 
 ### Scenario: a column that exhausts the retry cap settles as unreadable
 
-- **WHEN** a column's saved-data read errors on every attempt and a cube
-  holding it is rebuilt repeatedly
-- **THEN** the column is read at most `MAX_COLUMN_READ_ATTEMPTS = 3` times,
-  at a spacing of at least `COLUMN_RETRY_TICKS = 100` ticks; after the cap
-  the column is marked UNREADABLE (never PENDING, never re-requested), the
-  holding cube is no longer pending and finishes, and the shell answer
-  carries the `unreadable` column count alongside `never_generated`
+- **WHEN** a column's saved-data read errors on every attempt, with
+  queries stopped and no walk alive
+- **THEN** the tick's retry sweep reads the column at most
+  `MAX_COLUMN_READ_ATTEMPTS = 3` times, at a spacing of at least
+  `COLUMN_RETRY_TICKS = 100` ticks; after the cap the column is marked
+  UNREADABLE (never PENDING, never re-requested), the holding cube is
+  re-queued once (unknown-landed), rebuilds, is no longer pending, and
+  `pending` reaches 0; a shell answer carries the `unreadable` column
+  count alongside `never_generated`
 
 ### Scenario: a pending query's shell builds ahead of the background queue
 
@@ -926,19 +947,21 @@ is the `pending_unknown` 1-2 in the idle tail (not the 555 of 12d.1).
 
 - **WHEN** a route query's handler await expires, or a direct query's
   bound passes, and no further queries are issued
-- **THEN** the walk carries its caller's bound (not 0), returns cut-off
-  (or its answer) when the bound passes, is removed from the active-walk
-  set on the next tick, and applies no further requests; no walk stays
-  alive or re-adds cubes after queries stop
+- **THEN** the walk carries its caller's bound (`ROUTE_BOUND_MS` /
+  `DIRECT_BOUND_MS`, not 0), returns cut-off (or its answer) when the
+  bound passes, is removed from the active-walk set on the next tick, and
+  applies no further requests; no walk stays alive or re-adds cubes after
+  queries stop; the 12d.3 retry sweep still settles any errored column and
+  `pending` reaches 0
 
 ### Scenario: a common block near spawn answers 200 with a hit inside the handler await
 
 - **WHEN** a query for a common block (stone or dirt) near spawn runs on a
   loaded area (chunks loaded, a large background queue pending)
 - **THEN** the route answers 200 with the hit (`nearest` non-null) inside
-  the configured api-http handler await (400 ms), because the shell's
-  cubes build first and the cell's fine reads drain in one tick at the
-  2 ms budget
+  the configured api-http handler await (`WORLD_QUERY_CAP_MS`), because
+  the shell's cubes build first and the cell's fine reads drain in one
+  tick at the 2 ms budget
 
 ## 12. Alternatives considered
 

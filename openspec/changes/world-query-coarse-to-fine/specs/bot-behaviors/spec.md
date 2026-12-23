@@ -471,13 +471,15 @@ route search.
 The world_query index SHALL not stall on a saved-data read that errors. A
 column whose read fails SHALL stay PENDING (unknown, never created) and SHALL
 record its exception class and message once per distinct cause, counted in
-the 5 s tick accounting line. A later build of a cube holding that column
-SHALL retry the read after `COLUMN_RETRY_TICKS = 100` ticks, at most
-`MAX_COLUMN_READ_ATTEMPTS = 3` reads per column; a read that then succeeds
-SHALL settle the column and the cube. After the last attempt fails the
+the 5 s tick accounting line. The tick's column-retry sweep SHALL re-issue
+the read after `COLUMN_RETRY_TICKS = 100` ticks on the tick clock, at most
+`MAX_COLUMN_READ_ATTEMPTS = 3` reads per column, with or without a walk
+alive (an errored column is not left PENDING until a query rebuilds its
+cube); a read that then succeeds SHALL settle the column and the holding
+cube SHALL rebuild (unknown-landed). After the last attempt fails the
 column SHALL be marked UNREADABLE — not PENDING — so it is never re-requested,
-the holding cube is no longer pending and can finish, and the shell answer
-carries the unreadable column count. The 5 s line SHALL carry
+the holding cube is re-queued once, rebuilds and is no longer pending, and
+the shell answer carries the unreadable column count. The 5 s line SHALL carry
 `cubes_requeued` (every `queue()` that enqueues an already-built cube, by
 the path that made it: `dirty`, `walk-requested`, `unknown-landed`,
 `re-verify`), `cubes_first_built`, `priority_builds`, `column_read_errors`
@@ -487,23 +489,26 @@ asks for SHALL be built from a priority queue before background cubes.
 #### Scenario: An errored column read is retried and the cube settles
 
 - **WHEN** a cube's build requests the saved-data read of an unloaded column,
-  the read errors, and a later build of a cube holding that column runs after
-  `COLUMN_RETRY_TICKS = 100` ticks
+  the read errors, and `COLUMN_RETRY_TICKS = 100` ticks pass on the tick
+  clock with no query and no walk alive
 - **THEN** the first read leaves the column PENDING and not in flight, the
   error class and message are logged once per distinct cause and counted; the
-  later build re-requests it; a succeeding read settles the column (ABSENT
-  for no saved data, READY for parsed data) and the cube is no longer
-  pending
+  tick's retry sweep re-issues the read with no walk or rebuild needed; a
+  succeeding read settles the column (ABSENT for no saved data, READY for
+  parsed data), the holding cube is re-queued (unknown-landed) and rebuilds
+  to a non-pending state
 
 #### Scenario: A column that exhausts the retry cap settles as unreadable
 
-- **WHEN** a column's saved-data read errors on every attempt and a cube
-  holding it is rebuilt repeatedly
-- **THEN** the column is read at most `MAX_COLUMN_READ_ATTEMPTS = 3` times,
-  at a spacing of at least `COLUMN_RETRY_TICKS = 100` ticks; after the cap
-  the column is marked UNREADABLE (never PENDING, never re-requested), the
-  holding cube is no longer pending and finishes, and the shell answer
-  carries the `unreadable` column count alongside `never_generated`
+- **WHEN** a column's saved-data read errors on every attempt, with queries
+  stopped and no walk alive
+- **THEN** the tick's retry sweep reads the column at most
+  `MAX_COLUMN_READ_ATTEMPTS = 3` times, at a spacing of at least
+  `COLUMN_RETRY_TICKS = 100` ticks; after the cap the column is marked
+  UNREADABLE (never PENDING, never re-requested), the holding cube is
+  re-queued once, rebuilds, is no longer pending, and `pending` reaches 0; a
+  shell answer carries the `unreadable` column count alongside
+  `never_generated`
 
 #### Scenario: A pending query's shell builds ahead of the background queue
 
@@ -517,19 +522,22 @@ asks for SHALL be built from a priority queue before background cubes.
 
 The world_query store SHALL NOT rebuild a cube that a live walk already
 caused to be built: `applyQueueRequests` SHALL skip a key whose `built`
-entry is fresh and covers the requested targets, and the walk's request
-map SHALL hold only keys the walk still needs work for. A candidate cell's
-fine reads SHALL be posted as one batch to the server thread and the tick
-SHALL drain as many reads as fit in the per-tick budget
-(`FINE_READ_MS_PER_TICK = 2` ms) — reads per tick are bounded by the
-budget, never by a count of 1 — resuming a batch that hits the budget from
-the position reached. A walk started off the server thread SHALL carry its
-caller's bound (the route's bound is the configured api-http handler
-await; the direct path's is `DIRECT_BOUND_MS`) and SHALL end (answer or
-cut-off) when the bound passes; an expired walk SHALL be removed from the
-active-walk set on the next tick and apply no further requests. After
-queries stop, no walk stays alive and `pending` SHALL fall to 0 with no
-block changes.
+entry is fresh and covers the requested targets, and SHALL return the
+skipped keys so `applyRequests` drops them from the walk's request map —
+the walk's request map SHALL hold only keys the walk still needs work for
+(absent, dirty/stale, not covering the targets) and the per-tick hand-back
+only those. A candidate cell's fine reads SHALL be posted as one batch to
+the server thread and the tick SHALL drain as many reads as fit in the
+per-tick budget (`FINE_READ_MS_PER_TICK = 2` ms) — reads per tick are
+bounded by the budget, never by a count of 1 — resuming a batch that hits
+the budget from the position reached. A walk started off the server thread
+SHALL carry its caller's bound (the route's `ROUTE_BOUND_MS = 400`, the
+value the api-http handler awaits as `WORLD_QUERY_CAP_MS`; the direct
+path's `DIRECT_BOUND_MS = 50`) and SHALL end (answer or cut-off) when the
+bound passes; an expired walk SHALL be removed from the active-walk set on
+the next tick and apply no further requests. After queries stop, no walk
+stays alive, the errored-column retry sweep settles any errored column,
+and `pending` SHALL fall to 0 with no block changes.
 
 #### Scenario: A built cube is not re-queued by a walk that keeps running
 
@@ -555,17 +563,18 @@ block changes.
 - **WHEN** a query for a common block (stone or dirt) near spawn runs on a
   loaded area with a large background queue pending
 - **THEN** the route answers 200 with `nearest` non-null inside the
-  configured api-http handler await (400 ms): the shell's cubes build
-  first and the cell's fine reads drain at the budget
+  configured api-http handler await (`WORLD_QUERY_CAP_MS`): the shell's
+  cubes build first and the cell's fine reads drain at the budget
 
 #### Scenario: A walk ends after queries stop
 
 - **WHEN** a route query's handler await expires, or a direct query's
   bound passes, and no further queries are issued
-- **THEN** the walk carries its caller's bound (not 0), ends (cut-off or
-  answer) when the bound passes, is removed from the active-walk set on
-  the next tick, and applies no further requests; no walk stays alive or
-  re-adds cubes after queries stop
+- **THEN** the walk carries its caller's bound (`ROUTE_BOUND_MS` /
+  `DIRECT_BOUND_MS`, not 0), ends (cut-off or answer) when the bound
+  passes, is removed from the active-walk set on the next tick, and applies
+  no further requests; no walk stays alive or re-adds cubes after queries
+  stop, the retry sweep settles any errored column, and `pending` reaches 0
 
 ### Requirement: World Query Route Inputs Are Robust
 
