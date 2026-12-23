@@ -107,7 +107,7 @@ class WorldQueryOffThreadTest {
                     seenAtApply[0] = store.maskSnapshot();
                     applyThread[0] = Thread.currentThread();
                     if (Thread.currentThread() != caller) offThreadMutations.incrementAndGet();
-                    store.applyQueueRequests(reqs);
+                    return store.applyQueueRequests(reqs);
                 });
         assertNotNull(out.answer(), "the walk answers (pending shells)");
         assertNotNull(applyThread[0], "the walk's queue requests were applied");
@@ -127,7 +127,7 @@ class WorldQueryOffThreadTest {
         // A bound of 0 ms ends the walk immediately (the walk is cut off).
         QueryEngine.Outcome out = QueryEngine.run(store,
                 (x, y, z, t) -> OAK.equals(world.fineAt(x, y, z)),
-                0, 0, 32, new String[]{OAK}, 0L, null, reqs -> {});
+                0, 0, 32, new String[]{OAK}, 0L, null, reqs -> null);
         assertNull(out.answer(), "a cut-off walk returns no partial answer (null), never a none");
     }
 
@@ -206,13 +206,25 @@ class WorldQueryOffThreadTest {
         assertEquals(0, store.queueDepth(), "the cube built and the queue drained");
         assertTrue(store.cube(0, 1, 0, new String[]{OAK}) != null, "the cube is built for OAK");
 
-        // Advance the clock past the re-verify stamp (100 ticks).
+        // Advance the clock past the re-verify stamp (100 ticks). The walk
+        // only sees the snapshot it started with and its hand-back skips a
+        // stale cube that is otherwise healthy (no re-add of a built cube,
+        // run 8 §12d.1): the walk asks for it no more than for a fresh one,
+        // so a live walk does not rebuild it — and it still answers from its
+        // mask (stale-while-revalidate).
         clock.set(WorldQueryStore.REVERIFY_TICKS + 1);
+        // queryStoreOffThread hands the walk's requests back on the server
+        // thread before returning.
         CoarseQuery.Answer stale = svc.queryStoreOffThread(store, fine, 0, 0, 32,
                 new String[]{OAK}, 400L, null).answer();
         assertNotNull(stale, "the stale cube still answers from the snapshot (stale-while-revalidate)");
+        assertEquals(0, store.queueDepth(),
+                "a cube past REVERIFY_TICKS is not re-queued by the walk's hand-back");
+        // The store's own stale read (cube()) still re-verifies it in the
+        // background: the re-verify is the store's, not the walk's.
+        assertNotNull(store.cube(0, 1, 0, new String[]{OAK}), "the stale mask is still served");
         assertTrue(store.queueDepth() > 0,
-                "a cube past REVERIFY_TICKS is re-queued for re-verify by the off-thread query");
+                "a cube past REVERIFY_TICKS is re-queued for re-verify by the store's stale read");
         svc.clearForTest();
     }
 }

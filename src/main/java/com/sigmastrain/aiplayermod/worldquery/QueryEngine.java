@@ -74,6 +74,14 @@ public final class QueryEngine {
         synchronized Map<WorldQueryStore.Key, String[]> queueMap() {
             return new LinkedHashMap<>(queue);
         }
+
+        /** Drop a key the store skipped (fresh built cube covering it): only applied keys remain. */
+        public synchronized void drop(WorldQueryStore.Key k) {
+            queue.remove(k);
+        }
+
+        /** Keys still pending hand-back (test seam). */
+        synchronized int size() { return queue.size(); }
     }
 
     /**
@@ -82,20 +90,36 @@ public final class QueryEngine {
      */
     public static final class FineTask {
         final CoarseQuery.FineMatch fine;
-        final int x, y, z, target;
+        final int[] xs, ys, zs;
+        final int target;
+        final boolean[] hits;
         final Object lock = new Object();
+        /** Next position in the batch for the tick's drain to run (resumes across ticks). */
+        int cursor;
         boolean answered;
         boolean answer;
         boolean cancelled;
-        /** Set by the tick when it picks this task from the queue and runs it: the queued state is over. */
+        /** Set by the tick when it picks this task from the queue and starts it: the queued state is over. */
         volatile boolean drained;
 
+        FineTask(CoarseQuery.FineMatch fine, int[] xs, int[] ys, int[] zs, int target) {
+            this.fine = fine; this.xs = xs; this.ys = ys; this.zs = zs;
+            this.target = target;
+            this.hits = new boolean[xs.length];
+        }
+
         FineTask(CoarseQuery.FineMatch fine, int x, int y, int z, int target) {
-            this.fine = fine; this.x = x; this.y = y; this.z = z; this.target = target;
+            this(fine, new int[]{x}, new int[]{y}, new int[]{z}, target);
         }
 
         /** Worker side: post this task and park until the server thread answers or the walk is cancelled. */
         boolean awaitAnswer() {
+            boolean[] r = awaitBatch();
+            return r != null && r.length > 0 && r[0];
+        }
+
+        /** Worker side: park until the whole batch is answered; null when cancelled. */
+        boolean[] awaitBatch() {
             synchronized (lock) {
                 while (!answered && !cancelled) {
                     try {
@@ -103,25 +127,60 @@ public final class QueryEngine {
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         cancelled = true;
-                        return false;
+                        return null;
                     }
                 }
-                return !cancelled && answer;
+                if (cancelled) return null;
+                return hits.clone();
             }
         }
 
-        /** Server side: execute the live read and resume the worker. Returns false if already cancelled. */
+        /** Whether the worker is parked with the batch not yet answered (for the drain's budget check). */
+        boolean isPending() {
+            synchronized (lock) {
+                return !answered && !cancelled;
+            }
+        }
+
+        /**
+         * Server side: run the remaining positions of the batch until
+         * {@code deadlineNs} (nanoTime), at least one. Returns true when the
+         * whole batch is answered (the worker is resumed), false when the
+         * budget cut it off mid-batch and it resumes on the next tick. A task
+         * already answered or cancelled returns true (nothing left to run).
+         */
+        boolean runBatch(long deadlineNs) {
+            int i;
+            synchronized (lock) {
+                if (cancelled || answered) return true;
+            }
+            while (true) {
+                synchronized (lock) {
+                    if (cancelled || answered) return true;
+                    i = cursor;
+                    if (i >= xs.length) {
+                        answered = true;
+                        lock.notifyAll();
+                        return true;
+                    }
+                    cursor = i + 1;
+                }
+                boolean r = fine.isTarget(xs[i], ys[i], zs[i], target);
+                synchronized (lock) {
+                    hits[i] = r;
+                    if (cursor >= xs.length) {
+                        answered = true;
+                        lock.notifyAll();
+                        return true;
+                    }
+                    if (deadlineNs != Long.MAX_VALUE && System.nanoTime() >= deadlineNs) return false;
+                }
+            }
+        }
+
+        /** Single-position compatibility (tests): run this task to completion. */
         boolean run() {
-            synchronized (lock) {
-                if (cancelled || answered) return false;
-            }
-            boolean r = fine.isTarget(x, y, z, target);
-            synchronized (lock) {
-                this.answer = r;
-                this.answered = true;
-                lock.notifyAll();
-                return true;
-            }
+            return runBatch(Long.MAX_VALUE);
         }
 
         void cancel() {
@@ -158,14 +217,23 @@ public final class QueryEngine {
          */
         public int drain(long budgetNs) {
             long start = System.nanoTime();
+            long deadline = budgetNs == Long.MAX_VALUE ? Long.MAX_VALUE : start + budgetNs;
             int n = 0;
             FineTask t;
             while ((t = tasks.poll()) != null) {
                 t.drained = true;
-                t.run();
+                // Run the task's batch until the per-tick deadline. A task cut
+                // off mid-batch (run 8 §12d.2) is re-queued at the tail, so the
+                // next tick resumes it at its cursor after any queued tasks and
+                // no walk starves: reads per tick are bounded by time, not a count.
+                boolean done = t.runBatch(deadline);
+                if (!done) {
+                    tasks.add(t);
+                    break;
+                }
                 drained.incrementAndGet();
                 n++;
-                if (budgetNs != Long.MAX_VALUE && System.nanoTime() - start >= budgetNs) break;
+                if (budgetNs != Long.MAX_VALUE && System.nanoTime() >= deadline) break;
             }
             return n;
         }
@@ -192,6 +260,9 @@ public final class QueryEngine {
 
         /** The walk's result: completes with the Outcome when the walk ends, or exceptionally after expire(). */
         public CompletableFuture<Outcome> future() { return future; }
+
+        /** Test seam: recorded requests still owed. */
+        int reqsSizeForTest() { return reqs.size(); }
 
         /** Whether the walk is still running (has not finished and has not been expired). */
         public boolean isRunning() { return !future.isDone(); }
@@ -263,7 +334,11 @@ public final class QueryEngine {
     /** Apply the walk's recorded queue requests on the server thread (the caller's turn). */
     public static void applyRequests(WorldQueryStore store, Walk walk) {
         Map<WorldQueryStore.Key, String[]> reqs = walk.reqs.queueMap();
-        if (!reqs.isEmpty()) store.applyQueueRequests(reqs);
+        if (reqs.isEmpty()) return;
+        // Run 8 §12d.1 / N2: keys the store skipped (already built fresh and
+        // covering the targets) are dropped from the walk's map by the caller
+        // — the walk reads an immutable snapshot and never observes freshness.
+        for (WorldQueryStore.Key k : store.applyQueueRequests(reqs)) walk.reqs.drop(k);
     }
 
     private static CoarseQuery.Answer walkSync(WorldQueryStore.MaskSnapshot snap, String dimension,
@@ -285,19 +360,34 @@ public final class QueryEngine {
             return c;
         };
         CoarseQuery.PendingProbe pending = (cx, cy, cz, s) -> snap.pending(cx, cy, cz, s);
-        CoarseQuery.FineMatch deferred = (x, y, z, t) -> {
-            if (walk.cancelled) return false;
-            FineTask task = new FineTask(fine, x, y, z, t);
-            walk.currentFine = task;
-            long f0 = System.nanoTime();
-            fineQueue.post(task);
-            // The queued/answered state is carried by the task itself
-            // (FineTask.drained set by the tick's drain), not by a walk flag:
-            // expire() reads it to tell in-progress (queued) from cut-off.
-            boolean r = task.awaitAnswer();
-            walk.fineWaitNs += System.nanoTime() - f0;
-            walk.currentFine = null;
-            return r;
+        // Run 8 §12d.2 (task 8.6): one batch task per cell. The walk asks for
+        // the whole cell's candidates at once, posts ONE FineTask carrying
+        // every position, and parks on it; the tick's drain runs the cell's
+        // reads under the 2 ms budget (resuming mid-batch at a cursor). The
+        // task is also the one expire() reads its in-progress state from.
+        CoarseQuery.FineMatch deferred = new CoarseQuery.FineMatch() {
+            @Override
+            public boolean isTarget(int x, int y, int z, int t) {
+                // Single-position use (tests / 1x1 batches): same one-task path.
+                return isTargetBatch(new int[]{x}, new int[]{y}, new int[]{z}, t)[0];
+            }
+
+            @Override
+            public boolean[] isTargetBatch(int[] xs, int[] ys, int[] zs, int targetIndex) {
+                boolean[] out = new boolean[xs.length];
+                if (walk.cancelled) return out;
+                FineTask task = new FineTask(fine, xs, ys, zs, targetIndex);
+                walk.currentFine = task;
+                long f0 = System.nanoTime();
+                fineQueue.post(task);
+                // The queued/answered state is carried by the task itself
+                // (FineTask.drained set by the tick's drain), not by a walk flag:
+                // expire() reads it to tell in-progress (queued) from cut-off.
+                boolean[] r = task.awaitBatch();
+                walk.fineWaitNs += System.nanoTime() - f0;
+                walk.currentFine = null;
+                return r != null ? r : out;
+            }
         };
         return CoarseQuery.run(originX, originZ, startRadius, targets,
                 provider, deferred, pending, boundMs, ticker, null);
@@ -313,7 +403,7 @@ public final class QueryEngine {
     public static Outcome run(WorldQueryStore store, CoarseQuery.FineMatch fine,
                               int originX, int originZ, int startRadius, String[] targets,
                               long boundMs, CoarseQuery.Ticker ticker,
-                              java.util.function.Consumer<Map<WorldQueryStore.Key, String[]>> applyRequests) {
+                              java.util.function.Function<Map<WorldQueryStore.Key, String[]>, java.util.List<WorldQueryStore.Key>> applyRequests) {
         long waitStart = System.nanoTime();
         FineReadQueue queue = new FineReadQueue();
         Walk walk = start(store, queue, fine, originX, originZ, startRadius, targets, boundMs, ticker);
@@ -351,7 +441,12 @@ public final class QueryEngine {
         }
         long waitNs = System.nanoTime() - waitStart;
         if (applyRequests != null) {
-            try { applyRequests.accept(walk.reqs.queueMap()); } catch (RuntimeException ignored) {}
+            Map<WorldQueryStore.Key, String[]> reqs = walk.reqs.queueMap();
+            // A consumer that skips fresh built keys returns them (run 8 §12d.1,
+            // N2): the walk's map only holds requests still owed.
+            java.util.List<WorldQueryStore.Key> skipped = null;
+            try { skipped = applyRequests.apply(reqs); } catch (RuntimeException ignored) {}
+            if (skipped != null) for (WorldQueryStore.Key k : skipped) walk.reqs.drop(k);
         }
         Outcome out = null;
         if (walk.future.isDone() && !walk.future.isCompletedExceptionally()) {

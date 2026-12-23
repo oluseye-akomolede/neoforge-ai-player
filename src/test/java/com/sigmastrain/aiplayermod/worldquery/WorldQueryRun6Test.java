@@ -79,11 +79,32 @@ class WorldQueryRun6Test {
         WorldQueryService svc = WorldQueryService.get();
         svc.clearForTest();
         List<WorldQueryService.DirectQuery> walks = new ArrayList<>();
+        // Run 8 §12d.1: a walk no longer re-added built cubes on every tick, so
+        // the queues it used to churn for hours are gone. Pose the queues the
+        // budget test needs: the 6 stores' built cubes are past their re-verify
+        // stamp (stale-while-revalidate: the mask still answers, and the walk
+        // asks to rebuild it on the tick), so each tick has build work to slice.
+        List<WorldQueryStore> stores = new ArrayList<>();
         for (int i = 0; i < 6; i++) {
             WorldQueryStore store = builtStore(world);
+            for (int cx = -1; cx <= 1; cx++) for (int cz = -1; cz <= 1; cz++) for (int cy = 0; cy < ShellGeometry.Y_CUBES; cy++) {
+                store.ageBuiltForTest(cx, cy, cz);
+            }
             svc.putStoreForTest("minecraft:overworld", store);
+            stores.add(store);
+        }
+        // Run 8 §12d.3: a direct walk carries DIRECT_BOUND_MS (50 ms), so all
+        // walks start together right before the tick loop — building the next
+        // store between starts would spend the first walk's bound before the
+        // server thread ever ticked.
+        for (WorldQueryStore store : stores) {
             walks.add(svc.queryDirect(store, (x, y, z, t) -> {
-                try { Thread.sleep(2); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                // Run 8 §12d.2: a fine read is a batch of up to 512 positions in one 8³ cell,
+                // drained under the shared 2 ms/tick budget; ~2 µs of CPU per position (a busy
+                // spin: parkNanos sleeps ~1 ms here) makes the batch slice over several ticks
+                // while all six walks still answer inside DIRECT_BOUND_MS (50 ms).
+                long spinUntil = System.nanoTime() + 2_000L;
+                while (System.nanoTime() < spinUntil) { /* read cost */ }
                 return OAK.equals(world.fineAt(x, y, z));
             }, 0, 0, 32, new String[]{OAK}));
         }

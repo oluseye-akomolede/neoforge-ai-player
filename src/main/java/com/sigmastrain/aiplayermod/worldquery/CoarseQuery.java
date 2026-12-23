@@ -36,11 +36,17 @@ public final class CoarseQuery {
      * finished-and-empty, counted for the caller but not pending.
      */
     public record ShellHit(int radius, Hit nearest, int hits, int unloaded, int unloadedMixed,
-                           long bytes, int ms, boolean built, boolean pending, int neverGenerated) {
+                           long bytes, int ms, boolean built, boolean pending, int neverGenerated,
+                           int unreadable) {
+        /** Back-compat constructor without the unreadable count. */
+        public ShellHit(int radius, Hit nearest, int hits, int unloaded, int unloadedMixed,
+                        long bytes, int ms, boolean built, boolean pending, int neverGenerated) {
+            this(radius, nearest, hits, unloaded, unloadedMixed, bytes, ms, built, pending, neverGenerated, 0);
+        }
         /** Back-compat constructor without the never-generated count. */
         public ShellHit(int radius, Hit nearest, int hits, int unloaded, int unloadedMixed,
                         long bytes, int ms, boolean built, boolean pending) {
-            this(radius, nearest, hits, unloaded, unloadedMixed, bytes, ms, built, pending, 0);
+            this(radius, nearest, hits, unloaded, unloadedMixed, bytes, ms, built, pending, 0, 0);
         }
     }
 
@@ -86,6 +92,25 @@ public final class CoarseQuery {
     @FunctionalInterface
     public interface FineMatch {
         boolean isTarget(int x, int y, int z, int targetIndex);
+
+        /**
+         * Run a whole cell's candidate comparisons at once (run 8 §12d.2,
+         * task 8.6): the off-thread walk posts ONE batch task per cell so
+         * the tick's drain executes the cell's reads under the 2 ms budget
+         * instead of one read per tick. The default answers each position by
+         * {@link #isTarget} in order, so an implementation without batching
+         * behaves exactly as before; the worker-side deferred match overrides
+         * it to post a single batch task.
+         *
+         * @param xs,ys,zs the candidate positions (same length)
+         * @param targetIndex the target index
+         * @return one boolean per candidate, in order
+         */
+        default boolean[] isTargetBatch(int[] xs, int[] ys, int[] zs, int targetIndex) {
+            boolean[] out = new boolean[xs.length];
+            for (int i = 0; i < xs.length; i++) out[i] = isTarget(xs[i], ys[i], zs[i], targetIndex);
+            return out;
+        }
     }
 
     /** Monotonic clock for the query's time bound; {@code nanoTime} when absent. */
@@ -108,6 +133,7 @@ public final class CoarseQuery {
         public int shellsScanned() { return shellsScanned; }
         public boolean cutOff() { return cutOff; }
         void addRead() { blockReads++; }
+        void addReads(int n) { blockReads += n; }
         void shell() { shellsScanned++; }
         void cut() { cutOff = true; }
     }
@@ -223,20 +249,20 @@ public final class CoarseQuery {
         Ticker clock = ticker != null ? ticker : System::nanoTime;
         long t0 = clock.nanoTime();
         long boundNs = boundMs > 0 ? boundMs * 1_000_000L : 0L;
+        long boundAt = boundNs > 0 ? t0 + boundNs : Long.MAX_VALUE;
 
         // The shell sequence is built inside the bound so a spent bound is
         // checked before the ladder is selected (B2: shellSequence(64) must
         // not run past an expired bound).
         int[] shells = ShellGeometry.shellSequence(startRadius);
-        if (boundNs > 0 && clock.nanoTime() - t0 >= boundNs) {
-            // Nothing has been read yet: the whole walk is cut off.
-            Map<String, TargetResult> results = new LinkedHashMap<>();
-            for (int t = 0; t < n; t++) {
-                results.put(targets[t], new TargetResult(targets[t], null, -1, 0,
-                        new ArrayList<>(), false));
-            }
+        // A bound already spent at t0 (run 8 §12d.3): the walk is cut off at
+        // once — before any ring is read — and STILL goes through the answer
+        // assembly below, so the Answer is one cut-off answer (cutOff=true)
+        // built by the single path, not an early-return twin that could drift
+        // from it. No shell is recorded: the shell loop is skipped.
+        boolean spentAtStart = boundNs > 0 && clock.nanoTime() >= boundAt;
+        if (spentAtStart) {
             if (stats != null) stats.cut();
-            return new Answer(results, 0, 1, clamped, false, true);
         }
 
         Hit[] overall = new Hit[n];
@@ -252,10 +278,10 @@ public final class CoarseQuery {
         long plain = 0;
         int prev = 0;
         boolean anyPending = false;
-        boolean cutOff = false;
+        boolean cutOff = spentAtStart;
 
-        for (int si = 0; si < shells.length; si++) {
-            if (boundNs > 0 && si > 0 && clock.nanoTime() - t0 >= boundNs) {
+        for (int si = 0; si < (spentAtStart ? 0 : shells.length); si++) {
+            if (boundNs > 0 && si > 0 && clock.nanoTime() >= boundAt) {
                 cutOff = true;
                 break;
             }
@@ -267,8 +293,9 @@ public final class CoarseQuery {
             int unloaded = 0;
             int unloadedMixed = 0;
             int neverGenerated = 0;
+            int unreadableCubes = 0;
             for (int[] c : ring) {
-                if (boundNs > 0 && clock.nanoTime() - t0 >= boundNs) {
+                if (boundNs > 0 && clock.nanoTime() >= boundAt) {
                     cutOff = true;
                     break;
                 }
@@ -283,9 +310,13 @@ public final class CoarseQuery {
                     // A cube whose columns were never generated (no saved data)
                     // is finished-and-empty world: it does not hold the shell
                     // pending and is counted as never_generated, not unloaded
-                    // (unloaded is "may hold data not yet read").
+                    // (unloaded is "may hold data not yet read"). A cube whose
+                    // unreadable columns settled after the read cap is finished
+                    // too: counted as unreadable, not pending and not unloaded.
                     if (cube.neverGeneratedCount() > 0) {
                         neverGenerated++;
+                    } else if (cube.unreadableCount() > 0) {
+                        unreadableCubes++;
                     } else {
                         unloaded++;
                     }
@@ -308,7 +339,7 @@ public final class CoarseQuery {
                 if (shellPending) anyPending = true;
                 for (int t = 0; t < n; t++) {
                     shellList[t].add(new ShellHit(s, null, 0, unloaded, unloadedMixed,
-                            0, 0, false, true, neverGenerated));
+                            0, 0, false, true, neverGenerated, unreadableCubes));
                 }
                 prev = s;
                 if (cutOff) break;
@@ -334,7 +365,7 @@ public final class CoarseQuery {
                     List<Cand> tc = new ArrayList<>();
                     build:
                     for (CoarseCube cube : cubes) {
-                        if (boundNs > 0 && clock.nanoTime() - t0 >= boundNs) {
+                        if (boundNs > 0 && clock.nanoTime() >= boundAt) {
                             cutOff = true;
                             break build;
                         }
@@ -357,7 +388,7 @@ public final class CoarseQuery {
                     });
                     int limit = tc.size();
                     for (int i = 0; i < limit; i++) {
-                        if (boundNs > 0 && clock.nanoTime() - t0 >= boundNs) {
+                        if (boundNs > 0 && clock.nanoTime() >= boundAt) {
                             cutOff = true;
                             break;
                         }
@@ -382,7 +413,7 @@ public final class CoarseQuery {
             for (int t = 0; t < n; t++) {
                 Hit hit = shellNearest[t];
                 shellList[t].add(new ShellHit(s, hit, shellHits[t], unloaded, unloadedMixed,
-                        shellBytes, (int) shellMs, !cutOff, false, neverGenerated));
+                        shellBytes, (int) shellMs, !cutOff, false, neverGenerated, unreadableCubes));
                 totalHits[t] += shellHits[t];
                 if (hit != null && overall[t] == null) {
                     overall[t] = hit;
@@ -426,19 +457,32 @@ public final class CoarseQuery {
     /** Nearest confirmed hit of target index {@code t} in the 8³ cell, comparing the block state. */
     static Hit nearestInCellMatched(int ox, int oy, int oz, int t, int originX, int originZ,
                                     int s, int prev, FineMatch fine, Stats stats) {
-        Hit best = null;
+        // Collect the cell's in-ring candidates, then ask the fine layer for
+        // the whole batch in one call (run 8 §12d.2): on the off-thread walk
+        // that is one posted batch task per cell, not one task per block.
+        int[] xs = new int[512], ys = new int[512], zs = new int[512];
+        int n = 0;
         for (int dy = 0; dy < 8; dy++) {
             for (int dz = 0; dz < 8; dz++) {
                 for (int dx = 0; dx < 8; dx++) {
                     int x = ox + dx, y = oy + dy, z = oz + dz;
                     if (!ShellGeometry.inBlockRing(x, z, originX, originZ, s, prev)) continue;
-                    if (stats != null) stats.addRead();
-                    if (!fine.isTarget(x, y, z, t)) continue;
-                    double d = ShellGeometry.distance(x, z, originX, originZ);
-                    Hit h = new Hit(x, y, z, d, s);
-                    if (better(h, best)) best = h;
+                    xs[n] = x;
+                    ys[n] = y;
+                    zs[n] = z;
+                    n++;
                 }
             }
+        }
+        if (n == 0) return null;
+        if (stats != null) stats.addReads(n);
+        boolean[] hits = fine.isTargetBatch(xs, ys, zs, t);
+        Hit best = null;
+        for (int i = 0; i < n; i++) {
+            if (!hits[i]) continue;
+            double d = ShellGeometry.distance(xs[i], zs[i], originX, originZ);
+            Hit h = new Hit(xs[i], ys[i], zs[i], d, s);
+            if (better(h, best)) best = h;
         }
         return best;
     }

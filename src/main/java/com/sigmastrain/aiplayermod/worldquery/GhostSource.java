@@ -50,13 +50,20 @@ final class GhostSource {
         /** Parsed sections of the column's saved data are available. */
         READY,
         /** The region holds no saved data for the column: never generated. */
-        ABSENT
+        ABSENT,
+        /**
+         * The saved-data read failed {@code MAX_COLUMN_READ_ATTEMPTS} times:
+         * settled (never re-requested again), counted {@code unreadable} in
+         * the shell answer, and it does not hold its cube pending.
+         */
+        UNREADABLE
     }
 
     /** The saved-data state of one chunk column. */
     record State(Status status, SavedSections.ParsedSection[] sections) {
         static final State PENDING = new State(Status.PENDING, null);
         static final State ABSENT = new State(Status.ABSENT, null);
+        static final State UNREADABLE = new State(Status.UNREADABLE, null);
     }
 
     /** Reads one chunk column's saved NBT off the server thread. */
@@ -108,9 +115,80 @@ final class GhostSource {
         static final class AtomicColumn {
             volatile State state = State.PENDING;
             final AtomicBoolean requested = new AtomicBoolean();
+            /** Reads issued for this column so far (cap {@link #MAX_COLUMN_READ_ATTEMPTS}). */
+            final AtomicInteger attempts = new AtomicInteger();
+            /** Tick clock value when the last read failed; -1 = never failed. */
+            volatile long lastErrorTick = -1L;
+            /** Last error's class/simple message, for the once-per-cause log. */
+            volatile String lastError = "";
+            /** Targets of the latest request, so a tick retry parses the same palette. */
+            volatile String[] lastTargets = new String[0];
 
             AtomicColumn() {}
         }
+
+        /**
+         * Tick-clock backoff before an errored column read is re-issued
+         * (design §12d.3, task 8.2).
+         */
+        static final int COLUMN_RETRY_TICKS = 100;
+
+        /**
+         * Maximum reads of one column (first try + retries) before it settles
+         * {@link Status#UNREADABLE} and is never re-requested (design §12d.3).
+         */
+        static final int MAX_COLUMN_READ_ATTEMPTS = 3;
+
+        /** Distinct error causes logged so far (test seam). */
+        private final java.util.Set<String> loggedErrorCauses = ConcurrentHashMap.newKeySet();
+
+        /** Total errored reads seen (the 5 s line's {@code column_read_errors}). */
+        private final AtomicInteger readErrors = new AtomicInteger();
+
+        /** Columns settled UNREADABLE so far (the 5 s line's {@code unreadable}). */
+        private final AtomicInteger unreadableCount = new AtomicInteger();
+
+        /** Distinct error causes logged so far (test seam). */
+        int loggedErrorCauses() { return loggedErrorCauses.size(); }
+
+        /** Errored reads seen so far (the 5 s line's {@code column_read_errors}). */
+        int readErrorCount() { return readErrors.get(); }
+
+        /** Drain and reset the errored-read count (per-window accounting, task 8.3). */
+        int drainReadErrorCount() {
+            return readErrors.getAndSet(0);
+        }
+
+        /** Columns settled UNREADABLE so far (the 5 s line's {@code unreadable}). */
+        int unreadableTotal() { return unreadableCount.get(); }
+
+        /** Tick clock driven by the tick hook; the retry sweep reads it. */
+        private volatile java.util.function.LongSupplier tickClock = () -> 0L;
+
+        /** The tick hook hands the column store the tick clock (test seam / production tick). */
+        void setTickClock(java.util.function.LongSupplier clock) { if (clock != null) this.tickClock = clock; }
+
+        /**
+         * Log one distinct error cause once (class + simple message) and count
+         * it; returns the cause key (test seam).
+         */
+        private String recordError(Throwable err) {
+            readErrors.incrementAndGet();
+            String cause;
+            if (err == null) {
+                cause = "null";
+            } else {
+                String msg = err.getMessage();
+                cause = err.getClass().getName() + ": " + (msg == null ? "" : msg);
+            }
+            if (loggedErrorCauses.add(cause)) {
+                LOGGER.warn("world_query column_read_errors: first cause: {}", cause);
+            }
+            return cause;
+        }
+
+        private static final org.slf4j.Logger LOGGER =
+                org.slf4j.LoggerFactory.getLogger("aiplayermod.worldquery.GhostSource");
 
         /** State of the chunk column (cx, cz); unknown columns are PENDING until requested. */
         State state(int cx, int cz) {
@@ -144,10 +222,21 @@ final class GhostSource {
         void request(int cx, int cz, String[] targets) {
             long k = key(cx, cz);
             AtomicColumn col = columns.computeIfAbsent(k, x -> new AtomicColumn());
-            if (!col.requested.compareAndSet(false, true)) return; // already requested once
+            // Settled columns (ABSENT, READY, UNREADABLE) are never re-requested.
+            State cur = col.state;
+            if (cur != null && cur.status() != Status.PENDING) return;
+            if (col.attempts.get() >= MAX_COLUMN_READ_ATTEMPTS) return; // cap reached: settled by sweep
+            if (!col.requested.compareAndSet(false, true)) return; // a read is in flight/queued
+            issueRead(cx, cz, k, col, targets);
+        }
+
+        /** Issue one saved-data read (requested flag already set to true). */
+        private void issueRead(int cx, int cz, long k, AtomicColumn col, String[] targets) {
+            col.attempts.incrementAndGet();
             pendingCount.incrementAndGet();
             inFlight.incrementAndGet();
-            String[] t = targets.clone();
+            String[] t = targets == null ? new String[0] : targets.clone();
+            col.lastTargets = t;
             CompletableFuture<Optional<CompoundTag>> fut;
             try {
                 fut = reader.read(cx, cz);
@@ -161,36 +250,109 @@ final class GhostSource {
             fut.whenComplete((opt, err) -> land(k, col, opt, err, t));
         }
 
+        /**
+         * The tick-driven retry sweep (design §12d.3, task 8.2, reviewer B1):
+         * re-issue the read of every errored column whose last error is at
+         * least {@link #COLUMN_RETRY_TICKS} ticks old, with or without a walk
+         * alive. After {@link #MAX_COLUMN_READ_ATTEMPTS} reads the column is
+         * settled UNREADABLE (never re-requested; its cube stops pending) and
+         * its key is queued in {@link #settled} for the drain to re-queue the
+         * holding cube once. Returns the number of reads re-issued.
+         */
+        int retryErrored() {
+            long now = tickClock.getAsLong();
+            int retried = 0;
+            for (Map.Entry<Long, AtomicColumn> en : columns.entrySet()) {
+                AtomicColumn col = en.getValue();
+                if (col.state != State.PENDING) continue;
+                long errTick = col.lastErrorTick;
+                if (errTick < 0) continue;                     // never failed: in flight or never requested
+                if (col.attempts.get() >= MAX_COLUMN_READ_ATTEMPTS) {
+                    // Cap reached on the last failed read: settle UNREADABLE.
+                    if (col.requested.compareAndSet(true, false)) {
+                        col.state = State.UNREADABLE;
+                        unreadableCount.incrementAndGet();
+                        settled.add(en.getKey());
+                    }
+                    continue;
+                }
+                if (now - errTick < COLUMN_RETRY_TICKS) continue;
+                if (!col.requested.compareAndSet(false, true)) continue;
+                long k = en.getKey();
+                issueRead((int) (k >> 32), (int) (long) k, k, col, col.lastTargets);
+                retried++;
+            }
+            return retried;
+        }
+
+        /** Columns newly settled UNREADABLE, awaiting the drain to re-queue their holding cube (server thread polls). */
+        private final ConcurrentLinkedQueue<Long> settled = new ConcurrentLinkedQueue<>();
+
+        /** Take the columns newly settled UNREADABLE since the last call (server thread). */
+        @Override public int[] drainSettled() {
+            int n = settled.size();
+            if (n == 0) return new int[0];
+            int[] out = new int[n * 2];
+            int i = 0;
+            Long k;
+            for (int taken = 0; taken < n && (k = settled.poll()) != null; taken++) {
+                out[i++] = (int) (k >> 32);
+                out[i++] = (int) (long) k;
+            }
+            return java.util.Arrays.copyOf(out, i);
+        }
+
+        /** Test seam: tick clock value the retry sweep reads. */
+        long nowTickForTest() { return tickClock.getAsLong(); }
+
         /** Completion of one saved-data read (worker thread): the read is no longer in flight. */
         private void land(long k, AtomicColumn col, Optional<CompoundTag> opt, Throwable err, String[] targets) {
             State s;
-            boolean failed;
+            Throwable failure = null;
             if (err != null) {
-                s = State.PENDING; // unreadable: unknown, never created
-                failed = true;
+                s = State.PENDING; // unknown until retried; never created
+                failure = err;
             } else if (opt == null || opt.isEmpty()) {
                 s = State.ABSENT;  // no saved data: never generated, settles the cube
-                failed = false;
             } else {
                 try {
                     s = new State(Status.READY, parser.parse(opt.get(), targets));
-                    failed = false;
                 } catch (RuntimeException ex) {
-                    s = State.PENDING; // malformed: unknown, never created
-                    failed = true;
+                    s = State.PENDING; // malformed: unknown until retried; never created
+                    failure = ex;
                 }
             }
-            col.state = s;
             inFlight.decrementAndGet();
-            if (failed) {
-                // A failed read leaves the column unknown (PENDING, never created). It
-                // is not re-requested (requested flag stays set) and nothing landed, but
-                // it is no longer in flight: release its pending slot.
+            if (failure != null) {
+                col.lastErrorTick = tickClock.getAsLong();
+                col.lastError = recordError(failure);
+                col.requested.set(false); // a retry (request or tick sweep) may issue the next read
                 pendingCount.decrementAndGet();
+                if (col.attempts.get() >= MAX_COLUMN_READ_ATTEMPTS) {
+                    // Cap reached: settle UNREADABLE (never re-requested; the holding cube
+                    // stops pending and rebuilds to carry the unreadable count).
+                    col.state = State.UNREADABLE;
+                    col.requested.set(true);
+                    unreadableCount.incrementAndGet();
+                    settled.add(k);
+                } else {
+                    col.state = State.PENDING;
+                }
             } else {
+                col.state = s;
                 pendingCount.decrementAndGet();
                 landed.add(k);
             }
+        }
+
+        /**
+         * Retry/settle driver for the tick hook (task 8.2): set the tick
+         * clock, re-issue due errored reads. Returns the number of retried
+         * reads.
+         */
+        int tickRetry(long nowTick) {
+            tickClock = () -> nowTick;
+            return retryErrored();
         }
 
         /**

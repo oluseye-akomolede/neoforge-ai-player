@@ -57,6 +57,12 @@ public final class CoarseCube {
      * pending, and the count is reported per shell as {@code never_generated}.
      */
     private final boolean[] neverGenerated = new boolean[COLUMNS * COLUMNS];
+    /**
+     * Columns whose saved-data read failed {@code MAX_COLUMN_READ_ATTEMPTS}
+     * times and settled UNREADABLE (design §12d.3): finished (not pending for
+     * the cube), counted per shell as {@code unreadable}, never created.
+     */
+    private final boolean[] unreadable = new boolean[COLUMNS * COLUMNS];
 
     private CoarseCube(int cx, int cy, int cz, String[] targets) {
         this.cx = cx;
@@ -110,6 +116,12 @@ public final class CoarseCube {
                 columnSeen[ci] = true;
                 if (loaded) loadedColumns++; else unloadedColumns++;
             }
+            if (loaded) {
+                // A live read answered this column: not unknown/unreadable any more.
+                unknownColumn[ci] = false;
+                unreadable[ci] = false;
+                neverGenerated[ci] = false;
+            }
         }
         if (!loaded) return;
         applyBits(sx0, sy0, sz0, palette, index);
@@ -136,6 +148,7 @@ public final class CoarseCube {
                 ghostColumn[ci] = true;
                 unknownColumn[ci] = false; // saved data answered this column
                 neverGenerated[ci] = false;
+                unreadable[ci] = false;
             }
         }
         if (palette == null || palette.length == 0 || index == null || index.length == 0) return;
@@ -254,6 +267,37 @@ public final class CoarseCube {
     public int neverGeneratedCount() {
         int n = 0;
         for (boolean g : neverGenerated) if (g) n++;
+        return n;
+    }
+
+    /**
+     * Mark one of the 16 chunk columns (by {@code ci = colZ * 4 + colX}) as
+     * unreadable: its saved-data read failed {@code MAX_COLUMN_READ_ATTEMPTS}
+     * times and settled UNREADABLE. Finished (does not hold the cube pending),
+     * counted per shell as {@code unreadable}; nothing is created for it.
+     */
+    public void markUnreadableColumn(int ci, int sx0, int sz0) {
+        if (ci < 0 || ci >= COLUMNS * COLUMNS) return;
+        if (!columnSeen[ci]) {
+            columnSeen[ci] = true;
+            unloadedColumns++;
+        }
+        if (!ghostColumn[ci]) {
+            unreadable[ci] = true;
+            unknownColumn[ci] = false;
+            neverGenerated[ci] = false; // unreadable, not proven never-generated
+        }
+    }
+
+    /** Whether chunk column {@code ci = colZ * 4 + colX} of the cube settled unreadable. */
+    public boolean columnUnreadable(int ci) {
+        return ci >= 0 && ci < COLUMNS * COLUMNS && unreadable[ci];
+    }
+
+    /** Number of chunk columns of the cube that settled unreadable. */
+    public int unreadableCount() {
+        int n = 0;
+        for (boolean u : unreadable) if (u) n++;
         return n;
     }
 

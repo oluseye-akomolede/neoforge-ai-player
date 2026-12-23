@@ -62,6 +62,7 @@ public final class WorldQueryJson {
         int shellUnloaded = 0;
         int shellUnloadedMixed = 0;
         int shellNeverGenerated = 0;
+        int shellUnreadable = 0;
         int last = tr.shells().isEmpty() ? -1 : tr.shells().get(tr.shells().size() - 1).radius();
         for (CoarseQuery.ShellHit sh : tr.shells()) {
             JsonObject s = new JsonObject();
@@ -71,6 +72,7 @@ public final class WorldQueryJson {
                 s.addProperty("hits", 0);
                 s.addProperty("unloaded", sh.unloaded());
                 if (sh.neverGenerated() > 0) s.addProperty("never_generated", sh.neverGenerated());
+                if (sh.unreadable() > 0) s.addProperty("unreadable", sh.unreadable());
                 s.addProperty("bytes", 0);
                 s.addProperty("ms", 0);
                 s.addProperty("built", false);
@@ -92,6 +94,7 @@ public final class WorldQueryJson {
             s.addProperty("unloaded", sh.unloaded());
             if (sh.unloadedMixed() > 0) s.addProperty("unloaded_mixed", sh.unloadedMixed());
             if (sh.neverGenerated() > 0) s.addProperty("never_generated", sh.neverGenerated());
+            if (sh.unreadable() > 0) s.addProperty("unreadable", sh.unreadable());
             s.addProperty("bytes", sh.bytes());
             s.addProperty("ms", sh.ms());
             s.addProperty("built", true);
@@ -99,6 +102,7 @@ public final class WorldQueryJson {
                 shellUnloaded += sh.unloaded();
                 shellUnloadedMixed += sh.unloadedMixed();
                 shellNeverGenerated += sh.neverGenerated();
+                shellUnreadable += sh.unreadable();
             }
             shells.add(s);
         }
@@ -107,6 +111,7 @@ public final class WorldQueryJson {
         o.addProperty("ring.unloaded", shellUnloaded);
         if (shellUnloadedMixed > 0) o.addProperty("ring.unloaded_mixed", shellUnloadedMixed);
         if (shellNeverGenerated > 0) o.addProperty("ring.never_generated", shellNeverGenerated);
+        if (shellUnreadable > 0) o.addProperty("ring.unreadable", shellUnreadable);
         o.addProperty("built", tr.built());
         return o;
     }

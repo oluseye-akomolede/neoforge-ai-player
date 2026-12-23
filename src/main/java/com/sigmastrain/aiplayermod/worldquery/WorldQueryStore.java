@@ -1,7 +1,9 @@
 package com.sigmastrain.aiplayermod.worldquery;
 
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -103,6 +105,13 @@ public final class WorldQueryStore {
     // oldest entry (first in iteration order).
     private final LinkedHashMap<Key, Entry> built = new LinkedHashMap<>(256, 0.75f, false);
     private final LinkedHashMap<Key, String[]> queued = new LinkedHashMap<>();
+    /**
+     * Run 8 §12d.1 priority (task 8.4): keys requested by a pending query (a
+     * live off-thread walk's shell). {@link #tickBuildNanos} builds these
+     * before the background queue so a small shell answers while the
+     * background queue is large; {@code priority_builds} counts them.
+     */
+    private final java.util.HashSet<Key> priority = new java.util.HashSet<>();
     /** Sum of {@link Entry#bytes} over {@code built}; maintained by {@link #put}/{@link #evict}. */
     private long builtBytes;
 
@@ -110,7 +119,7 @@ public final class WorldQueryStore {
     static final class Entry {
         final CoarseCube cube;
         final String[] targets;
-        final long builtTick;
+        long builtTick;
         /** Cached total mask bytes of the cube, computed once at build. */
         final long bytes;
         boolean dirty;
@@ -239,7 +248,7 @@ public final class WorldQueryStore {
         if (k.equals(inProgressKey)) return null; // cut off mid-build: not whole yet
         Entry e = built.get(k);
         if (e == null) {
-            queue(k, targets);
+            queue(k, targets, REQ_WALK);
             return null;
         }
         if (e.dirty) {
@@ -247,7 +256,7 @@ public final class WorldQueryStore {
             // the shell pending (the old mask is not an answer, see #pending).
             e.dirty = false;
             e.rebuildPending = true;
-            queue(k, e.targets);
+            queue(k, e.targets, REQ_DIRTY);
             return null;
         }
         if (e.staleUnknown) {
@@ -266,11 +275,11 @@ public final class WorldQueryStore {
             return null;
         }
         if (!covers(e, targets)) {
-            queue(k, union(e.targets, targets));
+            queue(k, union(e.targets, targets), REQ_WALK);
             return null;
         }
         if (!fresh(e, clock.tick())) {
-            queue(k, e.targets);   // stale-while-revalidate: the mask below still answers
+            queue(k, e.targets, REQ_REVERIFY);   // stale-while-revalidate: the mask below still answers
         }
         return e.cube;
     }
@@ -287,6 +296,9 @@ public final class WorldQueryStore {
         String[] queuedTargets = queued.get(k);
         Entry e = built.get(k);
         if (e == null) return queuedTargets != null; // never built: waiting for the first build
+        // A stale (past its re-verify stamp) built cube keeps answering from its
+        // mask (stale-while-revalidate, see cube()): it is not pending, and a
+        // probe never re-queues it (the walk does, through the server thread).
         if (e.dirty || e.rebuildPending) return queuedTargets != null && containsAll(queuedTargets, e.targets);
         if (e.staleUnknown || e.cube.hasUnknownColumns()) return true; // unknown column: saved data not in the mask yet
         if (queuedTargets != null && !covers(e, queuedTargets)) return true; // new targets: not built for them yet
@@ -294,6 +306,15 @@ public final class WorldQueryStore {
     }
 
     private void queue(Key k, String[] targets) {
+        queue(k, targets, REQ_WALK);
+    }
+
+    private void queue(Key k, String[] targets, String reason) {
+        // §12d.1 accounting: only a queue() on an already-built cube is a
+        // re-queue (cubes_requeued); a first build is counted as
+        // cubes_first_built in put().
+        if (built.containsKey(k)) countRequeue(reason);
+        if (REQ_WALK.equals(reason)) priority.add(k);
         String[] existing = queued.get(k);
         if (existing == null) {
             queued.put(k, targets.clone());
@@ -534,14 +555,39 @@ public final class WorldQueryStore {
      * Apply the queue/pending requests the walk returned, on the server
      * thread in the caller's own turn (design §11 part 1): for each requested
      * key, queue it for the requested targets (the union) through the live
-     * store. The walk itself never mutated the store.
+     * store. The walk itself never mutated the store. Returns the keys that
+     * needed no work (already built, healthy and covering the targets) so the
+     * caller can drop them from the walk's request map.
      */
-    public void applyQueueRequests(Map<Key, String[]> requests) {
-        if (requests == null || requests.isEmpty()) return;
+    public List<Key> applyQueueRequests(Map<Key, String[]> requests) {
+        List<Key> skipped = new ArrayList<>();
+        if (requests == null || requests.isEmpty()) return skipped;
         boolean changed = false;
         for (Map.Entry<Key, String[]> r : requests.entrySet()) {
             Key k = r.getKey();
             if (!k.dimension().equals(dimension)) continue;
+            // Run 8 §12d.1 (task 8.5): a cube already built (any age, inside
+            // or past REVERIFY_TICKS) with no dirty flag, no rebuild pending,
+            // no unknown columns and covering the requested targets is not
+            // re-added; the caller prunes it from the walk's request map. A
+            // stale cube is still served from its mask (stale-while-revalidate,
+            // cube() :281-283): the fine layer is read live, so a stale mask
+            // can only miss a candidate, never report a false hit — a walk
+            // request for it is a no-op, not a rebuild. (A live walk that
+            // re-queued a cube it had itself just had built, once the cube
+            // passed REVERIFY_TICKS while the walk waited on fine reads,
+            // rebuilt it again: run 8 re-verify churn.)
+            Entry b = built.get(k);
+            if (b != null && !b.dirty && !b.rebuildPending && !b.staleUnknown
+                    && !b.cube.hasUnknownColumns() && containsAll(b.targets, r.getValue())) {
+                skipped.add(k);
+                continue;
+            }
+            priority.add(k);
+            // §12d.3: only a queue() on an already-built cube counts as a
+            // re-queue; an absent cube here is a first build. A dirty cube is
+            // counted under REQ_DIRTY.
+            if (b != null) countRequeue(b.dirty || b.rebuildPending ? REQ_DIRTY : REQ_WALK);
             String[] existing = queued.get(k);
             if (existing == null) {
                 queued.put(k, r.getValue().clone());
@@ -552,6 +598,7 @@ public final class WorldQueryStore {
             }
         }
         if (changed) publish();
+        return skipped;
     }
 
     /** The last published counters; safe to call from any thread. */
@@ -587,27 +634,68 @@ public final class WorldQueryStore {
             if (done) builtNow++;
             else { publish(); return builtNow; }
         }
-        Iterator<Map.Entry<Key, String[]>> it = queued.entrySet().iterator();
-        while (it.hasNext()) {
-            if (ticker.nanoTime() - start >= budgetNs) break;
-            Map.Entry<Key, String[]> en = it.next();
-            Key k = en.getKey();
-            if (!k.dimension().equals(dimension)) { it.remove(); continue; }
-            String[] targets = en.getValue();
-            if (stepper != null) {
-                it.remove();
-                inProgressKey = k;
-                inProgressCube = CoarseCube.create(k.cx(), k.cy(), k.cz(), targets);
-                inProgressTargets = targets;
-                long remaining = budgetNs - (ticker.nanoTime() - start);
-                if (continueInProgress(Math.max(0, remaining))) builtNow++;
-                else break; // the slice ended inside the budget: continue next tick
+        // 2. Priority keys first (run 8 §12d.1, task 8.4): a pending query's
+        //    shell builds before the background queue. Snapshot the priority
+        //    keys present in queued (bounded by the shell cube count).
+        java.util.ArrayList<Key> prioOrder = priority.isEmpty() ? null : new java.util.ArrayList<>();
+        if (prioOrder != null) {
+            for (Map.Entry<Key, String[]> en : queued.entrySet()) {
+                if (priority.contains(en.getKey())) prioOrder.add(en.getKey());
+            }
+        }
+        int pi = 0;
+        // Two passes: pass 0 = priority keys (if any), pass 1 = the rest.
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 0 && prioOrder == null) continue;
+            if (pass == 1) {
+                // Background pass: skip keys already visited in the priority pass.
+                Iterator<Map.Entry<Key, String[]>> it = queued.entrySet().iterator();
+                while (it.hasNext()) {
+                    if (ticker.nanoTime() - start >= budgetNs) break;
+                    Map.Entry<Key, String[]> en = it.next();
+                    Key k = en.getKey();
+                    if (pass == 1 && wasPriority(prioOrder, k)) continue;
+                    if (!k.dimension().equals(dimension)) { it.remove(); priority.remove(k); continue; }
+                    String[] targets = en.getValue();
+                    if (stepper != null) {
+                        it.remove(); priority.remove(k);
+                        inProgressKey = k;
+                        inProgressCube = CoarseCube.create(k.cx(), k.cy(), k.cz(), targets);
+                        inProgressTargets = targets;
+                        long remaining = budgetNs - (ticker.nanoTime() - start);
+                        if (continueInProgress(Math.max(0, remaining))) builtNow++;
+                        else break;
+                    } else {
+                        it.remove(); priority.remove(k);
+                        CoarseCube c = CoarseCube.create(k.cx(), k.cy(), k.cz(), targets);
+                        builder.build(c);
+                        put(k, new Entry(c, targets, clock.tick()));
+                        builtNow++;
+                    }
+                }
             } else {
-                it.remove();
-                CoarseCube c = CoarseCube.create(k.cx(), k.cy(), k.cz(), targets);
-                builder.build(c);
-                put(k, new Entry(c, targets, clock.tick()));
-                builtNow++;
+                while (pi < prioOrder.size()) {
+                    if (ticker.nanoTime() - start >= budgetNs) break;
+                    Key k = prioOrder.get(pi++);
+                    String[] targets = queued.get(k);
+                    if (targets == null) { priority.remove(k); continue; }
+                    if (!k.dimension().equals(dimension)) { queued.remove(k); priority.remove(k); continue; }
+                    queued.remove(k); priority.remove(k);
+                    priorityBuildCount++;
+                    if (stepper != null) {
+                        inProgressKey = k;
+                        inProgressCube = CoarseCube.create(k.cx(), k.cy(), k.cz(), targets);
+                        inProgressTargets = targets;
+                        long remaining = budgetNs - (ticker.nanoTime() - start);
+                        if (continueInProgress(Math.max(0, remaining))) builtNow++;
+                        else break;
+                    } else {
+                        CoarseCube c = CoarseCube.create(k.cx(), k.cy(), k.cz(), targets);
+                        builder.build(c);
+                        put(k, new Entry(c, targets, clock.tick()));
+                        builtNow++;
+                    }
+                }
             }
         }
         publish();
@@ -615,6 +703,12 @@ public final class WorldQueryStore {
     }
 
     /** One slice on the in-progress cube; true when it is now whole (and stored). */
+    private static boolean wasPriority(java.util.ArrayList<Key> prioOrder, Key k) {
+        if (prioOrder == null) return false;
+        for (Key p : prioOrder) if (p.equals(k)) return true;
+        return false;
+    }
+
     private boolean continueInProgress(long budgetNs) {
         boolean done = stepper.step(inProgressCube, budgetNs);
         if (done) {
@@ -637,6 +731,49 @@ public final class WorldQueryStore {
     public interface GhostSource {
         /** Drain the reads that landed: chunk column keys ({@code (chunkX, chunkZ)} pairs). */
         int[] drainLanded();
+        /**
+         * Drain columns that settled UNREADABLE at the read cap (design
+         * §12d.3, task 8.2): same {@code (chunkX, chunkZ)} pairs; the drain
+         * re-queues each holding cube once so it rebuilds and carries the
+         * unreadable count. Default empty: sources without a settle state
+         * need nothing.
+         */
+        default int[] drainSettled() { return new int[0]; }
+    }
+
+    /**
+     * Re-queue every built cube holding an unreadable-settled column once
+     * (design §12d.3, task 8.2): the cube rebuilds, its unreadable column is
+     * marked settled (not unknown), and it is no longer pending. Bounded slice
+     * mirroring {@link #requeueUnknownSliced}; {@code settled[2i]} is chunkX,
+     * {@code settled[2i+1]} chunkZ. Returns the cubes touched.
+     */
+    public int requeueSettledSliced(int[] settled, long budgetNs) {
+        if (settled == null || settled.length < 2) return 0;
+        long start = System.nanoTime();
+        int cols = settled.length / 2;
+        boolean changed = false;
+        int touched = 0;
+        outer:
+        for (int i = 0; i < cols; i++) {
+            int lx = settled[i * 2];
+            int lz = settled[i * 2 + 1];
+            int ccx = lx >> 2, ccz = lz >> 2;
+            for (int cy = 0; cy < ShellGeometry.Y_CUBES; cy++) {
+                Key k = Key.of(dimension, ccx, cy, ccz);
+                Entry e = built.get(k);
+                if (e != null && (e.staleUnknown || e.cube.hasUnknownColumns())
+                        && holdsLanded(k, e.cube, new int[]{lx, lz})) {
+                    e.staleUnknown = true;
+                    queue(k, e.targets, REQ_UNKNOWN_LANDED);
+                    changed = true;
+                    touched++;
+                }
+            }
+            if (budgetNs != Long.MAX_VALUE && System.nanoTime() - start >= budgetNs) break;
+        }
+        if (changed) publish();
+        return touched;
     }
 
     /**
@@ -710,7 +847,7 @@ public final class WorldQueryStore {
                 if (e != null && !e.staleUnknown && e.cube.hasUnknownColumns()
                         && holdsLanded(k, e.cube, new int[]{lx, lz})) {
                     e.staleUnknown = true;
-                    queue(k, e.targets);
+                    queue(k, e.targets, REQ_UNKNOWN_LANDED);
                     changed = true;
                     touched++;
                 }
@@ -746,7 +883,7 @@ public final class WorldQueryStore {
                 inProgressCube = null;
                 inProgressTargets = null;
                 if (stepper != null) stepper.restart(old);
-                queue(k, targets);
+                queue(k, targets, REQ_UNKNOWN_LANDED);
                 changed = true;
                 touched++;
             }
@@ -766,6 +903,47 @@ public final class WorldQueryStore {
         return drainCursor.landed != null;
     }
 
+    // ── Run 8 §12d.1/§12d.3 accounting (task 8.3): who re-queued a cube ──
+    // Counted per reason at the single {@link #queue(Key,String,String)}
+    // entry point the spec names: dirty (:250 + applyQueueRequests dirty),
+    // walk-requested (cube() fresh-requeue :242, covers/re-verify :269/:273,
+    // applyQueueRequests :539, sweep :749), unknown-landed (:713),
+    // re-verify (:273). firstBuilt counts the first build of a key.
+    private final java.util.Map<String, Integer> requeueCounts = new java.util.LinkedHashMap<>();
+    private int firstBuiltCount;
+    private int priorityBuildCount;
+
+    public static final String REQ_DIRTY = "dirty";
+    public static final String REQ_WALK = "walk-requested";
+    public static final String REQ_UNKNOWN_LANDED = "unknown-landed";
+    public static final String REQ_REVERIFY = "re-verify";
+
+    private void countRequeue(String reason) {
+        requeueCounts.merge(reason, 1, Integer::sum);
+    }
+
+    /** Drain and reset this store's requeue-reason counters (service accounting, task 8.3). */
+    public java.util.Map<String, Integer> drainRequeueCounts() {
+        if (requeueCounts.isEmpty()) return java.util.Collections.emptyMap();
+        java.util.Map<String, Integer> out = new java.util.LinkedHashMap<>(requeueCounts);
+        requeueCounts.clear();
+        return out;
+    }
+
+    /** Drain and reset the count of keys built for the first time in this store. */
+    public int drainFirstBuiltCount() {
+        int n = firstBuiltCount;
+        firstBuiltCount = 0;
+        return n;
+    }
+
+    /** Drain and reset the count of priority builds (a pending query's shell built ahead). */
+    public int drainPriorityBuildCount() {
+        int n = priorityBuildCount;
+        priorityBuildCount = 0;
+        return n;
+    }
+
     private boolean holdsLanded(Key k, CoarseCube cube, int[] landed) {
         holdsLandedCalls++;
         for (int i = 0; i + 1 < landed.length; i += 2) {
@@ -777,8 +955,17 @@ public final class WorldQueryStore {
         return false;
     }
 
+    /** Test seam: mark the built cube (and its current mask) past its re-verify stamp, so a stale cube can be posed without ticking the clock. */
+    void ageBuiltForTest(int cx, int cy, int cz) {
+        Key k = Key.of(dimension, cx, cy, cz);
+        Entry e = built.get(k);
+        if (e == null) throw new IllegalStateException("no built cube at " + cx + "," + cy + "," + cz);
+        e.builtTick = clock.tick() - REVERIFY_TICKS - 1000;
+    }
+
     private void put(Key k, Entry e) {
         Entry old = built.put(k, e);
+        if (old == null) firstBuiltCount++;
         if (old != null) builtBytes -= old.bytes;
         e.staleUnknown = false; // a fresh build replaces any stale-unknown state
         builtBytes += e.bytes;

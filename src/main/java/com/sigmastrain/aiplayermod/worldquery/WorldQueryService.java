@@ -65,6 +65,20 @@ public final class WorldQueryService {
     private final QueryEngine.FineReadQueue fineQueue = new QueryEngine.FineReadQueue();
 
     /**
+     * Ticks observed by this service: the tick clock the errored-column retry
+     * sweep reads (design §12d.3, task 8.2). Starts at 0 and increments once
+     * per {@code tickUnguarded}; a test driving the sweep advances it via
+     * {@link #tickUnguarded} calls or {@link #tickClockNow()}.
+     */
+    private long tickCount;
+
+    /** Current tick-clock value for the column retry sweep (test seam). */
+    long tickClockNow() { return tickCount; }
+
+    /** Advance the test tick clock without a full tick (test seam for the retry sweep). */
+    void advanceTickClockForTest(long ticks) { tickCount += ticks; }
+
+    /**
      * Walks started off the server thread (route and direct paths) and still
      * running: the tick hands their recorded cube requests back to the store
      * on the server thread while they run (task 6.4), and drops them when
@@ -151,6 +165,12 @@ public final class WorldQueryService {
     private long accOtherNs;
     private int accPendingUnknown;
     private int accGhostInFlight;
+    // Run 8 §12d.1/§12d.3 (task 8.3): requeue reasons, first builds, shell-
+    // priority builds and column read errors/settled-unreadable in the window.
+    private final java.util.Map<String, Integer> accCubesRequeued = new java.util.LinkedHashMap<>();
+    private int accFirstBuilt;
+    private int accPriorityBuilds;
+    private int accUnreadable;
 
     /** One accounting line's numbers; the sink is the logger in production and a test recorder in tests. */
     static final class Accounting {
@@ -169,6 +189,13 @@ public final class WorldQueryService {
         long otherNs;
         int pendingUnknown;
         int ghostInFlight;
+        // Run 8 §12d.3 (task 8.3): requeue by reason, first builds, priority
+        // builds, read errors, and settled-unreadable columns.
+        java.util.Map<String, Integer> cubesRequeued = new java.util.LinkedHashMap<>();
+        int cubesFirstBuilt;
+        int priorityBuilds;
+        int columnReadErrors;
+        int unreadable;
     }
 
     private final java.util.List<Accounting> accountingLog = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -283,12 +310,18 @@ public final class WorldQueryService {
                 a.otherNs = accOtherNs;
                 a.pendingUnknown = pendingUnknownTotal();
                 a.ghostInFlight = ghostInFlightTotal();
+                a.cubesRequeued = drainRequeueTotals();
+                a.cubesFirstBuilt = drainFirstBuiltTotal();
+                a.priorityBuilds = drainPriorityBuildTotal();
+                a.columnReadErrors = columnReadErrorTotal();
+                a.unreadable = unreadableColumnTotal();
                 accountingLog.add(a);
-                LOGGER.info("world_query tick accounting: active_ticks={} avg_ms={} max_ms={} drain_ms={} build_ms={} live_ms={} query_ms={} walk_ms={} other_ms={} cubes_built={} columns_read={} pending={} pending_unknown={} ghost_in_flight={}",
+                LOGGER.info("world_query tick accounting: active_ticks={} avg_ms={} max_ms={} drain_ms={} build_ms={} live_ms={} query_ms={} walk_ms={} other_ms={} cubes_built={} columns_read={} pending={} pending_unknown={} ghost_in_flight={} cubes_requeued={} cubes_first_built={} priority_builds={} column_read_errors={} unreadable={}",
                         a.activeTicks, a.avgNs / 1_000_000.0, a.maxNs / 1_000_000.0,
                         a.drainNs / 1_000_000.0, a.buildNs / 1_000_000.0, a.liveNs / 1_000_000.0,
                         a.queryNs / 1_000_000.0, a.walkNs / 1_000_000.0, a.otherNs / 1_000_000.0,
-                        a.cubesBuilt, a.columnsRead, a.pending, a.pendingUnknown, a.ghostInFlight);
+                        a.cubesBuilt, a.columnsRead, a.pending, a.pendingUnknown, a.ghostInFlight,
+                        a.cubesRequeued, a.cubesFirstBuilt, a.priorityBuilds, a.columnReadErrors, a.unreadable);
                 if (accountingLog.size() > 64) accountingLog.remove(0);
             }
             accWindowStart = nowNs;
@@ -322,6 +355,45 @@ public final class WorldQueryService {
 
     /** Ghost reads actually in flight on the IO worker (test seam; the line reports {@link #ghostInFlightTotal}). */
     static int ghostInFlightOf(GhostSource.ColumnStore cs) { return cs.inFlightTotal(); }
+
+    // ── Run 8 §12d.3 accounting totals (task 8.3) ──
+
+    /** Re-queues in this window by reason, summed across stores and drained. */
+    private java.util.Map<String, Integer> drainRequeueTotals() {
+        java.util.Map<String, Integer> out = new java.util.LinkedHashMap<>();
+        for (WorldQueryStore s : stores.values()) {
+            for (java.util.Map.Entry<String, Integer> e : s.drainRequeueCounts().entrySet()) {
+                out.merge(e.getKey(), e.getValue(), Integer::sum);
+            }
+        }
+        return out;
+    }
+
+    private int drainFirstBuiltTotal() {
+        int n = 0;
+        for (WorldQueryStore s : stores.values()) n += s.drainFirstBuiltCount();
+        return n;
+    }
+
+    private int drainPriorityBuildTotal() {
+        int n = 0;
+        for (WorldQueryStore s : stores.values()) n += s.drainPriorityBuildCount();
+        return n;
+    }
+
+    /** Saved-read errors seen since the last window, all column stores (count of failed reads). */
+    private int columnReadErrorTotal() {
+        int n = 0;
+        for (GhostSource.ColumnStore cs : columnStores.values()) n += cs.drainReadErrorCount();
+        return n;
+    }
+
+    /** Columns settled UNREADABLE (read cap reached), all column stores, current count. */
+    private int unreadableColumnTotal() {
+        int n = 0;
+        for (GhostSource.ColumnStore cs : columnStores.values()) n += cs.unreadableTotal();
+        return n;
+    }
 
 
     /** Per-dimension ghost column stores (saved-NBT reads, task 3.2). */
@@ -847,6 +919,12 @@ public final class WorldQueryService {
             cube.markNeverGenerated(row * CoarseCube.COLUMNS + col, wx0, wz0);
             return false;
         }
+        if (st.status() == GhostSource.Status.UNREADABLE) {
+            // Settled after MAX_COLUMN_READ_ATTEMPTS: finished, counted unreadable,
+            // never re-requested; the shell can finish and answer with the count.
+            cube.markUnreadableColumn(row * CoarseCube.COLUMNS + col, wx0, wz0);
+            return false;
+        }
         cube.markUnknownColumn(row * CoarseCube.COLUMNS + col, wx0, wz0);
         return false;
     }
@@ -966,8 +1044,14 @@ public final class WorldQueryService {
             cube.markNeverGenerated(row * CoarseCube.COLUMNS + col, wx0, wz0);
             return;
         }
-        // An error status (unreadable/malformed) is treated as unknown: the read
-        // stays pending forever, never created.
+        if (st.status() == GhostSource.Status.UNREADABLE) {
+            // Settled after MAX_COLUMN_READ_ATTEMPTS: finished, counted per shell
+            // as unreadable, never re-requested; nothing is created for it.
+            cube.markUnreadableColumn(row * CoarseCube.COLUMNS + col, wx0, wz0);
+            return;
+        }
+        // A read still open (or not yet requested) is unknown: the cube stays
+        // pending for it and the read is re-issued by the tick sweep.
         cube.markUnknownColumn(row * CoarseCube.COLUMNS + col, wx0, wz0);
     }
 
@@ -1066,6 +1150,7 @@ public final class WorldQueryService {
      * end of the tick) without a {@code MinecraftServer}/{@code ServerLevel}.
      */
     public void tickUnguarded(java.util.function.Predicate<net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>> hasLevel) {
+        tickCount++;
         // The shared fine-read queue (design §12b) is drained on the tick for
         // every store and every query together under ONE shared per-tick
         // budget: a fine read the budget did not reach stays queued for the
@@ -1074,7 +1159,10 @@ public final class WorldQueryService {
         // server-thread work that must be answered.
         long fineStart = System.nanoTime();
         int fineDrained = fineQueue.drain((long) (FINE_READ_MS_PER_TICK * 1_000_000.0));
-        long fineNs = System.nanoTime() - fineStart;
+        // query_ms is the drained fine-read work only: an empty drain's call
+        // overhead is not fine-read work, so a tick that drained no task
+        // reports fineNs 0 (and is not made "active" by the clock's overhead).
+        long fineNs = fineDrained > 0 ? System.nanoTime() - fineStart : 0L;
         // Task 7.2: dirty/unload events from any thread are applied here, on
         // the server thread, before the drain/rebuild and build slices. The
         // event handlers never touch a store (the live maps have one owner).
@@ -1116,7 +1204,14 @@ public final class WorldQueryService {
             GhostSource.ColumnStore colStore = columnStores.get(e.getKey());
             if (colStore != null) {
                 long d0 = System.nanoTime();
+                // Task 8.2 / design §12d.3 (reviewer B1): the errored-column
+                // retry is tick-driven — re-issue due reads with or without a
+                // walk alive, and settle columns that reached the read cap
+                // UNREADABLE. Runs every tick before the drain.
+                colStore.tickRetry(tickClockNow());
                 store.requeueUnknownSliced(colStore, (long) (DRAIN_MS_PER_TICK * 1_000_000.0));
+                store.requeueSettledSliced(colStore.drainSettled(),
+                        (long) (DRAIN_MS_PER_TICK * 1_000_000.0));
                 drainNs += System.nanoTime() - d0;
             }
             // A cube cut off mid-slice lives in inProgressKey, not in the
@@ -1169,6 +1264,9 @@ public final class WorldQueryService {
             }
         }
     }
+
+    /** Test seam: the active off-thread walk map size. */
+    int activeWalksForTest() { return activeWalks.size(); }
 
     /** Test seam: a store under its dimension key, as the route/build path registers it. */
     public void putStoreForTest(String dimKey, WorldQueryStore store) { stores.put(dimKey, store); }
@@ -1335,19 +1433,20 @@ public final class WorldQueryService {
     // ---------------------------------------------------------------- query
 
     /**
-     * Direct-path time bound (design §6, spec "World Query Read Cost Is
-     * Bounded"): a behaviour calling the query from the tick thread gets at
-     * most this long; past it the call ends without an answer and the
-     * behaviour runs its scan fallback. The HTTP route uses its own 400 ms
-     * cap.
+     * Direct-path bound (design §12b, task 8.7): a behaviour query's walk (the
+     * server-thread path counts its wait toward this bound; the off-thread
+     * direct walk carries it as its walk bound) ends cut-off after at most
+     * this long and runs its scan fallback. The HTTP route carries its own
+     * bound, {@link #ROUTE_BOUND_MS}.
      */
     public static final long DIRECT_BOUND_MS = 50;
 
     /**
-     * The HTTP route's hard cap (spec "The 400 ms cap is enforced"): the route
-     * waits at most this long for the server thread — the route's own bound,
-     * not the 50 ms direct-path bound. Past it the route answers the documented
-     * 503 (naming timeout_ms 400), never a partial 200.
+     * The HTTP route's walk bound (design §12b, task 8.7): the off-thread walk
+     * ends cut-off after at most this long; the walk bound, not the 50 ms
+     * direct-path bound. It equals the configured handler await
+     * ({@code HttpApiServer.WORLD_QUERY_CAP_MS}), so a walk that could not
+     * finish by the await is already cut off when the handler gives up.
      */
     public static final long ROUTE_BOUND_MS = 400;
 
@@ -1448,12 +1547,15 @@ public final class WorldQueryService {
     public QueryEngine.Walk startStoreOffThread(WorldQueryStore store, CoarseQuery.FineMatch fine,
                                          int originX, int originZ, int radius, String[] targets,
                                          long boundMs, CoarseQuery.Ticker ticker) {
-        // No per-walk time bound: a walk waits on tick-drained fine reads, so
-        // the route's configured handler await (or the direct caller's scan
-        // fallback) is the only bound (design §12b). The walk completes when
-        // it finishes and the caller decides from its future.
+        // Run 8 §12d.2 (task 8.7): the walk carries its caller's bound, not 0.
+        // A bound-0 walk never ended (run-8 churn: an alive walk re-applied
+        // its request map forever). The caller passes its configured await:
+        // ROUTE_BOUND_MS for the route, DIRECT_BOUND_MS for the direct path.
+        // Once spent the walk stops and completes cut-off; it leaves
+        // activeWalks (it is no longer running) and applies no more requests.
+        long walkBoundMs = boundMs > 0 ? boundMs : ROUTE_BOUND_MS;
         QueryEngine.Walk walk = QueryEngine.start(store, fineQueue, fine, originX, originZ, radius, targets,
-                0L, ticker);
+                walkBoundMs, ticker);
         activeWalks.put(walk, store);
         return walk;
     }
@@ -1479,6 +1581,9 @@ public final class WorldQueryService {
 
         /** Whether the answer is ready (the walk finished). Never blocks. */
         public boolean isDone() { return walk.future().isDone(); }
+
+        /** Test seam: requests still owed by this walk. */
+        int reqsSizeForTest() { return walk.reqsSizeForTest(); }
 
         /**
          * The answer when the walk finished, else null (still in-progress: the
@@ -1547,7 +1652,7 @@ public final class WorldQueryService {
         QueryEngine.Outcome out = null;
         try {
             out = QueryEngine.run(store, fine, originX, originZ, radius, targets,
-                    boundMsFor(false, resolvedBoundMs), ticker, reqs -> store.applyQueueRequests(reqs));
+                    boundMsFor(false, resolvedBoundMs), ticker, store::applyQueueRequests);
             return out;
         } finally {
             lastQueryInProgress = out != null && out.answer() == null && out.inProgress();
