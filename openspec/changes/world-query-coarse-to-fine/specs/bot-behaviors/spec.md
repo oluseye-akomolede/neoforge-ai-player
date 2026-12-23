@@ -292,14 +292,14 @@ unload event that arrives on any other thread — a block break fired on a
 region-engine worker, a chunk load/unload event fired on a chunk-worker
 thread, a level unload — MUST only enqueue a request into a thread-safe
 queue, drained by the tick on the server thread before its drain/rebuild
-and build slices. A store `get` (the `built` map is access-ordered, so
-every `get` is structural) MUST NOT race any other thread's `publish()`
-iteration over `built`. The snapshot and clock reads are taken on the
+and build slices. A store `get` (the `built` map is insertion-ordered, `accessOrder`
+false, so a `get` is not a structural change and eviction is FIFO) MUST NOT
+race any other thread's `publish()` iteration over `built`. The snapshot and clock reads are taken on the
 calling (server) thread before the walk worker starts; the worker reads only
 the values captured from them, and `dimension()` (its final field).
 
 The tick's measured elapsed MUST start at `fineStart` (the whole tick body,
-pinned to `tickUnguarded` from `WorldQueryService.java:1043`);
+pinned to `tickUnguarded` from `WorldQueryService.java:1068`, `fineStart` at `:1075`);
 the per-tick fine-read drain time (`fineNs`) MUST be added to `query_ms` on
 every tick (not only when no store is registered), including ticks with no
 built cubes, and the window identity
@@ -321,7 +321,7 @@ fine-read work only.
 
 - **WHEN** a tick with a registered store drains one or more queued
   fine-read tasks from the shared fine-read queue (`WorldQueryService.fineQueue.drain`
-  at `:1044`, reached only after the `stores.isEmpty()` early return)
+  at `:1076`, reached only after the `stores.isEmpty()` early return)
 - **THEN** the tick's measured elapsed starts at `fineStart`, the fine-read
   drain's elapsed time (`fineNs`) is added to `query_ms` for that tick, the
   tick counts as active even if it built no cubes, and the window identity

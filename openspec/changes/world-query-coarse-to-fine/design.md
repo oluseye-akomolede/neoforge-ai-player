@@ -63,7 +63,7 @@ ladder 32, 64, 128, 256, 512 and the supplied radius when it is not on the
 ladder; a start radius at or above 512 walks the ladder up from 32, e.g. 512
 → 32, 64, 128, 256, 512, 1024 → 32, 64, 128, 256, 512, 1024). **One call answers the whole
 extent** — every shell of it, not the first 64 block square. No world-wide
-index is built; a chunk is built once and kept while loaded (bounded LRU,
+index is built; a chunk is built once and kept while loaded (bounded FIFO,
 §2).
 
 ## 4. Freshness
@@ -611,8 +611,8 @@ ever answers (`nearest: null`, `pending: true`), and `query_ms`/`walk_ms`
 stay 0. Server-thread query cost stayed 1-3 ms per request (the run-6
 goal holds).
 
-**Root cause**: `built` is an access-ordered `LinkedHashMap`
-(`new LinkedHashMap<>(256, 0.75f, true)`), so `built.get(k)` is a
+**Root cause**: `built` was an access-ordered `LinkedHashMap`
+(`new LinkedHashMap<>(256, 0.75f, true)` at `dc2e790`), so `built.get(k)` is a
 structural modification (`afterNodeAccess`). `markDirty` /
 `markColumnDirty` do `built.get(k)`, and they are called from `onBlockChange`
 / `onChunkChange`, which are event listeners: `BlockEvent.BreakEvent` is
@@ -628,8 +628,8 @@ is touched only by the server (tick) thread. `onBlockChange`/`onChunkChange`
 no longer call the store from whatever thread the event arrives on: they
 enqueue a dirty request into a thread-safe queue on the service, drained at
 the start of `tickUnguarded` on the server thread before the drain/rebuild
-and build slices. `onLevelUnload` also defers `s.clear()` to the tick thread
-(the store is removed from `stores` immediately). The published snapshot
+and build slices. `onLevelUnload` also defers the store's removal from
+`stores` and its `s.clear()` to the tick thread (`drainStoreEvents`). The published snapshot
 (`maskSnapshot()`) and the clock read are taken on the calling (server)
 thread before the walk worker starts; the worker itself reads only the
 values captured from them, and `dimension()` is read on the worker (its
@@ -644,7 +644,7 @@ parameter and only `stores.isEmpty()` passed `fineNs` to
 threw.
 
 **The tick's measured elapsed starts at `fineStart`** (the whole tick body,
-pinned to `tickUnguarded` from `WorldQueryService.java:1043`: fine drain +
+pinned to `tickUnguarded` from `WorldQueryService.java:1068`, `fineStart` at `:1075`: fine drain +
 walk request hand-back + drain/rebuild + build). `query_ms` is
 the drained fine-read work only — the same definition as task 6.5 — and on
 every tick `query = fineNs ≤ elapsed`. `recordTickAccounting` gets `fineNs`,

@@ -83,8 +83,8 @@ public final class WorldQueryService {
 
     /**
      * Dirty and unload requests from any thread (region-engine block breaks,
-     * chunk/level events). The live store maps are access-ordered and touched
-     * only on the tick thread, so an event handler off that thread never
+     * chunk/level events). The live store maps (`built` is insertion-ordered) are
+     * touched only on the tick thread, so an event handler off that thread never
      * touches a store: it enqueues here and the tick drains it on the server
      * thread before its drain/rebuild and build slices (design §12c).
      */
