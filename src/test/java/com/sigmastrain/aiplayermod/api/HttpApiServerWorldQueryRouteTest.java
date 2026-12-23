@@ -196,6 +196,60 @@ class HttpApiServerWorldQueryRouteTest {
         assertTrue(tookMs < 1_500, "the 400 ms cap expires at 400 ms, took " + tookMs + " ms");
     }
 
+    // ── task 6.6: the server thread does not block on a route query ──────────
+
+    /**
+     * Task 6.6 (design §12b): the route's server.execute task only issues the
+     * walk and returns at once, even against a slow fine read; the walk's
+     * future stays unresolved until a tick drains the fine read, and the
+     * handler's await is the only wait. Failing-first: a server-thread wait
+     * restored in the issue task reddens the timing assertion.
+     */
+    @Test
+    void the_route_issue_task_returns_without_waiting_on_a_slow_walk() throws Exception {
+        var world = new com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.FakeWorld();
+        world.put(3, 70, 0, com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK);
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var store = new com.sigmastrain.aiplayermod.worldquery.WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        com.sigmastrain.aiplayermod.worldquery.CoarseQuery.runMatched(0, 0, 32,
+                new String[]{com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK},
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> false, store::pending);
+        for (int i = 0; i < 200 && store.hasPending(); i++) store.tickBuild(60_000);
+        var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
+        svc.clearForTest();
+        svc.putStoreForTest("minecraft:overworld", store);
+        var firstRead = new java.util.concurrent.atomic.AtomicBoolean(true);
+        com.sigmastrain.aiplayermod.worldquery.CoarseQuery.FineMatch slowFine = (x, y, z, t) -> {
+            if (firstRead.getAndSet(false)) {
+                // one slow fine read (40 ms): if the issue task or the tick waited for the walk this shows;
+                // the rest of the cell's fine reads are cheap.
+                long until = System.nanoTime() + 40_000_000L;
+                while (System.nanoTime() < until) { Thread.onSpinWait(); }
+            }
+            return com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK.equals(world.fineAt(x, y, z));
+        };
+        HttpApiServer srv = server();
+        long t0 = System.nanoTime();
+        HttpApiServer.Issued issued = srv.issueWalkFor(svc, store, slowFine, 32, 0, 0,
+                new String[]{com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK});
+        long issueMs = (System.nanoTime() - t0) / 1_000_000L;
+        assertTrue(issueMs < 20, "the route's server-thread issue task returns at once (" + issueMs + " ms)");
+        assertNotNull(issued.walk(), "the walk was issued");
+        assertFalse(issued.walk().future().isDone(), "the walk is unresolved until a tick drains its fine read");
+        // A tick on the server thread drains the fine read under the shared budget.
+        long deadline = System.nanoTime() + 3_000_000_000L;
+        while (!issued.walk().future().isDone() && System.nanoTime() < deadline) {
+            svc.tickUnguarded(k -> true);
+            Thread.sleep(0, 200_000);
+        }
+        assertTrue(issued.walk().future().isDone(), "the walk completes after the tick drained the fine read");
+        assertNotNull(issued.walk().future().get(0, java.util.concurrent.TimeUnit.MILLISECONDS).answer(),
+                "with the fine read answered the walk carries the OAK hit");
+        svc.clearForTest();
+    }
+
     // ── B1: the cap through the production handler + BoundedHandler is a 503 ─
 
     /** A handler that expires the bound the way the route's cap does. */

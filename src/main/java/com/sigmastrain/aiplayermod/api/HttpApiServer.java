@@ -2382,15 +2382,35 @@ public class HttpApiServer {
             sendJson(exchange, 404, Map.of("error", "Unknown dimension: " + dimension));
             return;
         }
-        var future = queryFuture(server, level, requestedRadius, ox, oz, targets);
-        var opt = worldQueryJoin(future);
-        var answer = opt == null ? null : opt.orElse(null);
-        if (answer == null) {
-            // The server thread's bound ended the walk: no partial answer, 503.
-            // Name the reason: "in_progress" when a deferred live read was
-            // still pending at expiry, else "cut_off" (design §11).
-            boolean inProgress = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
-                    .lastQueryInProgress();
+        // Task 6.2 (design §12b): the server.execute() task only ISSUES the
+        // walk and returns; the HTTP handler thread awaits the walk's future
+        // under the single configured timeout value (WORLD_QUERY_CAP_MS, the
+        // observation-route bound) and answers 200 or the documented 503.
+        var issued = issueWorldQuery(server, level, requestedRadius, ox, oz, targets);
+        var walk = issued.walk();
+        if (walk == null) {
+            throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS, issued.inProgress() ? "in_progress" : "cut_off");
+        }
+        com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer answer = null;
+        boolean expired = false;
+        try {
+            var outcome = walk.future().get(WORLD_QUERY_CAP_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            // Apply the walk's queue requests on the server thread: the
+            // handler never mutates the store, so hop it to the server thread
+            // as a tiny task and do not wait on it (fire-and-forget).
+            server.execute(() -> com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
+                    .applyWalkRequests(issued.store(), walk));
+            answer = outcome == null ? null : outcome.answer();
+        } catch (java.util.concurrent.TimeoutException te) {
+            expired = true;
+        } catch (java.util.concurrent.ExecutionException ee) {
+            expired = true;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            expired = true;
+        }
+        if (expired || answer == null) {
+            boolean inProgress = walk.expire();
             throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS, inProgress ? "in_progress" : "cut_off");
         }
         writeWorldQueryAnswer(exchange, answer);
@@ -2409,40 +2429,55 @@ public class HttpApiServer {
         return levelKey == null ? null : server.getLevel(levelKey);
     }
 
+    /** The issued world_query walk (null walk = issue failed; inProgress carries the 503 reason). */
+    record Issued(com.sigmastrain.aiplayermod.worldquery.QueryEngine.Walk walk,
+                  com.sigmastrain.aiplayermod.worldquery.WorldQueryStore store, boolean inProgress) {}
+
     /**
-     * The world_query server-thread call: runs the query on the server thread
-     * and completes the future with its (optional) answer. Package-private
-     * seam (B1 test: a stub future whose join expires the cap, or an empty
-     * answer, without a MinecraftServer).
+     * Issue the world_query walk off the server thread (task 6.2, design
+     * §12b): the {@code server.execute()} task only starts the walk on a
+     * worker over the store's published snapshot and returns — it never waits
+     * on the server thread. The HTTP handler thread awaits the walk future
+     * under the single configured timeout value. Package-private seam (the
+     * B1 test overrides it without a MinecraftServer).
      */
-    java.util.concurrent.CompletableFuture<java.util.Optional<com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer>>
-            queryFuture(net.minecraft.server.MinecraftServer server,
-                        net.minecraft.server.level.ServerLevel level,
-                        int requestedRadius, int ox, int oz, List<String> targets) {
+    Issued issueWorldQuery(net.minecraft.server.MinecraftServer server,
+                           net.minecraft.server.level.ServerLevel level,
+                           int requestedRadius, int ox, int oz, List<String> targets) {
         final int fRadius = requestedRadius;
         final int fOx = ox, fOz = oz;
         final String[] fTargets = targets.toArray(new String[0]);
-        var future = new java.util.concurrent.CompletableFuture<java.util.Optional<com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer>>();
+        var issued = new java.util.concurrent.CompletableFuture<Issued>();
         server.execute(() -> {
             try {
-                // Fan in: the call reads the built masks of the extent and
-                // queues the rest for the background builder; it never builds
-                // synchronously. The route's own bound is the 400 ms cap
-                // (route=true), not the 50 ms direct-path bound: a null answer
-                // here means the 400 ms cap itself ended the walk, so the
-                // 503 the handler raises afterwards names a true 400 ms
-                // timeout (1fe0285: the route called the 4-arg query, cut at
-                // 50 ms, and still reported "timeout_ms": 400 at ~90 ms).
-                future.complete(java.util.Optional.ofNullable(
-                        com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
-                                .query(level, fOx, fOz, fRadius, fTargets,
-                                        com.sigmastrain.aiplayermod.worldquery.WorldQueryService.ROUTE_BOUND_MS,
-                                        true)));
+                var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
+                var store = svc.storeFor(level);
+                var fine = svc.fineFor(level, fTargets);
+                issued.complete(issueWalkFor(svc, store, fine, fRadius, fOx, fOz, fTargets));
             } catch (Exception e) {
-                future.completeExceptionally(e);
+                issued.complete(new Issued(null, null, false));
             }
         });
-        return future;
+        try {
+            return issued.get(WORLD_QUERY_CAP_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            return new Issued(null, null, false);
+        }
+    }
+
+    /**
+     * The body of the route's {@code server.execute} task (task 6.2, design
+     * §12b): issue the walk off-thread and return at once — never waits the
+     * walk, never polls or spins. Package-private seam for the server-thread
+     * probe without a MinecraftServer.
+     */
+    Issued issueWalkFor(com.sigmastrain.aiplayermod.worldquery.WorldQueryService svc,
+                        com.sigmastrain.aiplayermod.worldquery.WorldQueryStore store,
+                        com.sigmastrain.aiplayermod.worldquery.CoarseQuery.FineMatch fine,
+                        int radius, int ox, int oz, String[] targets) {
+        var walk = svc.startStoreOffThread(store, fine, ox, oz, radius, targets,
+                com.sigmastrain.aiplayermod.worldquery.WorldQueryService.ROUTE_BOUND_MS, null);
+        return new Issued(walk, store, false);
     }
 
     /** Write a world_query answer as the 200 JSON body (or the 413 cap error). */

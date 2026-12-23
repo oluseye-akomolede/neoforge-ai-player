@@ -336,17 +336,41 @@ public class MineBehavior implements Behavior {
      * nearest confirmed hit, or null when the query is unavailable, still
      * building, or found nothing — the caller then runs the existing scan.
      */
+    /** The in-progress off-thread query (task 6.2 direct path): issued, answer read on a later tick. */
+    private WorldQueryService.DirectQuery pendingQuery;
+    private int pendingQueryRadius = -1;
+    private List<String> pendingQueryTargets;
+
     private BlockPos tryWorldQuery(ServerLevel level, BlockPos center, int radius, String search) {
-        queryTriedRadius = radius;
-        queryTriedTarget = targetBlock;
         String base = search.contains(":") ? search.substring(search.indexOf(':') + 1) : search;
         // The log family ("log"/"logs") names dozens of block ids: over the
         // route's 8-target limit, so it is left to the scan (design §7).
         List<String> targets = queryTargetsFor(base);
         if (targets.isEmpty()) return null;
         try {
-            CoarseQuery.Answer answer = WorldQueryService.get().query(
-                    level, center.getX(), center.getZ(), radius, targets.toArray(new String[0]));
+            // Task 6.2 (design §12b): the direct path ISSUES the query and
+            // returns at once (no in-tick wait, no 50 ms bound). The answer is
+            // read on a later tick; meanwhile the caller keeps its scan
+            // fallback (still in-progress → null → the scan runs).
+            WorldQueryService.DirectQuery q = pendingQuery;
+            if (q == null || pendingQueryRadius != radius || !targets.equals(pendingQueryTargets)) {
+                // A new radius or target set: abandon the old walk and issue one.
+                if (q != null) q.abandon();
+                q = WorldQueryService.get().queryDirect(
+                        level, center.getX(), center.getZ(), radius, targets.toArray(new String[0]));
+                pendingQuery = q;
+                pendingQueryRadius = radius;
+                pendingQueryTargets = targets;
+                return null; // in-progress: this tick's scan leg runs
+            }
+            CoarseQuery.Answer answer = q.answer();
+            if (answer == null) return null; // still in-progress: the scan fallback continues
+            // Settled: once per radius/target (matches the old "tried" mark).
+            queryTriedRadius = radius;
+            queryTriedTarget = targetBlock;
+            pendingQuery = null;
+            pendingQueryRadius = -1;
+            pendingQueryTargets = null;
             QueryDecision d = decideQuery(answer, targets, base, pos ->
                     BuiltInRegistries.BLOCK.getKey(
                             level.getBlockState(pos).getBlock()).toString());

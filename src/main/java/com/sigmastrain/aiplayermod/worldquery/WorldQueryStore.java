@@ -118,12 +118,22 @@ public final class WorldQueryStore {
          * column's saved bits.
          */
         boolean staleUnknown;
+        /**
+         * True once this key has been built at least once in this store's
+         * lifetime (never set by a queued-but-not-yet-built key or a dropped
+         * in-progress cube). A never-generated column is marked on the cube by
+         * the builder ({@code CoarseCube.markNeverGenerated}) once a build has
+         * looked at the chunk; a key that was never built has had nothing
+         * marked yet, so the walk treats it as pending.
+         */
+        boolean everBuilt;
 
         Entry(CoarseCube cube, String[] targets, long builtTick) {
             this.cube = cube;
             this.targets = targets;
             this.builtTick = builtTick;
             this.bytes = cube.cachedBytesAll();
+            this.everBuilt = true;
         }
     }
 
@@ -366,7 +376,7 @@ public final class WorldQueryStore {
      * built); the walk never sees the live {@code built}/{@code queued} maps
      * and never mutates the store.
      */
-    public record Mask(String[] targets, CoarseCube cube, boolean pending, long builtTick) {}
+    public record Mask(String[] targets, CoarseCube cube, boolean pending, long builtTick, boolean everBuilt) {}
 
     /**
      * The published coarse-mask snapshot (design §11, B1): an immutable map
@@ -435,6 +445,17 @@ public final class WorldQueryStore {
             return m.targets();
         }
 
+        /**
+         * Whether the cube has ever been built (targets or unknown columns):
+         * an absent extent whose cubes have all settled to built answers
+         * {@code nearest: null} from the snapshot, never pending, for a cube
+         * whose never-generated columns are marked empty (task 6.1).
+         */
+        public boolean everBuilt(int cx, int cy, int cz) {
+            Mask m = masks.get(Key.of(dimension, cx, cy, cz));
+            return m != null && m.everBuilt();
+        }
+
         private static boolean coversTargets(String[] have, String[] want) {
             for (String w : want) {
                 boolean found = false;
@@ -484,10 +505,11 @@ public final class WorldQueryStore {
             Entry e = en.getValue();
             boolean isPending = isPendingState(k, e);
             boolean answerable = !e.dirty && !e.staleUnknown && !e.cube.hasUnknownColumns();
-            masks.put(k, new Mask(e.targets.clone(), answerable ? e.cube : null, isPending, e.builtTick));
+            masks.put(k, new Mask(e.targets.clone(), answerable ? e.cube : null, isPending, e.builtTick,
+                    e.everBuilt || e.cube.hasUnknownColumns() || e.staleUnknown));
         }
         for (Key k : queued.keySet()) {
-            if (!masks.containsKey(k)) masks.put(k, new Mask(new String[0], null, true, -1L));
+            if (!masks.containsKey(k)) masks.put(k, new Mask(new String[0], null, true, -1L, false));
         }
         maskSnapshot = new MaskSnapshot(dimension, java.util.Collections.unmodifiableMap(masks), inProgressKey);
     }
@@ -619,40 +641,124 @@ public final class WorldQueryStore {
      * in-progress cube whose unknown columns just landed (it is restarted).
      */
     public void requeueUnknownCubes(GhostSource source) {
-        int[] landed = source.drainLanded();
-        if (landed == null || landed.length == 0) return;
+        requeueUnknownSliced(source, Long.MAX_VALUE);
+    }
+
+    /**
+     * Tick drain state for a resumable {@link #requeueUnknownSliced} pass
+     * (task 6.5): the landed columns of the pass being drained, the column
+     * index reached, and the vertical cube index reached within it. Held by
+     * the tick's drain side (the store service's per-store state), never per
+     * call, so a slice that stops between cubes resumes exactly where it
+     * stopped on the next tick.
+     */
+    public static final class DrainCursor {
+        int[] landed;
+        int col;   // next chunk column index (pair offset i = col * 2)
+        int cy;    // next vertical cube index within that cube column
+        void clear() { landed = null; col = 0; cy = 0; }
+    }
+
+    private final DrainCursor drainCursor = new DrainCursor();
+
+    /** Test seam: the drain cursor's position (column pair index, vertical cube index); -1 = idle. */
+    int[] drainCursorForTest() {
+        if (drainCursor.landed == null) return new int[]{-1, -1};
+        return new int[]{drainCursor.col, drainCursor.cy};
+    }
+
+    /**
+     * The drain/rebuild path, budgeted per tick (task 6.5): every built cube
+     * holding an unknown chunk column whose saved-data read has landed is
+     * rebuilt (ghost feed) and stays pending until the rebuild is whole. The
+     * work is sliced across ticks under {@code budgetNs} and resumes from the
+     * held {@link DrainCursor}: a slice that stops between cubes leaves later
+     * cubes' {@code staleUnknown} unset and unqueued until the resume; the
+     * write is idempotent ({@code staleUnknown} already true) so a resumed
+     * slice never double-queues. Returns the number of cubes it touched in
+     * this slice.
+     */
+    public int requeueUnknownSliced(GhostSource source, long budgetNs) {
+        long start = System.nanoTime();
         holdsLandedCalls = 0;
+        // Resume a pass already in progress; otherwise take the landed columns
+        // that queued up since the last drain (one bounded snapshot).
+        if (drainCursor.landed == null) {
+            int[] landed = source.drainLanded();
+            if (landed == null || landed.length == 0) return 0;
+            drainCursor.landed = landed;
+            drainCursor.col = 0;
+            drainCursor.cy = 0;
+        }
+        int[] landed = drainCursor.landed;
+        int cols = landed.length / 2;
         boolean changed = false;
-        // Iterate the landed columns, not every built cube: each landed chunk
-        // column (cx, cz) belongs to the cube column (cx >> 2, cz >> 2) and
-        // its 6 vertical cubes. O(landed), not O(built * landed) per tick.
-        for (int i = 0; i + 1 < landed.length; i += 2) {
-            int ccx = landed[i] >> 2, ccz = landed[i + 1] >> 2;
-            for (int cy = 0; cy < ShellGeometry.Y_CUBES; cy++) {
+        int touched = 0;
+        while (drainCursor.col < cols) {
+            int lx = landed[drainCursor.col * 2];
+            int lz = landed[drainCursor.col * 2 + 1];
+            int ccx = lx >> 2, ccz = lz >> 2;
+            while (drainCursor.cy < ShellGeometry.Y_CUBES) {
+                int cy = drainCursor.cy;
                 Key k = Key.of(dimension, ccx, cy, ccz);
                 Entry e = built.get(k);
-                if (e == null || e.staleUnknown) continue; // not built, or already queued
-                if (!e.cube.hasUnknownColumns()) continue;
-                if (!holdsLanded(k, e.cube, new int[]{landed[i], landed[i + 1]})) continue;
-                e.staleUnknown = true;
-                queue(k, e.targets);
-                changed = true;
+                if (e != null && !e.staleUnknown && e.cube.hasUnknownColumns()
+                        && holdsLanded(k, e.cube, new int[]{lx, lz})) {
+                    e.staleUnknown = true;
+                    queue(k, e.targets);
+                    changed = true;
+                    touched++;
+                }
+                drainCursor.cy++;
+                // Check the budget between cubes only: the slice cursor never
+                // depends on a cube's internals, and a tick that did work stops.
+                if (budgetNs != Long.MAX_VALUE && System.nanoTime() - start >= budgetNs) {
+                    if (drainCursor.cy >= ShellGeometry.Y_CUBES) {
+                        drainCursor.cy = 0;
+                        drainCursor.col++;
+                    }
+                    break;
+                }
+            }
+            if (drainCursor.cy >= ShellGeometry.Y_CUBES) {
+                drainCursor.cy = 0;
+                drainCursor.col++;
+            } else {
+                break; // budget spent mid-column; resume here next tick
             }
         }
-        if (inProgressKey != null && inProgressCube.hasUnknownColumns()
-                && holdsLanded(inProgressKey, inProgressCube, landed)) {
-            // Restart the in-progress cube on the next tick with the landed ghost data.
-            Key k = inProgressKey;
-            String[] targets = inProgressTargets;
-            CoarseCube old = inProgressCube;
-            inProgressKey = null;
-            inProgressCube = null;
-            inProgressTargets = null;
-            if (stepper != null) stepper.restart(old);
-            queue(k, targets);
-            changed = true;
+        boolean passDone = drainCursor.col >= cols;
+        if (passDone) {
+            // The whole pass was reached: settle the in-progress cube too and
+            // reset the cursor for the next pass.
+            int[] all = landed;
+            if (inProgressKey != null && inProgressCube.hasUnknownColumns()
+                    && holdsLanded(inProgressKey, inProgressCube, all)) {
+                Key k = inProgressKey;
+                String[] targets = inProgressTargets;
+                CoarseCube old = inProgressCube;
+                inProgressKey = null;
+                inProgressCube = null;
+                inProgressTargets = null;
+                if (stepper != null) stepper.restart(old);
+                queue(k, targets);
+                changed = true;
+                touched++;
+            }
+            drainCursor.clear();
         }
         if (changed) publish();
+        return touched;
+    }
+
+    /** Whether a resumable drain/rebuild pass is in progress (must keep the store ticked until it finishes). */
+    public boolean drainInProgress() {
+        return drainCursor.landed != null;
+    }
+
+    /** Test seam: whether a resumable drain pass is in progress. */
+    boolean drainInProgressForTest() {
+        return drainCursor.landed != null;
     }
 
     private boolean holdsLanded(Key k, CoarseCube cube, int[] landed) {

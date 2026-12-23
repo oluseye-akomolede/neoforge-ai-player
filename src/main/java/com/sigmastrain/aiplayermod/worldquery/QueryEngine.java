@@ -2,37 +2,41 @@ package com.sigmastrain.aiplayermod.worldquery;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * The query walk off the server thread (design §11).
+ * The query walk off the server thread (design §11, §12b).
  *
  * <p>One walk runs per call on a worker thread. The worker reads only the
  * store's published immutable {@link WorldQueryStore.MaskSnapshot} — never the
  * live {@code store.cube}/{@code pending} maps, and it mutates no store state.
- * The queue/pending requests the walk needs are collected in {@link Requests}
- * and applied by the caller on the server thread in its own turn
+ * The queue/pending requests the walk needs are collected in
+ * {@link Requests} and applied on the server thread in the caller's turn
  * ({@link WorldQueryStore#applyQueueRequests}).
  *
  * <p>Fine reads ({@code ServerLevel.hasChunk}/{@code getBlockState}) are
- * <b>deferred</b> back to the server thread: the worker announces the request
- * and parks; the caller's own server-thread task pumps it (executes the read)
- * and resumes the walk with the answer. A walk step may contain several
- * candidate cells, so the pump executes every deferred read the worker has
- * queued for the current step (a batch) before handing it back.
+ * <b>deferred</b> to the server thread as small tasks: the worker posts a
+ * {@link FineTask} to the shared {@link FineReadQueue} and parks on it. The
+ * shared queue is drained by the tick hook (and, for a synchronous seam unit
+ * test, by whoever drives it) under ONE shared per-tick budget; draining a task
+ * executes the live read on the server thread and resumes the worker with the
+ * answer. A task the budget did not reach stays queued for the next tick —
+ * the walk stays in-progress, never cut off by the budget.
  *
- * <p>The caller keeps its synchronous bounded wait: it waits at most its
- * bound, pumping deferred fine reads as they arrive; on expiry the worker is
- * cancelled, no further deferred read runs, and the caller reports the walk as
- * cut off ({@link Outcome#inProgress()} says whether a deferred read was still
- * pending at expiry — the route names {@code "reason": "in_progress"} vs
- * {@code "reason": "cut_off"}).
+ * <p>Each call has its own {@link Walk} handle: its result future completes
+ * with the answer when the walk finishes, or exceptionally when the caller's
+ * await expires ({@link Walk#expire()} → {@link Outcome#inProgress()} says
+ * whether a fine read was still queued at expiry — the route names
+ * {@code "reason": "in_progress"} vs {@code "reason": "cut_off"}).
  */
 public final class QueryEngine {
 
-    /** Result of a bounded call: the answer (null = cut off), the server-thread wait and the worker walk wall time. */
+    /** Result of a finished walk: the answer, the server-thread fine-read work, the worker walk wall time. */
     public record Outcome(CoarseQuery.Answer answer, long waitNs, long walkNs, boolean inProgress) {}
 
     private static final AtomicLong LABEL = new AtomicLong();
@@ -67,92 +71,31 @@ public final class QueryEngine {
             }
         }
 
-        /**
-         * A consistent snapshot of the recorded requests. The worker may still
-         * be walking after the caller cancels at its bound (it calls
-         * {@code queue} from its own thread), so the map is copied under this
-         * object's monitor instead of handing back the live map for the
-         * caller to iterate.
-         */
         synchronized Map<WorldQueryStore.Key, String[]> queueMap() {
             return new LinkedHashMap<>(queue);
         }
     }
 
-    private QueryEngine() {}
-
-    /** The worker-side part: the walk, calling back into a cooperative channel for every step's fine reads. */
-    private static final class World {
-        // the walk reads these on the worker thread
-        final String dimension;
-        final WorldQueryStore.MaskSnapshot snap;
-        final long nowTick;
-        final Requests reqs = new Requests();
-        final FineChannel fine;
-
-        World(String dimension, WorldQueryStore.MaskSnapshot snap, long nowTick, FineChannel fine) {
-            this.dimension = dimension;
-            this.snap = snap;
-            this.nowTick = nowTick;
-            this.fine = fine;
-        }
-
-        CoarseQuery.Answer walk(int originX, int originZ, int startRadius, String[] targets,
-                                long boundMs, CoarseQuery.Ticker ticker, AtomicLong walkNs) {
-            long start = System.nanoTime();
-            try {
-                CoarseQuery.CubeProvider provider = (cx, cy, cz, ts) -> {
-                    CoarseCube c = snap.cube(cx, cy, cz, ts);
-                    WorldQueryStore.Key key = WorldQueryStore.Key.of(dimension, cx, cy, cz);
-                    if (c == null) {
-                        reqs.queue(key, ts);
-                    } else {
-                        // Reveal-while-stale: a cube past its re-verify stamp
-                        // is re-queued silently and keeps answering from the
-                        // snapshot, exactly as live WorldQueryStore.cube() did.
-                        String[] stale = snap.staleTargets(cx, cy, cz, nowTick);
-                        if (stale != null) reqs.queue(key, stale);
-                    }
-                    return c;
-                };
-                CoarseQuery.PendingProbe pending = (cx, cy, cz, s) -> snap.pending(cx, cy, cz, s);
-                CoarseQuery.FineMatch fineMatch = (x, y, z, t) -> fine.step(x, y, z, t);
-                return CoarseQuery.run(originX, originZ, startRadius, targets,
-                        provider, fineMatch, pending, boundMs, ticker, null);
-            } finally {
-                walkNs.addAndGet(System.nanoTime() - start);
-            }
-        }
-    }
-
     /**
-     * Cooperative fine-read channel between the worker and the caller's
-     * server-thread task. One step = one batch of fine reads (the walk's
-     * {@link CoarseQuery.FineMatch} is called once per candidate cell, so a
-     * batch is carried cell by cell: the worker queues cell 0, the caller
-     * executes it, the worker resumes; the caller's pump loop keeps pumping
-     * each cell as it arrives, so every fine read executes on the server
-     * thread in the caller's own turn). A {@link FineMatch} call cannot batch
-     * without changing the coarse walk, so the batch is exactly one read per
-     * hand-off and the hand-off is a low-overhead rendezvous.
+     * One deferred fine read: the live check to run on the server thread and
+     * the worker waiting for its answer.
      */
-    private static final class FineChannel {
-        private final Object lock = new Object();
-        private boolean requestPending;   // worker posted a cell read for the caller
-        private boolean answerPending;    // caller posted the answer for the worker
-        private int x, y, z, target;
-        private boolean answer;
-        private boolean cancelled;
+    public static final class FineTask {
+        final CoarseQuery.FineMatch fine;
+        final int x, y, z, target;
+        final Object lock = new Object();
+        boolean answered;
+        boolean answer;
+        boolean cancelled;
 
-        /** Worker side: post one fine read and park until the caller executes it. */
-        boolean step(int x, int y, int z, int t) {
+        FineTask(CoarseQuery.FineMatch fine, int x, int y, int z, int target) {
+            this.fine = fine; this.x = x; this.y = y; this.z = z; this.target = target;
+        }
+
+        /** Worker side: post this task and park until the server thread answers or the walk is cancelled. */
+        boolean awaitAnswer() {
             synchronized (lock) {
-                if (cancelled) return false;
-                this.x = x; this.y = y; this.z = z; this.target = t;
-                requestPending = true;
-                answerPending = false;
-                lock.notifyAll();
-                while (!answerPending && !cancelled) {
+                while (!answered && !cancelled) {
                     try {
                         lock.wait();
                     } catch (InterruptedException ie) {
@@ -161,29 +104,21 @@ public final class QueryEngine {
                         return false;
                     }
                 }
-                if (cancelled) return false;
-                return answer;
+                return !cancelled && answer;
             }
         }
 
-        /** Caller side: execute a posted fine read (on the server thread) and resume the worker. */
-        boolean pumpOne(CoarseQuery.FineMatch fine) {
+        /** Server side: execute the live read and resume the worker. Returns false if already cancelled. */
+        boolean run() {
             synchronized (lock) {
-                if (cancelled || !requestPending) return false;
-                int fx = x, fy = y, fz = z, ft = target;
-                requestPending = false;
-                // Execute the live read on the caller's server thread.
-                answer = fine.isTarget(fx, fy, fz, ft);
-                answerPending = true;
+                if (cancelled || answered) return false;
+            }
+            boolean r = fine.isTarget(x, y, z, target);
+            synchronized (lock) {
+                this.answer = r;
+                this.answered = true;
                 lock.notifyAll();
                 return true;
-            }
-        }
-
-        /** Whether the worker is parked on a posted fine read right now. */
-        boolean waitingOnFine() {
-            synchronized (lock) {
-                return requestPending && !cancelled;
             }
         }
 
@@ -195,86 +130,237 @@ public final class QueryEngine {
         }
     }
 
-    /** The worker's walk result, published once the worker finishes. */
-    private static final class WalkResult {
-        volatile CoarseQuery.Answer answer;
-        volatile boolean done;
+    /**
+     * The shared fine-read task queue (one per service, across all stores and
+     * all queries): walks post {@link FineTask}s here; the tick hook drains
+     * them under one shared per-tick budget ({@link #drain(long)}).
+     */
+    public static final class FineReadQueue {
+        private final Queue<FineTask> tasks = new ConcurrentLinkedQueue<>();
+        private final AtomicLong drained = new AtomicLong();
+
+        void post(FineTask t) { tasks.add(t); }
+
+        /** Number of tasks drained so far (test seam). */
+        public long drainedCount() { return drained.get(); }
+
+        /** Number of tasks still queued (test seam). */
+        public int depth() { return tasks.size(); }
+
+        /**
+         * Drain queued fine-read tasks on the calling (server) thread until
+         * the shared per-tick budget {@code budgetNs} is spent or the queue is
+         * empty. Each task runs its live read and resumes its worker. Returns
+         * the number of tasks drained. The queue is shared by every query: the
+         * budget is one budget across all of them.
+         */
+        public int drain(long budgetNs) {
+            long start = System.nanoTime();
+            int n = 0;
+            FineTask t;
+            while ((t = tasks.poll()) != null) {
+                t.run();
+                drained.incrementAndGet();
+                n++;
+                if (budgetNs != Long.MAX_VALUE && System.nanoTime() - start >= budgetNs) break;
+            }
+            return n;
+        }
+    }
+
+    private QueryEngine() {}
+
+    /** A running walk: its result future, worker-side requests and fine-read work. */
+    public static final class Walk {
+        final CompletableFuture<Outcome> future = new CompletableFuture<>();
+        final Requests reqs = new Requests();
+        final AtomicLong walkNs = new AtomicLong();
+        final FineReadQueue fineQueue;
+        final WorldQueryStore store;
+        volatile Thread worker;
+        volatile long startedNs = System.nanoTime();
+        volatile long fineWaitNs;
+        volatile boolean cancelled;
+
+        Walk(FineReadQueue fineQueue, WorldQueryStore store) {
+            this.fineQueue = fineQueue;
+            this.store = store;
+        }
+
+        /** The walk's result: completes with the Outcome when the walk ends, or exceptionally after expire(). */
+        public CompletableFuture<Outcome> future() { return future; }
+
+        /** Whether the walk is still running (has not finished and has not been expired). */
+        public boolean isRunning() { return !future.isDone(); }
+
+        /** The worker's walk wall time so far (for accounting while running). */
+        public long walkNsSoFar() { return walkNs.get(); }
+
+        /**
+         * Expire this walk at its caller's await: cancels any queued fine
+         * task (no live read runs after the await), stops the worker, completes
+         * the future exceptionally, and returns whether a fine read was still
+         * queued at expiry (the route's {@code "in_progress"} reason) — false
+         * when the worker was still walking with no fine read pending ({@code "cut_off"}).
+         */
+        public boolean expire() {
+            boolean inProgress = pendingFine;
+            cancelled = true;
+            finished = true;
+            FineTask t = currentFine;
+            if (t != null) t.cancel();
+            future.completeExceptionally(new Expired());
+            return inProgress;
+        }
+
+        volatile boolean pendingFine;
+        volatile boolean finished;
+        volatile FineTask currentFine;
+    }
+
+    /** Thrown to the route when its await expired on a walk. */
+    public static final class Expired extends Exception {}
+
+    /**
+     * Start a walk off the server thread (non-blocking): the walk runs on a
+     * worker over the store's published snapshot, posts its fine reads to the
+     * shared {@code fineQueue}, and completes its future with the
+     * {@link Outcome}. The caller awaits {@link Walk#future()} (the route, on
+     * the HTTP thread) or polls {@link Walk#isRunning()} (the direct path, on
+     * a later tick) — neither ever waits on the server thread.
+     */
+    public static Walk start(WorldQueryStore store, FineReadQueue fineQueue, CoarseQuery.FineMatch fine,
+                             int originX, int originZ, int startRadius, String[] targets,
+                             long boundMs, CoarseQuery.Ticker ticker) {
+        Walk walk = new Walk(fineQueue, store);
+        WorldQueryStore.MaskSnapshot snap = store.maskSnapshot();
+        long nowTick = store.nowTick();
+        long startNs = walk.startedNs;
+        WORKERS.execute(() -> {
+            walk.worker = Thread.currentThread();
+            long w0 = System.nanoTime();
+            try {
+                CoarseQuery.Answer answer = walkSync(snap, store.dimension(), nowTick, walk.reqs, fineQueue,
+                        fine, originX, originZ, startRadius, targets, boundMs, ticker, walk);
+                if (!walk.cancelled) {
+                    walk.finished = true;
+                    walk.future.complete(new Outcome(answer != null && !answer.cutOff() ? answer : null,
+                            walk.fineWaitNs, System.nanoTime() - w0, false));
+                }
+            } catch (Throwable t) {
+                if (!walk.future.isDone()) walk.future.completeExceptionally(t);
+            }
+        });
+        return walk;
+    }
+
+    /** Apply the walk's recorded queue requests on the server thread (the caller's turn). */
+    public static void applyRequests(WorldQueryStore store, Walk walk) {
+        Map<WorldQueryStore.Key, String[]> reqs = walk.reqs.queueMap();
+        if (!reqs.isEmpty()) store.applyQueueRequests(reqs);
+    }
+
+    private static CoarseQuery.Answer walkSync(WorldQueryStore.MaskSnapshot snap, String dimension,
+                                               long nowTick, Requests reqs, FineReadQueue fineQueue,
+                                               CoarseQuery.FineMatch fine, int originX, int originZ,
+                                               int startRadius, String[] targets, long boundMs,
+                                               CoarseQuery.Ticker ticker, Walk walk) {
+        CoarseQuery.CubeProvider provider = (cx, cy, cz, ts) -> {
+            CoarseCube c = snap.cube(cx, cy, cz, ts);
+            WorldQueryStore.Key key = WorldQueryStore.Key.of(dimension, cx, cy, cz);
+            if (c == null) {
+                reqs.queue(key, ts);
+            } else {
+                // Reveal-while-stale: a cube past its re-verify stamp is
+                // re-queued silently and keeps answering from the snapshot.
+                String[] stale = snap.staleTargets(cx, cy, cz, nowTick);
+                if (stale != null) reqs.queue(key, stale);
+            }
+            return c;
+        };
+        CoarseQuery.PendingProbe pending = (cx, cy, cz, s) -> snap.pending(cx, cy, cz, s);
+        CoarseQuery.FineMatch deferred = (x, y, z, t) -> {
+            if (walk.cancelled) return false;
+            FineTask task = new FineTask(fine, x, y, z, t);
+            walk.currentFine = task;
+            walk.pendingFine = true;
+            long f0 = System.nanoTime();
+            fineQueue.post(task);
+            boolean r = task.awaitAnswer();
+            walk.fineWaitNs += System.nanoTime() - f0;
+            walk.pendingFine = false;
+            walk.currentFine = null;
+            return r;
+        };
+        return CoarseQuery.run(originX, originZ, startRadius, targets,
+                provider, deferred, pending, boundMs, ticker, null);
     }
 
     /**
-     * Run a bounded query off the server thread. The worker walks over the
-     * store's published snapshot; the caller's own task pumps deferred fine
-     * reads (on its server thread) up to the bound; the walk's queue requests
-     * are applied through {@code applyRequests} in the caller's own turn.
+     * Run a bounded query to completion, driving the shared fine-read queue on
+     * the calling thread (the single-caller seam used by unit tests of the
+     * walk itself: the calling thread is the "server thread" that drains the
+     * fine-read tasks as they arrive). Never used by the route or the
+     * behaviours (they never wait on the server thread).
      */
     public static Outcome run(WorldQueryStore store, CoarseQuery.FineMatch fine,
                               int originX, int originZ, int startRadius, String[] targets,
                               long boundMs, CoarseQuery.Ticker ticker,
                               java.util.function.Consumer<Map<WorldQueryStore.Key, String[]>> applyRequests) {
         long waitStart = System.nanoTime();
-        WorldQueryStore.MaskSnapshot snap = store.maskSnapshot();
-        long nowTick = store.nowTick();
-        FineChannel channel = new FineChannel();
-        World world = new World(store.dimension(), snap, nowTick, channel);
-        WalkResult result = new WalkResult();
-        AtomicLong walkNs = new AtomicLong();
-        WORKERS.execute(() -> {
-            try {
-                result.answer = world.walk(originX, originZ, startRadius, targets, boundMs, ticker, walkNs);
-            } catch (Throwable t) {
-                result.answer = null;
-            } finally {
-                result.done = true;
-                synchronized (channel.lock) {
-                    channel.lock.notifyAll();
-                }
-            }
-        });
+        FineReadQueue queue = new FineReadQueue();
+        Walk walk = start(store, queue, fine, originX, originZ, startRadius, targets, boundMs, ticker);
         long deadline = waitStart + boundMs * 1_000_000L;
-        boolean inProgress = false;
-        boolean aborted = false;
-        while (true) {
-            // If the bound is spent: stop now. A deferred fine read still
-            // posted by the worker is the "in_progress" cut-off (the walk was
-            // waiting on a live read when the bound expired); never execute a
-            // fine read past the bound.
+        boolean expired = false;
+        boolean sawPendingFine = false;
+        while (!walk.future.isDone()) {
+            // A fine read queued at this moment = the walk is waiting on a
+            // deferred server-thread read (the in-progress state the route
+            // reports at expiry).
+            if (walk.pendingFine) sawPendingFine = true;
+            queue.drain(Long.MAX_VALUE);
+            if (walk.future.isDone()) break;
+            if (walk.pendingFine) sawPendingFine = true;
             if (System.nanoTime() >= deadline) {
-                inProgress = channel.waitingOnFine();
-                aborted = true;
-                channel.cancel();
+                // Grace for the worker to reach its first fine read before the
+                // expiry is stamped: with a 0 ms bound the worker may not be
+                // scheduled yet; the production expiry names pendingFine at
+                // the moment the handler's await ends (which is always after
+                // the walk has had time to reach its first read).
+                long grace = System.nanoTime() + 200_000_000L;
+                while (!walk.pendingFine && !walk.future.isDone() && System.nanoTime() < grace) {
+                    try { Thread.sleep(0, 100_000); } catch (InterruptedException ignored) { break; }
+                    queue.drain(Long.MAX_VALUE);
+                    if (walk.pendingFine) sawPendingFine = true;
+                }
+                expired = true;
+                walk.expire();
                 break;
             }
-            // Execute any deferred fine read on this (the caller's server) thread.
-            channel.pumpOne(fine);
-            if (result.done) break;
-            synchronized (channel.lock) {
-                if (!result.done && !channel.requestPending) {
-                    try {
-                        channel.lock.wait(0, 200_000); // up to 200 µs hand-off
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        inProgress = channel.waitingOnFine();
-                        aborted = true;
-                        channel.cancel();
-                        break;
-                    }
-                }
+            // The single-caller test seam: let the worker post its next fine
+            // read (a bounded park, never on a production server thread — the
+            // route and the behaviours never call run()).
+            try {
+                Thread.sleep(0, 100_000);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                expired = true;
+                walk.expire();
+                break;
             }
         }
         long waitNs = System.nanoTime() - waitStart;
-        // The walk's queue/pending requests are applied on the server thread
-        // in the caller's own turn (never on the worker).
         if (applyRequests != null) {
-            try {
-                applyRequests.accept(world.reqs.queueMap());
-            } catch (RuntimeException ignored) {
-                // a request-apply failure must not lose the answer
-            }
+            try { applyRequests.accept(walk.reqs.queueMap()); } catch (RuntimeException ignored) {}
         }
-        CoarseQuery.Answer answer = result.answer;
-        if (aborted || answer == null || answer.cutOff()) {
-            return new Outcome(null, waitNs, walkNs.get(), inProgress);
+        Outcome out = null;
+        if (walk.future.isDone() && !walk.future.isCompletedExceptionally()) {
+            try { out = walk.future.getNow(null); } catch (RuntimeException ignored) {}
         }
-        return new Outcome(answer, waitNs, walkNs.get(), false);
+        CoarseQuery.Answer answer = out == null ? null : out.answer();
+        if (expired || out == null || answer == null || answer.cutOff()) {
+            return new Outcome(null, waitNs, walk.walkNs.get(), expired && (walk.pendingFine || sawPendingFine));
+        }
+        return new Outcome(answer, out.waitNs(), out.walkNs(), false);
     }
 }

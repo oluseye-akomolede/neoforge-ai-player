@@ -45,6 +45,37 @@ public final class WorldQueryService {
     /** Per-tick build budget (design §5: ≤ 2 ms, about one 16³ section). */
     public static final double BUILD_MS_PER_TICK = 2.0;
 
+    /**
+     * The shared per-tick fine-read budget (task 6.3, design §12b): all
+     * queries together drain their queued server-thread fine reads within this
+     * many milliseconds per tick, never per query and never unbounded. A fine
+     * read the budget did not reach stays queued for the next tick.
+     */
+    public static final double FINE_READ_MS_PER_TICK = 2.0;
+
+    /**
+     * The per-tick budget for the drain/rebuild path (task 6.5): a
+     * saved-data landing re-queues every unknown-column cube it touches, and
+     * on a big extent that is 1,010 cubes / seconds of work — sliced across
+     * ticks under this budget and resumed from the store's drain cursor.
+     */
+    public static final double DRAIN_MS_PER_TICK = 2.0;
+
+    /** The shared fine-read task queue across all stores and all queries (drained by the tick hook). */
+    private final QueryEngine.FineReadQueue fineQueue = new QueryEngine.FineReadQueue();
+
+    /**
+     * Walks started off the server thread (route and direct paths) and still
+     * running: the tick hands their recorded cube requests back to the store
+     * on the server thread while they run (task 6.4), and drops them when
+     * their future completes (the caller applies the rest when it consumes the
+     * answer).
+     */
+    private final Map<QueryEngine.Walk, WorldQueryStore> activeWalks = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Test seam: the shared fine-read queue. */
+    public QueryEngine.FineReadQueue fineQueueForTest() { return fineQueue; }
+
     private static WorldQueryService instance;
 
     private final Map<String, WorldQueryStore> stores = new ConcurrentHashMap<>();
@@ -1002,8 +1033,37 @@ public final class WorldQueryService {
      * exact production accounting wiring ({@link #recordTickAccounting} at the
      * end of the tick) without a {@code MinecraftServer}/{@code ServerLevel}.
      */
-    void tickUnguarded(java.util.function.Predicate<net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>> hasLevel) {
-        if (stores.isEmpty()) return;
+    public void tickUnguarded(java.util.function.Predicate<net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>> hasLevel) {
+        // The shared fine-read queue (design §12b) is drained on the tick for
+        // every store and every query together under ONE shared per-tick
+        // budget: a fine read the budget did not reach stays queued for the
+        // next tick and its walk stays in-progress. This runs even if no store
+        // is registered for a dimension slot yet — a queued walk's fine read is
+        // server-thread work that must be answered.
+        long fineStart = System.nanoTime();
+        int fineDrained = fineQueue.drain((long) (FINE_READ_MS_PER_TICK * 1_000_000.0));
+        long fineNs = System.nanoTime() - fineStart;
+        // Hand every running walk's recorded cube requests back to its store
+        // on the server thread (task 6.4): a walk that queues a cube while it
+        // runs gets it built on a later tick, even if no store is registered
+        // by dimension yet and before the walk's caller consumes the answer.
+        // Done walks are dropped here; the caller applies any remaining
+        // requests when it reads the answer.
+        for (var it = activeWalks.entrySet().iterator(); it.hasNext(); ) {
+            var e = it.next();
+            QueryEngine.Walk walk = e.getKey();
+            if (walk.future().isDone()) { it.remove(); continue; }
+            try {
+                QueryEngine.applyRequests(e.getValue(), walk);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        if (stores.isEmpty()) {
+            if (fineDrained > 0) {
+                recordSearchAccounting(fineNs, 0L, 0, System.nanoTime());
+            }
+            return;
+        }
         long workStart = System.nanoTime();
         int cubesBuiltThisTick = 0;
         int columnsReadThisTick = 0;
@@ -1014,17 +1074,20 @@ public final class WorldQueryService {
             // A saved-data read that landed since the last tick re-queues the
             // cubes holding an unknown column (task 3.2): the cube is rebuilt
             // with the ghost feed and stops being pending for that column.
+            // The drain/rebuild path is budgeted per tick (task 6.5, 6.4): a
+            // slice touches at most DRAIN_MS_PER_TICK of cubes and resumes from
+            // the store's drain cursor on the next tick.
             GhostSource.ColumnStore colStore = columnStores.get(e.getKey());
             if (colStore != null) {
                 long d0 = System.nanoTime();
-                store.requeueUnknownCubes(colStore);
+                store.requeueUnknownSliced(colStore, (long) (DRAIN_MS_PER_TICK * 1_000_000.0));
                 drainNs += System.nanoTime() - d0;
             }
             // A cube cut off mid-slice lives in inProgressKey, not in the
             // queue: queueDepth() is queued.size() only, so an in-progress
             // cube must also keep the store in the tick or it would never be
             // continued (reviewer B2).
-            if (store.queueDepth() == 0 && !store.hasInProgress()) continue;
+            if (store.queueDepth() == 0 && !store.hasInProgress() && !store.drainInProgress()) continue;
             if (!hasLevel.test(net.minecraft.resources.ResourceKey.create(
                     net.minecraft.core.registries.Registries.DIMENSION,
                     net.minecraft.resources.ResourceLocation.tryParse(e.getKey())))) {
@@ -1044,7 +1107,7 @@ public final class WorldQueryService {
     }
 
     /** Test seam: a store under its dimension key, as the route/build path registers it. */
-    void putStoreForTest(String dimKey, WorldQueryStore store) { stores.put(dimKey, store); }
+    public void putStoreForTest(String dimKey, WorldQueryStore store) { stores.put(dimKey, store); }
 
     /** Test seam: a dimension's ghost column store, as the production level factory registers it. */
     void putColumnStoreForTest(String dimKey, GhostSource.ColumnStore cs) { columnStores.put(dimKey, cs); }
@@ -1052,9 +1115,10 @@ public final class WorldQueryService {
 
 
     /** Test seam: empty the service's stores/column stores without nulling the singleton. */
-    void clearForTest() {
+    public void clearForTest() {
         stores.clear();
         columnStores.clear();
+        activeWalks.clear();
         // Also zero the current 5 s window's accumulated counters: a prior test
         // that ticked through tickUnguarded would otherwise carry its active
         // ticks into the next test's first accounting line.
@@ -1293,21 +1357,135 @@ public final class WorldQueryService {
         return lastQueryInProgress;
     }
 
+    /**
+     * Start the off-thread walk (task 6.2, design §12b): the server-thread
+     * task only <b>issues</b> the walk and returns — it never waits, polls or
+     * spins for the answer. The walk runs on a worker over the store's
+     * published snapshot; its fine reads are queued to the shared fine-read
+     * queue and drained by the tick hook under the shared per-tick budget
+     * ({@link #FINE_READ_MS_PER_TICK}). The HTTP handler thread awaits the
+     * returned walk's future under the configured handler await; the direct
+     * path polls {@link #pollDirect}.
+     */
+    public QueryEngine.Walk startStoreOffThread(WorldQueryStore store, CoarseQuery.FineMatch fine,
+                                         int originX, int originZ, int radius, String[] targets,
+                                         long boundMs, CoarseQuery.Ticker ticker) {
+        // No per-walk time bound: a walk waits on tick-drained fine reads, so
+        // the route's configured handler await (or the direct caller's scan
+        // fallback) is the only bound (design §12b). The walk completes when
+        // it finishes and the caller decides from its future.
+        QueryEngine.Walk walk = QueryEngine.start(store, fineQueue, fine, originX, originZ, radius, targets,
+                0L, ticker);
+        activeWalks.put(walk, store);
+        return walk;
+    }
+
+    /**
+     * The direct behaviour path (task 6.2/6.3, design §12b): issue the query
+     * and return immediately with a handle ({@link DirectQuery}); the caller
+     * reads the answer on a later tick and uses its existing scan fallback
+     * while the handle is still in-progress. There is no in-tick wait and no
+     * direct-path time cap: a fine read the per-tick budget did not reach
+     * stays queued, the walk stays in-progress, and the caller keeps its scan.
+     */
+    public static final class DirectQuery {
+        final QueryEngine.Walk walk;
+        final WorldQueryStore store;
+        private boolean settled;
+        private CoarseQuery.Answer answer;
+
+        DirectQuery(QueryEngine.Walk walk, WorldQueryStore store) {
+            this.walk = walk;
+            this.store = store;
+        }
+
+        /** Whether the answer is ready (the walk finished). Never blocks. */
+        public boolean isDone() { return walk.future().isDone(); }
+
+        /**
+         * The answer when the walk finished, else null (still in-progress: the
+         * caller keeps its scan fallback). Applying the walk's queue requests
+         * happens on the caller's next tick here (the server thread).
+         */
+        public CoarseQuery.Answer answer() {
+            if (!settled) {
+                if (!walk.future().isDone()) return null;
+                settled = true;
+                QueryEngine.applyRequests(store, walk);
+                if (!walk.future().isCompletedExceptionally()) {
+                    QueryEngine.Outcome out = walk.future().getNow(null);
+                    answer = out == null ? null : out.answer();
+                    WorldQueryService.get().recordSearchAccounting(0L, out == null ? 0L : out.walkNs(),
+                            store.queueDepth(), System.nanoTime());
+                }
+            }
+            return answer;
+        }
+
+        /** Drop the handle (the caller's scan fallback took over); the walk is cancelled. */
+        public void abandon() {
+            walk.expire();
+        }
+    }
+
+    /**
+     * The direct behaviour path over a store and fine reader (task 6.2):
+     * issues the walk off-thread and returns at once. Package-private so the
+     * tests drive the exact direct-path wiring without a {@code ServerLevel}.
+     */
+    DirectQuery queryDirect(WorldQueryStore store, CoarseQuery.FineMatch fine, int originX, int originZ,
+                            int radius, String[] targets) {
+        return new DirectQuery(startStoreOffThread(store, fine, originX, originZ, radius, targets,
+                DIRECT_BOUND_MS, null), store);
+    }
+
+    /** The store for a level (created on first use). */
+    public WorldQueryStore storeFor(ServerLevel level) { return store(level); }
+
+    /** The fine reader for a level and target set (package-visible for the route). */
+    public CoarseQuery.FineMatch fineFor(ServerLevel level, String[] targets) { return matchedFine(level, targets); }
+
+    /** Apply a walk's recorded queue requests on the calling (server) thread. */
+    public void applyWalkRequests(WorldQueryStore store, QueryEngine.Walk walk) {
+        if (store != null && walk != null) QueryEngine.applyRequests(store, walk);
+    }
+
+    /** Convenience for a behaviour: issue a direct query on a bot's level; read the answer on a later tick. */
+    public DirectQuery queryDirect(ServerLevel level, int originX, int originZ, int radius, String[] targets) {
+        WorldQueryStore store = store(level);
+        return queryDirect(store, matchedFine(level, targets), originX, originZ, radius, targets);
+    }
+
+    /**
+     * Synchronous seam used by the walk tests (the route and the direct
+     * behaviours never call this — they issue the walk and never wait on the
+     * server thread): drives the shared fine-read queue on the calling thread
+     * until the walk ends or the bound expires, and applies its requests.
+     */
     QueryEngine.Outcome queryStoreOffThread(WorldQueryStore store, CoarseQuery.FineMatch fine,
                                             int originX, int originZ, int radius, String[] targets,
                                             long resolvedBoundMs, CoarseQuery.Ticker ticker) {
-        long bound = boundMsFor(false, resolvedBoundMs);
         long waitStart = System.nanoTime();
         QueryEngine.Outcome out = null;
         try {
-            out = QueryEngine.run(store, fine, originX, originZ, radius, targets, bound, ticker,
-                    reqs -> store.applyQueueRequests(reqs));
+            out = QueryEngine.run(store, fine, originX, originZ, radius, targets,
+                    boundMsFor(false, resolvedBoundMs), ticker, reqs -> store.applyQueueRequests(reqs));
             return out;
         } finally {
             lastQueryInProgress = out != null && out.answer() == null && out.inProgress();
             recordSearchAccounting(System.nanoTime() - waitStart,
                     out == null ? 0L : out.walkNs(), store.queueDepth(), System.nanoTime());
         }
+    }
+
+    /**
+     * Record the server-thread fine-read work of a tick (task 6.4): the drain
+     * of the shared fine-read queue is the only server-thread query time now
+     * ({@code query_ms}); {@code walk_ms} stays the worker's walk wall time
+     * outside the per-tick identity.
+     */
+    void recordFineReadTick(long fineNs, long walkNs, int pending, long nowNs) {
+        recordSearchAccounting(fineNs, walkNs, pending, nowNs);
     }
 
     /**

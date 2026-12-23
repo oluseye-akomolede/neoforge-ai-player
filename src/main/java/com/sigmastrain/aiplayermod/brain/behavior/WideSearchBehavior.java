@@ -147,6 +147,9 @@ public class WideSearchBehavior implements Behavior {
         queryIssued = false;
         queryTargets = null;
         queryIssueCount = 0;
+        if (pendingQuery != null) pendingQuery.abandon();
+        pendingQuery = null;
+        pendingQueryArr = null;
 
         if (directive.hasLocation()) {
             center = new BlockPos((int) directive.getX(), (int) directive.getY(), (int) directive.getZ());
@@ -610,7 +613,6 @@ public class WideSearchBehavior implements Behavior {
      * on the first call whatever the outcome, so no later shell issues it.
      */
     private boolean issueQuery(int startRadius) {
-        queryIssued = true;
         try {
             List<String> ids;
             if (queryTargetSupplier != null) {
@@ -623,36 +625,55 @@ public class WideSearchBehavior implements Behavior {
                 }
             }
             // Over the route's 8-target limit: no query, the cell scan runs.
-            if (ids.isEmpty() || ids.size() > 8) return false;
+            if (ids.isEmpty() || ids.size() > 8) { queryIssued = true; return false; }
             String[] arr = ids.toArray(new String[0]);
             CoarseQuery.Answer answer;
             if (queryFetcher != null) {
                 queryIssueCount++;
                 answer = queryFetcher.apply(startRadius, arr);
             } else {
-                if (searchBot == null) return false;
+                if (searchBot == null) { queryIssued = true; return false; }
                 ServerLevel level = searchBot.getPlayer().serverLevel();
-                queryIssueCount++;
-                answer = WorldQueryService.get().query(
-                        level, center.getX(), center.getZ(), startRadius, arr);
+                // Task 6.2 (design §12b): the direct path ISSUES the query and
+                // returns at once; the answer is read on a later tick. Until
+                // then the call returns false → the cell scan fallback runs.
+                if (pendingQuery == null) {
+                    queryIssueCount++;
+                    pendingQuery = WorldQueryService.get().queryDirect(
+                            level, center.getX(), center.getZ(), startRadius, arr);
+                    pendingQueryArr = arr;
+                    pendingQueryStartRadius = startRadius;
+                    queryIssued = false;
+                }
+                answer = pendingQuery.answer();
+                if (answer == null) return false; // in-progress: scan fallback continues
+                queryIssued = true;
+                pendingQuery = null;
             }
-            if (answer == null || answer.targets() == null) return false;
+            if (answer == null || answer.targets() == null) { queryIssued = true; return false; }
+            queryIssued = true;
             // Every ladder radius must have a shell record for every target:
             // a missing one is not an answer for this extent.
             for (String t : arr) {
                 CoarseQuery.TargetResult r = answer.targets().get(t);
-                if (r == null || r.shells() == null) return false;
+                if (r == null || r.shells() == null) { queryIssued = true; return false; }
                 for (int rad : shellRadii) {
-                    if (shellRecord(r, rad) == null) return false;
+                    if (shellRecord(r, rad) == null) { queryIssued = true; return false; }
                 }
             }
             queryAnswer = answer;
             queryTargets = arr;
             return true;
         } catch (Throwable t) {
+            queryIssued = true;
             return false;
         }
     }
+
+    /** The in-progress off-thread query (direct path), its targets and start radius. */
+    private WorldQueryService.DirectQuery pendingQuery;
+    private String[] pendingQueryArr;
+    private int pendingQueryStartRadius;
 
     /**
      * Log a no-hit outcome under the shell that ANSWERED it — the current
