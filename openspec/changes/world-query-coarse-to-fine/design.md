@@ -621,41 +621,57 @@ events can fire off the server thread too (c2me). Those `get`s race with the
 server thread's `publish()` iterating `built.entrySet()` → CME. There is no
 synchronisation in the store today.
 
-**Fix (one owner thread)**: the store's live maps (`built`, `queued`,
-`masks`, `dirty`, `queuedTick`) are touched only by the server (tick)
-thread. `onBlockChange`/`onChunkChange` no longer call the store from
-whatever thread the event arrives on: they enqueue a dirty request into a
-thread-safe queue on the service, drained at the start of `tickUnguarded`
-on the server thread before the drain/rebuild and build slices.
-`onLevelUnload` also defers `s.clear()` to the tick thread (the store is
-removed from `stores` immediately). The walk worker reads only the published
-immutable snapshot (`maskSnapshot()`), the clock and the dimension string;
-the HTTP/tick threads never touch the live maps off the server thread.
+**Fix (one owner thread)**: the store's live state — the `built` and
+`queued` maps (both `LinkedHashMap` fields) and the `Entry` fields they
+hold (`dirty`, `rebuildPending`, `staleUnknown`, `targets`, `builtTick`) —
+is touched only by the server (tick) thread. `onBlockChange`/`onChunkChange`
+no longer call the store from whatever thread the event arrives on: they
+enqueue a dirty request into a thread-safe queue on the service, drained at
+the start of `tickUnguarded` on the server thread before the drain/rebuild
+and build slices. `onLevelUnload` also defers `s.clear()` to the tick thread
+(the store is removed from `stores` immediately). The published snapshot
+(`maskSnapshot()`) and the clock read are taken on the calling (server)
+thread before the walk worker starts; the worker itself reads only the
+values captured from them, the final `dimension()` string and its
+`initTicker`. The HTTP/tick threads never touch the live state off the
+server thread.
 
 **Second, independent defect (why `query_ms` stayed 0)**: on the normal
 tick path (stores present), the per-tick fine-read drain time (`fineNs`)
 was never added to the accounting: `recordTickAccounting` has no `fineNs`
 parameter and only `stores.isEmpty()` passed `fineNs` to
 `recordSearchAccounting`. So `query_ms` was 0 in every tick even when no CME
-threw. Fix: pass `fineNs` into `recordTickAccounting`, add it to
-`accQueryNs`, count the tick as active when `fineNs > 0` (even with no
-built cubes), and include it in the identity (`other = elapsed - fine -
-drain - build`).
+threw.
+
+**The tick's measured elapsed starts at `fineStart`** (the whole tick body:
+fine drain + walk request hand-back + drain/rebuild + build). `query_ms` is
+the drained fine-read work only — the same definition as task 6.5 — and on
+every tick `query = fineNs ≤ elapsed`. `recordTickAccounting` gets `fineNs`,
+adds it to `accQueryNs`, counts the tick as active when `fineNs > 0` even
+with no built cubes, and the window identity becomes
+`drain + build + live + query + other == elapsed`
+with `other = elapsed - fine - drain - build ≥ 0` (`avg_ms`/`max_ms` now
+include the fine drain because `elapsed` starts at `fineStart`).
 
 ### Requirements
 
 - **One owner thread, never a foreign-thread store call**: every touch of
-  the live store maps (`built`, `queued`, `masks`, `dirty`, `queuedTick`)
-  is made on the server (tick) thread. Event listeners on any thread
-  (block break, chunk load/unload, level unload) only enqueue requests
-  into a thread-safe queue; the tick drains them before its drain/rebuild
-  and build slices.
-- **The published snapshot stays the walk's only store read**: the worker
-  reads `maskSnapshot()`, `nowTick()`, `dimension()` only.
-- **`query_ms` counts the fine-read drain on every tick**: the elapsed of
-  the fine-read drain (`fineNs`) is added to `query_ms` in
-  `recordTickAccounting`, active-tier included, and is part of the
-  identity (`other` subtracts it).
+  the live store state (`built`, `queued`, and the `Entry` fields they
+  hold: `dirty`, `rebuildPending`, `staleUnknown`, `targets`, `builtTick`)
+  is made on the server (tick) thread. Event listeners on any thread (block
+  break, chunk load/unload, level unload) only enqueue requests into a
+  thread-safe queue; the tick drains them before its drain/rebuild and build
+  slices.
+- **The walk reads only captured values**: the snapshot and clock read are
+  taken on the calling (server) thread before the worker starts; the worker
+  reads only the values captured from `maskSnapshot()`/`nowTick()`, the
+  final `dimension()` string and its `initTicker`.
+- **`query_ms` counts the fine-read drain on every tick**: the tick's
+  measured elapsed starts at `fineStart`; `fineNs` is added to `query_ms` in
+  `recordTickAccounting`, counts the tick as active when `fineNs > 0` (even
+  with no built cubes), and the window identity
+  `drain + build + live + query + other == elapsed` holds with
+  `other = elapsed - fine - drain - build ≥ 0`.
 
 ## 12. Alternatives considered
 

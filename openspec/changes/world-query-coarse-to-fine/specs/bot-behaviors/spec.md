@@ -285,27 +285,34 @@ finished-and-empty (settled, reported as a count), never created.
 
 ### Requirement: The World Query Store Has One Owner Thread
 
-The live store maps (`built`, `queued`, `masks`, `dirty`, `queuedTick`) MUST
-be touched only on the server (tick) thread. A dirty or unload event that
-arrives on any other thread — a block break fired on a region-engine worker,
-a chunk load/unload event fired on a chunk-worker thread, a level unload —
-MUST only enqueue a request into a thread-safe queue, drained by the tick on
-the server thread before its drain/rebuild and build slices. A store `get`
-(the `built` map is access-ordered, so every `get` is structural) MUST NOT
-race the server thread's `publish()` iteration. The walk worker reads only
-the published immutable snapshot, the clock and the dimension string.
+The live store state — the `built` and `queued` maps and the `Entry` fields
+they hold (`dirty`, `rebuildPending`, `staleUnknown`, `targets`,
+`builtTick`) — MUST be touched only on the server (tick) thread. A dirty or
+unload event that arrives on any other thread — a block break fired on a
+region-engine worker, a chunk load/unload event fired on a chunk-worker
+thread, a level unload — MUST only enqueue a request into a thread-safe
+queue, drained by the tick on the server thread before its drain/rebuild
+and build slices. A store `get` (the `built` map is access-ordered, so
+every `get` is structural) MUST NOT race any other thread's `publish()`
+iteration over `built`. The snapshot and clock reads are taken on the
+calling (server) thread before the walk worker starts; the worker reads only
+the values captured from them, the final `dimension()` string and its
+`initTicker`.
 
-The tick accounting MUST count the per-tick fine-read drain time in
-`query_ms` on every tick (not only when no store is registered), including
-ticks with no built cubes, and the identity
-`drain + build + live + query + other` MUST include it.
+The tick's measured elapsed MUST start at `fineStart` (the whole tick body);
+the per-tick fine-read drain time (`fineNs`) MUST be added to `query_ms` on
+every tick (not only when no store is registered), including ticks with no
+built cubes, and the window identity
+`drain + build + live + query + other` MUST equal elapsed with
+`other = elapsed - fine - drain - build ≥ 0`. `query_ms` is the drained
+fine-read work only.
 
 #### Scenario: A dirty event from a foreign thread never races publish
 
 - **WHEN** a block-break or chunk event arrives on a worker thread while
-  the server thread's tick is iterating the store's `built` map in
-  `publish()`
-- **THEN** the worker thread only enqueues a dirty request (no store map
+  any other thread is iterating `built` in `publish()` (e.g. the server
+  thread's tick mid-publish)
+- **THEN** the worker thread only enqueues a dirty request (no store state
   access), the tick drains it on the server thread before building and
   publishing, and no `ConcurrentModificationException` is thrown; cubes are
   built and walks answer
@@ -314,10 +321,11 @@ ticks with no built cubes, and the identity
 
 - **WHEN** a tick with a registered store drains one or more queued
   fine-read tasks
-- **THEN** the fine-read drain's elapsed time is added to `query_ms` for
-  that tick, the tick counts as active even if it built no cubes, and the
-  identity `drain + build + live + query + other` still equals the tick's
-  elapsed time
+- **THEN** the tick's measured elapsed starts at `fineStart`, the fine-read
+  drain's elapsed time (`fineNs`) is added to `query_ms` for that tick, the
+  tick counts as active even if it built no cubes, and the window identity
+  `drain + build + live + query + other` equals elapsed with
+  `other = elapsed - fine - drain - build ≥ 0`
 
 ### Requirement: The Server Thread Never Waits on a Query
 
