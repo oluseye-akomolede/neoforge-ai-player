@@ -12,7 +12,9 @@ Diff `c0db467..da4f891` (`git diff --stat`): openspec-only — `design.md`
 `openspec validate
 world-query-coarse-to-fine --strict` -> "Change 'world-query-coarse-to-fine'
 is valid", rc 0; `--all --strict` -> 38 passed, 7 failed of 45 (baseline, same
-as at c0db467 and 888d987).
+as at c0db467 and 888d987). Both run in
+`/home/sigmastrain/minecraft-wt-deepseek/neoforge-ai-player`, the worktree
+that holds `da4f891` (the review worktree does not carry the change dir).
 
 ## Blockers from c0db467
 
