@@ -263,9 +263,10 @@ public final class WorldQueryService {
 
     /**
      * The one place a store and its builder are wired: the production
-     * columnsFor + stepperFor with the service's live-column sink, the exact
-     * code the level factory uses. Package-private so the wiring test drives
-     * the same factory (and a mutant nulling the sink here turns it red).
+     * columnsFor + stepperFor over {@code columnsOf(view)} (a LazyCubeChunks:
+     * one memoised chunkNow per column per slice), with the service's live
+     * column sinks. Package-private so the wiring test drives the same factory
+     * (and a mutant nulling a sink here turns it red).
      */
     WorldQueryStore newStore(String key, ColumnSource view, GhostSource.ColumnStore colStore,
                              WorldQueryStore.Clock clock) {
@@ -312,17 +313,9 @@ public final class WorldQueryService {
         return null;
     }
 
-    /** The live-read time sink of a store's stepper (null when built without one). */
-    static java.util.function.LongConsumer liveReadNsOf(WorldQueryStore store) {
-        WorldQueryStore.ResumableBuilder st = store.stepperForTest();
-        if (st instanceof SinkAware) return ((SinkAware) st).liveReadNs();
-        return null;
-    }
-
-    /** A stepper that knows the live-column sinks it was built with. */
+    /** A stepper that knows the live-column sink it was built with. */
     interface SinkAware {
         java.util.function.IntConsumer sink();
-        default java.util.function.LongConsumer liveReadNs() { return null; }
     }
 
     /**
@@ -496,11 +489,10 @@ public final class WorldQueryService {
 
     /**
      * A {@link ColumnSource} read as the per-cube {@link LoadedColumns} view
-     * the builder takes: the 4×4 chunk table is fetched once per cube. The
-     * production stepper does not go through this — it looks a column up per
-     * section slot ({@code view.chunkNow(chunkX, chunkZ)}), as it always has,
-     * so a column is re-evaluated at every one of its four slots and the
-     * already-loaded getter is the only one called.
+     * the builder takes and the production stepper runs over: each column is
+     * looked up lazily, the first time one of its slots is fed, through the
+     * already-loaded getter {@code chunkNow} only — at most one lookup per
+     * column per slice (up to 16 for a full cube), never per section slot.
      */
     static LoadedColumns columnsOf(ColumnSource view) {
         return (cx, cy, cz) -> new LazyCubeChunks(view, cx, cz);
@@ -636,10 +628,12 @@ public final class WorldQueryService {
 
     /**
      * The production stepper: feeds section slots under the tick budget, knows
-     * its live-column sinks. Either over a {@link ColumnSource} (production and
-     * the existing tests: one already-loaded lookup per section slot) or over a
-     * pre-built per-cube {@link LoadedColumns} view (a unit test's loaded
-     * column with no {@code LevelChunk}).
+     * its live-column sinks. Production builds it over a {@link LoadedColumns}
+     * view — {@code columnsOf(ColumnSource)} gives a {@link LazyCubeChunks},
+     * one memoised {@code chunkNow} per column per slice — or a unit test
+     * supplies its own loaded view with no {@code LevelChunk}. Built directly
+     * over a {@link ColumnSource} ({@code stepperFor(ColumnSource)}, the
+     * ghost-load test seam) it looks a column up per section slot instead.
      */
     private static final class Stepper implements WorldQueryStore.ResumableBuilder, SinkAware {
         private final ColumnSource level;
@@ -663,8 +657,6 @@ public final class WorldQueryService {
 
         @Override public java.util.function.IntConsumer sink() { return onColumnsRead; }
 
-        @Override public java.util.function.LongConsumer liveReadNs() { return onLiveNs; }
-
             // Per-cube slice cursors, keyed by the cube instance: a restarted
             // cube is a fresh instance and must start from column 0. Keyed by
             // position a restart would resume at the old cursor and never feed
@@ -685,9 +677,12 @@ public final class WorldQueryService {
                 long start = clock.nanoTime();
                 int next = cursor.getOrDefault(cube, 0);
                 if (next >= 64) next = 0;
-                // A per-cube LoadedColumns view (the unit-test seam) is asked once
-                // per slice; a ColumnSource stays the production path and is
-                // looked up per section slot (feedOneSectionSlot(ColumnSource, ...)).
+                // Production steppers are built over a LoadedColumns view
+                // (columnsOf(ColumnSource) returns a LazyCubeChunks, which
+                // memoises chunkNow once per column per slice); the
+                // LoadedChunks view is fetched once per slice. The direct
+                // ColumnSource branch is the test seam stepperFor(ColumnSource)
+                // and looks a column up per section slot (up to 64 per cube).
                 LoadedChunks view = columns != null
                         ? columns.forCube(cube.cx(), cube.cy(), cube.cz())
                         : null;
@@ -1010,7 +1005,11 @@ public final class WorldQueryService {
                 store.requeueUnknownCubes(colStore);
                 drainNs += System.nanoTime() - d0;
             }
-            if (store.queueDepth() == 0) continue;
+            // A cube cut off mid-slice lives in inProgressKey, not in the
+            // queue: queueDepth() is queued.size() only, so an in-progress
+            // cube must also keep the store in the tick or it would never be
+            // continued (reviewer B2).
+            if (store.queueDepth() == 0 && !store.hasInProgress()) continue;
             if (!hasLevel.test(net.minecraft.resources.ResourceKey.create(
                     net.minecraft.core.registries.Registries.DIMENSION,
                     net.minecraft.resources.ResourceLocation.tryParse(e.getKey())))) {
@@ -1038,7 +1037,25 @@ public final class WorldQueryService {
 
 
     /** Test seam: empty the service's stores/column stores without nulling the singleton. */
-    void clearForTest() { stores.clear(); columnStores.clear(); }
+    void clearForTest() {
+        stores.clear();
+        columnStores.clear();
+        // Also zero the current 5 s window's accumulated counters: a prior test
+        // that ticked through tickUnguarded would otherwise carry its active
+        // ticks into the next test's first accounting line.
+        accActiveTicks = 0;
+        accTotalNs = 0;
+        accMaxNs = 0;
+        accCubesBuilt = 0;
+        accColumnsRead = 0;
+        accDrainNs = 0;
+        accBuildNs = 0;
+        accLiveNs = 0;
+        accQueryNs = 0;
+        accOtherNs = 0;
+        liveColumnsRead.set(0);
+        liveColumnsReadNs.set(0);
+    }
 
     // ---------------------------------------------------------------- dirty
 

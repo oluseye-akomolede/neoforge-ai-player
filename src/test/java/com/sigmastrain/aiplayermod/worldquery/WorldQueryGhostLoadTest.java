@@ -216,6 +216,40 @@ public class WorldQueryGhostLoadTest {
         assertEquals(0, ans.targets().get(OAK).hits(), "a ghost bit is not a reported hit by itself");
     }
 
+    @Test
+    void the_production_builder_factory_reads_each_column_once_per_cube_not_once_per_slot() {
+        // Reviewer N4: build a cube through the PRODUCTION builder factory
+        // columnsFor(ColumnSource) — the one a new store uses — and count the
+        // already-loaded lookups. Each of the 16 columns is looked up once for
+        // the whole cube (16 lookups), not once per section slot (64). Mutant:
+        // make columnsOf/LazyCubeChunks re-query chunkNow per slot (the eager
+        // CubeChunks seam) -> the count becomes 64+ and this test reddens.
+        FakeColumnSource level = new FakeColumnSource();
+        WorldQueryStore.CubeBuilder builder = WorldQueryService.columnsFor(level);
+        CoarseCube cube = CoarseCube.create(0, 1, 0, targets());
+        builder.build(cube);
+        assertEquals(16, level.chunkNowCalls.size(),
+                "one already-loaded lookup per column (lazy, memoised per slice), not per section slot");
+        // The 16 lookups cover the cube's 4×4 chunks, each exactly once.
+        java.util.Set<Long> seen = new java.util.HashSet<>();
+        for (long[] call : level.chunkNowCalls) {
+            assertTrue(call[0] >= 0 && call[0] < 4 && call[1] >= 0 && call[1] < 4, "looked up its own cube columns");
+            assertTrue(seen.add((call[0] << 32) ^ (call[1] & 0xffffffffL)), "each column looked up once: " + call[0] + "," + call[1]);
+        }
+        // Reviewer N4: LazyCubeChunks memoises per column across the several
+        // accessors the stepper uses (columnLoaded + up to 4 section calls per
+        // column, + sectionData default), so a repeated accessor on the same
+        // column does NOT re-query chunkNow. Mutant: drop the `looked` guard
+        // in LazyCubeChunks.chunk -> the count below is > 1 for one column.
+        FakeColumnSource level2 = new FakeColumnSource();
+        WorldQueryService.LoadedChunks perCube = WorldQueryService.columnsOf(level2).forCube(0, 1, 0);
+        assertEquals(false, perCube.columnLoaded(2, 3));
+        assertEquals(null, perCube.section(2, 3, 0));
+        assertEquals(null, perCube.section(2, 3, 1));
+        assertEquals(1, level2.chunkNowCalls.size(),
+                "column (2,3) was looked up once across columnLoaded + two section() calls (memoised)");
+    }
+
 
     @Test
     void a_saved_chunk_is_read_off_the_server_thread_and_its_hit_is_confirmed_live() {

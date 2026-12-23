@@ -592,6 +592,7 @@ class WorldQueryCostTest {
         // with avg/max tick ms, cubes built, columns read, pending. Idle windows
         // emit nothing; a window carries the sums of the ticks it saw.
         WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest(); // reset the accumulated window counters a prior test may have left
         svc.accountingLines().clear();
         long t0 = 1_000_000_000L;
         svc.accWindowStartForTest(t0);
@@ -666,15 +667,65 @@ class WorldQueryCostTest {
         // The window start is re-armed before every tick: a tick that built
         // nothing (cut off mid-slice) flushes and RESETS the 5 s window, so a
         // fixed start would be gone by the tick that actually builds the cube.
+        // The cube must actually finish: the guard bug (reviewer B2) left it
+        // in progress forever while this loop quietly stopped, so a line from
+        // a later tick could pass the assertions below.
         for (int i = 0; i < 100 && (store.hasPending() || store.hasInProgress()); i++) {
             svc.accWindowStartForTest(System.nanoTime() - WorldQueryService.ACCOUNTING_INTERVAL_NS - 1_000_000L);
             svc.tickUnguarded(k -> true);
         }
+        assertFalse(store.hasPending() || store.hasInProgress(),
+                "tickUnguarded finished the cube (reviewer B2: a cut-off cube must be continued, not skipped)");
         assertFalse(svc.accountingLines().isEmpty(),
                 "a real tick through tickUnguarded emits the accounting line (mutant E: none)");
         WorldQueryService.Accounting a = svc.accountingLines().get(0);
         assertTrue(a.cubesBuilt >= 1, "the tick built the queued cube");
         assertTrue(a.activeTicks >= 1, "the active tick is counted");
+        svc.accountingLines().clear();
+        svc.clearForTest();
+    }
+
+    @Test
+    void a_cube_cut_off_mid_slice_is_continued_by_the_next_tickUnguarded_with_nothing_else_queued() {
+        // Reviewer B2: tickUnguarded skipped a store with queueDepth() == 0,
+        // but queueDepth() is queued.size() only — a cube cut off mid-slice is
+        // held in inProgressKey and would never be continued. The stepper
+        // clock here is deterministic: the first slice starts at 0 and every
+        // later read is at 5 ms (past the 2 ms tick budget), so the slice
+        // stops at its first budget check (after slot 0) with nothing else
+        // queued; then the clock is flat at 5 ms, so the next tick's slice
+        // (start 5 ms, every check 5 ms) finishes the cube. Mutant: the old
+        // `queueDepth() == 0` guard leaves the cube in progress after tick 1
+        // and tick 2 never calls tickBuild.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        svc.accountingLines().clear();
+        int[] slotCalls = {0};
+        WorldQueryService.LoadedColumns counted = (cx, cy, cz) -> new WorldQueryService.LoadedChunks() {
+            @Override public boolean columnLoaded(int col, int row) { slotCalls[0]++; return true; }
+            @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int col, int row, int s) { return null; }
+            @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) { return null; }
+            @Override public int minSection() { return 4; }
+        };
+        int[] reads = {0};
+        CoarseQuery.Ticker stepperClock = () -> (reads[0]++ == 0) ? 0L : 5_000_000L;
+        CoarseQuery.Ticker ticker = () -> 0L; // the tick's budget start and elapsed: always 0
+        WorldQueryStore.ResumableBuilder stepper = WorldQueryService.stepperFor(counted, null, stepperClock, null, null);
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                WorldQueryService.columnsFor(counted), stepper, () -> 0L, WorldQueryStore.MAX_CUBES, ticker);
+        store.cube(0, 1, 0, new String[]{OAK});
+        svc.putStoreForTest("minecraft:overworld", store);
+
+        svc.tickUnguarded(k -> true); // dequeues the cube; the slice is cut off after slot 0
+        assertTrue(store.hasInProgress(), "the first tick's slice was cut off mid-cube (deterministic clock)");
+        assertEquals(0, store.queueDepth(), "nothing else is queued");
+        int afterTick1 = slotCalls[0];
+        assertEquals(1, afterTick1, "the first slice fed 1 of the 64 slots");
+        svc.tickUnguarded(k -> true); // must continue the in-progress cube
+        assertFalse(store.hasInProgress(),
+                "the next tick continued the in-progress cube to the end (reviewer B2: old guard leaves it in progress)");
+        assertFalse(store.hasPending(), "the cube is whole and stored");
+        assertEquals(64, slotCalls[0], "all 64 section slots were fed across the two ticks");
         svc.accountingLines().clear();
         svc.clearForTest();
     }
@@ -843,6 +894,8 @@ class WorldQueryCostTest {
             svc.accWindowStartForTest(System.nanoTime() - WorldQueryService.ACCOUNTING_INTERVAL_NS - 1_000_000L);
             svc.tickUnguarded(k -> true);
         }
+        assertFalse(store.hasPending() || store.hasInProgress(),
+                "tickUnguarded finished the loaded cube within the loop (reviewer B2: a cut-off cube is continued, not skipped)");
         assertFalse(svc.accountingLines().isEmpty(),
                 "a real tick over a loaded cube emits the accounting line");
         long liveNs = 0, buildNs = 0, maxNs = 0, otherNs = 0, drainNs = 0;
