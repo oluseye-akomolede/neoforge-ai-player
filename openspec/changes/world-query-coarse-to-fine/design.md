@@ -632,9 +632,9 @@ and build slices. `onLevelUnload` also defers `s.clear()` to the tick thread
 (the store is removed from `stores` immediately). The published snapshot
 (`maskSnapshot()`) and the clock read are taken on the calling (server)
 thread before the walk worker starts; the worker itself reads only the
-values captured from them, the final `dimension()` string and its
-`initTicker`. The HTTP/tick threads never touch the live state off the
-server thread.
+values captured from them, and `dimension()` is read on the worker (its
+final field). The HTTP thread never touches the live state; the tick
+thread touches it only on the server thread.
 
 **Second, independent defect (why `query_ms` stayed 0)**: on the normal
 tick path (stores present), the per-tick fine-read drain time (`fineNs`)
@@ -643,8 +643,9 @@ parameter and only `stores.isEmpty()` passed `fineNs` to
 `recordSearchAccounting`. So `query_ms` was 0 in every tick even when no CME
 threw.
 
-**The tick's measured elapsed starts at `fineStart`** (the whole tick body:
-fine drain + walk request hand-back + drain/rebuild + build). `query_ms` is
+**The tick's measured elapsed starts at `fineStart`** (the whole tick body,
+pinned to `tickUnguarded` from `WorldQueryService.java:1043`: fine drain +
+walk request hand-back + drain/rebuild + build). `query_ms` is
 the drained fine-read work only — the same definition as task 6.5 — and on
 every tick `query = fineNs ≤ elapsed`. `recordTickAccounting` gets `fineNs`,
 adds it to `accQueryNs`, counts the tick as active when `fineNs > 0` even
@@ -664,8 +665,8 @@ include the fine drain because `elapsed` starts at `fineStart`).
   slices.
 - **The walk reads only captured values**: the snapshot and clock read are
   taken on the calling (server) thread before the worker starts; the worker
-  reads only the values captured from `maskSnapshot()`/`nowTick()`, the
-  final `dimension()` string and its `initTicker`.
+  reads only the values captured from `maskSnapshot()`/`nowTick()` and
+  `dimension()` (its final field).
 - **`query_ms` counts the fine-read drain on every tick**: the tick's
   measured elapsed starts at `fineStart`; `fineNs` is added to `query_ms` in
   `recordTickAccounting`, counts the tick as active when `fineNs > 0` (even
