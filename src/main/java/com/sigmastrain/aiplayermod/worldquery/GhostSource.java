@@ -28,8 +28,10 @@ import java.util.regex.Pattern;
  * NBT is read off the server thread from the region storage and parsed into
  * the coarse mask entry for that column, then the parsed data is dropped.
  * The chunk is never loaded, ticked or generated; a column with no saved data
- * (never generated) stays unknown (the cube stays pending for it) and nothing
- * is created for it.
+ * (never generated, ABSENT) is finished-and-empty: once its read lands the
+ * cube is rebuilt and the column is counted never-generated (it settles the
+ * cube), and nothing is created for it. A column whose read errors stays
+ * PENDING and unknown.
  *
  * <p>The read is the 1.21.1 chunk-storage path (design §9b):
  * {@code ChunkStorage.read(ChunkPos)} → {@code IOWorker.loadAsync} →
@@ -123,8 +125,10 @@ final class GhostSource {
          * Reads actually in flight on the IO worker (requested, not yet
          * completed) — the tick line's {@code ghost_in_flight} (lead 22:16Z
          * (a)). Unlike {@link #pendingCount()}, a never-generated column
-         * (ABSENT) drops out when its read completes: it is no longer a read,
-         * only an unknown mask.
+         * (ABSENT) drops out when its read completes: it is no longer in
+         * flight and, once the landing is applied, it is counted never
+         * generated and the cube settles (the errored read is the one that
+         * stays PENDING and unknown for good).
          */
         private final AtomicInteger inFlight = new AtomicInteger();
 
@@ -134,7 +138,8 @@ final class GhostSource {
          * Request the saved-data read of a column the build found unloaded and
          * not ready. The read runs off the server thread; nothing is waited
          * for here. A never-generated chunk returns {@code Optional.empty()}
-         * → ABSENT (unknown, nothing created).
+         * → ABSENT (finished-and-empty: the landing settles the cube, nothing
+         * is created).
          */
         void request(int cx, int cz, String[] targets) {
             long k = key(cx, cz);
@@ -164,7 +169,7 @@ final class GhostSource {
                 s = State.PENDING; // unreadable: unknown, never created
                 failed = true;
             } else if (opt == null || opt.isEmpty()) {
-                s = State.ABSENT;  // no saved data: never generated, unknown
+                s = State.ABSENT;  // no saved data: never generated, settles the cube
                 failed = false;
             } else {
                 try {

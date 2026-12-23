@@ -659,7 +659,17 @@ class WorldQueryCostTest {
         svc.putStoreForTest("minecraft:overworld", store);
         // Drive the real tick hook (no MinecraftServer needed): every tick now
         // runs tickBuild, then the production accounting call for the tick.
-        for (int i = 0; i < 100 && store.hasPending(); i++) svc.tickUnguarded(k -> true);
+        // Keep ticking while the cube is queued OR cut off mid-slice: a cold
+        // JIT can make the first 2 ms slice stop before slot 64, and the
+        // cube then waits in progress for the next tick (hasPending() alone
+        // goes false as soon as the cube is promoted to in-progress).
+        // The window start is re-armed before every tick: a tick that built
+        // nothing (cut off mid-slice) flushes and RESETS the 5 s window, so a
+        // fixed start would be gone by the tick that actually builds the cube.
+        for (int i = 0; i < 100 && (store.hasPending() || store.hasInProgress()); i++) {
+            svc.accWindowStartForTest(System.nanoTime() - WorldQueryService.ACCOUNTING_INTERVAL_NS - 1_000_000L);
+            svc.tickUnguarded(k -> true);
+        }
         assertFalse(svc.accountingLines().isEmpty(),
                 "a real tick through tickUnguarded emits the accounting line (mutant E: none)");
         WorldQueryService.Accounting a = svc.accountingLines().get(0);
@@ -760,8 +770,9 @@ class WorldQueryCostTest {
         // stays pending (hasUnknownColumns) and is rebuilt whole on every
         // landing. One cube whose 16 columns are all unloaded+not-ready requests
         // 16 saved reads; the reads are in flight; when they complete ABSENT
-        // (never generated) the column stays unknown, nothing is in flight, and
-        // the cube is still pending.
+        // (never generated) nothing is in flight and the cube is still pending
+        // — not settled yet: only the requeue + rebuild after landing applies
+        // markNeverGenerated and settles it.
         WorldQueryService svc = WorldQueryService.get();
         svc.clearForTest();
         svc.accountingLines().clear();
@@ -786,8 +797,81 @@ class WorldQueryCostTest {
         // Complete every read with no saved data (ABSENT): no longer in flight.
         for (var f : ts.futures) f.complete(java.util.Optional.empty());
         assertEquals(0, WorldQueryService.ghostInFlightOf(cs), "completed reads (ABSENT) are not in flight");
-        assertTrue(store.pending(0, 1, 0, 512), "the cube still reads pending: never-generated columns stay unknown");
+        // Before the landing is applied the cube is still recorded unknown.
+        assertTrue(store.pending(0, 1, 0, 512), "before the requeue+rebuild the cube still reads pending");
+        // The landing applies markNeverGenerated (neverGenerated=true,
+        // unknownColumn=false): after the requeue + rebuild the cube settles.
+        store.requeueUnknownCubes(cs);
+        store.tickBuild(32);
+        assertFalse(store.pending(0, 1, 0, 512), "settled after the rebuild: never-generated columns are finished-and-empty");
+        assertEquals(16, store.cube(0, 1, 0, new String[]{OAK}).neverGeneratedCount(), "all 16 columns counted never generated");
         svc.accountingLines().clear();
         svc.clearForTest();
+    }
+
+    // ── Reviewer B1 on 0d8328c: the live_ms wiring is pinned ────────────────
+
+    @Test
+    void a_live_cube_feed_through_the_production_store_reaches_the_accounting_lines_live_ns() {
+        // Reviewer B1: liveColumnsReadNs -> liveColumnsReadNsSink -> Stepper.onLiveNs
+        // -> Accounting.liveNs had no production-path test; mutant M7b
+        // (liveColumnsReadNsSink() -> null) passed the whole suite and would make
+        // live_ms read 0 in production (build_ms absorbing the live time).
+        // Drive the real factory (newStore) + real stepper + real tickUnguarded on
+        // a cube whose 16 columns are all loaded and all-air, so every one of its
+        // 64 section slots is a live feed: liveNs must be > 0, the live time must
+        // be counted as columns_read, and build_ms = tickBuild time minus live
+        // (build + other == the tick's elapsed, since there is no column store).
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        svc.accountingLines().clear();
+        long t0 = 20_000_000_000L;
+        svc.accWindowStartForTest(t0);
+        WorldQueryService.LoadedColumns loaded = (cx, cy, cz) -> new WorldQueryService.LoadedChunks() {
+            @Override public boolean columnLoaded(int col, int row) { return true; }
+            @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int col, int row, int s) { return null; }
+            @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) { return null; }
+            @Override public int minSection() { return 4; }
+        };
+        WorldQueryStore store = svc.newStore("minecraft:overworld", loaded, null, () -> 0L);
+        store.cube(0, 1, 0, new String[]{OAK});
+        svc.putStoreForTest("minecraft:overworld", store);
+        // Keep ticking while the cube is queued OR cut off mid-slice (a cold
+        // JIT can cut the first 2 ms slice early), re-arming the 5 s window
+        // before every tick so a tick that built nothing does not consume it.
+        for (int i = 0; i < 100 && (store.hasPending() || store.hasInProgress()); i++) {
+            svc.accWindowStartForTest(System.nanoTime() - WorldQueryService.ACCOUNTING_INTERVAL_NS - 1_000_000L);
+            svc.tickUnguarded(k -> true);
+        }
+        assertFalse(svc.accountingLines().isEmpty(),
+                "a real tick over a loaded cube emits the accounting line");
+        long liveNs = 0, buildNs = 0, maxNs = 0, otherNs = 0, drainNs = 0;
+        int columnsRead = 0, cubesBuilt = 0;
+        for (WorldQueryService.Accounting a : svc.accountingLines()) {
+            liveNs += a.liveNs;
+            buildNs += a.buildNs;
+            maxNs += a.maxNs;
+            otherNs += a.otherNs;
+            drainNs += a.drainNs;
+            columnsRead += a.columnsRead;
+            cubesBuilt += a.cubesBuilt;
+        }
+        assertTrue(liveNs > 0L,
+                "the production live-read sink carries the stepper's live-feed ns into Accounting.liveNs (mutant M7b: 0)");
+        assertEquals(16, columnsRead, "the 16 loaded columns are counted as columns_read");
+        assertEquals(1, cubesBuilt, "the loaded cube built in this tick");
+        assertEquals(0L, drainNs, "no column store: no drain time");
+        assertTrue(buildNs >= 0L, "build_ms is tickBuild time minus live, never negative");
+        assertEquals(maxNs, drainNs + buildNs + liveNs + otherNs + aQueryNs(svc.accountingLines()),
+                "the phases add up: drain + build + live + query + other == the ticks' elapsed");
+        assertTrue(buildNs + liveNs <= maxNs, "build + live is bounded by the tick time (live is inside tickBuild)");
+        svc.accountingLines().clear();
+        svc.clearForTest();
+    }
+
+    private static long aQueryNs(List<WorldQueryService.Accounting> lines) {
+        long q = 0L;
+        for (WorldQueryService.Accounting a : lines) q += a.queryNs;
+        return q;
     }
 }

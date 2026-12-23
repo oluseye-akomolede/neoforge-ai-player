@@ -89,12 +89,14 @@ readable from this worktree):
 - **Why `columns_read=0`**: on the test world the probe area is unloaded — no
   chunk column at the probe positions is loaded (the 334 loaded chunks cluster
   around the player), so every slot takes the unloaded path:
-  `colStore.request` + `cube.markUnknownColumn`. A column whose read errors stays
-  PENDING forever (never created, `requested` stays set → no re-request), and a
-  never-generated column (ABSENT) also stays unknown; a sphere/box around the test
-  spawn therefore never completes. That is the "map never completes" mechanism:
-  pending is any-cube-unknown, and unknown never clears for columns that can never
-  be created.
+  `colStore.request` + `cube.markUnknownColumn`. A column whose read **errors**
+  stays PENDING forever (never created, `requested` stays set → no re-request) and
+  so stays unknown: the cube, and with it the whole shell, stays pending for that
+  column. A **never-generated** column (ABSENT) is the opposite: `markNeverGenerated`
+  sets `neverGenerated = true, unknownColumn = false`, so once the read lands and
+  the cube is rebuilt it **settles** (counted in `never_generated`, nothing created).
+  That is the "map never completes" mechanism: pending is any-cube-unknown, and a
+  column that errors can never be created, so unknown never clears for it.
 - **The real read**: saved chunk NBT decode/palette parse runs on the IO worker
   (`loadAsync` → `columnStore.land` → `parse`), serialized on one IO worker thread;
   one column's saved parse is **≈ 0.5–1.5 ms** per 24 sections (**estimate**). 4,624
@@ -161,8 +163,10 @@ still bounded by the same 2 ms budget and the worker becomes the bottleneck at
 **Does it remove (1)–(3)?**
 
 1. **map never completes** — the option does not touch it. A cube with an
-   unknown column still stays pending; a never-generated/errored column stays
-   unknown forever. Moving the build off-thread shortens how long a *complete*
+   unknown column still stays pending; a column whose saved read **errors** stays
+   PENDING forever (never created) and so stays unknown for good (a
+   never-generated, ABSENT column is not this: it settles the cube on the
+   rebuild, see (c)). Moving the build off-thread shortens how long a *complete*
    cube waits, not whether a shell can ever complete. This is the unknown-column
    rule (the engine, not the thread placement).
 2. **503 on absent targets** — same: it is caused by the never-complete rule (the

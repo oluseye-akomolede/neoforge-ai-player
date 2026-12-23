@@ -269,9 +269,19 @@ public final class WorldQueryService {
      */
     WorldQueryStore newStore(String key, ColumnSource view, GhostSource.ColumnStore colStore,
                              WorldQueryStore.Clock clock) {
+        return newStore(key, columnsOf(view), colStore, clock);
+    }
+
+    /**
+     * As above over a per-cube {@link LoadedColumns} view: the seam a unit
+     * test uses to drive the production store + stepper + accounting sinks
+     * with a loaded column that has no Minecraft {@code LevelChunk}.
+     */
+    WorldQueryStore newStore(String key, LoadedColumns columns, GhostSource.ColumnStore colStore,
+                             WorldQueryStore.Clock clock) {
         return new WorldQueryStore(key,
-                WorldQueryService.columnsFor(view),
-                WorldQueryService.stepperFor(view, colStore, null, liveColumnsReadSink(), liveColumnsReadNsSink()),
+                WorldQueryService.columnsFor(columns),
+                WorldQueryService.stepperFor(columns, colStore, null, liveColumnsReadSink(), liveColumnsReadNsSink()),
                 clock);
     }
 
@@ -369,6 +379,19 @@ public final class WorldQueryService {
         LevelChunkSection section(int col, int row, int sectionIndex);
 
         int minSection();
+
+        /**
+         * The parsed section data the builder consumes: by default the
+         * {@link #section(int, int, int)} parsed through {@link
+         * #sectionData(LevelChunkSection)}; null when the section is absent or
+         * empty (only air). A unit-test view may override this to supply data
+         * directly (the JUnit VM cannot build a Minecraft block state).
+         */
+        default SectionData sectionData(int col, int row, int sectionIndex) {
+            LevelChunkSection s = section(col, row, sectionIndex);
+            if (s == null || s.hasOnlyAir()) return null;
+            return WorldQueryService.sectionData(s);
+        }
     }
 
     /**
@@ -463,8 +486,61 @@ public final class WorldQueryService {
 
     /** The same builder over a {@link ColumnSource} (already-loaded view only): the tests' seam. */
     static WorldQueryStore.CubeBuilder columnsFor(ColumnSource view) {
-        LoadedColumns columns = (cx, cy, cz) -> new CubeChunks(view, cx, cy, cz);
+        return columnsFor(columnsOf(view));
+    }
+
+    /** The same builder over a per-cube {@link LoadedColumns} view: the tests' seam. */
+    static WorldQueryStore.CubeBuilder columnsFor(LoadedColumns columns) {
         return cube -> fillCube(columns.forCube(cube.cx(), cube.cy(), cube.cz()), cube);
+    }
+
+    /**
+     * A {@link ColumnSource} read as the per-cube {@link LoadedColumns} view
+     * the builder takes: the 4×4 chunk table is fetched once per cube. The
+     * production stepper does not go through this — it looks a column up per
+     * section slot ({@code view.chunkNow(chunkX, chunkZ)}), as it always has,
+     * so a column is re-evaluated at every one of its four slots and the
+     * already-loaded getter is the only one called.
+     */
+    static LoadedColumns columnsOf(ColumnSource view) {
+        return (cx, cy, cz) -> new LazyCubeChunks(view, cx, cz);
+    }
+
+    /**
+     * A cube's already-loaded view over a {@link ColumnSource}: each column is
+     * looked up the first time a slot of that column is fed ({@link
+     * #chunkNow} only, never a loading getter), so a slice cut off mid-cube
+     * costs one lookup per column it reached, not sixteen up front.
+     */
+    static final class LazyCubeChunks implements LoadedChunks {
+        private final ColumnSource source;
+        private final int baseChunkX, baseChunkZ;
+        private final LevelChunk[][] chunks = new LevelChunk[4][4];
+        private final boolean[][] looked = new boolean[4][4];
+
+        LazyCubeChunks(ColumnSource source, int cubeCx, int cubeCz) {
+            this.source = source;
+            this.baseChunkX = cubeCx * 4;
+            this.baseChunkZ = cubeCz * 4;
+        }
+
+        private LevelChunk chunk(int col, int row) {
+            if (!looked[col][row]) {
+                looked[col][row] = true;
+                chunks[col][row] = source.chunkNow(baseChunkX + col, baseChunkZ + row);
+            }
+            return chunks[col][row];
+        }
+
+        @Override public boolean columnLoaded(int col, int row) { return chunk(col, row) != null; }
+
+        @Override public LevelChunkSection section(int col, int row, int sectionIndex) {
+            LevelChunk chunk = chunk(col, row);
+            if (chunk == null || sectionIndex < 0 || sectionIndex >= chunk.getSectionsCount()) return null;
+            return chunk.getSection(sectionIndex);
+        }
+
+        @Override public int minSection() { return source.minSection(); }
     }
 
     /**
@@ -538,20 +614,47 @@ public final class WorldQueryService {
                                                         java.util.function.IntConsumer onColumnsRead,
                                                         java.util.function.LongConsumer onLiveNs) {
         final CoarseQuery.Ticker clock = ticker != null ? ticker : System::nanoTime;
-        return new Stepper(level, colStore, clock, onColumnsRead, onLiveNs);
+        return new Stepper(level, null, colStore, clock, onColumnsRead, onLiveNs);
     }
 
-    /** The production stepper: feeds section slots under the tick budget, knows its live-column sinks. */
+    /**
+     * As above over a per-cube {@link LoadedColumns} view instead of a
+     * {@link ColumnSource}: the seam a unit test uses to drive a loaded column
+     * without a Minecraft {@code LevelChunk} (the JUnit VM cannot bootstrap
+     * {@code Blocks}). The stepper reads the cube's already-loaded sections
+     * through {@link LoadedChunks} ({@link #feedOneSectionSlot(LoadedChunks,
+     * CoarseCube, int, int, ColumnStore)}).
+     */
+    static WorldQueryStore.ResumableBuilder stepperFor(LoadedColumns columns, GhostSource.ColumnStore colStore,
+                                                        CoarseQuery.Ticker ticker,
+                                                        java.util.function.IntConsumer onColumnsRead,
+                                                        java.util.function.LongConsumer onLiveNs) {
+        if (columns == null) throw new IllegalArgumentException("columns");
+        final CoarseQuery.Ticker clock = ticker != null ? ticker : System::nanoTime;
+        return new Stepper(null, columns, colStore, clock, onColumnsRead, onLiveNs);
+    }
+
+    /**
+     * The production stepper: feeds section slots under the tick budget, knows
+     * its live-column sinks. Either over a {@link ColumnSource} (production and
+     * the existing tests: one already-loaded lookup per section slot) or over a
+     * pre-built per-cube {@link LoadedColumns} view (a unit test's loaded
+     * column with no {@code LevelChunk}).
+     */
     private static final class Stepper implements WorldQueryStore.ResumableBuilder, SinkAware {
         private final ColumnSource level;
+        private final LoadedColumns columns;
         private final GhostSource.ColumnStore colStore;
         private final CoarseQuery.Ticker clock;
         private final java.util.function.IntConsumer onColumnsRead;
         private final java.util.function.LongConsumer onLiveNs;
 
-        Stepper(ColumnSource level, GhostSource.ColumnStore colStore, CoarseQuery.Ticker clock,
+        Stepper(ColumnSource level, LoadedColumns columns, GhostSource.ColumnStore colStore,
+                CoarseQuery.Ticker clock,
                 java.util.function.IntConsumer onColumnsRead, java.util.function.LongConsumer onLiveNs) {
+            if ((level == null) == (columns == null)) throw new IllegalArgumentException("exactly one of level/columns");
             this.level = level;
+            this.columns = columns;
             this.colStore = colStore;
             this.clock = clock;
             this.onColumnsRead = onColumnsRead;
@@ -582,6 +685,12 @@ public final class WorldQueryService {
                 long start = clock.nanoTime();
                 int next = cursor.getOrDefault(cube, 0);
                 if (next >= 64) next = 0;
+                // A per-cube LoadedColumns view (the unit-test seam) is asked once
+                // per slice; a ColumnSource stays the production path and is
+                // looked up per section slot (feedOneSectionSlot(ColumnSource, ...)).
+                LoadedChunks view = columns != null
+                        ? columns.forCube(cube.cx(), cube.cy(), cube.cz())
+                        : null;
                 int columnsRead = 0;
                 long liveNs = 0;
                 while (next < 64) {
@@ -592,7 +701,9 @@ public final class WorldQueryService {
                         return false;
                     }
                     long slotStart = clock.nanoTime();
-                    boolean live = feedOneSectionSlot(level, cube, next >> 2, next & 3, colStore);
+                    boolean live = view != null
+                            ? feedOneSectionSlot(view, cube, next >> 2, next & 3, colStore)
+                            : feedOneSectionSlot(level, cube, next >> 2, next & 3, colStore);
                     if (live) {
                         liveNs += clock.nanoTime() - slotStart;
                         if ((next & 3) == 0) columnsRead++;
@@ -603,7 +714,7 @@ public final class WorldQueryService {
                 if (columnsRead > 0 && onColumnsRead != null) onColumnsRead.accept(columnsRead);
                 if (liveNs > 0 && onLiveNs != null) onLiveNs.accept(liveNs);
                 return true;
-        }
+            }
     }
 
     /**
@@ -628,6 +739,13 @@ public final class WorldQueryService {
             feedLiveSection(cube, wx0, wy0, wz0, sy, cube.cy(), chunk, level.minSection());
             return true;
         }
+        return feedGhostOrUnknownSlot(cube, col, row, chunkX, chunkZ, wx0, wy0, wz0, colStore);
+    }
+
+    /** The unloaded-column half of a section slot: ghost feed, pending, or never-generated. */
+    private static boolean feedGhostOrUnknownSlot(CoarseCube cube, int col, int row,
+                                                  int chunkX, int chunkZ, int wx0, int wy0, int wz0,
+                                                  GhostSource.ColumnStore colStore) {
         if (colStore == null) {
             cube.feedSection(wx0, wy0, wz0, null, null, false);
             return false;
@@ -660,12 +778,55 @@ public final class WorldQueryService {
         return false;
     }
 
+    /**
+     * As above over the cube's already-loaded section view ({@link
+     * LoadedChunks}): a column the view reports loaded is fed from its
+     * section ({@link #feedLiveSection}) and counts as a live read, whether or
+     * not a Minecraft {@code LevelChunk} stands behind it.
+     */
+    static boolean feedOneSectionSlot(LoadedChunks view, CoarseCube cube, int index, int sy,
+                                      GhostSource.ColumnStore colStore) {
+        int col = index >> 2, row = index & 3;
+        int chunkX = cube.cx() * 4 + col, chunkZ = cube.cz() * 4 + row;
+        int wx0 = chunkX * 16;
+        int wz0 = chunkZ * 16;
+        int cubeY0 = cube.cy() * ShellGeometry.CUBE;
+        int wy0 = cubeY0 + sy * 16;
+        if (view.columnLoaded(col, row)) {
+            feedLiveSection(cube, wx0, wy0, wz0, sy, cube.cy(), view, col, row, view.minSection());
+            return true;
+        }
+        return feedGhostOrUnknownSlot(cube, col, row, chunkX, chunkZ, wx0, wy0, wz0, colStore);
+    }
+
     /** Feed section {@code sy} of one loaded chunk column from the live chunk. */
     static void feedLiveSection(CoarseCube cube, int wx0, int wy0, int wz0, int sy, int cubeCy,
                                 LevelChunk chunk, int minSection) {
         int sectionIndex = (wy0 >> 4) - minSection;
         LevelChunkSection section = (sectionIndex < 0 || sectionIndex >= chunk.getSectionsCount())
                 ? null : chunk.getSection(sectionIndex);
+        feedLiveSection(cube, wx0, wy0, wz0, sy, section);
+    }
+
+    /**
+     * As above from a cube's {@link LoadedChunks} view: the section's parsed
+     * data is looked up through {@link LoadedChunks#sectionData(int, int,
+     * int)} (a view may supply it directly — a unit test has no Minecraft
+     * block registry — or parse a {@code LevelChunkSection} via {@link
+     * #sectionData(LevelChunkSection)}).
+     */
+    static void feedLiveSection(CoarseCube cube, int wx0, int wy0, int wz0, int sy, int cubeCy,
+                                LoadedChunks view, int col, int row, int minSection) {
+        SectionData sd = view.sectionData(col, row, (wy0 >> 4) - minSection);
+        if (sd == null || sd.nonAir == 0) {
+            cube.feedSection(wx0, wy0, wz0, null, null, true);
+            return;
+        }
+        cube.feedSection(wx0, wy0, wz0, sd.labels, sd.codes, true);
+    }
+
+    private static void feedLiveSection(CoarseCube cube, int wx0, int wy0, int wz0, int sy,
+                                        LevelChunkSection section) {
         if (section == null || section.hasOnlyAir()) {
             cube.feedSection(wx0, wy0, wz0, null, null, true);
             return;
