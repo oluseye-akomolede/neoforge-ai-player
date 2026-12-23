@@ -223,4 +223,54 @@ class WorldQueryRun6Test {
         assertTrue(total > first, "a later slice touched the remaining cubes (first=" + first
                 + " total=" + total + " slices=" + slices + ")");
     }
+
+    @Test
+    void in_progress_is_the_queued_fine_task_state_not_the_worker_reply_state() {
+        // Run-6 review B1 (REVIEW-code-5d8b1b6): in_progress means the
+        // fine-read task is posted and the tick budget has not reached it.
+        // A task the tick already drained (its live read ran; the worker has
+        // not picked up the answer yet) is the worker-reply state and is NOT
+        // in-progress: expire() reports cut_off there.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(3, 70, 0, OAK);
+        WorldQueryStore store = builtStore(world);
+
+        // (a) queued and never drained -> in_progress at expiry.
+        QueryEngine.FineReadQueue q1 = new QueryEngine.FineReadQueue();
+        QueryEngine.Walk w1 = QueryEngine.start(store, q1,
+                (x, y, z, t) -> OAK.equals(world.fineAt(x, y, z)), 0, 0, 32,
+                new String[]{OAK}, 0L, null);
+        long d1 = System.nanoTime() + 2_000_000_000L;
+        while (w1.currentFine == null && !w1.future().isDone() && System.nanoTime() < d1) {
+            try { Thread.sleep(0, 200_000); } catch (InterruptedException ignored) { break; }
+        }
+        assertNotNull(w1.currentFine, "the walk posted a fine-read task");
+        assertTrue(w1.expire(), "a queued (undrained) fine task is in_progress");
+
+        // (b) drained by the tick, worker not resumed -> cut_off at expiry.
+        // The fine match blocks on the tick thread inside drain(), so the task
+        // is marked drained/answered with the worker still parked.
+        QueryEngine.FineReadQueue q2 = new QueryEngine.FineReadQueue();
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        QueryEngine.Walk w2 = QueryEngine.start(store, q2,
+                (x, y, z, t) -> {
+                    try { release.await(); } catch (InterruptedException ignored) {}
+                    return OAK.equals(world.fineAt(x, y, z));
+                }, 0, 0, 32, new String[]{OAK}, 0L, null);
+        long d2 = System.nanoTime() + 2_000_000_000L;
+        while (w2.currentFine == null && !w2.future().isDone() && System.nanoTime() < d2) {
+            try { Thread.sleep(0, 200_000); } catch (InterruptedException ignored) { break; }
+        }
+        assertNotNull(w2.currentFine, "the walk posted a fine-read task");
+        Thread drainer = new Thread(() -> q2.drain(Long.MAX_VALUE));
+        drainer.start();
+        long d3 = System.nanoTime() + 2_000_000_000L;
+        while (!w2.currentFine.drained && System.nanoTime() < d3) {
+            try { Thread.sleep(0, 100_000); } catch (InterruptedException ignored) { break; }
+        }
+        assertTrue(w2.currentFine.drained, "the tick drained the fine task");
+        // The task is drained and its live read is in flight; the worker has not resumed.
+        assertFalse(w2.expire(), "a drained fine task (worker-reply state) is cut_off, not in_progress");
+        release.countDown();
+    }
 }

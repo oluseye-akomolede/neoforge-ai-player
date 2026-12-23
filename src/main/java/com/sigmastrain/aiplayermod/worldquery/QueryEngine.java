@@ -87,6 +87,8 @@ public final class QueryEngine {
         boolean answered;
         boolean answer;
         boolean cancelled;
+        /** Set by the tick when it picks this task from the queue and runs it: the queued state is over. */
+        volatile boolean drained;
 
         FineTask(CoarseQuery.FineMatch fine, int x, int y, int z, int target) {
             this.fine = fine; this.x = x; this.y = y; this.z = z; this.target = target;
@@ -159,6 +161,7 @@ public final class QueryEngine {
             int n = 0;
             FineTask t;
             while ((t = tasks.poll()) != null) {
+                t.drained = true;
                 t.run();
                 drained.incrementAndGet();
                 n++;
@@ -204,7 +207,11 @@ public final class QueryEngine {
          * when the worker was still walking with no fine read pending ({@code "cut_off"}).
          */
         public boolean expire() {
-            boolean inProgress = pendingFine;
+            // Only the queued state is in-progress: the fine-read task is
+            // posted and the tick budget has not reached it yet. A task the
+            // tick already drained (the worker-reply state) is not.
+            FineTask t0 = currentFine;
+            boolean inProgress = t0 != null && !t0.drained && !t0.answered;
             cancelled = true;
             finished = true;
             FineTask t = currentFine;
@@ -213,7 +220,6 @@ public final class QueryEngine {
             return inProgress;
         }
 
-        volatile boolean pendingFine;
         volatile boolean finished;
         volatile FineTask currentFine;
     }
@@ -283,12 +289,13 @@ public final class QueryEngine {
             if (walk.cancelled) return false;
             FineTask task = new FineTask(fine, x, y, z, t);
             walk.currentFine = task;
-            walk.pendingFine = true;
             long f0 = System.nanoTime();
             fineQueue.post(task);
+            // The queued/answered state is carried by the task itself
+            // (FineTask.drained set by the tick's drain), not by a walk flag:
+            // expire() reads it to tell in-progress (queued) from cut-off.
             boolean r = task.awaitAnswer();
             walk.fineWaitNs += System.nanoTime() - f0;
-            walk.pendingFine = false;
             walk.currentFine = null;
             return r;
         };
@@ -312,26 +319,19 @@ public final class QueryEngine {
         Walk walk = start(store, queue, fine, originX, originZ, startRadius, targets, boundMs, ticker);
         long deadline = waitStart + boundMs * 1_000_000L;
         boolean expired = false;
-        boolean sawPendingFine = false;
         while (!walk.future.isDone()) {
-            // A fine read queued at this moment = the walk is waiting on a
-            // deferred server-thread read (the in-progress state the route
-            // reports at expiry).
-            if (walk.pendingFine) sawPendingFine = true;
             queue.drain(Long.MAX_VALUE);
             if (walk.future.isDone()) break;
-            if (walk.pendingFine) sawPendingFine = true;
             if (System.nanoTime() >= deadline) {
-                // Grace for the worker to reach its first fine read before the
+                // Grace for the worker to post its first fine read before the
                 // expiry is stamped: with a 0 ms bound the worker may not be
-                // scheduled yet; the production expiry names pendingFine at
-                // the moment the handler's await ends (which is always after
-                // the walk has had time to reach its first read).
+                // scheduled yet. A task already drained by this loop's
+                // queue.drain above is not in-progress (worker-reply state);
+                // expire() reads the task's own drained/answered state.
                 long grace = System.nanoTime() + 200_000_000L;
-                while (!walk.pendingFine && !walk.future.isDone() && System.nanoTime() < grace) {
+                while (walk.currentFine == null && !walk.future.isDone() && System.nanoTime() < grace) {
                     try { Thread.sleep(0, 100_000); } catch (InterruptedException ignored) { break; }
                     queue.drain(Long.MAX_VALUE);
-                    if (walk.pendingFine) sawPendingFine = true;
                 }
                 expired = true;
                 walk.expire();
@@ -359,7 +359,12 @@ public final class QueryEngine {
         }
         CoarseQuery.Answer answer = out == null ? null : out.answer();
         if (expired || out == null || answer == null || answer.cutOff()) {
-            return new Outcome(null, waitNs, walk.walkNs.get(), expired && (walk.pendingFine || sawPendingFine));
+            boolean queuedAtExpiry = false;
+            if (expired) {
+                FineTask t = walk.currentFine;
+                queuedAtExpiry = t != null && !t.drained && !t.answered;
+            }
+            return new Outcome(null, waitNs, walk.walkNs.get(), queuedAtExpiry);
         }
         return new Outcome(answer, out.waitNs(), out.walkNs(), false);
     }

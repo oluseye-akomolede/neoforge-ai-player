@@ -154,25 +154,30 @@ class WorldQueryOffThreadTest {
 
     @Test
     void the_route_503_names_in_progress_when_a_fine_read_was_pending_at_expiry() {
-        // Design §11 B2: the two 503 reasons are distinguishable. A Timeout
-        // carries the reason; the route sets "in_progress" when the service's
-        // last off-thread query cut off with a deferred fine read pending,
-        // else "cut_off".
+        // Run-6 review B1 (REVIEW-code-5d8b1b6): the two 503 reasons are
+        // distinguishable, and "in_progress" is ONLY the queued state — a
+        // fine-read task posted to the shared queue that the tick budget has
+        // not reached when the caller's await expires. A task the tick already
+        // drained (its live read ran; the worker has not resumed yet) is the
+        // worker-reply state and reports "cut_off".
         WorldQueryService svc = WorldQueryService.get();
         svc.clearForTest();
         // Default: no query yet -> cut_off.
         assertFalse(svc.lastQueryInProgress(), "before any query the reason defaults to cut_off");
-        // A cut-off via a 0 ms bound leaves a deferred read pending when the
-        // walk is still asking for fine reads.
         WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
         world.put(3, 70, 0, OAK);
         WorldQueryStore store = builtStore(world, 1);
-        svc.queryStoreOffThread(store, (x, y, z, t) -> {
-            try { Thread.sleep(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-            return OAK.equals(world.fineAt(x, y, z));
-        }, 0, 0, 32, new String[]{OAK}, 0L, null);
-        assertTrue(svc.lastQueryInProgress(),
-                "a cut-off while the walk waits on a deferred fine read reports in_progress (503 reason)");
+        // Queue a fine task and never drain it: the walk is in the queued state.
+        QueryEngine.FineReadQueue queue = new QueryEngine.FineReadQueue();
+        QueryEngine.Walk walk = QueryEngine.start(store, queue,
+                (x, y, z, t) -> OAK.equals(world.fineAt(x, y, z)), 0, 0, 32,
+                new String[]{OAK}, 0L, null);
+        long d = System.nanoTime() + 2_000_000_000L;
+        while (walk.currentFine == null && !walk.future().isDone() && System.nanoTime() < d) {
+            try { Thread.sleep(0, 200_000); } catch (InterruptedException ignored) { break; }
+        }
+        assertTrue(walk.expire(),
+                "a walk waiting on a queued (undrained) fine-read task reports in_progress (503 reason)");
         // The timeout's reason is carried for the 503 body.
         assertEquals("in_progress", new com.sigmastrain.aiplayermod.api.BoundedWait.Timeout(400, "in_progress").reason());
         assertEquals("cut_off", new com.sigmastrain.aiplayermod.api.BoundedWait.Timeout(400).reason());
