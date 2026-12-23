@@ -118,12 +118,17 @@ extent past a hit while serving a call. The bounds are:
   shells in its extent; a shell not yet built answers `pending: true` without
   live block reads. The walk runs on a worker thread; the server thread
   spends at most the shared per-tick query budget (≤ 2 ms) on the call's
-  fine-read tasks, never a waited budget. One call's walk reaches its answer
-  inside the route's configured api-http handler await at 4 targets over the full 512 extent (a larger
-  extent — 768 or 1024 start — is the same read over more cubes: ≤ 3,750 and
-  6,534 cubes in the box, 1,734 at 512); the configured api-http handler await is enforced on
-  the HTTP handler thread and an over-cap call is cut off with a 503, never
-  answered with a partial 200.
+  fine-read tasks, never a waited budget. The coarse-only walk (every cube
+  answers from the snapshot without a fine read) reaches its answer inside
+  the route's configured api-http handler await at 4 targets over the full
+  512 extent (a larger extent — 768 or 1024 start — is the same read over
+  more cubes: ≤ 3,750 and 6,534 cubes in the box, 1,734 at 512). A route
+  walk that needs more fine-read budget than fits in the configured await
+  (await ÷ 50 ms ticks of the shared ≤ 2 ms/tick budget) cannot answer 200:
+  the await expires first, the route answers 503 `"reason": "in_progress"`,
+  and the caller falls back to its scan. The configured api-http handler
+  await is enforced on the HTTP handler thread; an over-await call is
+  answered with the documented 503, never a partial 200.
 - **Settled**: the shell walk stops at the first shell that holds a hit; a
   shell after a hit is not scanned for hits (the answer reports the first
   hit shell and no later hit), so a near hit does not pay for the far shells.
@@ -301,7 +306,9 @@ route search.
   - the **route** awaits its walk future up to the route's handler await,
     which is the api-http single configured timeout value (no per-handler
     literal); if that expires while the walk is still waiting on a queued
-    fine-read task or a worker reply, the route answers the documented 503
+    fine-read task (which includes a fine read the shared per-tick budget
+    has not yet reached, and is the only in-progress state: there is no
+    separate worker-reply state), the route answers the documented 503
     with `"reason": "in_progress"`. The queued task stays queued and is
     drained under the budget on a later tick; the walk is never ended by the
     budget, only by its own caller's timeout (a walk the timeout ended with
@@ -355,8 +362,8 @@ route search.
   the route's handler await expired while the worker was still walking with
   no fine read pending, and `"reason": "in_progress"` when it expired while
   the walk was still waiting on a queued fine-read task (one the per-tick
-  budget has not drained yet) or a worker reply; never a `nearest: null`; a
-  cut-off is never "none".
+  budget has not drained yet); never a `nearest: null`; a cut-off is never
+  "none".
 - **The tick accounting shows the split**: `query_ms` is only the
   server-thread time actually spent on query work (the fine-read tasks);
   the walk's own wall time is reported separately (`walk_ms`, worker-side,

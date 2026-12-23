@@ -175,9 +175,11 @@ inner box is not counted again.
   The built coarse masks are read from the published snapshot by the walk
   (a 512 start: 1,734 × ≤ 164 B = ≤ 278 KB of already-serialized bytes; the
   read itself is a copy). The route's handler await is the api-http single
-  configured timeout value (no per-route literal); when it expires the route
-  answers 503 naming that timeout — never a partial 200 — and the caller
-  falls back to its scan. A larger extent (768: 3,750 cubes, 1024: 6,534
+  configured timeout value (no per-route literal). A walk that also needs
+  fine reads pays for them out of the shared ≤ 2 ms/tick fine-read budget
+  (§12b), so a route walk whose fine reads do not all drain within the
+  configured await answers 503 `in_progress` at that await — never a partial
+  200 — and the caller falls back to its scan; the walk is never cut off A larger extent (768: 3,750 cubes, 1024: 6,534
   cubes) reads the same way; the 512 box is 1,734 cubes, so 768 is 2.2× and
   1024 is 3.8× its cube count: 3,750 × 164 B = ≤ 615 KB and 6,534 × 164 B =
   ≤ 1.07 MB of masks at 4 targets. Those are arithmetic, not measurements:
@@ -244,8 +246,11 @@ POST /api/world_query
   Timeouts; §12b). When that bound expires the client gets the documented
   **503 error body** (`"reason": "cut_off" | "in_progress"`) — never a 200
   `partial` — and the caller (the behaviour) treats it as "query
-  unavailable" and falls back to the existing scan (§8). No inline 5 ms slice
-  and no resume protocol; no wait on the server thread.
+  unavailable" and falls back to the existing scan (§8). A walk that needs
+  more fine-read budget than fits in the await (shared ≤ 2 ms/tick) answers
+  503 `in_progress` at that await and the caller falls back (this is not a
+  latency claim for the 512 extent's fine layer). No inline 5 ms slice and
+  no resume protocol; no wait on the server thread.
 - **Payload for a renderer (later)**: `?cells=1` adds the RLE of the
   coarse-hit cells; same bound; not consumed by this change.
 - **Spec naming**: the 16,384-byte bound is stated in the bot-behaviors
@@ -255,8 +260,11 @@ POST /api/world_query
   (reads world state). Its `server.execute()` wrap issues the walk, and the
   handler thread awaits the walk's future (not a join on the server thread)
   under the single configured api-http timeout value; expiry is the
-  documented 503. This change carries an api-http delta
-  (`specs/api-http/spec.md`) for that world_query statement; the Mod API
+  documented 503. The api-http delta (`specs/api-http/spec.md`) states the
+  world_query await as its own Thread Safety requirement (ADDED "World Query
+  Route Thread Safety") — the live `server.execute()` +
+  `CompletableFuture.join()` clause does not apply to this route (the wrap
+  issues the walk; the wait is on the walk's future); the Mod API
   Endpoint Categories table in `openspec/specs/api-http/spec.md` is updated
   in the code change that adds the route, not by this spec-only change.
 - **No planner**: the world_query route is a bot-code API. The planner's
@@ -458,8 +466,8 @@ Three parts, each stated as a requirement on the code:
 **Answer / cut-off semantics are unchanged, and the two 503s are
 distinguished** (§12b). A walk the route's handler await ended with no fine
 read pending (the worker still walking) is `"reason": "cut_off"`; a walk
-still waiting on a queued fine-read task or a worker reply at the await's
-expiry is `"reason": "in_progress"`; never a `nearest: null`. The direct path
+still waiting on a queued fine-read task at the await's expiry is
+`"reason": "in_progress"`; never a `nearest: null`. The direct path
 has no timeout of its own: its walk stays in-progress while a fine read is
 queued and the caller keeps using its scan fallback.
 
@@ -536,7 +544,16 @@ and the fine-read pump ran on the caller's server-thread task.
   in-progress walk answers is the caller's: the route's handler await expiring
   gives 503 `"reason": "in_progress"` (a walk the await ended with no fine
   read pending is `"cut_off"`); the direct path keeps its scan fallback. The
-  tick's `query_ms` is that drained fine-read work only — never the walk.
+  tick's `query_ms` is that drained fine-read work only — never the walk. **A
+  route walk that needs more fine-read budget than fits in the configured
+  await (await ÷ 50 ms ticks of the shared ≤ 2 ms/tick) cannot answer 200:
+  the await expires first and the route answers 503 `in_progress`, and the
+  caller falls back to its scan.** The coarse-only read (a walk whose cubes
+  all answer from the snapshot with no fine read — e.g. a cube already built
+  and hit) is the case that completes inside the await at 4 targets over the
+  full 512 extent; a fine-layer walk over that extent is capped-route
+  `in_progress` whenever its fine budget does not fit (a 512 start: 1,734
+  cubes in the box, 3,750 at 768, 6,534 at 1024).
 - **Direct path (MineBehavior/WideSearchBehavior)**: the call issues the
   query and returns at once; the answer is read on a later tick (`pending`
   → the existing scan fallback). No in-tick wait and no timeout of its own:
@@ -559,8 +576,9 @@ and the fine-read pump ran on the caller's server-thread task.
   tick's own turn; it answers when the walk arrives (the walk's result future
   completes), or 503 at the configured api-http timeout (`"reason":
   "cut_off"` when the worker was still walking with no fine read pending,
-  `"in_progress"` when the walk was still waiting on a queued fine-read task
-  or a worker reply).
+  `"in_progress"` when the walk was still waiting on a queued fine-read task);
+  a route walk whose fine reads exceed what fits in the configured await
+  answers 503 `in_progress` and the caller falls back to its scan.
 - The direct path never blocks the tick; a caller that wanted a synchronous
   answer now gets `pending` on that tick and its fallback on the next.
 - A probe proving the server thread does not block: call the route with a
