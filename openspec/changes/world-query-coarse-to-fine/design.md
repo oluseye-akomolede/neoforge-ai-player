@@ -674,6 +674,78 @@ include the fine drain because `elapsed` starts at `fineStart`).
   `drain + build + live + query + other == elapsed` holds with
   `other = elapsed - fine - drain - build ≥ 0`.
 
+## 12d. Run 8: an errored column read is never retried; the index churns (lead, 12-23 16:59Z)
+
+**Symptom (run 8, `wq_measure5.py` on `2440bfc`)**: the run-7 CME is gone
+(0 in the log), `query_ms` is non-zero, server time per query is 1-3 ms —
+but no query answers at any radius or spot (`nearest: null`, every shell
+`pending: true` after a 60 s settle), and the index never settles: in the
+idle tail (16:56:58-16:58:13, no queries running) `pending` sits flat at
+~555 while every 5 s ~133-230 cubes are rebuilt and ~449-966 columns are
+read live, `pending_unknown` creeps down slowly (4802 → 4409) and
+`ghost_in_flight` is 0. An ~200-cube re-queue cycle with no queries running
+is the churn.
+
+**Root cause**: `GhostSource.ColumnStore.request(cx, cz, targets)`
+(`GhostSource.java:145-155`) sets the one-shot `AtomicColumn.requested`
+flag before the read (`compareAndSet(false, true)`, `:148`) and returns
+early if it is already set (`:148`). On a read error, `land`
+(`:165-190`) sets `s = State.PENDING` and decrements `pendingCount` /
+`inFlight`, but never clears `requested`, so the column is never
+re-requested. A cube holding that column rebuilds, the build finds the
+column unloaded and still PENDING (`state() == State.PENDING`), the cube
+stays unknown and pending; every re-verify (100 ticks, `REVERIFY_TICKS`)
+re-queues it and rebuilds it, the column's read is never tried again, and
+the cube is pending forever — the run-8 idle tail.
+
+**Fix (retry the errored read, bounded, then leave it unknown)**: an errored
+column read clears the flag so a later build retries it, but not on the
+same tick: a per-column backoff (`COLUMN_RETRY_TICKS`) and a cap
+(`MAX_COLUMN_READ_ATTEMPTS`). The retry waits in the tick clock; after the
+cap the column stays PENDING (unknown, never created). A permanently
+unreadable column (locked/corrupt region file) therefore takes a bounded
+number of reads and then stops being re-requested and leaves the cube
+settled as unknown-pending per the existing rule — it does not become an
+unbounded read storm.
+
+**The ledger fields the run-8 accounting line needs** (lead ask f): the 5 s
+tick line adds `cubes_requeued` (by reason: dirty, unknown-landed,
+re-verify) and `priority_builds` (cubes built for a pending query's shell
+before background cubes, lead ask b). The `other_ms` component is the
+per-tick per-active-walk `applyRequests` + store events + fine-read queue
+bookkeeping outside the measured build/live/drain categories; it is bounded
+by the same per-tick budget accounting as the rest and reported so the next
+run can see whatever is left of it (lead ask c).
+
+### Requirements
+
+- **An errored column read is retried, bounded**: a column read that
+  errors leaves the column PENDING (`unknown`, never created), and a later
+  build of a cube holding that column re-requests it — not on the same
+  tick, but after `COLUMN_RETRY_TICKS`, and at most
+  `MAX_COLUMN_READ_ATTEMPTS` reads per column. A read that then succeeds
+  (`Optional.empty()` → ABSENT, or READY) settles the column and the
+  holding cube. A column that exhausts the cap stays PENDING (unknown,
+  never created) and is not re-requested again.
+- **The accounting line shows churn and priority**: the 5 s tick line
+  carries `cubes_requeued` (a count per reason: dirty, unknown-landed,
+  re-verify) and `priority_builds` (cubes built ahead of background cubes
+  for a pending query's shell), so a re-queue cycle is visible without a
+  profile, and the tick-budget bound covers `other_ms` as a reported
+  category.
+
+### Scenario: an errored column read is retried and the cube settles
+
+- **WHEN** a cube's build requests the saved-data read of an unloaded
+  column, the read errors (the future completes exceptionally or the reader
+  throws), and a later build of a cube holding that column runs after
+  `COLUMN_RETRY_TICKS`
+- **THEN** the first read leaves the column PENDING (unknown) and not in
+  flight; the later build issues the read again; a read that succeeds
+  settles the column (ABSENT for no saved data, READY for parsed data) and
+  the cube is no longer pending; a column that exhausts the cap stays
+  PENDING and is not read again
+
 ## 12. Alternatives considered
 
 - **Full-cube RLE per query** (design C): works, 10 KB median per cube, 50×

@@ -466,6 +466,36 @@ route search.
   an unloaded column; the shell's `never_generated` count carries the
   never-generated columns and holds nothing pending
 
+### Requirement: Errored Column Reads Are Retried Bounded, and Churn Is Visible
+
+The world_query index SHALL not stall on a saved-data read that errors. A
+column whose read fails SHALL stay PENDING (unknown, never created), and a
+later build of a cube holding that column SHALL retry it after a backoff, at
+most a capped number of attempts; a read that then succeeds SHALL settle the
+column and the cube, and a column that exhausts the cap SHALL stay unknown
+and SHALL NOT be re-requested. The 5 s tick accounting line SHALL carry
+`cubes_requeued` (by reason) and `priority_builds`, so a re-queue cycle is
+visible next run.
+
+#### Scenario: An errored column read is retried and the cube settles
+
+- **WHEN** a cube's build requests the saved-data read of an unloaded column,
+  the read errors, and a later build of a cube holding that column runs after
+  `COLUMN_RETRY_TICKS`
+- **THEN** the first read leaves the column PENDING and not in flight; the
+  later build re-requests it; a succeeding read settles the column (ABSENT
+  for no saved data, READY for parsed data) and the cube is no longer
+  pending; after `MAX_COLUMN_READ_ATTEMPTS` the column stays PENDING and is
+  not read again
+
+#### Scenario: A permanently unreadable column stops being retried
+
+- **WHEN** a column's saved-data read errors on every attempt and a cube
+  holding it is rebuilt repeatedly
+- **THEN** the column is read at most `MAX_COLUMN_READ_ATTEMPTS` times, at a
+  spacing of at least `COLUMN_RETRY_TICKS`; after the cap the column stays
+  PENDING (unknown, never created) and is never re-requested
+
 ### Requirement: World Query Route Inputs Are Robust
 
 The route MUST honour the request's `dimension` field and answer every
