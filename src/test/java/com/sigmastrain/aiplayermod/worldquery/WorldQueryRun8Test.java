@@ -673,4 +673,71 @@ class WorldQueryRun8Test {
         assertEquals(0, store.requeueSettledSliced(new int[0], 1L));
         assertFalse(store.drainInProgress());
     }
+
+    @Test
+    void a_column_settling_while_a_settled_pass_resumes_is_not_dropped() {
+        // Reviewer round-6 B1 (REVIEW-code-85cbda7.md): drainSettled() polls the
+        // settled queue every tick, so a column that settles while an earlier
+        // pass is still resuming arrives as a fresh non-empty array. It must be
+        // merged into the pass, not discarded.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        String oak = WorldQueryCoreTest.OAK;
+        AtomicLong clock = new AtomicLong();
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                cube -> {
+                    int bx = cube.cx() * 4, bz = cube.cz() * 4;
+                    for (int col = 0; col < 16; col++) {
+                        int chX = bx + (col & 3), chZ = bz + (col >> 2);
+                        if (world.unloadedColumns.contains(WorldQueryCoreTest.FakeWorld.columnKey(chX, chZ))) {
+                            cube.markUnknownColumn(col, 0, 0);
+                        }
+                    }
+                }, clock::get, 8192);
+        for (int cx = 0; cx < 16; cx++) for (int cz = 0; cz < 2; cz++) {
+            world.unloadedColumns.add(WorldQueryCoreTest.FakeWorld.columnKey(cx * 4, cz * 4));
+            for (int cy = 0; cy < ShellGeometry.Y_CUBES; cy++) store.cube(cx, cy, cz, new String[]{oak});
+        }
+        for (int i = 0; i < 400 && store.hasPending(); i++) store.tickBuild(60_000);
+        int depthBefore = store.queueDepth();
+        // Column A (chunk 0) starts a pass that stops on the budget.
+        int firstA = store.requeueSettledSliced(new int[]{0, 0}, 1L);
+        assertEquals(1, firstA, "the first slice re-queues one holding cube of column A");
+        assertTrue(store.drainInProgress(), "the pass for column A is still resuming");
+        // Column B (chunk 1) settles on a later tick while A's pass resumes.
+        // The real call site passes colStore.drainSettled(), which is empty
+        // once drained; only a later settle hands a fresh array.
+        int touched = 0;
+        for (int i = 0; i < 4000 && store.drainInProgress(); i++) {
+            int[] fresh = (i == 0) ? new int[]{4, 0} : new int[0];
+            touched += store.requeueSettledSliced(fresh, 1L);
+        }
+        assertFalse(store.drainInProgress(), "both columns' passes finish");
+        // Y_CUBES (6) vertical cubes per chunk column, each holding (cube, column):
+        // A's 6 cubes plus B's 6 = 12 (cube, column) matches; each cube queued once.
+        assertEquals(1 + 5 + 6, firstA + touched, "every holding cube of A and of the fresh B is re-queued");
+        assertEquals(1 + 5 + 6, store.queueDepth() - depthBefore, "12 holding cubes queued, B's 6 included");
+        // Repeat the exact shape of the reviewer's probe: A resumes while B arrives
+        // in a single unbounded call.
+        WorldQueryCoreTest.FakeWorld w2 = new WorldQueryCoreTest.FakeWorld();
+        WorldQueryStore s2 = new WorldQueryStore("minecraft:overworld",
+                cube -> {
+                    int bx = cube.cx() * 4, bz = cube.cz() * 4;
+                    for (int col = 0; col < 16; col++) {
+                        int chX = bx + (col & 3), chZ = bz + (col >> 2);
+                        if (w2.unloadedColumns.contains(WorldQueryCoreTest.FakeWorld.columnKey(chX, chZ))) {
+                            cube.markUnknownColumn(col, 0, 0);
+                        }
+                    }
+                }, clock::get, 8192);
+        w2.unloadedColumns.add(WorldQueryCoreTest.FakeWorld.columnKey(0, 0));
+        w2.unloadedColumns.add(WorldQueryCoreTest.FakeWorld.columnKey(4, 0));
+        for (int cy = 0; cy < ShellGeometry.Y_CUBES; cy++) s2.cube(0, cy, 0, new String[]{oak});
+        for (int cy = 0; cy < ShellGeometry.Y_CUBES; cy++) s2.cube(1, cy, 0, new String[]{oak});
+        for (int i = 0; i < 200 && s2.hasPending(); i++) s2.tickBuild(60_000);
+        assertEquals(1, s2.requeueSettledSliced(new int[]{0, 0}, 1L), "probe: first slice touches one cube of A");
+        int second = s2.requeueSettledSliced(new int[]{4, 0}, Long.MAX_VALUE);
+        assertFalse(s2.drainInProgress());
+        assertEquals(11, second, "probe: A's 5 remaining cubes + B's 6 cubes");
+        assertEquals(12, s2.queueDepth(), "probe: all 12 holding cubes queued (B not dropped)");
+    }
 }

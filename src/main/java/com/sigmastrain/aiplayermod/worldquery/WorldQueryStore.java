@@ -755,20 +755,29 @@ public final class WorldQueryStore {
     public int requeueSettledSliced(int[] settled, long budgetNs) {
         boolean changed = false;
         int touched = 0;
-        // Resume a settled pass already in progress (the drained array is held
-        // in the cursor); otherwise take the newly settled columns queued since
-        // the last drain.
-        if (drainCursor.settled == null) {
-            if (settled == null || settled.length < 2) return 0;
-            drainCursor.settled = settled;
-            drainCursor.settledCol = 0;
-            drainCursor.settledCy = 0;
+        // The queue of settled columns awaiting their holding cube's re-queue:
+        // the columns of the pass in progress plus, appended at the tail, any
+        // column that settled while it was resuming. drainSettled() polls the
+        // settled queue every tick, so a freshly settled column arrives as a
+        // non-empty array during a pass; it must be merged, never discarded
+        // (reviewer round-6 B1, REVIEW-code-85cbda7.md).
+        if (settled != null && settled.length >= 2) {
+            if (drainCursor.settled == null) {
+                drainCursor.settled = settled;
+                drainCursor.settledCol = 0;
+                drainCursor.settledCy = 0;
+            } else {
+                int have = drainCursor.settled.length;
+                int[] merged = java.util.Arrays.copyOf(drainCursor.settled, have + settled.length);
+                System.arraycopy(settled, 0, merged, have, settled.length);
+                drainCursor.settled = merged;
+            }
         }
+        if (drainCursor.settled == null) return 0;
         long start = System.nanoTime();
-        int cols = drainCursor.settled.length / 2;
-        int[] s = drainCursor.settled;
         outer:
-        while (drainCursor.settledCol < cols) {
+        while (drainCursor.settledCol < drainCursor.settled.length / 2) {
+            int[] s = drainCursor.settled;
             int lx = s[drainCursor.settledCol * 2];
             int lz = s[drainCursor.settledCol * 2 + 1];
             int ccx = lx >> 2, ccz = lz >> 2;
@@ -799,7 +808,7 @@ public final class WorldQueryStore {
                 break;
             }
         }
-        if (drainCursor.settledCol >= cols) drainCursor.settled = null; // pass complete
+        if (drainCursor.settledCol >= drainCursor.settled.length / 2) drainCursor.settled = null; // pass complete
         if (changed) publish();
         return touched;
     }
