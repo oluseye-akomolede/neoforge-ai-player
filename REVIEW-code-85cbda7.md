@@ -48,12 +48,16 @@ Column B's 8 cubes never get `queue(k, e.targets, REQ_UNKNOWN_LANDED)` — they 
 - `WorldQueryStore.requeueSettledSliced` `:755-802`; the resume branch `:761-766`, the budget break `:787-793`/`:798-800`, pass completion `:802`; `drainInProgress()` `:932`.
 - `WorldQueryService`: `colStore.tickRetry(tickClockNow())` `:1211`, `requeueUnknownSliced` `:1212`, `requeueSettledSliced(colStore.drainSettled(), ...)` `:1213-1214`, tick-skip check `:1221`.
 - `WorldQueryCoreTest` stepper assertion change (`:1076-1081`) is a test-only fix for the existing cut-off cube assertion.
-- Tests run fresh at the rev: `WorldQueryRun8Test` and `WorldQueryOffThreadTest` (see tally below).
+- Tests run fresh at the rev: the whole `worldquery` package (see tally below).
 
 ## Tests run
 
 ```
-gradlew --offline test --tests com.sigmastrain.aiplayermod.worldquery.WorldQueryRun8Test \
-  --tests com.sigmastrain.aiplayermod.worldquery.WorldQueryOffThreadTest --rerun-tasks
-(TALLY — to fill once the run completes)
+GRADLE_OPTS="-Xmx2g" ./gradlew --max-workers=2 --offline --rerun-tasks :test \
+  --tests "com.sigmastrain.aiplayermod.worldquery.*"        (in /tmp/rev-85cbda7-mine)
+BUILD SUCCESSFUL in 6m 1s; 26 actionable tasks: 8 executed, 18 up-to-date
+WorldQueryCoreTest 37, WorldQueryCostTest 27, WorldQueryGhostLoadTest 25,
+WorldQueryIndexConcurrencyTest 3, WorldQueryOffThreadTest 6, WorldQueryRun6Test 5,
+WorldQueryRun7Test 5, WorldQueryRun8Test 11
+TOTAL tests=119 failures=0 errors=0 skipped=0   (from build/test-results/test/TEST-*.xml)
 ```
