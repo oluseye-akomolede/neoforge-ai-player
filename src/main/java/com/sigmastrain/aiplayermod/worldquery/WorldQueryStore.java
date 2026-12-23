@@ -96,7 +96,12 @@ public final class WorldQueryStore {
     private final CoarseQuery.Ticker ticker;
     private final int maxCubes;
 
-    private final LinkedHashMap<Key, Entry> built = new LinkedHashMap<>(256, 0.75f, true);
+    // Insertion-ordered, not access-ordered (run 7, task 7.2): every publish()
+    // on the server thread iterates it while a region-engine worker can call
+    // markDirty/cube/pending, whose built.get would move the entry to the tail
+    // (afterNodeAccess) and throw CME in publish. Eviction still takes the
+    // oldest entry (first in iteration order).
+    private final LinkedHashMap<Key, Entry> built = new LinkedHashMap<>(256, 0.75f, false);
     private final LinkedHashMap<Key, String[]> queued = new LinkedHashMap<>();
     /** Sum of {@link Entry#bytes} over {@code built}; maintained by {@link #put}/{@link #evict}. */
     private long builtBytes;

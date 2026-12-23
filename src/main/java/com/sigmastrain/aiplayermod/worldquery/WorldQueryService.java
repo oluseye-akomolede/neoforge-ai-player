@@ -76,6 +76,21 @@ public final class WorldQueryService {
     /** Test seam: the shared fine-read queue. */
     public QueryEngine.FineReadQueue fineQueueForTest() { return fineQueue; }
 
+    /** One dirty/unload event queued from any thread, drained on the tick thread (task 7.2). */
+    private record StoreEvent(int kind, String dimKey, int a, int b, int c) {
+        static final int BLOCK = 0, CHUNK = 1, UNLOAD = 2;
+    }
+
+    /**
+     * Dirty and unload requests from any thread (region-engine block breaks,
+     * chunk/level events). The live store maps are access-ordered and touched
+     * only on the tick thread, so an event handler off that thread never
+     * touches a store: it enqueues here and the tick drains it on the server
+     * thread before its drain/rebuild and build slices (design §12c).
+     */
+    private final java.util.concurrent.ConcurrentLinkedQueue<StoreEvent> storeEvents =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+
     private static WorldQueryService instance;
 
     private final Map<String, WorldQueryStore> stores = new ConcurrentHashMap<>();
@@ -185,13 +200,30 @@ public final class WorldQueryService {
      */
     void recordTickAccounting(long elapsedNs, int cubesBuiltDelta, int columnsReadDelta, int pending,
                               long drainNs, long buildNs, long liveNs, long nowNs) {
-        if (cubesBuiltDelta > 0 || columnsReadDelta > 0) {
+        recordTickAccounting(elapsedNs, cubesBuiltDelta, columnsReadDelta, pending, 0L, drainNs, buildNs, liveNs, nowNs);
+    }
+
+    /**
+     * Run-7 accounting (design §12c, task 7.3): {@code elapsedNs} is the whole
+     * tick body from {@code fineStart}, so {@code fineNs} (the shared fine-read
+     * drain time) is inside it and is added to {@code query_ms} (the drained
+     * fine-read work only). A tick with {@code fineNs > 0} is active even when
+     * it built no cubes. The window identity is drain + build + live + query +
+     * other == elapsed with {@code other = elapsed - fine - drain - build ≥ 0}.
+     */
+    void recordTickAccounting(long elapsedNs, int cubesBuiltDelta, int columnsReadDelta, int pending,
+                              long fineNs, long drainNs, long buildNs, long liveNs, long nowNs) {
+        long fine = Math.max(0L, fineNs);
+        if (cubesBuiltDelta > 0 || columnsReadDelta > 0 || fine > 0) {
             accumulateAccounting(elapsedNs, cubesBuiltDelta, columnsReadDelta);
-            long live = Math.max(0L, Math.min(liveNs, buildNs));
-            accDrainNs += Math.max(0L, drainNs);
-            accBuildNs += Math.max(0L, buildNs - live);
+            long d = Math.max(0L, drainNs);
+            long b = Math.max(0L, buildNs);
+            long live = Math.max(0L, Math.min(liveNs, b));
+            accDrainNs += d;
+            accBuildNs += b - live;
             accLiveNs += live;
-            long other = elapsedNs - Math.max(0L, drainNs) - Math.max(0L, buildNs);
+            accQueryNs += fine;
+            long other = elapsedNs - fine - d - b;
             if (other > 0) accOtherNs += other;
         }
         flushAccounting(pending, nowNs);
@@ -1043,6 +1075,10 @@ public final class WorldQueryService {
         long fineStart = System.nanoTime();
         int fineDrained = fineQueue.drain((long) (FINE_READ_MS_PER_TICK * 1_000_000.0));
         long fineNs = System.nanoTime() - fineStart;
+        // Task 7.2: dirty/unload events from any thread are applied here, on
+        // the server thread, before the drain/rebuild and build slices. The
+        // event handlers never touch a store (the live maps have one owner).
+        drainStoreEvents();
         // Hand every running walk's recorded cube requests back to its store
         // on the server thread (task 6.4): a walk that queues a cube while it
         // runs gets it built on a later tick, even if no store is registered
@@ -1099,11 +1135,39 @@ public final class WorldQueryService {
             cubesBuiltThisTick += built;
             pending += store.queueDepth();
         }
-        long elapsed = System.nanoTime() - workStart;
+        // The measured tick is the whole tick body from fineStart: fine drain +
+        // event hand-back + drain/rebuild + build (task 7.3, design §12c).
+        long elapsed = System.nanoTime() - fineStart;
         columnsReadThisTick = liveColumnsRead.getAndSet(0);
         long liveNs = liveColumnsReadNs.getAndSet(0);
         recordTickAccounting(elapsed, cubesBuiltThisTick, columnsReadThisTick, pending,
-                drainNs, buildNs, liveNs, System.nanoTime());
+                fineNs, drainNs, buildNs, liveNs, System.nanoTime());
+    }
+
+    /**
+     * Apply queued dirty/unload events on the tick (server) thread. Called at
+     * the top of {@code tickUnguarded} before any store is touched.
+     */
+    void drainStoreEvents() {
+        StoreEvent ev;
+        while ((ev = storeEvents.poll()) != null) {
+            switch (ev.kind()) {
+                case StoreEvent.BLOCK -> {
+                    WorldQueryStore s = stores.get(ev.dimKey());
+                    if (s != null) s.markDirty(ev.a(), ev.b(), ev.c());
+                }
+                case StoreEvent.CHUNK -> {
+                    WorldQueryStore s = stores.get(ev.dimKey());
+                    if (s != null) s.markColumnDirty(ev.a(), ev.b());
+                }
+                case StoreEvent.UNLOAD -> {
+                    WorldQueryStore s = stores.remove(ev.dimKey());
+                    if (s != null) s.clear();
+                    columnStores.remove(ev.dimKey());
+                }
+                default -> { }
+            }
+        }
     }
 
     /** Test seam: a store under its dimension key, as the route/build path registers it. */
@@ -1119,6 +1183,7 @@ public final class WorldQueryService {
         stores.clear();
         columnStores.clear();
         activeWalks.clear();
+        storeEvents.clear();
         // Also zero the current 5 s window's accumulated counters: a prior test
         // that ticked through tickUnguarded would otherwise carry its active
         // ticks into the next test's first accounting line.
@@ -1140,28 +1205,41 @@ public final class WorldQueryService {
 
     // ---------------------------------------------------------------- dirty
 
-    /** Block change: mark the cube holding the position dirty. */
+    /**
+     * Block change: enqueue a dirty request for the cube holding the position.
+     * The event may fire on a region-engine worker thread; it never touches the
+     * store (task 7.2) — the tick applies it on the server thread.
+     */
     public void onBlockChange(ServerLevel level, int x, int y, int z) {
         if (level == null) return;
-        WorldQueryStore s = stores.get(dimKey(level));
-        if (s != null) s.markDirty(x, y, z);
+        storeEvents.add(new StoreEvent(StoreEvent.BLOCK, dimKey(level), x, y, z));
     }
 
-    /** Chunk load or unload: mark that chunk column's cubes dirty. */
+    /** Chunk load or unload: enqueue a dirty request for that chunk column's cubes. */
     public void onChunkChange(ServerLevel level, int chunkX, int chunkZ) {
         if (level == null) return;
-        WorldQueryStore s = stores.get(dimKey(level));
-        if (s != null) s.markColumnDirty(chunkX, chunkZ);
+        storeEvents.add(new StoreEvent(StoreEvent.CHUNK, dimKey(level), chunkX, chunkZ, 0));
     }
 
-    /** Level unloaded: drop that dimension's store. */
+    /** Chunk load or unload by dimension key (test seam: no ServerLevel needed). */
+    void onChunkChange(String dimKey, int chunkX, int chunkZ) {
+        storeEvents.add(new StoreEvent(StoreEvent.CHUNK, dimKey, chunkX, chunkZ, 0));
+    }
+
+    /** Block change by dimension key (test seam: no ServerLevel needed). */
+    void onBlockChange(String dimKey, int x, int y, int z) {
+        storeEvents.add(new StoreEvent(StoreEvent.BLOCK, dimKey, x, y, z));
+    }
+
+    /** Level unloaded: enqueue the drop; the tick removes the store and clears it on the server thread. */
     public void onLevelUnload(ServerLevel level) {
         if (level == null) return;
-        synchronized (WorldQueryService.class) {
-            WorldQueryStore s = stores.remove(dimKey(level));
-            if (s != null) s.clear();
-            columnStores.remove(dimKey(level));
-        }
+        storeEvents.add(new StoreEvent(StoreEvent.UNLOAD, dimKey(level), 0, 0, 0));
+    }
+
+    /** Level unloaded by dimension key (test seam: no ServerLevel needed). */
+    void onLevelUnload(String dimKey) {
+        storeEvents.add(new StoreEvent(StoreEvent.UNLOAD, dimKey, 0, 0, 0));
     }
 
     // ---------------------------------------------------------------- build
