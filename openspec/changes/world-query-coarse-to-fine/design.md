@@ -1017,9 +1017,10 @@ synchronized method, no lock object and no monitor — the swap is not under
 a lock. So the delta ADDS one: `private final Object changeLock` (a
 `ReentrantLock`-backed `Condition changeCondition = changeLock.newCondition()`)
 on `WorldQueryStore`, and a `volatile long changeGen`. `publish()` takes
-`changeLock`, increments `changeGen`, assigns `maskSnapshot`/`snapshot` and
-rebuilds `masks` under it, and signals `changeCondition` before releasing
-it — every time the published state actually changes (a cube built, a mask
+`changeLock`, increments `changeGen` and rebuilds `masks` under it (and
+bumps the per-key `maskGen` of the keys whose pending bit or answerability
+changed), assigns `maskSnapshot`/`snapshot`, and signals `changeCondition`
+before releasing it — every time the published state actually changes (a cube built, a mask
 flipped, a column settled). The volatile swaps stay safe for off-thread
 readers; the lock only serialises the increment with the publish. The
 worker's wait is `WorldQueryStore.waitForChange(long sinceGen, long sliceNanos)`:
@@ -1031,7 +1032,30 @@ each `pending()` check, waits on it while its bound remains, and on wake
 re-reads the store's current masks with `WorldQueryStore.maskSnapshot()`
 (`:499`, the `volatile MaskSnapshot` reference the walk already reads — a
 safe off-thread read, no copy) and re-checks the ring against that fresh
-snapshot — it never reuses the walk-start snapshot. (There is no
+snapshot — it never reuses the walk-start snapshot (the off-thread
+`maskSnapshot()` is the safe read path; the test seam `snapshot()` is not
+called from the walk thread).
+
+The per-key handshake, so a wait never misses and never pays a full tick
+slide: the store also keeps a `private long[] maskGen` (one counter per
+published `Mask`, bumped only for the keys whose pending bit or
+answerability changed between two publishes; indexed by a `Map<Key,Integer>`
+slot table, published as an immutable `int[] maskGenBySlot`). A walk that
+posts a request for a pending ring reads `gen0 = store.maskGenOf(k)`
+before the hand-back that posts it (`postRequests` records the per-key
+generation it expects to change). The tick then runs the phases in order
+(12e.2) and, after building, checks each walk's outstanding requests: the
+keys whose generation moved since `gen0` are dropped, the keys still at
+`gen0` stay in the walk's map as outstanding requests (`Requests.outstanding()`)
+and do not rewrite the map. The hand-back loop moves AFTER the budgeted
+phases (the walk's `waitForChange` carries the settle, so the loop does
+not occupy the start of the share every tick). `waitForChange` returns
+early, as soon as `anyRequestedKeyMoved(sinceGen, gen0)`, not only on a
+signal, and the walk re-reads `maskSnapshot()` after each return. A signal
+missed because the bump landed between the walk's check and its await is
+covered by the slice, and the per-key check makes the wake exact: the
+error path is "wake early, see nothing changed, wait again", never "wake
+late, answer pending with the bound left". (There is no
 `QueryEngine.snapshot()`; the engine keeps the walk-start snapshot, the
 store owns the current one.) The walk posts the pending ring's cubes into
 the store's priority queue through the walk hand-back path the tick loop
@@ -1058,17 +1082,20 @@ per active tick (avg 6.3-8.4, max 119) against the spec's one shared
 The fix: ONE shared per-tick budget, `TICK_BUDGET_MS = 2.0` — the single
 configured value, replacing `FINE_READ_MS_PER_TICK`, `DRAIN_MS_PER_TICK`
 and `BUILD_MS_PER_TICK` — for the work phases of the tick, in the order
-`tickUnguarded` runs them: (1) the fine-read drain, (2) the walk hand-back
-loop (`applyRequests` for every active walk), (3) the per-store column
-slices (`tickRetry`, `requeueUnknownSliced` — the landed-column drain,
-`requeueSettledSliced` — the settled-column drain) and (4) the build
-slice (`tickBuildNanos`). `drainStoreEvents()` stays where it is, before
-the work phases (it only moves queued events into the stores' dirty sets
-and must keep running every tick, ahead of the drain); it is not a
-budgeted phase and its cost lands in `other_ms` with the rest of the tick
-body. Budget left after the fine drain (which takes at most the whole
-share of the tick) is handed down the chain: from the fine drain to the
-hand-back budget, then to the column slices, then `remaining` to
+`tickUnguarded` runs them: (1) the fine-read drain, (2) the per-store
+column slices (`tickRetry`, `requeueUnknownSliced` — the landed-column
+drain, `requeueSettledSliced` — the settled-column drain) and (3) the
+build slice (`tickBuildNanos`); the walk hand-back loop is the unbudgeted
+close of the tick, after the phases: it resets each walk's outstanding
+request set from what changed (12e.1) and applies whatever the walk still
+asks for, and is not a budgeted phase (its cost lands in `other_ms`).
+`drainStoreEvents()` stays where it is, before the work phases (it only
+moves queued events into the stores' dirty sets and must keep running
+every tick, ahead of the drain); it is not a budgeted phase and its cost
+lands in `other_ms` with the rest of the tick body. Budget left after the
+fine drain (which takes at most the whole share of the tick) is handed
+down the chain: from the fine drain to the column slices (budgeted through
+the store's ticker nanoTime, with the same `TICK_BUDGET_MS` deadline), then
 `tickBuildNanos(remaining)` — each store's `tickBuild` gets the remaining
 nanoseconds at the point the store is reached, not a fixed millisecond
 count. A phase reached with no budget left does not run; the fine drain

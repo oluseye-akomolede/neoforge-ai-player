@@ -634,7 +634,13 @@ worker calls `WorldQueryStore.waitForChange(sinceGen, sliceNanos)` —
 returns at once if `changeGen != sinceGen`, otherwise awaits the signal
 for at most the slice (the walk's remaining bound, capped) — then takes a
 fresh `MaskSnapshot` from `WorldQueryStore.maskSnapshot()` and re-checks
-the ring against it. The ring SHALL be answered
+the ring against it. The store SHALL also keep a per-key `maskGen`
+counter, bumped in `publish()` for the keys whose pending bit or
+answerability changed since the last publish; the walk records each
+posted key's `maskGenOf(k)` before posting its request and treats a key as
+still outstanding only while that generation is unchanged — a wait SHALL
+return as soon as a posted key's generation moves, so a ring that settles
+wakes the walk without waiting out the slice. The ring SHALL be answered
 `pending` (with `built: false`) only
 when the walk's bound ends while the ring is still pending, or the caller
 cancelled the walk. A ring that settles inside the bound SHALL run its
@@ -671,14 +677,18 @@ and no chunk is loaded by the query.
 
 The world_query tick SHALL spend ONE shared budget per tick across its
 work phases: `TICK_BUDGET_MS = 2.0` ms (the single configured value) for
-the fine-read drain, the walk hand-back loop, the per-store column slices
-(landed-column drain then settled-column drain) and the cube build slice
-together, in that order — the order `tickUnguarded` runs them.
-`drainStoreEvents()` stays before the work phases, runs every tick and is
-not budgeted (its cost is in `other_ms`). No phase SHALL carry its own
-separate budget. Each phase SHALL receive what the previous phases left of
-the shared budget; a phase that starts with no budget left SHALL NOT run;
-the build slice SHALL be given the remaining nanoseconds and stop at them.
+the fine-read drain, the per-store column slices (landed-column drain then
+settled-column drain) and the cube build slice together, in that order —
+the order `tickUnguarded` runs them. `drainStoreEvents()` stays before the
+work phases, runs every tick and is not budgeted (its cost is in
+`other_ms`); the walk hand-back loop closes the tick after the budgeted
+phases and updates each walk's outstanding request set (12e.1: keys whose
+`maskGen` moved since the walk posted them are dropped), and is not
+budgeted either (its cost is in `other_ms`; the walk, not the hand-back,
+waits for the settle). No phase SHALL carry its own separate budget. Each
+phase SHALL receive what the previous phases left of the shared budget; a
+phase that starts with no budget left SHALL NOT run; the build slice SHALL
+be given the remaining nanoseconds and stop at them.
 `query_ms` remains the drained fine-read work only, inside the per-tick
 identity; `walk_ms` remains the worker's walk wall time, outside it. The
 5 s accounting line's `avg_ms` per
@@ -690,8 +700,9 @@ the configured value plus the cycle's fixed overhead — the spec's
 
 - **WHEN** a tick has fine reads to drain, landed columns to re-queue from
   and cubes to build all at once
-- **THEN** the fine drain, hand-back, drain slices and build slice each get
-  only what is left of the 2 ms shared budget; the measured tick body is
+- **THEN** the fine drain, the landed and settled drain slices and the
+  build slice each get only what is left of the 2 ms shared budget (the
+  walk hand-back runs after them, unbudgeted); the measured tick body is
   bounded by that budget, not by the sum of per-phase budgets; with the
   phases cheap the build runs in the same tick after them, and with the
   fine drain consuming the budget the build waits for the next tick
