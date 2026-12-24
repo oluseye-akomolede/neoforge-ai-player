@@ -1019,7 +1019,7 @@ a lock. So the delta ADDS one: `private final Object changeLock` (a
 on `WorldQueryStore`, and a `volatile long changeGen`. `publish()` takes
 `changeLock`, increments `changeGen` and rebuilds `masks` under it (and
 bumps the per-key `maskGen` of the keys whose pending bit or answerability
-changed), assigns `maskSnapshot`/`snapshot`, and signals `changeCondition`
+changed, and every key first published while pending — starts at `1L`, never `0L`), assigns `maskSnapshot`/`snapshot`, and signals `changeCondition`
 before releasing it — every time the published state actually changes (a cube built, a mask
 flipped, a column settled). The volatile swaps stay safe for off-thread
 readers; the lock only serialises the increment with the publish. The

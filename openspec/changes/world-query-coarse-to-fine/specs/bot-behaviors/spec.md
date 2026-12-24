@@ -639,7 +639,7 @@ worker calls `WorldQueryStore.waitForChange(sinceGen, posted)` where
 `WorldQueryStore.maskSnapshot()` and re-checks the ring against it. The
 store SHALL also keep a per-key `maskGen` counter, bumped in `publish()`
 for the keys whose pending bit or answerability changed since the last
-publish, published as an immutable `long[] maskGenBySlot` read through
+publish and every key first published while pending (starts at `1L`), published as an immutable `long[] maskGenBySlot` read through
 `long maskGenOf(Key)` (and `Map<Key,Long> generationsOf(Iterable<Key>)`);
 the walk records each posted key's generation in its own `Requests`
 entry before posting its request and treats a key as still outstanding
