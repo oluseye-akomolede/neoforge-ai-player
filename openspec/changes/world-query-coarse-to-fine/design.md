@@ -1107,9 +1107,10 @@ and `BUILD_MS_PER_TICK` — for the work phases of the tick, in the order
 column slices (`tickRetry`, `requeueUnknownSliced` — the landed-column
 drain, `requeueSettledSliced` — the settled-column drain) and (3) the
 build slice (`tickBuildNanos`); the walk hand-back loop is the unbudgeted
-close of the tick, after the phases: it resets each walk's outstanding
-request set from what changed (12e.1) and applies whatever the walk still
-asks for, and is not a budgeted phase (its cost lands in `other_ms`).
+close of the tick, after the phases: it applies whatever the walk still
+asks for (the walk itself drops moved keys from `Requests.posted` on each
+`waitForChange` return, 12e.1; the loop never inspects generations), and is
+not a budgeted phase (its cost lands in `other_ms`).
 `drainStoreEvents()` stays where it is, before the work phases (it only
 moves queued events into the stores' dirty sets and must keep running
 every tick, ahead of the drain); it is not a budgeted phase and its cost
