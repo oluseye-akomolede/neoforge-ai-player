@@ -630,17 +630,24 @@ signal: `WorldQueryStore` carries a NEW `changeLock` and
 `Condition changeCondition`; `WorldQueryStore.publish()` takes
 `changeLock`, increments `changeGen`, swaps `maskSnapshot`/`snapshot`, and
 signals `changeCondition` whenever the published state changes, and the
-worker calls `WorldQueryStore.waitForChange(sinceGen, sliceNanos)` —
-returns at once if `changeGen != sinceGen`, otherwise awaits the signal
-for at most the slice (the walk's remaining bound, capped) — then takes a
-fresh `MaskSnapshot` from `WorldQueryStore.maskSnapshot()` and re-checks
-the ring against it. The store SHALL also keep a per-key `maskGen`
-counter, bumped in `publish()` for the keys whose pending bit or
-answerability changed since the last publish; the walk records each
-posted key's `maskGenOf(k)` before posting its request and treats a key as
-still outstanding only while that generation is unchanged — a wait SHALL
-return as soon as a posted key's generation moves, so a ring that settles
-wakes the walk without waiting out the slice. The ring SHALL be answered
+worker calls `WorldQueryStore.waitForChange(sinceGen, posted)` where
+`posted` maps each key the walk posted for the pending ring to the
+`maskGenOf(k)` it read just before posting it — returns at once if
+`changeGen != sinceGen` or any posted key's `maskGen` differs from its
+`posted` value, otherwise awaits the signal for at most the slice
+(min(remaining bound, 25 ms)) — then takes a fresh `MaskSnapshot` from
+`WorldQueryStore.maskSnapshot()` and re-checks the ring against it. The
+store SHALL also keep a per-key `maskGen` counter, bumped in `publish()`
+for the keys whose pending bit or answerability changed since the last
+publish, published as an immutable `long[] maskGenBySlot` read through
+`long maskGenOf(Key)` (and `Map<Key,Long> generationsOf(Iterable<Key>)`);
+the walk records each posted key's generation in its own `Requests`
+entry before posting its request and treats a key as still outstanding
+only while that generation is unchanged — a wait SHALL return as soon as a
+posted key's generation moves, so a ring that settles wakes the walk
+without waiting out the slice; after each `waitForChange` return the WALK
+(not the tick) removes from its `posted` set every key whose `maskGenOf`
+moved since `gen0` and keeps the rest in `Requests.queue`. The ring SHALL be answered
 `pending` (with `built: false`) only
 when the walk's bound ends while the ring is still pending, or the caller
 cancelled the walk. A ring that settles inside the bound SHALL run its
@@ -682,10 +689,9 @@ settled-column drain) and the cube build slice together, in that order —
 the order `tickUnguarded` runs them. `drainStoreEvents()` stays before the
 work phases, runs every tick and is not budgeted (its cost is in
 `other_ms`); the walk hand-back loop closes the tick after the budgeted
-phases and updates each walk's outstanding request set (12e.1: keys whose
-`maskGen` moved since the walk posted them are dropped), and is not
-budgeted either (its cost is in `other_ms`; the walk, not the hand-back,
-waits for the settle). No phase SHALL carry its own separate budget. Each
+phases and is not budgeted either (its cost is in `other_ms`; the walk,
+not the hand-back, waits for the settle and drops its own `posted` keys
+whose `maskGen` moved, 12e.1). No phase SHALL carry its own separate budget. Each
 phase SHALL receive what the previous phases left of the shared budget; a
 phase that starts with no budget left SHALL NOT run; the build slice SHALL
 be given the remaining nanoseconds and stop at them.

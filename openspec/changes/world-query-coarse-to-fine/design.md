@@ -1023,11 +1023,16 @@ changed), assigns `maskSnapshot`/`snapshot`, and signals `changeCondition`
 before releasing it — every time the published state actually changes (a cube built, a mask
 flipped, a column settled). The volatile swaps stay safe for off-thread
 readers; the lock only serialises the increment with the publish. The
-worker's wait is `WorldQueryStore.waitForChange(long sinceGen, long sliceNanos)`:
-it takes `changeLock`, returns at once if `changeGen != sinceGen`;
-otherwise it awaits `changeCondition` for at most `sliceNanos` (a short
-slice derived from the walk's remaining bound, e.g. min(remaining, 25 ms))
-and returns the current `changeGen`. The walk records the generation before
+worker's wait is `WorldQueryStore.waitForChange(long sinceGen, Map<Key,Long> posted)`
+(unit test seam `waitForChange(long sinceGen, Map<Key,Long> posted, long sliceNanos)`):
+it takes `changeLock` and returns at once when `changeGen != sinceGen` OR
+any key in `posted` has `maskGenOf(k) != posted.get(k)`; otherwise it awaits
+`changeCondition` for at most `min(remainingBound, 25 ms)` — the slice bounds
+a missed signal, never a settled key — and returns the current `changeGen`.
+`changeGen` is the coarse wake (any publish); the `posted` map is the exact
+one (a posted key settled). The walk re-reads `maskGenOf(k)` into its
+`Requests` entry on every return, so a key whose generation moved is no
+longer posted. The walk records the generation before
 each `pending()` check, waits on it while its bound remains, and on wake
 re-reads the store's current masks with `WorldQueryStore.maskSnapshot()`
 (`:499`, the `volatile MaskSnapshot` reference the walk already reads — a
@@ -1037,23 +1042,39 @@ snapshot — it never reuses the walk-start snapshot (the off-thread
 called from the walk thread).
 
 The per-key handshake, so a wait never misses and never pays a full tick
-slide: the store also keeps a `private long[] maskGen` (one counter per
-published `Mask`, bumped only for the keys whose pending bit or
-answerability changed between two publishes; indexed by a `Map<Key,Integer>`
-slot table, published as an immutable `int[] maskGenBySlot`). A walk that
-posts a request for a pending ring reads `gen0 = store.maskGenOf(k)`
-before the hand-back that posts it (`postRequests` records the per-key
-generation it expects to change). The tick then runs the phases in order
-(12e.2) and, after building, checks each walk's outstanding requests: the
-keys whose generation moved since `gen0` are dropped, the keys still at
-`gen0` stay in the walk's map as outstanding requests (`Requests.outstanding()`)
-and do not rewrite the map. The hand-back loop moves AFTER the budgeted
-phases (the walk's `waitForChange` carries the settle, so the loop does
-not occupy the start of the share every tick). `waitForChange` returns
-early, as soon as `anyRequestedKeyMoved(sinceGen, gen0)`, not only on a
-signal, and the walk re-reads `maskSnapshot()` after each return. A signal
+slide. The store keeps ONE type for the per-key generation: a
+`private long[] maskGen` (one counter per published `Mask`, bumped only for
+the keys whose pending bit or answerability changed between two publishes;
+indexed by a `Map<Key,Integer>` slot table), published as an immutable
+`long[] maskGenBySlot` beside `MaskSnapshot` in the same `volatile`
+snapshot swap (the array is never mutated after publish; `publish()` copies
+it). `public long maskGenOf(Key k)` returns the key's generation (`0L` for a
+key not in the table) — `long` throughout; no `int[]` copy exists. The store
+also exposes `public Map<Key,Long> generationsOf(Iterable<Key> keys)` for the
+walk to read a ring's `gen0` values in one call (each value is the
+`maskGenOf` of that key at the instant of the call).
+
+Who checks, who drops, where. The WALK is the only actor: the tick's
+hand-back loop (`WorldQueryService.java:1176-1184`) is a walker-run call
+that does not inspect generations. The walk, before the hand-back posts them,
+records `gen0 = store.maskGenOf(k)` for each key of the pending ring in its
+own `Requests` entry (`QueryEngine.Requests.posted` = `Map<Key,Long>`, a NEW
+field beside the existing `queue`/`queueMap`/`drop`/`size` methods at
+`QueryEngine.java:50-85`; `applyRequests` at `:335` is unchanged and keeps
+calling `store.applyQueueRequests(reqs)` + `walk.reqs.drop(k)`). The walk
+then waits with `waitForChange(sinceGen, posted)`; after each return it
+re-reads `maskGenOf(k)` for every posted key and removes from `posted` the
+keys whose generation moved — they have left the pending bit (built or
+settled) and need no request — while keys still at `gen0` stay in `posted`
+(and in `Requests.queue`, so the next hand-back re-posts their request — the
+key is a queued/built-unknown cube the store skips per 12e.3, so the
+re-post is a cheap skip, not a re-queue). The walk then re-checks the ring
+against a fresh `maskSnapshot()`: non-pending → the ring is read; still
+pending → wait again on the remaining posted keys. The hand-back loop moves
+AFTER the budgeted phases (the walk's `waitForChange` carries the settle, so
+the loop does not occupy the start of the share every tick). A signal
 missed because the bump landed between the walk's check and its await is
-covered by the slice, and the per-key check makes the wake exact: the
+covered by the slice, and the `posted` check makes the wake exact: the
 error path is "wake early, see nothing changed, wait again", never "wake
 late, answer pending with the bound left". (There is no
 `QueryEngine.snapshot()`; the engine keeps the walk-start snapshot, the
@@ -1061,7 +1082,7 @@ store owns the current one.) The walk posts the pending ring's cubes into
 the store's priority queue through the walk hand-back path the tick loop
 already calls — `QueryEngine.applyRequests(e.getValue(), walk)`
 (`WorldQueryService.java:1181`), the method `applyWalkRequests` (`:1632`)
-wraps — so the tick builds them first. A signal is advisory: the slice bounds the wait even on a
+wraps — so the tick builds them first. The slice bounds the wait even on a
 missed signal, and the bound bounds the whole wait. The ring is answered
 `pending` only when the walk's bound ends while it is still pending (or the
 caller cancelled it). A settled ring then runs its fine cells at the shared
