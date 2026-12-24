@@ -625,7 +625,14 @@ move on while its bound still has time. The walk worker SHALL wait for the
 store to settle the ring — off the server thread, re-reading the store's
 current state (not the snapshot frozen at walk start) — and SHALL ask the
 store's priority queue for the pending ring's cubes so the tick builds
-them first. The ring SHALL be answered `pending` (with `built: false`) only
+them first. The wait SHALL be a bounded wait on the store's named change
+signal: `WorldQueryStore.publish()` increments `changeGen` and signals
+`changeCondition` whenever the published state changes, and the worker
+calls `WorldQueryStore.waitForChange(sinceGen, sliceNanos)` — returns at
+once if `changeGen != sinceGen`, otherwise awaits the signal for at most
+the slice (the walk's remaining bound, capped) — then takes a fresh
+`MaskSnapshot` and re-checks the ring. The ring SHALL be answered
+`pending` (with `built: false`) only
 when the walk's bound ends while the ring is still pending, or the caller
 cancelled the walk. A ring that settles inside the bound SHALL run its
 fine cells at the shared per-tick budget, so a common block (stone or
@@ -659,14 +666,19 @@ and no chunk is loaded by the query.
 
 ### Requirement: One Shared Per-Tick Budget (run 9)
 
-The world_query tick SHALL spend ONE shared budget per tick across all its
-phases: `TICK_BUDGET_MS = 2.0` ms (the single configured value) for the
-fine-read drain, the walk hand-back, the landed-column drain, the
-settled-column drain and the cube build together, in that order. No phase
-SHALL carry its own separate budget. Each phase SHALL receive what the
-previous phases left of the shared budget; a phase that starts with no
-budget left SHALL NOT run; the build slice SHALL be given the remaining
-nanoseconds and stop at them. The 5 s accounting line's `avg_ms` per
+The world_query tick SHALL spend ONE shared budget per tick across its
+work phases: `TICK_BUDGET_MS = 2.0` ms (the single configured value) for
+the fine-read drain, the walk hand-back loop, the per-store column slices
+(landed-column drain then settled-column drain) and the cube build slice
+together, in that order — the order `tickUnguarded` runs them.
+`drainStoreEvents()` stays before the work phases, runs every tick and is
+not budgeted (its cost is in `other_ms`). No phase SHALL carry its own
+separate budget. Each phase SHALL receive what the previous phases left of
+the shared budget; a phase that starts with no budget left SHALL NOT run;
+the build slice SHALL be given the remaining nanoseconds and stop at them.
+`query_ms` remains the drained fine-read work only, inside the per-tick
+identity; `walk_ms` remains the worker's walk wall time, outside it. The
+5 s accounting line's `avg_ms` per
 active tick (the whole tick body, including `other_ms`) SHALL stay within
 the configured value plus the cycle's fixed overhead — the spec's
 `<= ~3 ms` — when the phases are doing work.
@@ -732,15 +744,22 @@ stay pending with no read in flight and no retry due.
 ### Requirement: Route Walks Are Accounted Like Direct Walks (run 9)
 
 The route's off-thread walk SHALL record its accounting like the direct
-path's: the server-thread time the route's walk costs (`query_ms`) and the
-worker's walk wall time (`walk_ms`) appear in the 5 s line when the route
-serves a query, so a run's searches are visible in the accounting and not
-reported as `query_ms=0, walk_ms=0`.
+path's, through the same `recordSearchAccounting(elapsedNs, walkNs, …)`:
+the worker's walk wall time (`walk_ms`) appears in the 5 s line when the
+route serves a query, and the fine reads that walk's cells drain are the
+tick's own drained fine-read work (`query_ms`, `fineNs`), counted inside
+the per-tick identity. A route walk SHALL NOT add server-thread time of
+its own to `query_ms` (its call passes `elapsedNs = 0`, as the direct
+path does at :1601); `walk_ms` stays outside the per-tick identity, as
+its definition already says. So a run's searches are visible in the
+accounting and not reported as `query_ms=0, walk_ms=0`.
 
 #### Scenario: A route query shows its walk in the accounting line
 
-- **WHEN** the route issues a walk through the off-thread path and the 5 s
-  accounting window flushes
-- **THEN** `query_ms` and `walk_ms` are non-zero for that window, and the
-  tick identity `drain + build + live + query + other = elapsed` still
-  holds
+- **WHEN** the route issues a walk through the off-thread path, the tick
+  drains at least one of its fine reads, and the 5 s accounting window
+  flushes
+- **THEN** `query_ms` (the drained fine reads) and `walk_ms` (the worker's
+  walk wall time) are non-zero for that window, `query_ms` is inside the
+  tick identity `drain + build + live + query + other = elapsed`, and
+  `walk_ms` is reported beside it, not inside it

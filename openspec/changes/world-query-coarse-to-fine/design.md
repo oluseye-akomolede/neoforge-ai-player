@@ -1008,15 +1008,29 @@ that contains them pending), while the 5 s store-wide counters read
 The fix: a walk that finds a ring pending asks its store, off the server
 thread, for that ring's cubes to be settled (it re-reads the store's
 current state — a fresh `MaskSnapshot` — rather than the frozen one) and
-waits, inside its own bound, for the ring to become non-pending: the
-worker parks on the store's settle signal (posted by the tick that
-changed the store) for at most a short slice and re-reads. The walk posts
-a fresh snapshot's priority requests for the pending ring so the tick
-builds its cubes first; the ring is answered `pending` only when the
-walk's bound ends while it is still pending (or the caller cancelled it).
-A settled ring then runs its fine cells at the shared budget (12e.2),
-which is what makes a common block near spawn answer with a non-null
-`nearest` inside the handler await (`WORLD_QUERY_CAP_MS`).
+waits, inside its own bound, for the ring to become non-pending.
+
+The settle signal is named: `WorldQueryStore` exposes a generation counter
+`long changeGen` and a `Condition changeCondition` on the store's monitor.
+`publish()` increments `changeGen` and signals `changeCondition` (under the
+store lock it already holds for the swap), every time the published state
+actually changes — a cube built, a mask flipped, a column settled. The
+worker's wait is `WorldQueryStore.waitForChange(long sinceGen, long sliceNanos)`:
+it returns at once if `changeGen != sinceGen`; otherwise it awaits
+`changeCondition` for at most `sliceNanos` (a short slice derived from the
+walk's remaining bound, e.g. min(remaining, 25 ms)) and returns the current
+`changeGen`. The walk records the generation before each `pending()` check,
+waits on it while its bound remains, and on wake takes a fresh
+`MaskSnapshot` (`WorldQueryStore.snapshot()` / `QueryEngine.snapshot()`) and
+re-checks the ring — it never reuses the walk-start snapshot. The walk posts
+the pending ring's cubes into the store's priority queue (through the same
+hand-back path the walk already uses, `applyWalkRequests`) so the tick
+builds them first. A signal is advisory: the slice bounds the wait even on a
+missed signal, and the bound bounds the whole wait. The ring is answered
+`pending` only when the walk's bound ends while it is still pending (or the
+caller cancelled it). A settled ring then runs its fine cells at the shared
+budget (12e.2), which is what makes a common block near spawn answer with a
+non-null `nearest` inside the handler await (`WORLD_QUERY_CAP_MS`).
 
 ### 12e.2 Root cause B — the per-tick budget is four budgets, not one
 
@@ -1031,15 +1045,27 @@ per active tick (avg 6.3-8.4, max 119) against the spec's one shared
 
 The fix: ONE shared per-tick budget, `TICK_BUDGET_MS = 2.0` — the single
 configured value, replacing `FINE_READ_MS_PER_TICK`, `DRAIN_MS_PER_TICK`
-and `BUILD_MS_PER_TICK` — for the fine drain, the walk hand-back, both
-drain slices and the build slice together, in that fixed order. Each
-phase is given what the phases before it left; the clock is read between
-phases and `tickBuildNanos` gets the remaining nanoseconds. A phase that
-starts with no budget left does not run; the fine drain still takes at
-most what is left (its task resumes next tick from its cursor). `drain_ms`
-and `build_ms` keep counting the work of their phase; `other_ms` stays the
-residual, so the identity `drain + build + live + query + other = elapsed`
-holds with the whole tick inside one budget.
+and `BUILD_MS_PER_TICK` — for the work phases of the tick, in the order
+`tickUnguarded` runs them: (1) the fine-read drain, (2) the walk hand-back
+loop (`applyRequests` for every active walk), (3) the per-store column
+slices (`tickRetry`, `requeueUnknownSliced` — the landed-column drain,
+`requeueSettledSliced` — the settled-column drain) and (4) the build
+slice (`tickBuildNanos`). `drainStoreEvents()` stays where it is, before
+the work phases (it only moves queued events into the stores' dirty sets
+and must keep running every tick, ahead of the drain); it is not a
+budgeted phase and its cost lands in `other_ms` with the rest of the tick
+body. Budget left after the fine drain (which takes at most the whole
+share of the tick) is handed down the chain: from the fine drain to the
+hand-back budget, then to the column slices, then `remaining` to
+`tickBuildNanos(remaining)` — each store's `tickBuild` gets the remaining
+nanoseconds at the point the store is reached, not a fixed millisecond
+count. A phase reached with no budget left does not run; the fine drain
+takes at most what is left (its task resumes next tick from its cursor).
+`query_ms` stays the fine drain's drained work only (`fineNs`), inside the
+tick body; `drain_ms` and `build_ms` keep counting their phases' work;
+`other_ms` stays the residual, so the identity
+`drain + build + live + query + other = elapsed` holds with the whole
+work budget inside the one share.
 
 ### 12e.3 Root cause C — the walk re-requests a cube that is already queued or built-unknown
 
@@ -1096,4 +1122,12 @@ rebuilds with the column settled (unreadable, not unknown) and finishes —
   once and `pending` reaches 0 at idle.
 - **R-12e.5**: `query_ms` and `walk_ms` are recorded for the route path
   too (the route's walk is a search like the direct path's), so the 5 s
-  line shows the walk's server cost and the worker's walk time.
+  line shows the walk's drain work and the worker's walk time.
+  `query_ms` is the tick's drained fine-read work only (`fineNs`, inside
+  the per-tick identity `drain + build + live + query + other = elapsed`);
+  `walk_ms` is the worker's walk wall time, outside that identity
+  (`recordSearchAccounting(elapsedNs, walkNs, ...)` adds it beside the
+  identity, as the direct path already does at :1601). A route walk
+  therefore never adds server-thread time to `query_ms`: its fine reads
+  are drained by the tick's own `fineQueue.drain` and counted in
+  `query_ms` there, and the route's own calls pass `elapsedNs = 0`.
