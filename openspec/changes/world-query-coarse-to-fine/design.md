@@ -1043,9 +1043,13 @@ called from the walk thread).
 
 The per-key handshake, so a wait never misses and never pays a full tick
 slide. The store keeps ONE type for the per-key generation: a
-`private long[] maskGen` (one counter per published `Mask`, bumped only for
-the keys whose pending bit or answerability changed between two publishes;
-indexed by a `Map<Key,Integer>` slot table), published as an immutable
+`private long[] maskGen` (one counter per published `Mask`, bumped for
+every key whose pending bit or answerability changed between two publishes
+and for every key first published while pending — a new pending key starts
+at generation `1L`, never `0L`, so a `gen0` read of `0L` before the key's
+first publish always differs from the published value and a posted key can
+never look unmoved because it was absent; indexed by a `Map<Key,Integer>`
+slot table), published as an immutable
 `long[] maskGenBySlot` beside `MaskSnapshot` in the same `volatile`
 snapshot swap (the array is never mutated after publish; `publish()` copies
 it). `public long maskGenOf(Key k)` returns the key's generation (`0L` for a
@@ -1172,9 +1176,11 @@ rebuilds with the column settled (unreadable, not unknown) and finishes —
 - **R-12e.1**: A walk whose ring is pending waits for that ring to settle
   off the server thread, inside the walk's bound; it answers `pending`
   only when the bound ends while the ring is still pending.
-- **R-12e.2**: One shared per-tick budget: the fine drain, the walk
-  hand-back, the unknown and settled drain slices and the build slice
-  share `TICK_BUDGET_MS = 2.0` ms per tick; no phase has its own budget.
+- **R-12e.2**: One shared per-tick budget: the fine drain, the unknown
+  and settled drain slices and the build slice share
+  `TICK_BUDGET_MS = 2.0` ms per tick; no phase has its own budget. The
+  walk hand-back is NOT budgeted: it closes the tick after the budgeted
+  phases, and its cost lands in `other_ms`.
 - **R-12e.3**: A walk hand-back does not re-request a cube already queued
   for the same targets, nor a built cube whose unknown columns are being
   read or retried.
