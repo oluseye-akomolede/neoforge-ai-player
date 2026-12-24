@@ -988,3 +988,112 @@ is the `pending_unknown` 1-2 in the idle tail (not the 555 of 12d.1).
   answer below the surface; it stays the surface scan.
 - **LLM-side summary** (rejected by the owner): no summary in the prompt;
   the consumer is bot code, not the planner.
+
+## 12e. Run 9: no search finds anything, every shell pending, budgets split four ways (lead 12-24 04:52Z; row qitem-20261224002744-8eaea4982069b332)
+
+### 12e.1 Root cause A — a pending ring is never waited for; the walk answers `pending` at once
+
+`CoarseQuery.run` (:283-347) walks the shells and for each ring asks the
+store `cube()` and `pending()`. A null cube or a pending cube sets
+`shellPending`; the ring is skipped — no fine cell of that ring is
+visited — its shell answer is `ShellHit(s, nearest=null, hits=0,
+unloaded=N, built=false, pending=true)`, `anyPending` is set, and the walk
+moves on. It never waits. The walk's `MaskSnapshot` is frozen when the walk
+starts (`QueryEngine.start` :313), so a walk started while the store is
+still settling keeps seeing the pending rings it saw at start; a ring is
+pending if ONE cube of it is pending (12e.4's two cubes make every ring
+that contains them pending), while the 5 s store-wide counters read
+`pending=0`, `pending_unknown=1-2`, `ghost_in_flight=0` at the same minute.
+
+The fix: a walk that finds a ring pending asks its store, off the server
+thread, for that ring's cubes to be settled (it re-reads the store's
+current state — a fresh `MaskSnapshot` — rather than the frozen one) and
+waits, inside its own bound, for the ring to become non-pending: the
+worker parks on the store's settle signal (posted by the tick that
+changed the store) for at most a short slice and re-reads. The walk posts
+a fresh snapshot's priority requests for the pending ring so the tick
+builds its cubes first; the ring is answered `pending` only when the
+walk's bound ends while it is still pending (or the caller cancelled it).
+A settled ring then runs its fine cells at the shared budget (12e.2),
+which is what makes a common block near spawn answer with a non-null
+`nearest` inside the handler await (`WORLD_QUERY_CAP_MS`).
+
+### 12e.2 Root cause B — the per-tick budget is four budgets, not one
+
+`tickUnguarded` (:1157-1235) grants the fine-read drain
+`FINE_READ_MS_PER_TICK` (2 ms), then `requeueUnknownSliced`
+`DRAIN_MS_PER_TICK` (2 ms), then `requeueSettledSliced` another
+`DRAIN_MS_PER_TICK` (2 ms), then `tickBuild` `BUILD_MS_PER_TICK` (2 ms) —
+up to 6 ms of budgeted work — and the walk hand-back loop (:1176-1184)
+runs before the stores, unpriced in `drain_ms`. Run 9 measured 6-9.6 ms
+per active tick (avg 6.3-8.4, max 119) against the spec's one shared
+<= 2 ms share.
+
+The fix: ONE shared per-tick budget, `TICK_BUDGET_MS = 2.0` — the single
+configured value, replacing `FINE_READ_MS_PER_TICK`, `DRAIN_MS_PER_TICK`
+and `BUILD_MS_PER_TICK` — for the fine drain, the walk hand-back, both
+drain slices and the build slice together, in that fixed order. Each
+phase is given what the phases before it left; the clock is read between
+phases and `tickBuildNanos` gets the remaining nanoseconds. A phase that
+starts with no budget left does not run; the fine drain still takes at
+most what is left (its task resumes next tick from its cursor). `drain_ms`
+and `build_ms` keep counting the work of their phase; `other_ms` stays the
+residual, so the identity `drain + build + live + query + other = elapsed`
+holds with the whole tick inside one budget.
+
+### 12e.3 Root cause C — the walk re-requests a cube that is already queued or built-unknown
+
+`applyQueueRequests` (:562-602) skips a built cube only when it is healthy
+and covers the targets; a built cube with unknown columns, and a key that
+is already in `queued`, are re-added to `priority` and unioned into
+`queued` every walk tick, and counted `walk-requested` by `queue()`
+(`if (built.containsKey(k)) countRequeue(reason)`). Run 9 shows
+walk-requested 20478 / 52096 / 43334 / 30716 per 5 s window while walks ran.
+
+The fix: `applyQueueRequests` also skips — and returns to the caller, which
+drops it from the walk's request map as with healthy keys — a key that is
+already in `queued` with targets that cover the request (it is already on
+its way to being built; re-adding it is a no-op that still costs a publish
+and a requeue count), and a built cube whose unknown columns have a read
+in flight or a retry due (pending for a reason no walk request changes).
+A built cube with an unknown column and no read in flight and no retry due
+is the 12e.4 state and is fixed at its cause.
+
+### 12e.4 Root cause D — an unknown column at the read cap with no read in flight never settles
+
+`GhostSource.ColumnStore.retryErrored` (:264-290) skips a PENDING column
+with no read in flight when `attempts >= MAX_COLUMN_READ_ATTEMPTS`
+("settled by land() on its failure"). If the last read landed without
+clearing the pending state through that path — the instant between the
+last failing read and `land()`'s write, a read completed with a value the
+parser left PENDING but not counted as an error, or any path leaving
+`attempts >= MAX`, `requested == false`, still PENDING — nothing ever
+settles it: `request()` returns early on the cap, the sweep returns early
+on the cap, and the column stays unknown for good. Its cube stays
+`hasUnknownColumns()` and therefore pending forever (`pending()` :303),
+which is the two-cube `pending_unknown=2` tail in run 9 (idle for minutes
+at pend=0, punk=2, gif=0).
+
+The fix: `retryErrored` settles such a column UNREADABLE on the spot (mark
+it UNREADABLE, decrement `pendingCount`, enqueue it in `settled`), and its
+holding cube is re-queued once by `requeueSettledSliced` (unknown-landed),
+rebuilds with the column settled (unreadable, not unknown) and finishes —
+`pending_unknown` reaches 0 at idle.
+
+### 12e.5 Requirements (added to the bot-behaviors spec)
+
+- **R-12e.1**: A walk whose ring is pending waits for that ring to settle
+  off the server thread, inside the walk's bound; it answers `pending`
+  only when the bound ends while the ring is still pending.
+- **R-12e.2**: One shared per-tick budget: the fine drain, the walk
+  hand-back, the unknown and settled drain slices and the build slice
+  share `TICK_BUDGET_MS = 2.0` ms per tick; no phase has its own budget.
+- **R-12e.3**: A walk hand-back does not re-request a cube already queued
+  for the same targets, nor a built cube whose unknown columns are being
+  read or retried.
+- **R-12e.4**: A column that reached `MAX_COLUMN_READ_ATTEMPTS`, is not in
+  flight and is still PENDING settles UNREADABLE; its cube is re-queued
+  once and `pending` reaches 0 at idle.
+- **R-12e.5**: `query_ms` and `walk_ms` are recorded for the route path
+  too (the route's walk is a search like the direct path's), so the 5 s
+  line shows the walk's server cost and the worker's walk time.

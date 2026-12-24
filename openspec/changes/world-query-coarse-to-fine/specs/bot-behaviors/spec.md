@@ -617,3 +617,130 @@ request with a status:
   mutating the store (building cubes, marking dirty)
 - **THEN** the route answers 200 from a consistent snapshot of
   cubes/pending/bytes and never raises a concurrent-modification error
+
+### Requirement: A Pending Ring Is Waited For Inside the Walk Bound (run 9)
+
+A walk that finds a ring pending SHALL NOT answer that ring `pending` and
+move on while its bound still has time. The walk worker SHALL wait for the
+store to settle the ring — off the server thread, re-reading the store's
+current state (not the snapshot frozen at walk start) — and SHALL ask the
+store's priority queue for the pending ring's cubes so the tick builds
+them first. The ring SHALL be answered `pending` (with `built: false`) only
+when the walk's bound ends while the ring is still pending, or the caller
+cancelled the walk. A ring that settles inside the bound SHALL run its
+fine cells at the shared per-tick budget, so a common block (stone or
+dirt) that is in the world only as saved data — in a chunk that is
+generated on disk and NOT loaded — answers with a non-null `nearest` at
+R=64 within the configured api-http handler await (`WORLD_QUERY_CAP_MS`)
+once the ring is built; the answer's `built` is true, `pending` is false,
+and no chunk is loaded by the query.
+
+#### Scenario: A saved-only column answers a common-block query at R=64
+
+- **WHEN** a query for a common block (stone or dirt) asks R=64 around an
+  origin whose chunk columns are unloaded (not loaded, never read live)
+  and the area's saved data exists on disk with the block in it, and no
+  chunk registration happens (the query never loads a chunk)
+- **THEN** the walk waits (off the server thread, inside `ROUTE_BOUND_MS`)
+  for the ring to build from saved data, the ring's fine cells are read at
+  the shared budget, and the answer is 200 with `nearest` non-null within
+  `WORLD_QUERY_CAP_MS` (or, for a cold store, within a few seconds of the
+  first ask and within `WORLD_QUERY_CAP_MS` on the next); `built` is true
+  and `pending` is false for the shell that holds the block
+
+#### Scenario: A pending ring answers pending only after the bound
+
+- **WHEN** the store cannot settle a ring inside the walk's bound (cubes
+  queued behind a large backlog, or an unreadable column still settling)
+- **THEN** the walk keeps waiting until the bound passes, and only then
+  answers that ring `pending` with `built: false`; the walk ends at the
+  bound and applies no further requests, and the active-walk set is empty
+  on the next tick
+
+### Requirement: One Shared Per-Tick Budget (run 9)
+
+The world_query tick SHALL spend ONE shared budget per tick across all its
+phases: `TICK_BUDGET_MS = 2.0` ms (the single configured value) for the
+fine-read drain, the walk hand-back, the landed-column drain, the
+settled-column drain and the cube build together, in that order. No phase
+SHALL carry its own separate budget. Each phase SHALL receive what the
+previous phases left of the shared budget; a phase that starts with no
+budget left SHALL NOT run; the build slice SHALL be given the remaining
+nanoseconds and stop at them. The 5 s accounting line's `avg_ms` per
+active tick (the whole tick body, including `other_ms`) SHALL stay within
+the configured value plus the cycle's fixed overhead — the spec's
+`<= ~3 ms` — when the phases are doing work.
+
+#### Scenario: Phases share one 2 ms budget in a tick
+
+- **WHEN** a tick has fine reads to drain, landed columns to re-queue from
+  and cubes to build all at once
+- **THEN** the fine drain, hand-back, drain slices and build slice each get
+  only what is left of the 2 ms shared budget; the measured tick body is
+  bounded by that budget, not by the sum of per-phase budgets; with the
+  phases cheap the build runs in the same tick after them, and with the
+  fine drain consuming the budget the build waits for the next tick
+
+### Requirement: A Walk Does Not Re-Request a Queued or Built-Unknown Cube (run 9)
+
+A walk hand-back SHALL NOT re-request a key that is already in the store's
+`queued` map with targets covering the request (it is already being built),
+nor a built cube whose unknown columns have a saved-data read in flight or
+a retry due. `applyQueueRequests` SHALL skip those keys and return them,
+and the caller SHALL drop them from the walk's request map; `cubes_requeued`
+SHALL NOT count them as `walk-requested`. Under load, while walks run on
+a large pending area, `cubes_requeued.walk-requested` SHALL count only keys
+that genuinely need the walk's re-request (not built and not queued,
+dirty, not covering the targets).
+
+#### Scenario: A walk's repeated hand-backs do not re-queue a queued cube
+
+- **WHEN** a walk requests a cube that is not built yet, the cube is queued
+  and the walk's next tick hand-back runs before the cube is built
+- **THEN** `applyQueueRequests` skips the key, the walk's request map drops
+  it, `cubes_requeued` does not count it, the cube is built once, and
+  `pending` falls to 0 after queries stop
+
+#### Scenario: A walk does not re-request a cube whose unknown column is being read
+
+- **WHEN** a built cube has an unknown column whose saved-data read is in
+  flight (or whose retry is due in the retry sweep) and a walk re-requests
+  it on its next tick hand-back
+- **THEN** the key is skipped and dropped from the walk's map, the cube is
+  rebuilt only when the column lands (unknown-landed), and the walk does
+  not drive its rebuild
+
+### Requirement: A Column at the Read Cap With No Read In Flight Settles Unreadable (run 9)
+
+A column that reached `MAX_COLUMN_READ_ATTEMPTS`, has no read in flight
+and is still PENDING SHALL settle UNREADABLE on the tick's retry sweep
+(not skipped as "settled by land()"): it is marked UNREADABLE, counted in
+`unreadable`, never re-requested, and its holding cube is re-queued once
+(unknown-landed) and rebuilds to a finished state. `pending_unknown` SHALL
+reach 0 at idle once every column has landed or settled, and no cube SHALL
+stay pending with no read in flight and no retry due.
+
+#### Scenario: A column left PENDING at the read cap settles on the next sweep
+
+- **WHEN** a column has `attempts >= MAX_COLUMN_READ_ATTEMPTS`, no read in
+  flight, and its state is still PENDING
+- **THEN** the next tick's retry sweep marks it UNREADABLE, its key is
+  queued in `settled`, its holding cube is re-queued once and rebuilds
+  with the column settled (unreadable, not unknown), and `pending_unknown`
+  falls to 0 at idle
+
+### Requirement: Route Walks Are Accounted Like Direct Walks (run 9)
+
+The route's off-thread walk SHALL record its accounting like the direct
+path's: the server-thread time the route's walk costs (`query_ms`) and the
+worker's walk wall time (`walk_ms`) appear in the 5 s line when the route
+serves a query, so a run's searches are visible in the accounting and not
+reported as `query_ms=0, walk_ms=0`.
+
+#### Scenario: A route query shows its walk in the accounting line
+
+- **WHEN** the route issues a walk through the off-thread path and the 5 s
+  accounting window flushes
+- **THEN** `query_ms` and `walk_ms` are non-zero for that window, and the
+  tick identity `drain + build + live + query + other = elapsed` still
+  holds
