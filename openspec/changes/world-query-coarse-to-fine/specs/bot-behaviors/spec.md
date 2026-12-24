@@ -626,12 +626,15 @@ store to settle the ring — off the server thread, re-reading the store's
 current state (not the snapshot frozen at walk start) — and SHALL ask the
 store's priority queue for the pending ring's cubes so the tick builds
 them first. The wait SHALL be a bounded wait on the store's named change
-signal: `WorldQueryStore.publish()` increments `changeGen` and signals
-`changeCondition` whenever the published state changes, and the worker
-calls `WorldQueryStore.waitForChange(sinceGen, sliceNanos)` — returns at
-once if `changeGen != sinceGen`, otherwise awaits the signal for at most
-the slice (the walk's remaining bound, capped) — then takes a fresh
-`MaskSnapshot` and re-checks the ring. The ring SHALL be answered
+signal: `WorldQueryStore` carries a NEW `changeLock` and
+`Condition changeCondition`; `WorldQueryStore.publish()` takes
+`changeLock`, increments `changeGen`, swaps `maskSnapshot`/`snapshot`, and
+signals `changeCondition` whenever the published state changes, and the
+worker calls `WorldQueryStore.waitForChange(sinceGen, sliceNanos)` —
+returns at once if `changeGen != sinceGen`, otherwise awaits the signal
+for at most the slice (the walk's remaining bound, capped) — then takes a
+fresh `MaskSnapshot` from `WorldQueryStore.maskSnapshot()` and re-checks
+the ring against it. The ring SHALL be answered
 `pending` (with `built: false`) only
 when the walk's bound ends while the ring is still pending, or the caller
 cancelled the walk. A ring that settles inside the bound SHALL run its

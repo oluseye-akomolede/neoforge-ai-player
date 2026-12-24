@@ -1010,22 +1010,34 @@ thread, for that ring's cubes to be settled (it re-reads the store's
 current state — a fresh `MaskSnapshot` — rather than the frozen one) and
 waits, inside its own bound, for the ring to become non-pending.
 
-The settle signal is named: `WorldQueryStore` exposes a generation counter
-`long changeGen` and a `Condition changeCondition` on the store's monitor.
-`publish()` increments `changeGen` and signals `changeCondition` (under the
-store lock it already holds for the swap), every time the published state
-actually changes — a cube built, a mask flipped, a column settled. The
+The settle signal is named, and so is the lock it needs. At `08e8654`
+`WorldQueryStore.publish()` (`:522-541`) is a plain `public void` that
+assigns two `volatile` fields and rebuilds `masks`; the store has no
+synchronized method, no lock object and no monitor — the swap is not under
+a lock. So the delta ADDS one: `private final Object changeLock` (a
+`ReentrantLock`-backed `Condition changeCondition = changeLock.newCondition()`)
+on `WorldQueryStore`, and a `volatile long changeGen`. `publish()` takes
+`changeLock`, increments `changeGen`, assigns `maskSnapshot`/`snapshot` and
+rebuilds `masks` under it, and signals `changeCondition` before releasing
+it — every time the published state actually changes (a cube built, a mask
+flipped, a column settled). The volatile swaps stay safe for off-thread
+readers; the lock only serialises the increment with the publish. The
 worker's wait is `WorldQueryStore.waitForChange(long sinceGen, long sliceNanos)`:
-it returns at once if `changeGen != sinceGen`; otherwise it awaits
-`changeCondition` for at most `sliceNanos` (a short slice derived from the
-walk's remaining bound, e.g. min(remaining, 25 ms)) and returns the current
-`changeGen`. The walk records the generation before each `pending()` check,
-waits on it while its bound remains, and on wake takes a fresh
-`MaskSnapshot` (`WorldQueryStore.snapshot()` / `QueryEngine.snapshot()`) and
-re-checks the ring — it never reuses the walk-start snapshot. The walk posts
-the pending ring's cubes into the store's priority queue (through the same
-hand-back path the walk already uses, `applyWalkRequests`) so the tick
-builds them first. A signal is advisory: the slice bounds the wait even on a
+it takes `changeLock`, returns at once if `changeGen != sinceGen`;
+otherwise it awaits `changeCondition` for at most `sliceNanos` (a short
+slice derived from the walk's remaining bound, e.g. min(remaining, 25 ms))
+and returns the current `changeGen`. The walk records the generation before
+each `pending()` check, waits on it while its bound remains, and on wake
+re-reads the store's current masks with `WorldQueryStore.maskSnapshot()`
+(`:499`, the `volatile MaskSnapshot` reference the walk already reads — a
+safe off-thread read, no copy) and re-checks the ring against that fresh
+snapshot — it never reuses the walk-start snapshot. (There is no
+`QueryEngine.snapshot()`; the engine keeps the walk-start snapshot, the
+store owns the current one.) The walk posts the pending ring's cubes into
+the store's priority queue through the walk hand-back path the tick loop
+already calls — `QueryEngine.applyRequests(e.getValue(), walk)`
+(`WorldQueryService.java:1181`), the method `applyWalkRequests` (`:1632`)
+wraps — so the tick builds them first. A signal is advisory: the slice bounds the wait even on a
 missed signal, and the bound bounds the whole wait. The ring is answered
 `pending` only when the walk's bound ends while it is still pending (or the
 caller cancelled it). A settled ring then runs its fine cells at the shared
