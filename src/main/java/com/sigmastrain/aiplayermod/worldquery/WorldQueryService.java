@@ -1523,7 +1523,10 @@ public final class WorldQueryService {
     public CoarseQuery.Answer query(ServerLevel level, int originX, int originZ, int radius,
                                     String[] targets, long boundMs, boolean route) {
         WorldQueryStore store = store(level);
-        return queryStore(store, matchedFine(level, targets), originX, originZ, radius, targets,
+        // Reviewer B2: the same fineFor policy as the HTTP route — a loaded
+        // chunk reads live, an unloaded chunk's hit comes from saved data and
+        // is marked saved (spec delta 12e.1); never loaded to confirm a hit.
+        return queryStore(store, fineFor(level, targets), originX, originZ, radius, targets,
                 boundMsFor(route, boundMs));
     }
 
@@ -1714,7 +1717,10 @@ public final class WorldQueryService {
     /** Convenience for a behaviour: issue a direct query on a bot's level; read the answer on a later tick. */
     public DirectQuery queryDirect(ServerLevel level, int originX, int originZ, int radius, String[] targets) {
         WorldQueryStore store = store(level);
-        return queryDirect(store, matchedFine(level, targets), originX, originZ, radius, targets);
+        // Reviewer B2: the behaviour path (MineBehavior / WideSearchBehavior)
+        // uses the same fineFor policy as the HTTP route, so an unloaded
+        // chunk's hit is reported from saved data and marked saved.
+        return queryDirect(store, fineFor(level, targets), originX, originZ, radius, targets);
     }
 
     /**

@@ -45,7 +45,7 @@ class WorldQueryRun9Test {
     // ---- 12e.1: the walk waits inside its bound for a pending ring ----
 
     @Test
-    void a_pending_ring_is_waited_for_inside_the_bound_and_answers_when_it_settles() {
+    void a_pending_ring_is_waited_for_inside_the_bound_and_answers_when_it_settles() throws Exception {
         // A ring is pending; a builder on another thread builds the cube and
         // publishes. The walk must NOT answer pending and move on: it posts the
         // ring's requests, waits on the store's change signal, re-reads the
@@ -65,52 +65,62 @@ class WorldQueryRun9Test {
         }
         store.applyQueueRequests(q);
 
-        // Warm the service/lazy class loading BEFORE the builder is started:
-        // with a cold JVM the first WorldQueryService.get()/clearForTest()
-        // took ~500 ms, so a builder started first had already built and
-        // published the ring before the walk began and the walk never waited.
+        // Run 9 §12e.1: the walk waits for a pending ring inside its bound.
+        // Reviewer B1: the earlier version raced a 60 ms sleep + the ring's
+        // tickBuild (370 ms on this VM, 430 ms cold) against a 400 ms walk
+        // bound — a wall-clock dependency, flaky under load. This version has
+        // NO timing race: the walk starts while the ring is queued, the test
+        // waits until the walk has POSTED the ring requests (so the walk is
+        // inside waitForChange), then builds the ring synchronously on the
+        // test thread. The walk's bound is 1 s (was 400 ms) so the synchronous
+        // build cannot expire it; the wait itself is proven by the walk
+        // observing the publish (built shell, nearest hit) and by the wait
+        // clock advancing.
         WorldQueryService svc = WorldQueryService.get();
         svc.clearForTest();
 
-        // Warm the store's build path (class loading + JIT of tickBuildNanos,
-        // the stepper and CoarseCube.feedSection) with a throwaway store,
-        // BEFORE the builder is started: on a cold JVM the first tickBuild
-        // took ~430 ms for the ring (~54 cubes), which exceeded the walk's
-        // 400 ms bound and expired the walk before the ring settled. The
-        // warm-up store is separate so the real store's ring stays queued.
-        {
-            WorldQueryCoreTest.FakeWorld warmWorld = new WorldQueryCoreTest.FakeWorld();
-            warmWorld.put(3, 70, 0, oak);
-            AtomicLong warmClock = new AtomicLong();
-            WorldQueryStore warm = new WorldQueryStore("minecraft:overworld", warmWorld::fillCube,
-                    warmClock::get, 8192);
-            Map<WorldQueryStore.Key, String[]> wq = new LinkedHashMap<>();
-            for (int[] c : com.sigmastrain.aiplayermod.worldquery.ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
-                wq.put(WorldQueryStore.Key.of("minecraft:overworld", c[0], c[1], c[2]), new String[]{oak});
-            }
-            warm.applyQueueRequests(wq);
-            warm.tickBuild(60_000);
+        // The walk runs off-thread through the production seam (the shared
+        // fine-read queue drained by the tick). A private FineReadQueue with no
+        // drainer deadlocks the walk in FineTask.awaitBatch: the tick hook is
+        // what drains it.
+        QueryEngine.Walk walk = svc.startStoreOffThread(store,
+                (x, y, z, t) -> oak.equals(world.fineAt(x, y, z)), 0, 0, 64,
+                new String[]{oak}, 1_000, null);
+        // Wait until the walk is waiting on the pending ring: it has posted
+        // requests for the ring cubes (postedSize > 0) and is still running.
+        long waited = System.nanoTime();
+        while (walk.isRunning() && walk.postedSizeForTest() == 0 && System.nanoTime() - waited < 1_000_000_000L) {
+            try { Thread.sleep(1); } catch (InterruptedException ignored) { break; }
         }
-
-        // A builder thread builds the cube after a short delay and publishes.
-        Thread builder = new Thread(() -> {
-            try { Thread.sleep(60); } catch (InterruptedException ignored) { }
-            store.tickBuild(60_000);
-        }, "run9-test-builder");
-        builder.start();
+        assertTrue(walk.postedSizeForTest() > 0,
+                "the walk posted the pending ring's requests and is inside its bound wait; out="
+                        + walk.future().getNow(null));
+        // The tick hook drains the shared fine-read queue (the walk's deferred
+        // fine reads are served there).
+        Thread ticker = new Thread(() -> {
+            while (walk.isRunning() && !walk.future().isDone()) {
+                svc.tickUnguarded(k -> true);
+                try { Thread.sleep(1); } catch (InterruptedException ignored) { break; }
+            }
+        }, "run9-pending-ring-ticker");
+        ticker.setDaemon(true);
+        ticker.start();
+        // Build the ring synchronously: tickBuild builds every queued cube from
+        // the ring store and publishes a fresh mask, which signals the walk's
+        // change condition.
+        store.tickBuild(60_000);
 
         long t0 = System.nanoTime();
-        QueryEngine.Outcome out = svc.queryStoreOffThread(store,
-                (x, y, z, t) -> oak.equals(world.fineAt(x, y, z)), 0, 0, 64, new String[]{oak}, 400, null);
+        QueryEngine.Outcome out = walk.future().get(5, java.util.concurrent.TimeUnit.SECONDS);
+        ticker.interrupt();
         long totalMs = (System.nanoTime() - t0) / 1_000_000L;
-        try { builder.join(2000); } catch (InterruptedException ignored) { }
 
         assertNotNull(out.answer(), "the walk answered once the ring settled (not pending); out=" + out
                 + " totalMs=" + totalMs + " walkNs=" + out.walkNs() + " waitNs=" + out.waitNs());
-        // The walk answers as soon as the ring settles (the builder's 60 ms
-        // delay), with the rest of its 400 ms bound unused: without the ring
-        // wait it answered pending at ~0 ms.
-        assertTrue(totalMs >= 60, "the walk waited for the ring to settle, took " + totalMs + " ms");
+        // The walk waited for the ring to settle (it was inside waitForChange
+        // when the build published), with the rest of its 1 s bound unused:
+        // without the ring wait it answered pending at ~0 ms.
+        assertTrue(out.waitNs() > 0L, "the walk waited for the ring to settle, waitNs=" + out.waitNs());
         CoarseQuery.ShellHit h = out.answer().targets().get(oak).shells().get(0);
         assertEquals(64, h.radius(), "the R=64 ring is the settled shell");
         assertTrue(h.built(), "the ring that settled inside the bound answers built (not pending)");
@@ -572,6 +582,115 @@ class WorldQueryRun9Test {
         assertEquals(0, cs.tickRetry(0L), "a second sweep does not re-request the settled column");
         assertEquals(GhostSource.Status.UNREADABLE, cs.state(2, 3).status(), "still UNREADABLE");
         assertEquals(1, cs.unreadableTotal(), "counted unreadable exactly once (no double settle)");
+    }
+
+    @Test
+    void the_behaviour_query_paths_use_the_saved_data_policy_like_the_route() throws Exception {
+        // Reviewer B2: the HTTP route used fineFor (saved-data reads + the
+        // saved mark), while query(ServerLevel,...) and queryDirect(ServerLevel,...)
+        // still used the live-only matchedFine (isTarget false for an unloaded
+        // chunk): a behaviour searching for an unloaded-chunk block silently
+        // dropped the hit. Both entry points now call fineFor(level, targets).
+        // A ServerLevel cannot be constructed in a unit test, so this test does
+        // two things:
+        //  1) behavioural: drives the exact downstream functions the two
+        //     ServerLevel methods call — queryDirect(store, fine, ...) (the
+        //     behaviour direct path) and queryStore(store, fine, ...) (the
+        //     server-thread query body) — with the fineFor(...) seam, and
+        //     asserts an unloaded-chunk hit comes back marked from saved data;
+        //  2) source pin: the ServerLevel entry-point bodies call
+        //     fineFor(level, targets), never matchedFine(level, targets). If
+        //     the calls move into a helper, re-point the pin rather than delete.
+        String stone = "minecraft:stone";
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(51, 70, 0, stone); // chunk (3, 0), unloaded
+        world.unloadedColumns.add(WorldQueryCoreTest.FakeWorld.columnKey(3, 0));
+        WorldQueryService.LoadedColumns loaded = (cx, cy, cz) -> new WorldQueryService.LoadedChunks() {
+            @Override public boolean columnLoaded(int col, int row) {
+                return !(cx * 4 + col == 3 && cz * 4 + row == 0);
+            }
+            @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int col, int row, int s) { return null; }
+            @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) { return null; }
+            @Override public int minSection() { return 4; }
+        };
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> CompletableFuture.completedFuture(Optional.of(
+                        WorldQueryGhostLoadTest.savedChunk(cx, cz, List.of(
+                                WorldQueryGhostLoadTest.section(4, new String[]{stone}, WorldQueryGhostLoadTest.allOf(0)))))),
+                SavedSections::parse);
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        WorldQueryStore store = svc.newStore("minecraft:overworld", loaded, cs, System::nanoTime);
+        svc.putStoreForTest("minecraft:overworld", store);
+        svc.putColumnStoreForTest("minecraft:overworld", cs);
+        CoarseQuery.FineMatch liveFine = (x, y, z, t) -> stone.equals(world.fineAt(x, y, z));
+        CoarseQuery.FineMatch fine = svc.fineFor(
+                (cx, cz) -> !world.unloadedColumns.contains(WorldQueryCoreTest.FakeWorld.columnKey(cx, cz)),
+                liveFine, "minecraft:overworld", new String[]{stone});
+
+        // 1a) the behaviour direct path: queryDirect(store, fine, ...) — the
+        // function queryDirect(ServerLevel,...) calls with fineFor(level, targets).
+        // Pre-build the R=64 ring so the walk only has to serve its deferred
+        // fine reads (DIRECT_BOUND_MS is 50 ms: production stores are already
+        // built when a behaviour search runs).
+        Map<WorldQueryStore.Key, String[]> ringQ = new LinkedHashMap<>();
+        for (int[] c : com.sigmastrain.aiplayermod.worldquery.ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+            ringQ.put(WorldQueryStore.Key.of("minecraft:overworld", c[0], c[1], c[2]), new String[]{stone});
+        }
+        store.applyQueueRequests(ringQ);
+        store.tickBuild(60_000);
+        assertTrue(cs.state(3, 0).status() == GhostSource.Status.READY,
+                "the saved-data column (3, 0) settled READY while the ring was built");
+        WorldQueryService.DirectQuery direct = svc.queryDirect(store, fine, 0, 0, 64, new String[]{stone});
+        CoarseQuery.Answer answered = null;
+        long deadline = System.nanoTime() + 5_000_000_000L;
+        while (answered == null && System.nanoTime() < deadline) {
+            svc.tickUnguarded(k -> true);
+            answered = direct.answer();
+            if (answered == null) Thread.sleep(2);
+        }
+        assertNotNull(answered, "the direct query answered inside the bound");
+        CoarseQuery.Hit dh = answered.targets().get(stone).nearest();
+        assertNotNull(dh, "the direct behaviour path finds the unloaded-chunk stone from saved data (B2: was dropped)");
+        assertTrue(dh.fromSaved(), "the direct path's hit is marked from saved data");
+        assertEquals("saved", WorldQueryJson.answer(answered).getAsJsonObject("targets")
+                        .getAsJsonObject(stone).getAsJsonObject("nearest").get("source").getAsString(),
+                "the direct path's JSON carries \"source\": \"saved\"");
+
+        // 1b) the server-thread query body: queryStore(store, fine, ...) — the
+        // function query(ServerLevel,...) calls with fineFor(level, targets).
+        CoarseQuery.Answer viaQueryStore = svc.queryStore(store, fine, 0, 0, 64, new String[]{stone}, 2_000L);
+        assertNotNull(viaQueryStore, "queryStore answered (not cut off)");
+        CoarseQuery.Hit qh = viaQueryStore.targets().get(stone).nearest();
+        assertNotNull(qh, "queryStore finds the unloaded-chunk stone from saved data (B2: was dropped)");
+        assertTrue(qh.fromSaved(), "queryStore's hit is marked from saved data");
+        assertTrue(world.unloadedColumns.contains(WorldQueryCoreTest.FakeWorld.columnKey(3, 0)),
+                "the unloaded chunk was never loaded to confirm the hit");
+        svc.clearForTest();
+
+        // 2) source pin on the ServerLevel entry-point bodies.
+        String src = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "src/main/java/com/sigmastrain/aiplayermod/worldquery/WorldQueryService.java"));
+        // The 4/5-arg query(ServerLevel, ...) overloads delegate to the 7-arg
+        // one, which is the body that builds the store/fine pair.
+        int iQuery = src.indexOf("public CoarseQuery.Answer query(ServerLevel level, int originX, int originZ, int radius,",
+                src.indexOf("long boundMs, boolean route)") - 200);
+        int iDirect = src.indexOf("public DirectQuery queryDirect(ServerLevel level, int originX, int originZ, int radius, String[] targets)");
+        assertTrue(iQuery > 0 && iDirect > 0, "the two ServerLevel entry points must be found");
+        int iQueryEnd = src.indexOf("{", src.indexOf(")", iQuery));
+        int iDirectEnd = src.indexOf("{", src.indexOf(")", iDirect));
+        String queryBody = src.substring(iQueryEnd, Math.min(src.length(), iQueryEnd + 700));
+        String directBody = src.substring(iDirectEnd, Math.min(src.length(), iDirectEnd + 700));
+        queryBody = queryBody.substring(0, queryBody.indexOf("\n    }"));
+        directBody = directBody.substring(0, directBody.indexOf("\n    }"));
+        assertTrue(queryBody.contains("fineFor(level, targets)"),
+                "query(ServerLevel,...) must use fineFor(level, targets) (saved mark + saved reads); body was:\n" + queryBody);
+        assertFalse(queryBody.contains("matchedFine(level, targets)"),
+                "query(ServerLevel,...) must not bypass fineFor with the live-only matchedFine");
+        assertTrue(directBody.contains("fineFor(level, targets)"),
+                "queryDirect(ServerLevel,...) must use fineFor(level, targets) (saved mark + saved reads); body was:\n" + directBody);
+        assertFalse(directBody.contains("matchedFine(level, targets)"),
+                "queryDirect(ServerLevel,...) must not bypass fineFor with the live-only matchedFine");
     }
 
     /**

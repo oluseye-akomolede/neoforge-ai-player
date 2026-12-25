@@ -325,6 +325,9 @@ public final class QueryEngine {
         /** Test seam: recorded requests still owed. */
         int reqsSizeForTest() { return reqs.size(); }
 
+        /** Test seam: pending-ring keys the walk has posted and is waiting on (12e.1). */
+        int postedSizeForTest() { return reqs.postedSize(); }
+
         /** Whether the walk is still running (has not finished and has not been expired). */
         public boolean isRunning() { return !future.isDone(); }
 
