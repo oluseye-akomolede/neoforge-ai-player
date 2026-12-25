@@ -65,6 +65,13 @@ class WorldQueryRun9Test {
         }
         store.applyQueueRequests(q);
 
+        // Warm the service/lazy class loading BEFORE the builder is started:
+        // with a cold JVM the first WorldQueryService.get()/clearForTest()
+        // took ~500 ms, so a builder started first had already built and
+        // published the ring before the walk began and the walk never waited.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+
         // A builder thread builds the cube after a short delay and publishes.
         Thread builder = new Thread(() -> {
             try { Thread.sleep(60); } catch (InterruptedException ignored) { }
@@ -72,8 +79,6 @@ class WorldQueryRun9Test {
         }, "run9-test-builder");
         builder.start();
 
-        WorldQueryService svc = WorldQueryService.get();
-        svc.clearForTest();
         long t0 = System.nanoTime();
         QueryEngine.Outcome out = svc.queryStoreOffThread(store,
                 (x, y, z, t) -> oak.equals(world.fineAt(x, y, z)), 0, 0, 64, new String[]{oak}, 400, null);
@@ -221,32 +226,66 @@ class WorldQueryRun9Test {
         String oak = WorldQueryCoreTest.OAK;
         WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
         for (int i = 0; i < 200; i++) world.put(3 + (i % 8), 64 + (i / 8) % 4, 0, oak);
-        AtomicLong clock = new AtomicLong();
-        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", world::fillCube, clock::get, 8192);
+        // A stepper store (the production sliceable builder): a slice can stop
+        // between slots, so the build phase respects the shared budget instead
+        // of finishing one whole non-resumable cube past it.
+        WorldQueryService.LoadedColumns loadedAll = (cx, cy, cz) -> new WorldQueryService.LoadedChunks() {
+            @Override public boolean columnLoaded(int col, int row) { return true; }
+            @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int col, int row, int s) { return null; }
+            @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) { return null; }
+            @Override public int minSection() { return 4; }
+        };
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> CompletableFuture.completedFuture(Optional.empty()),
+                SavedSections::parse);
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        WorldQueryStore store = svc.newStore("minecraft:overworld", loadedAll, cs, System::nanoTime);
         // Queue enough cubes to fill the build slice.
         Map<WorldQueryStore.Key, String[]> q = new LinkedHashMap<>();
         for (int cx = 0; cx < 6; cx++)
             for (int cz = 0; cz < 6; cz++) q.put(WorldQueryStore.Key.of("minecraft:overworld", cx, 1, cz), new String[]{oak});
-        store.applyQueueRequests(q);
-        WorldQueryService svc = WorldQueryService.get();
-        svc.clearForTest();
         svc.putStoreForTest("minecraft:overworld", store);
+        store.applyQueueRequests(q);
         QueryEngine.FineReadQueue fq = svc.fineQueueForTest();
-        // Crowd the fine-read drain with an expensive task (every read sleeps
-        // a little), so the fine drain consumes its whole share of the budget.
-        int n = 64;
+        // Crowd the fine-read drain with an expensive task (every read busy-waits
+        // a fixed 320 us) that still COMPLETES inside the budget: 6 reads is
+        // ~1.9 ms, so the drain counts as work (fineNs > 0) and leaves only the
+        // remainder of the one shared budget to the build slice.
+        int n = 6;
         int[] xs = new int[n], ys = new int[n], zs = new int[n];
         for (int i = 0; i < n; i++) { xs[i] = i; ys[i] = 64; zs[i] = 0; }
         CoarseQuery.FineMatch slowFine = (x, y, z, t) -> {
-            try { Thread.sleep(0, 200_000); } catch (InterruptedException ignored) { }
+            long until = System.nanoTime() + 320_000L;
+            while (System.nanoTime() < until) { Thread.onSpinWait(); }
             return false;
         };
+        // Warm the JVM class-loading/JIT path (the tick's first pass loads the
+        // registry classes and compiles the build loop), then time one tick
+        // whose tick-accounting window is started in the past so the tick's own
+        // recordTickAccounting closes it and exposes the phases.
         fq.post(new QueryEngine.FineTask(slowFine, xs, ys, zs, 0));
+        svc.accWindowStartForTest(System.nanoTime() - 6_000_000_000L);
+        svc.tickUnguarded(k -> true);
+        fq.post(new QueryEngine.FineTask(slowFine, xs, ys, zs, 0));
+        svc.accWindowStartForTest(System.nanoTime() - 6_000_000_000L);
         long t0 = System.nanoTime();
         svc.tickUnguarded(k -> true);
         long ms = (System.nanoTime() - t0) / 1_000_000L;
         assertTrue(ms <= TICK_BUDGET_MS_CEILING,
                 "one tick's fine + drain + build phases share ONE budget: " + ms + " ms (ceiling " + TICK_BUDGET_MS_CEILING + ")");
+        // The phases the tick measured itself (query_ms = fine drain, drain_ms,
+        // build_ms) must also sum to ONE budget: with a 2 ms budget per phase
+        // the slow fine drain spends its 2 ms AND the build slice spends its
+        // own 2 ms (sum ~4 ms), which the wall-clock ceiling alone does not
+        // catch on a fast run.
+        var line = AccountingProbe.lastLine();
+        long spentNs = line.queryNs + line.drainNs + line.buildNs;
+        assertTrue(spentNs > 0, "the tick was active and its phases were measured");
+        assertTrue(spentNs <= 3_000_000L,
+                "the budgeted phases sum to one instrumented 2 ms budget (query+drain+build), got "
+                        + (spentNs / 1e6) + " ms (query " + (line.queryNs / 1e6) + ", drain "
+                        + (line.drainNs / 1e6) + ", build " + (line.buildNs / 1e6) + ")");
     }
 
     private static final long TICK_BUDGET_MS_CEILING = 9L;
@@ -357,7 +396,14 @@ class WorldQueryRun9Test {
                 "the column at the cap settles UNREADABLE (never stays pending)");
         assertEquals(1, cs.unreadableTotal(), "counted unreadable");
         // Tick until the holding cube rebuilds: pending_unknown reaches 0.
-        for (int i = 0; i < 200 && store.pendingUnknownCount() > 0; i++) {
+        // The settled-column drain re-queues the holding cube on the tick
+        // after the column settles (settled.add(k) in land()/retryErrored),
+        // and the rebuild of a 64-ring cube takes its own budgeted slices, so
+        // tick until the store is idle (queue empty, nothing in progress, no
+        // drain pass open).
+        int ticks = 0;
+        for (; ticks < 2000 && (store.pendingUnknownCount() > 0 || store.queueDepth() > 0
+                || store.hasInProgress() || store.drainInProgress()); ticks++) {
             svc.tickUnguarded(k -> true);
         }
         assertEquals(0, store.pendingUnknownCount(), "pending_unknown reaches 0 at idle after the column settles");
@@ -374,6 +420,33 @@ class WorldQueryRun9Test {
         // not unknown), so the cube is not pending and the shell answers it.
         assertFalse(at64.pending(), "the shell's cube settled (no unknown column left pending)");
         assertTrue(at64.unreadable() >= 1, "the shell answers with the unreadable count, got " + at64.unreadable());
+    }
+
+    @Test
+    void a_column_left_pending_at_the_read_cap_settles_on_the_next_sweep() {
+        // Spec §12e.4 scenario "A column left PENDING at the read cap settles
+        // on the next sweep": WHEN a column has attempts >= MAX, no read in
+        // flight and state PENDING, THEN the next tick's retry sweep marks it
+        // UNREADABLE, its key is queued in `settled`, and it is never
+        // requested again. That state cannot be reached through the normal
+        // read path (land()'s failure path settles the cap column itself), so
+        // the sweep's cap branch is exercised here through the test seam.
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> CompletableFuture.failedFuture(new IllegalStateException("must not be read")),
+                SavedSections::parse);
+        cs.putCapReachedPendingForTest(2, 3, 0L);
+        assertEquals(GhostSource.Status.PENDING, cs.state(2, 3).status(), "precondition: PENDING at the cap");
+        assertEquals(0, cs.tickRetry(0L), "the sweep does not re-request a cap-reached column");
+        assertEquals(GhostSource.Status.UNREADABLE, cs.state(2, 3).status(),
+                "the next sweep settles the PENDING column at the cap UNREADABLE");
+        assertEquals(1, cs.unreadableTotal(), "counted unreadable once");
+        int[] settled = cs.drainSettled();
+        assertEquals(2, settled.length, "the settled key is queued for the drain (one column)");
+        assertEquals(2, settled[0], "settled key chunkX");
+        assertEquals(3, settled[1], "settled key chunkZ");
+        assertEquals(0, cs.tickRetry(0L), "a second sweep does not re-request the settled column");
+        assertEquals(GhostSource.Status.UNREADABLE, cs.state(2, 3).status(), "still UNREADABLE");
+        assertEquals(1, cs.unreadableTotal(), "counted unreadable exactly once (no double settle)");
     }
 
     /**

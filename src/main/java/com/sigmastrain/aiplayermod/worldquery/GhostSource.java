@@ -318,6 +318,25 @@ final class GhostSource {
         long nowTickForTest() { return tickClock.getAsLong(); }
 
         /**
+         * Test seam (run 9 §12e.4 scenario "A column left PENDING at the read
+         * cap settles on the next sweep"): put a column into the state that
+         * scenario names literally — at the read cap, no read in flight, state
+         * still PENDING. That state is not reachable by running the normal
+         * read path (land()'s failure path settles the cap column itself), so
+         * the sweep's own cap branch needs this seam to be exercised.
+         */
+        void putCapReachedPendingForTest(int cx, int cz, long lastErrorTick) {
+            long k = key(cx, cz);
+            AtomicColumn col = columns.computeIfAbsent(k, x -> new AtomicColumn());
+            col.state = State.PENDING;
+            col.requested.set(false);
+            col.attempts.set(MAX_COLUMN_READ_ATTEMPTS);
+            col.lastErrorTick = lastErrorTick;
+            // pendingCount counts reads in flight, not errored columns; the
+            // column has no read in flight, so it is left unchanged.
+        }
+
+        /**
          * Run 9 §12e.3: any column of cube {@code k} has a saved-data read in
          * flight, or a retry is due (errored before the cap, retry delay
          * elapsed, no read in flight). A column with no state (never
