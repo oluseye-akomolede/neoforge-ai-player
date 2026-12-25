@@ -61,6 +61,9 @@ public final class WorldQueryService {
      */
     public static final double DRAIN_MS_PER_TICK = 2.0;
 
+    /** Run 9 §12e.2 (task 9.3): the ONE shared per-tick budget every phase draws from. */
+    public static final double TICK_BUDGET_MS = 2.0;
+
     /** The shared fine-read task queue across all stores and all queries (drained by the tick hook). */
     private final QueryEngine.FineReadQueue fineQueue = new QueryEngine.FineReadQueue();
 
@@ -274,7 +277,7 @@ public final class WorldQueryService {
      * worker's walk wall time (walk_ms, outside the per-tick identity — the
      * walk no longer runs on the server thread).
      */
-    void recordSearchAccounting(long elapsedNs, long walkNs, int pending, long nowNs) {
+    public void recordSearchAccounting(long elapsedNs, long walkNs, int pending, long nowNs) {
         accumulateAccounting(elapsedNs, 0, 0);
         if (elapsedNs > 0) accQueryNs += elapsedNs;
         if (walkNs > 0) accWalkNs += walkNs;
@@ -430,10 +433,15 @@ public final class WorldQueryService {
      */
     WorldQueryStore newStore(String key, LoadedColumns columns, GhostSource.ColumnStore colStore,
                              WorldQueryStore.Clock clock) {
-        return new WorldQueryStore(key,
+        WorldQueryStore store = new WorldQueryStore(key,
                 WorldQueryService.columnsFor(columns),
                 WorldQueryService.stepperFor(columns, colStore, null, liveColumnsReadSink(), liveColumnsReadNsSink()),
                 clock);
+        // Run 9 §12e.3 (task 9.4): the store consults the column store to skip
+        // re-requesting a built cube whose unknown columns have a read in
+        // flight or a retry due.
+        store.setReadState(colStore);
+        return store;
     }
 
     /**
@@ -1157,22 +1165,85 @@ public final class WorldQueryService {
         // next tick and its walk stays in-progress. This runs even if no store
         // is registered for a dimension slot yet — a queued walk's fine read is
         // server-thread work that must be answered.
-        long fineStart = System.nanoTime();
-        int fineDrained = fineQueue.drain((long) (FINE_READ_MS_PER_TICK * 1_000_000.0));
-        // query_ms is the drained fine-read work only: an empty drain's call
-        // overhead is not fine-read work, so a tick that drained no task
-        // reports fineNs 0 (and is not made "active" by the clock's overhead).
-        long fineNs = fineDrained > 0 ? System.nanoTime() - fineStart : 0L;
+        long budgetStart = System.nanoTime();
+        long budgetNs = (long) (TICK_BUDGET_MS * 1_000_000.0);
+        long budgetDeadline = budgetStart + budgetNs;
         // Task 7.2: dirty/unload events from any thread are applied here, on
         // the server thread, before the drain/rebuild and build slices. The
         // event handlers never touch a store (the live maps have one owner).
+        // Run 9 §12e.2 order: this runs first and is unbudgeted.
         drainStoreEvents();
-        // Hand every running walk's recorded cube requests back to its store
-        // on the server thread (task 6.4): a walk that queues a cube while it
-        // runs gets it built on a later tick, even if no store is registered
-        // by dimension yet and before the walk's caller consumes the answer.
-        // Done walks are dropped here; the caller applies any remaining
-        // requests when it reads the answer.
+        // Fine-read drain: run 9 §12e.2 gives every phase ONE shared budget;
+        // a phase with no budget left does not run.
+        int fineDrained = 0;
+        long fineNs = 0L;
+        long remaining = budgetDeadline - System.nanoTime();
+        if (remaining > 0L) {
+            long f0 = System.nanoTime();
+            fineDrained = fineQueue.drain(Math.min(remaining, budgetNs));
+            fineNs = fineDrained > 0 ? System.nanoTime() - f0 : 0L;
+        }
+        if (stores.isEmpty()) {
+            handBackWalks();
+            if (fineDrained > 0) {
+                recordSearchAccounting(fineNs, 0L, 0, System.nanoTime());
+            }
+            return;
+        }
+        int cubesBuiltThisTick = 0;
+        int columnsReadThisTick = 0;
+        int pending = 0;
+        long drainNs = 0, buildNs = 0;
+        for (Map.Entry<String, WorldQueryStore> e : stores.entrySet()) {
+            WorldQueryStore store = e.getValue();
+            GhostSource.ColumnStore colStore = columnStores.get(e.getKey());
+            if (colStore != null) {
+                // Task 8.2 / design §12d.3: the errored-column retry is
+                // tick-driven — re-issue due reads with or without a walk
+                // alive, and settle columns at the read cap UNREADABLE.
+                colStore.tickRetry(tickClockNow());
+                long remainingDrain = Math.min(budgetDeadline - System.nanoTime(), budgetNs);
+                if (remainingDrain > 0L) {
+                    long d0 = System.nanoTime();
+                    store.requeueUnknownSliced(colStore, remainingDrain);
+                    store.requeueSettledSliced(colStore.drainSettled(),
+                            Math.min(budgetDeadline - System.nanoTime(), budgetNs));
+                    drainNs += System.nanoTime() - d0;
+                }
+            }
+            if (store.queueDepth() == 0 && !store.hasInProgress() && !store.drainInProgress()) continue;
+            if (!hasLevel.test(net.minecraft.resources.ResourceKey.create(
+                    net.minecraft.core.registries.Registries.DIMENSION,
+                    net.minecraft.resources.ResourceLocation.tryParse(e.getKey())))) {
+                continue;
+            }
+            long remainingBuild = Math.min(budgetDeadline - System.nanoTime(), budgetNs);
+            if (remainingBuild > 0L) {
+                store.setBuildBudget(() -> budgetDeadline - System.nanoTime() > 0L);
+                long b0 = System.nanoTime();
+                int built = store.tickBuildNanos(remainingBuild);
+                store.setBuildBudget(null);
+                buildNs += System.nanoTime() - b0;
+                cubesBuiltThisTick += built;
+            }
+            pending += store.queueDepth();
+        }
+        // Run 9 §12e.2: the walk hand-back loop closes the tick after the
+        // budgeted phases, unbudgeted (cost lands in other_ms).
+        handBackWalks();
+        long elapsed = System.nanoTime() - budgetStart;
+        columnsReadThisTick = liveColumnsRead.getAndSet(0);
+        long liveNs = liveColumnsReadNs.getAndSet(0);
+        recordTickAccounting(elapsed, cubesBuiltThisTick, columnsReadThisTick, pending,
+                fineNs, drainNs, buildNs, liveNs, System.nanoTime());
+    }
+
+    /**
+     * Hand every running walk's recorded cube requests back to its store on
+     * the server thread (task 6.4): a walk that queues a cube while it runs
+     * gets it built on a later tick. Unbudgeted; cost lands in {@code other_ms}.
+     */
+    private void handBackWalks() {
         for (var it = activeWalks.entrySet().iterator(); it.hasNext(); ) {
             var e = it.next();
             QueryEngine.Walk walk = e.getKey();
@@ -1182,61 +1253,6 @@ public final class WorldQueryService {
             } catch (RuntimeException ignored) {
             }
         }
-        if (stores.isEmpty()) {
-            if (fineDrained > 0) {
-                recordSearchAccounting(fineNs, 0L, 0, System.nanoTime());
-            }
-            return;
-        }
-        long workStart = System.nanoTime();
-        int cubesBuiltThisTick = 0;
-        int columnsReadThisTick = 0;
-        int pending = 0;
-        long drainNs = 0, buildNs = 0;
-        for (Map.Entry<String, WorldQueryStore> e : stores.entrySet()) {
-            WorldQueryStore store = e.getValue();
-            // A saved-data read that landed since the last tick re-queues the
-            // cubes holding an unknown column (task 3.2): the cube is rebuilt
-            // with the ghost feed and stops being pending for that column.
-            // The drain/rebuild path is budgeted per tick (task 6.5, 6.4): a
-            // slice touches at most DRAIN_MS_PER_TICK of cubes and resumes from
-            // the store's drain cursor on the next tick.
-            GhostSource.ColumnStore colStore = columnStores.get(e.getKey());
-            if (colStore != null) {
-                long d0 = System.nanoTime();
-                // Task 8.2 / design §12d.3 (reviewer B1): the errored-column
-                // retry is tick-driven — re-issue due reads with or without a
-                // walk alive, and settle columns that reached the read cap
-                // UNREADABLE. Runs every tick before the drain.
-                colStore.tickRetry(tickClockNow());
-                store.requeueUnknownSliced(colStore, (long) (DRAIN_MS_PER_TICK * 1_000_000.0));
-                store.requeueSettledSliced(colStore.drainSettled(),
-                        (long) (DRAIN_MS_PER_TICK * 1_000_000.0));
-                drainNs += System.nanoTime() - d0;
-            }
-            // A cube cut off mid-slice lives in inProgressKey, not in the
-            // queue: queueDepth() is queued.size() only, so an in-progress
-            // cube must also keep the store in the tick or it would never be
-            // continued (reviewer B2).
-            if (store.queueDepth() == 0 && !store.hasInProgress() && !store.drainInProgress()) continue;
-            if (!hasLevel.test(net.minecraft.resources.ResourceKey.create(
-                    net.minecraft.core.registries.Registries.DIMENSION,
-                    net.minecraft.resources.ResourceLocation.tryParse(e.getKey())))) {
-                continue;
-            }
-            long b0 = System.nanoTime();
-            int built = store.tickBuild(Math.max(1, (int) Math.round(BUILD_MS_PER_TICK)));
-            buildNs += System.nanoTime() - b0;
-            cubesBuiltThisTick += built;
-            pending += store.queueDepth();
-        }
-        // The measured tick is the whole tick body from fineStart: fine drain +
-        // event hand-back + drain/rebuild + build (task 7.3, design §12c).
-        long elapsed = System.nanoTime() - fineStart;
-        columnsReadThisTick = liveColumnsRead.getAndSet(0);
-        long liveNs = liveColumnsReadNs.getAndSet(0);
-        recordTickAccounting(elapsed, cubesBuiltThisTick, columnsReadThisTick, pending,
-                fineNs, drainNs, buildNs, liveNs, System.nanoTime());
     }
 
     /**
@@ -1269,10 +1285,18 @@ public final class WorldQueryService {
     int activeWalksForTest() { return activeWalks.size(); }
 
     /** Test seam: a store under its dimension key, as the route/build path registers it. */
-    public void putStoreForTest(String dimKey, WorldQueryStore store) { stores.put(dimKey, store); }
+    public void putStoreForTest(String dimKey, WorldQueryStore store) {
+        stores.put(dimKey, store);
+        GhostSource.ColumnStore cs = columnStores.get(dimKey);
+        if (cs != null && store != null) store.setReadState(cs);
+    }
 
     /** Test seam: a dimension's ghost column store, as the production level factory registers it. */
-    void putColumnStoreForTest(String dimKey, GhostSource.ColumnStore cs) { columnStores.put(dimKey, cs); }
+    void putColumnStoreForTest(String dimKey, GhostSource.ColumnStore cs) {
+        columnStores.put(dimKey, cs);
+        WorldQueryStore st = stores.get(dimKey);
+        if (st != null && cs != null) st.setReadState(cs);
+    }
 
 
 

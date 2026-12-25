@@ -2400,6 +2400,14 @@ public class HttpApiServer {
             // as a tiny task and do not wait on it (fire-and-forget).
             server.execute(() -> com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
                     .applyWalkRequests(issued.store(), walk));
+            if (outcome != null && outcome.answer() != null) {
+                // Run 9 §12e.5 (task 9.6): a route walk is accounted like a
+                // direct walk, minus the server-thread wait (the HTTP handler
+                // thread waited, not the server thread): elapsed 0, walkNs.
+                com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
+                        .recordSearchAccounting(0L, outcome.walkNs(), issued.store().queueDepth(),
+                                System.nanoTime());
+            }
             answer = outcome == null ? null : outcome.answer();
         } catch (java.util.concurrent.TimeoutException te) {
             expired = true;

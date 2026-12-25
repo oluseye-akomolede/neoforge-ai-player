@@ -79,6 +79,9 @@ public final class WorldQueryStore {
         public static Key of(String dimension, int cx, int cy, int cz) {
             return new Key(dimension, cx, cy, cz);
         }
+        public int cx() { return cx; }
+        public int cy() { return cy; }
+        public int cz() { return cz; }
     }
 
     private final String dimension;
@@ -402,7 +405,20 @@ public final class WorldQueryStore {
      * built); the walk never sees the live {@code built}/{@code queued} maps
      * and never mutates the store.
      */
-    public record Mask(String[] targets, CoarseCube cube, boolean pending, long builtTick, boolean everBuilt) {}
+    public record Mask(String[] targets, CoarseCube cube, boolean pending, long builtTick, boolean everBuilt,
+                       boolean waitable) {
+        /**
+         * Run 9 §12e.1: {@code waitable} is whether the pending cube has
+         * something the walk can wait on — a queued build, an in-progress
+         * build, a dirty rebuild, or a built cube whose unknown column has a
+         * saved-data read in flight or a retry due. {@code pending && !waitable}
+         * is a cube that is unknown with nothing reading it: the walk does not
+         * post or wait on it (it answers the shell pending).
+         */
+        public Mask(String[] targets, CoarseCube cube, boolean pending, long builtTick, boolean everBuilt) {
+            this(targets, cube, pending, builtTick, everBuilt, pending);
+        }
+    }
 
     /**
      * The published coarse-mask snapshot (design §11, B1): an immutable map
@@ -417,10 +433,39 @@ public final class WorldQueryStore {
         private final Map<Key, Mask> masks;
         private final Key inProgress;
 
+        /** Per-key mask generation (run 9 §12e.1); null on the constructor used before generations existed. */
+        private long[] maskGenBySlot;
+        private final java.util.Map<Key, Integer> slotOf;
+
         MaskSnapshot(String dimension, Map<Key, Mask> masks, Key inProgress) {
+            this(dimension, masks, inProgress, new long[0], java.util.Collections.emptyMap());
+        }
+
+        MaskSnapshot(String dimension, Map<Key, Mask> masks, Key inProgress, long[] maskGenBySlot,
+                     java.util.Map<Key, Integer> slotOf) {
             this.dimension = dimension;
             this.masks = masks;
             this.inProgress = inProgress;
+            this.maskGenBySlot = maskGenBySlot;
+            this.slotOf = slotOf;
+        }
+
+        /** The key's generation in this snapshot; null when the key is not in it. */
+        public Long generationOf(Key k) {
+            java.util.Map<Key, Integer> sl = slotOf;
+            if (sl == null) return null;
+            Integer i = sl.get(k);
+            if (i == null || maskGenBySlot == null || i < 0 || i >= maskGenBySlot.length) return null;
+            return maskGenBySlot[i];
+        }
+
+        /** The masks map (read-only view); used by publish to compute the next generation array. */
+        java.util.Map<Key, Mask> masksView() { return masks; }
+
+        /** A pending cube's last-known targets from its mask, or null when it has none. */
+        public String[] targetsOf(int cx, int cy, int cz) {
+            Mask m = masks.get(Key.of(dimension, cx, cy, cz));
+            return m != null ? m.targets() : null;
         }
 
         /**
@@ -451,6 +496,14 @@ public final class WorldQueryStore {
             if (k.equals(inProgress)) return true;
             Mask m = masks.get(k);
             return m != null && m.pending();
+        }
+
+        /** Run 9 §12e.1: pending AND something to wait on (queued, in progress, dirty rebuild, unknown read in flight). */
+        public boolean waitable(int cx, int cy, int cz, int shellRadius) {
+            Key k = Key.of(dimension, cx, cy, cz);
+            if (k.equals(inProgress)) return true;
+            Mask m = masks.get(k);
+            return m != null && m.pending() && m.waitable();
         }
 
         /**
@@ -498,6 +551,95 @@ public final class WorldQueryStore {
     /** The last published coarse-mask snapshot; safe to call from any thread. */
     public MaskSnapshot maskSnapshot() { return maskSnapshot; }
 
+    // ── Run 9 §12e.1 (task 9.2): a walk waits for a pending ring inside its bound ──
+
+    /** Guards {@link #changeGen} and {@link #changeCondition}; held only briefly, never across work. */
+    private final java.util.concurrent.locks.ReentrantLock changeLock = new java.util.concurrent.locks.ReentrantLock();
+    private final java.util.concurrent.locks.Condition changeCondition = changeLock.newCondition();
+
+    /** Bumped on every published change (under {@link #changeLock}); a walk records it before it posts its requests. */
+    private volatile long changeGen;
+
+    /**
+     * Wait for a change to this store's published mask since {@code sinceGen},
+     * or for any key in {@code posted} (key → the mask generation the walk saw
+     * before it posted that key's read) to move to a newer generation.
+     *
+     * <p>Returns at once when {@link #changeGen} has moved past {@code sinceGen}
+     * or when any posted key's generation differs from the one recorded before
+     * posting. Otherwise awaits the store's change signal for at most
+     * {@code maxSliceNanos} (the walk passes min(remaining bound, 25 ms)), then
+     * re-checks the same conditions: the caller re-reads
+     * {@link #maskSnapshot()} and re-checks its ring. {@code notify} wakes the
+     * wait when the fine-read queue on the server thread needs draining even
+     * though nothing was published (the walk's wait must not hide fine reads
+     * from the tick).
+     */
+    public void waitForChange(long sinceGen, Map<Key, Long> posted, long maxSliceNanos) {
+        changeLock.lock();
+        try {
+            if (changed(sinceGen, posted)) return;
+            // One await: a signal (a published change) or the slice expiring
+            // both return at once; the walk re-checks its ring either way.
+            try {
+                changeCondition.awaitNanos(Math.max(1L, maxSliceNanos));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        } finally {
+            changeLock.unlock();
+        }
+    }
+
+    private boolean changed(long sinceGen, Map<Key, Long> posted) {
+        if (changeGen != sinceGen) return true;
+        if (posted == null) return false;
+        for (Map.Entry<Key, Long> en : posted.entrySet()) {
+            long now = maskGenOf(en.getKey());
+            Long was = en.getValue();
+            if (now == 0L || was == null || was.longValue() != now) return true;
+        }
+        return false;
+    }
+
+    /** Per-key mask generation (bumped on a pending/answerable change; 1 at first publish while pending). */
+    private final java.util.Map<Key, Long> maskGen = new java.util.HashMap<>();
+
+    /** Current store change generation (read before posting a read; a bump means something published). */
+    public long changeGenNow() { return changeGen; }
+
+    /** Current mask generation of a key, or 0L when the key is not in the published mask. */
+    public long maskGenOf(Key k) {
+        Long g = maskSnapshot.generationOf(k);
+        return g == null ? 0L : g.longValue();
+    }
+
+    /** Generations of every key in {@code keys} that is in the published mask (a fresh map the walk owns). */
+    public Map<Key, Long> generationsOf(Iterable<Key> keys) {
+        MaskSnapshot s = maskSnapshot;
+        Map<Key, Long> out = new java.util.LinkedHashMap<>();
+        for (Key k : keys) {
+            Long g = s.generationOf(k);
+            if (g != null) out.put(k, g);
+        }
+        return out;
+    }
+
+    /** Run 9 §12e.3: the ghost read state (set by the tick from the store's ghost source); null = no skip. */
+    private volatile GhostSource readState;
+
+    /** Set the ghost read state consulted by {@link #applyQueueRequests} (run 9 §12e.3). */
+    public void setReadState(GhostSource rs) { this.readState = rs; }
+
+    /** Called by the build before it first stores the cube (run 9 §12e.2): the shared per-tick budget check. */
+    private volatile java.util.function.BooleanSupplier buildBudget = () -> true;
+
+    /** The tick's build-budget gate (never past its remaining budget: a cube builds only while time remains). */
+    public void setBuildBudget(java.util.function.BooleanSupplier gate) { this.buildBudget = gate != null ? gate : () -> true; }
+
+    /** True when the build budget still allows building the next cube (no gate = always). */
+    boolean buildAllowed() { return buildBudget.getAsBoolean(); }
+
     /**
      * The store clock's current tick (the re-verify stamp's "now"). A plain
      * read of the clock, no store mutation; the caller captures it once at the
@@ -532,13 +674,77 @@ public final class WorldQueryStore {
             boolean isPending = isPendingState(k, e);
             boolean answerable = !e.dirty && !e.staleUnknown && !e.cube.hasUnknownColumns();
             masks.put(k, new Mask(e.targets.clone(), answerable ? e.cube : null, isPending, e.builtTick,
-                    e.everBuilt || e.cube.hasUnknownColumns() || e.staleUnknown));
+                    e.everBuilt || e.cube.hasUnknownColumns() || e.staleUnknown, isWaitableState(k, e)));
         }
         for (Key k : queued.keySet()) {
             if (!masks.containsKey(k)) masks.put(k, new Mask(new String[0], null, true, -1L, false));
         }
-        maskSnapshot = new MaskSnapshot(dimension, java.util.Collections.unmodifiableMap(masks), inProgressKey);
+        // Run 9 §12e.1: the per-key generation moves when the key's pending
+        // bit or answerability changed since the last publish, and every key
+        // first published while pending starts at 1L.
+        MaskSnapshot prev = maskSnapshot;
+        int n = masks.size();
+        long[] gens = new long[n];
+        java.util.Map<Key, Integer> slots = new java.util.HashMap<>(Math.max(16, n * 2));
+        int i = 0;
+        for (Map.Entry<Key, Mask> en : masks.entrySet()) {
+            Key k = en.getKey();
+            Mask m = en.getValue();
+            slots.put(k, i);
+            boolean pending = m.pending();
+            boolean answerable = m.cube() != null;
+            Mask pm = prev.masksView().get(k);
+            Long pg = prev.generationOf(k);
+            long g;
+            if (pg == null) {
+                g = pending ? 1L : 0L;
+            } else {
+                boolean pChanged = pm == null || pm.pending() != pending;
+                boolean aChanged = pm == null || (pm.cube() != null) != answerable;
+                g = (pChanged || aChanged) ? pg + 1L : pg;
+            }
+            gens[i++] = g;
+        }
+        MaskSnapshot next = new MaskSnapshot(dimension, java.util.Collections.unmodifiableMap(masks), inProgressKey,
+                gens, slots);
+        maskSnapshot = next;
+        changeLock.lock();
+        try {
+            changeGen++;
+            changeCondition.signalAll();
+        } finally {
+            changeLock.unlock();
+        }
     }
+
+    /**
+     * Run 9 §12e.1: a pending cube the walk can wait on — a queued first build,
+     * a queued rebuild (dirty/in progress), or a built cube with an unknown
+     * column whose saved-data read is in flight or due ({@link GhostSource#readInFlightOrDue}).
+     * A built cube pending only because its unknown column has nothing reading
+     * it (never requested, errored with retry not yet due, or at cap) is
+     * pending but not waitable: the walk answers the shell pending without
+     * posting or waiting on it.
+     */
+    boolean isWaitableState(Key k, Entry e) {
+        if (k.equals(inProgressKey)) return true;
+        String[] queuedTargets = queued.get(k);
+        if (e == null) return queuedTargets != null;
+        if (e.dirty || e.rebuildPending) return queuedTargets != null && containsAll(queuedTargets, e.targets);
+        if (e.staleUnknown) return true;
+        if (e.cube.hasUnknownColumns()) {
+            // A read in flight or a retry due is something to wait on; isPendingState
+            // already returned true (unknown columns). An unknown column with
+            // nothing reading it answers pending without waiting.
+            GhostSource rs = readState;
+            return rs != null && rs.readInFlightOrDue(k);
+        }
+        if (queuedTargets != null && !covers(e, queuedTargets)) return true;
+        return false;
+    }
+
+    /** Run 9 §12e.1: true when key is queued for a build (first or rebuild) on the live store. */
+    public boolean isQueued(Key k) { return queued.containsKey(k); }
 
     /** Pending decision by the same rules as {@link #pending} (used by publish). */
     private boolean isPendingState(Key k, Entry e) {
@@ -583,12 +789,31 @@ public final class WorldQueryStore {
                 skipped.add(k);
                 continue;
             }
+            // Run 9 §12e.3: a key already in `queued` whose queued targets
+            // cover the request is not re-added (and not counted as
+            // walk-requested); the caller drops it from the walk's request map.
+            String[] existing = queued.get(k);
+            if (existing != null && containsAll(existing, r.getValue())) {
+                skipped.add(k);
+                continue;
+            }
+            // Run 9 §12e.3: a built cube whose unknown columns have a saved-data
+            // read in flight, or a retry due (attempts < cap, retry delay
+            // elapsed, no read in flight), is not re-added; wait on the read
+            // rather than churn. A column at cap with no read in flight settles
+            // unreadable and the cube is re-queued once (unknown-landed).
+            boolean unknownInFlightOrDue = b != null && (b.cube.hasUnknownColumns() || b.staleUnknown)
+                    && !b.dirty && readState != null && readState.readInFlightOrDue(k);
+            if (unknownInFlightOrDue) {
+                skipped.add(k);
+                continue;
+            }
+            // A built cube is never promoted to priority-build: only first builds are.
             priority.add(k);
             // §12d.3: only a queue() on an already-built cube counts as a
             // re-queue; an absent cube here is a first build. A dirty cube is
             // counted under REQ_DIRTY.
             if (b != null) countRequeue(b.dirty || b.rebuildPending ? REQ_DIRTY : REQ_WALK);
-            String[] existing = queued.get(k);
             if (existing == null) {
                 queued.put(k, r.getValue().clone());
                 changed = true;
@@ -630,7 +855,7 @@ public final class WorldQueryStore {
         // 1. Continue a cube cut off by an earlier tick's budget.
         if (inProgressKey != null) {
             long remaining = budgetNs - (ticker.nanoTime() - start);
-            boolean done = continueInProgress(Math.max(0, remaining));
+            boolean done = buildAllowed() && continueInProgress(Math.max(0, remaining));
             if (done) builtNow++;
             else { publish(); return builtNow; }
         }
@@ -656,6 +881,7 @@ public final class WorldQueryStore {
                     Key k = en.getKey();
                     if (pass == 1 && wasPriority(prioOrder, k)) continue;
                     if (!k.dimension().equals(dimension)) { it.remove(); priority.remove(k); continue; }
+                    if (!buildAllowed()) break;
                     String[] targets = en.getValue();
                     if (stepper != null) {
                         it.remove(); priority.remove(k);
@@ -680,6 +906,7 @@ public final class WorldQueryStore {
                     String[] targets = queued.get(k);
                     if (targets == null) { priority.remove(k); continue; }
                     if (!k.dimension().equals(dimension)) { queued.remove(k); priority.remove(k); continue; }
+                    if (!buildAllowed()) break;
                     queued.remove(k); priority.remove(k);
                     priorityBuildCount++;
                     if (stepper != null) {
@@ -739,6 +966,11 @@ public final class WorldQueryStore {
          * need nothing.
          */
         default int[] drainSettled() { return new int[0]; }
+        /**
+         * Run 9 §12e.3: any column of cube {@code k} has a saved-data read in
+         * flight, or a retry due. Default false (sources without columns).
+         */
+        default boolean readInFlightOrDue(WorldQueryStore.Key k) { return false; }
     }
 
     /**

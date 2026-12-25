@@ -275,7 +275,18 @@ final class GhostSource {
                 // read is in flight would settle twice and mark the column
                 // UNREADABLE before its last attempt failed).
                 if (col.requested.get()) continue;             // a read is already in flight/queued
-                if (col.attempts.get() >= MAX_COLUMN_READ_ATTEMPTS) continue; // settled by land() on its failure
+                // Run 9 §12e.4: a column at the read cap with NO read in flight
+                // is settled UNREADABLE here (single settle point): never
+                // re-requested, counted unreadable, its holding cube queued in
+                // `settled` so the drain re-queues it once and pending_unknown
+                // reaches 0 at idle. An in-flight cap-reached read is left to
+                // land()'s failure path (its single settle).
+                if (col.attempts.get() >= MAX_COLUMN_READ_ATTEMPTS) {
+                    col.state = State.UNREADABLE;
+                    unreadableCount.incrementAndGet();
+                    settled.add(en.getKey());
+                    continue;
+                }
                 if (now - errTick < COLUMN_RETRY_TICKS) continue;
                 if (!col.requested.compareAndSet(false, true)) continue;
                 long k = en.getKey();
@@ -304,6 +315,31 @@ final class GhostSource {
 
         /** Test seam: tick clock value the retry sweep reads. */
         long nowTickForTest() { return tickClock.getAsLong(); }
+
+        /**
+         * Run 9 §12e.3: any column of cube {@code k} has a saved-data read in
+         * flight, or a retry is due (errored before the cap, retry delay
+         * elapsed, no read in flight). A column with no state (never
+         * requested) is not "due": the walk's hand-back queues a first read.
+         */
+        @Override
+        public boolean readInFlightOrDue(WorldQueryStore.Key k) {
+            if (k == null) return false;
+            int ccx = k.cx() >> 2, ccz = k.cz() >> 2;
+            long now = tickClock.getAsLong();
+            for (int dx = 0; dx < 4; dx++) {
+                for (int dz = 0; dz < 4; dz++) {
+                    AtomicColumn col = columns.get(key(ccx * 4 + dx, ccz * 4 + dz));
+                    if (col == null) continue;
+                    if (col.requested.get()) return true;
+                    if (col.state.status != Status.PENDING) continue;
+                    long errTick = col.lastErrorTick;
+                    if (errTick >= 0 && col.attempts.get() < MAX_COLUMN_READ_ATTEMPTS
+                            && now - errTick >= COLUMN_RETRY_TICKS) return true;
+                }
+            }
+            return false;
+        }
 
         /** Completion of one saved-data read (worker thread): the read is no longer in flight. */
         private void land(long k, AtomicColumn col, Optional<CompoundTag> opt, Throwable err, String[] targets) {

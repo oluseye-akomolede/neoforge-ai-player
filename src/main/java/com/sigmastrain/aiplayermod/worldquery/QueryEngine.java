@@ -82,6 +82,44 @@ public final class QueryEngine {
 
         /** Keys still pending hand-back (test seam). */
         synchronized int size() { return queue.size(); }
+
+        /**
+         * Run 9 §12e.1: key → the mask generation the walk saw just before it
+         * posted that key's read. The walk removes a key once its generation
+         * moved (the published mask answers it) or the store's changeGen moved.
+         */
+        private final Map<WorldQueryStore.Key, Long> posted = new LinkedHashMap<>();
+
+        synchronized void post(WorldQueryStore.Key k, Long gen) {
+            if (gen != null) posted.put(k, gen);
+        }
+
+        synchronized Map<WorldQueryStore.Key, Long> postedMap() {
+            return new LinkedHashMap<>(posted);
+        }
+
+        synchronized void unpost(WorldQueryStore.Key k) { posted.remove(k); }
+
+        synchronized int postedSize() { return posted.size(); }
+
+        /**
+         * Run 9 §12e.1: the walk's re-check after waitForChange. A posted key
+         * whose published generation differs from the one recorded before
+         * posting is answered/claimable in the fresh snapshot: remove it (and
+         * the matching queued request) from the walk's requests. The rest stay.
+         */
+        synchronized void retainPosted(WorldQueryStore store) {
+            java.util.Iterator<Map.Entry<WorldQueryStore.Key, Long>> it = posted.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<WorldQueryStore.Key, Long> en = it.next();
+                long now = store.maskGenOf(en.getKey());
+                Long was = en.getValue();
+                if (now == 0L || was == null || was.longValue() != now) {
+                    it.remove();
+                    queue.remove(en.getKey());
+                }
+            }
+        }
     }
 
     /**
@@ -317,7 +355,7 @@ public final class QueryEngine {
             walk.worker = Thread.currentThread();
             long w0 = System.nanoTime();
             try {
-                CoarseQuery.Answer answer = walkSync(snap, store.dimension(), nowTick, walk.reqs, fineQueue,
+                CoarseQuery.Answer answer = walkSync(snap, store, nowTick, walk.reqs, fineQueue,
                         fine, originX, originZ, startRadius, targets, boundMs, ticker, walk);
                 if (!walk.cancelled) {
                     walk.finished = true;
@@ -341,34 +379,165 @@ public final class QueryEngine {
         for (WorldQueryStore.Key k : store.applyQueueRequests(reqs)) walk.reqs.drop(k);
     }
 
-    private static CoarseQuery.Answer walkSync(WorldQueryStore.MaskSnapshot snap, String dimension,
+    /**
+     * Run 9 §12e.1: record the key's mask generation just before posting its
+     * request, then post the request on the server thread through the same
+     * applyRequests path the tick's hand-back loop uses.
+     */
+    private static void postAndRecord(WorldQueryStore store, Requests reqs, WorldQueryStore.Key key,
+                                      String[] ts) {
+        // A key the walk already dropped may have moved again since its
+        // generation changed: re-post it with its current generation.
+        reqs.queue(key, ts);
+        long g = store.maskGenOf(key);
+        reqs.post(key, g);
+    }
+
+    private static CoarseQuery.Answer walkSync(WorldQueryStore.MaskSnapshot snap0, WorldQueryStore store,
                                                long nowTick, Requests reqs, FineReadQueue fineQueue,
                                                CoarseQuery.FineMatch fine, int originX, int originZ,
                                                int startRadius, String[] targets, long boundMs,
                                                CoarseQuery.Ticker ticker, Walk walk) {
+        String dimension = store.dimension();
+        CoarseQuery.Ticker clock = ticker != null ? ticker : System::nanoTime;
+        // Run 9 §12e.1: the walk re-reads the store's published snapshot after
+        // each waitForChange (a pending ring settles while the walk is inside
+        // its bound), so the provider and pending probe read a holder, not the
+        // snapshot captured at start.
+        java.util.concurrent.atomic.AtomicReference<WorldQueryStore.MaskSnapshot> snapRef =
+                new java.util.concurrent.atomic.AtomicReference<>(snap0);
         CoarseQuery.CubeProvider provider = (cx, cy, cz, ts) -> {
+            WorldQueryStore.MaskSnapshot snap = snapRef.get();
             CoarseCube c = snap.cube(cx, cy, cz, ts);
             WorldQueryStore.Key key = WorldQueryStore.Key.of(dimension, cx, cy, cz);
             if (c == null) {
-                reqs.queue(key, ts);
+                postAndRecord(store, reqs, key, ts);
             } else {
                 // Reveal-while-stale: a cube past its re-verify stamp is
                 // re-queued silently and keeps answering from the snapshot.
                 String[] stale = snap.staleTargets(cx, cy, cz, nowTick);
-                if (stale != null) reqs.queue(key, stale);
+                if (stale != null) postAndRecord(store, reqs, key, stale);
             }
             return c;
         };
-        CoarseQuery.PendingProbe pending = (cx, cy, cz, s) -> snap.pending(cx, cy, cz, s);
-        // Run 8 §12d.2 (task 8.6): one batch task per cell. The walk asks for
-        // the whole cell's candidates at once, posts ONE FineTask carrying
-        // every position, and parks on it; the tick's drain runs the cell's
-        // reads under the 2 ms budget (resuming mid-batch at a cursor). The
-        // task is also the one expire() reads its in-progress state from.
-        CoarseQuery.FineMatch deferred = new CoarseQuery.FineMatch() {
+        // The pending probe: a pending ring posts its cubes' requests and the
+        // walk waits inside its bound (min(remaining, 25 ms) slices) for the
+        // store to publish, re-checking the ring on the fresh snapshot. The
+        // ring answers pending only when the bound ends while still pending
+        // (or the caller cancelled).
+        return runWalk(originX, originZ, startRadius, targets, provider, deferredFine(fine, fineQueue, walk),
+                pendingProbe(store, reqs, targets, snapRef, clock, walk), boundMs, clock, walk);
+    }
+
+    private static CoarseQuery.Answer runWalk(int originX, int originZ, int startRadius, String[] targets,
+                                              CoarseQuery.CubeProvider provider, CoarseQuery.FineMatch deferred,
+                                              CoarseQuery.PendingProbe pending, long boundMs,
+                                              CoarseQuery.Ticker clock, Walk walk) {
+        return CoarseQuery.run(originX, originZ, startRadius, targets, provider, deferred, pending, boundMs,
+                clock, null);
+    }
+
+    private static CoarseQuery.PendingProbe pendingProbe(WorldQueryStore store, Requests reqs, String[] targets,
+                                                         java.util.concurrent.atomic.AtomicReference<WorldQueryStore.MaskSnapshot> snapRef,
+                                                         CoarseQuery.Ticker clock, Walk walk) {
+        String dimension = store.dimension();
+        return new CoarseQuery.PendingProbe() {
+            private volatile long t0;
+            private volatile long boundNs;
+            @Override public void walkBound(long t0Ns, long boundMsNs) { this.t0 = t0Ns; this.boundNs = boundMsNs; }
+            @Override public long nowNs() { return clock.nanoTime(); }
+            private long deadline() { return boundNs > 0 ? t0 + boundNs : Long.MAX_VALUE; }
+
+            @Override
+            public boolean pending(int cx, int cy, int cz, int s) {
+                WorldQueryStore.MaskSnapshot snap = snapRef.get();
+                if (!snap.pending(cx, cy, cz, s)) return false;
+                // Run 9 §12e.1: only a cube with something to wait on (queued,
+                // in progress, dirty rebuild, unknown-column read in flight or
+                // due) is waited for; an unknown column with nothing reading it
+                // is pending (build: false, shell pending) but not waited on.
+                if (!snap.waitable(cx, cy, cz, s)) return true;
+                WorldQueryStore.Key key = WorldQueryStore.Key.of(dimension, cx, cy, cz);
+                String[] ts = snap.targetsOf(cx, cy, cz);
+                if (ts == null || ts.length == 0) ts = targets;
+                postAndRecord(store, reqs, key, ts);
+                long gen0 = store.changeGenNow();
+                long dl = deadline();
+                while (!walk.cancelled) {
+                    long remaining = dl == Long.MAX_VALUE ? Long.MAX_VALUE : dl - clock.nanoTime();
+                    if (remaining <= 0L) break;
+                    long slice = Math.min(remaining, 25_000_000L);
+                    store.waitForChange(gen0, reqs.postedMap(), slice);
+                    reqs.retainPosted(store);
+                    snapRef.set(store.maskSnapshot());
+                    if (walk.cancelled || !snapRef.get().waitable(cx, cy, cz, s)) break;
+                    long left = dl == Long.MAX_VALUE ? Long.MAX_VALUE : dl - clock.nanoTime();
+                    if (left <= 0L) break;
+                    gen0 = store.changeGenNow();
+                }
+                return snapRef.get().pending(cx, cy, cz, s);
+            }
+
+            @Override
+            public boolean waitable(int cx, int cy, int cz, int s) {
+                return snapRef.get().waitable(cx, cy, cz, s);
+            }
+
+            @Override
+            public boolean ringPending(java.util.List<int[]> ring, int s) {
+                // Any cube in the ring pending? If so, wait on the whole ring
+                // (post every missing cube's request) until none is pending or
+                // the bound ends.
+                // Only a ring with a cube queued (or built-with-unknown) has
+                // something to wait for; a ring pending only because a cube
+                // was never queued is not posted or waited on here.
+                boolean any = false;
+                WorldQueryStore.MaskSnapshot snap = snapRef.get();
+                for (int[] c : ring) {
+                    if (snap.waitable(c[0], c[1], c[2], s)) { any = true; break; }
+                }
+                if (!any) return false;
+                return waitRing(ring, s, store, reqs, targets, snapRef, deadline(), clock, walk);
+            }
+        };
+    }
+
+    private static boolean waitRing(java.util.List<int[]> ring, int s, WorldQueryStore store, Requests reqs,
+                                    String[] targets,
+                                    java.util.concurrent.atomic.AtomicReference<WorldQueryStore.MaskSnapshot> snapRef,
+                                    long deadline, CoarseQuery.Ticker clock, Walk walk) {
+        String dimension = store.dimension();
+        for (;;) {
+            WorldQueryStore.MaskSnapshot snap = snapRef.get();
+            boolean anyPending = false;
+            boolean anyWaitable = false;
+            for (int[] c : ring) {
+                if (!snap.pending(c[0], c[1], c[2], s)) continue;
+                anyPending = true;
+                if (!snap.waitable(c[0], c[1], c[2], s)) continue;
+                anyWaitable = true;
+                WorldQueryStore.Key key = WorldQueryStore.Key.of(dimension, c[0], c[1], c[2]);
+                String[] ts = snap.targetsOf(c[0], c[1], c[2]);
+                if (ts == null || ts.length == 0) ts = targets;
+                postAndRecord(store, reqs, key, ts);
+            }
+            if (!anyPending) return false;
+            if (!anyWaitable) return true; // pending with nothing reading it: not waited on
+            if (walk.cancelled) return true;
+            long remaining = deadline == Long.MAX_VALUE ? Long.MAX_VALUE : deadline - clock.nanoTime();
+            if (remaining <= 0L) return true;
+            long gen0 = store.changeGenNow();
+            long slice = Math.min(remaining, 25_000_000L);
+            store.waitForChange(gen0, reqs.postedMap(), slice);
+            reqs.retainPosted(store);
+            snapRef.set(store.maskSnapshot());
+        }
+    }
+
+    private static CoarseQuery.FineMatch deferredFine(CoarseQuery.FineMatch fine, FineReadQueue fineQueue, Walk walk) {
+        return new CoarseQuery.FineMatch() {
             @Override
             public boolean isTarget(int x, int y, int z, int t) {
-                // Single-position use (tests / 1x1 batches): same one-task path.
                 return isTargetBatch(new int[]{x}, new int[]{y}, new int[]{z}, t)[0];
             }
 
@@ -380,18 +549,14 @@ public final class QueryEngine {
                 walk.currentFine = task;
                 long f0 = System.nanoTime();
                 fineQueue.post(task);
-                // The queued/answered state is carried by the task itself
-                // (FineTask.drained set by the tick's drain), not by a walk flag:
-                // expire() reads it to tell in-progress (queued) from cut-off.
                 boolean[] r = task.awaitBatch();
                 walk.fineWaitNs += System.nanoTime() - f0;
                 walk.currentFine = null;
                 return r != null ? r : out;
             }
         };
-        return CoarseQuery.run(originX, originZ, startRadius, targets,
-                provider, deferred, pending, boundMs, ticker, null);
     }
+
 
     /**
      * Run a bounded query to completion, driving the shared fine-read queue on

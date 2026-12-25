@@ -138,10 +138,48 @@ public final class CoarseQuery {
         void cut() { cutOff = true; }
     }
 
-    /** Whether a cube a provider returned null for is still waiting for its build. */
+    /**
+     * Whether a cube a provider returned null for is still waiting for its
+     * build. Run 9 §12e.1: the walk's probe may WAIT (inside the walk's bound)
+     * for a pending ring to settle before answering it pending; {@code ring}
+     * is the ring's cube coordinates, each an {@code int[]{cx, cy, cz}} a
+     * caller may clone.
+     */
     @FunctionalInterface
     public interface PendingProbe {
         boolean pending(int cx, int cy, int cz, int shellRadius);
+
+        /**
+         * Run 9 §12e.1: the walk's anchored start time and bound, handed to
+         * the probe once at the start of the walk. The probe must not call
+         * the raw ticker before the walk does: a ticker may be one-shot (its
+         * first read is the start, the next is already spent), and the
+         * probe's bound has to be relative to the SAME start the walk used.
+         */
+        default void walkBound(long t0Ns, long boundNs) {}
+
+        /** The anchored clock of the walk (the raw ticker after its first read). */
+        default long nowNs() { return System.nanoTime(); }
+
+        /**
+         * Run 9 §12e.1: whether this ring is pending, waiting inside the walk's
+         * bound. Default: the single-cube probe on each cube's coordinates.
+         */
+        default boolean ringPending(java.util.List<int[]> ring, int shellRadius) {
+            for (int[] c : ring) {
+                if (waitable(c[0], c[1], c[2], shellRadius)) return true;
+            }
+            return false;
+        }
+
+        /**
+         * Run 9 §12e.1: pending AND something to wait on (queued, in progress,
+         * dirty rebuild, unknown column read in flight or due). A cube pending
+         * with nothing reading it is not waited on. Default: the pending probe.
+         */
+        default boolean waitable(int cx, int cy, int cz, int shellRadius) {
+            return pending(cx, cy, cz, shellRadius);
+        }
     }
 
     private CoarseQuery() {}
@@ -250,6 +288,8 @@ public final class CoarseQuery {
         long t0 = clock.nanoTime();
         long boundNs = boundMs > 0 ? boundMs * 1_000_000L : 0L;
         long boundAt = boundNs > 0 ? t0 + boundNs : Long.MAX_VALUE;
+        // Run 9 §12e.1: the probe shares the walk's anchored start and clock.
+        if (pending != null) pending.walkBound(t0, boundNs);
 
         // The shell sequence is built inside the bound so a spent bound is
         // checked before the ladder is selected (B2: shellSequence(64) must
@@ -294,13 +334,51 @@ public final class CoarseQuery {
             int unloadedMixed = 0;
             int neverGenerated = 0;
             int unreadableCubes = 0;
+            // Run 9 §12e.1: the ring is checked as a whole first: a pending
+            // ring is waited for inside the walk's bound (the probe posts its
+            // requests and the walk awaits the store's change signal); it
+            // answers pending only when the bound ends while still pending.
+            // Re-read the ring's cubes after the wait: the snapshot may have
+            // been republished with the ring's cubes now answerable.
+            boolean checkedRingPending = false;
+            boolean endedPending = false;
             for (int[] c : ring) {
                 if (boundNs > 0 && clock.nanoTime() >= boundAt) {
-                    cutOff = true;
+                    if (shellPending || checkedRingPending) {
+                        // Run 9 §12e.1: the bound ended while this ring was
+                        // pending: the ring answers pending (built: false) and
+                        // the walk ends at the bound with no further requests.
+                        endedPending = true;
+                    } else {
+                        cutOff = true;
+                    }
                     break;
                 }
                 CoarseCube cube = provider.cube(c[0], c[1], c[2], targets);
-                if (cube == null || pending.pending(c[0], c[1], c[2], s)) {
+                if (!checkedRingPending && (cube == null || pending.pending(c[0], c[1], c[2], s))) {
+                    // Run 9 §12e.1: this ring is pending (a cube is not built
+                    // or a rebuild is queued / unknown column reading). A ring
+                    // with something to wait on is waited for inside the walk's
+                    // bound: post its requests and await the store's change
+                    // signal. A ring pending only because a cube was never
+                    // queued (nothing to wait on) is not waited on here.
+                    checkedRingPending = true;
+                    if (pending.ringPending(ring, s)) {
+                        // Still pending when the bound ran out (or the caller
+                        // cancelled): this ring answers pending and the walk
+                        // ends at the bound — no further requests.
+                        shellPending = true;
+                        endedPending = true;
+                        break;
+                    }
+                    // The ring settled while we waited: the snapshot was
+                    // republished; re-read this cube and the rest against it.
+                    cube = provider.cube(c[0], c[1], c[2], targets);
+                    if (cube == null || pending.pending(c[0], c[1], c[2], s)) {
+                        shellPending = true;
+                        continue;
+                    }
+                } else if (cube == null || pending.pending(c[0], c[1], c[2], s)) {
                     // Not built, or a rebuild is queued (dirty): the shell is
                     // pending, and nothing in it is served as a final answer.
                     shellPending = true;
@@ -342,7 +420,7 @@ public final class CoarseQuery {
                             0, 0, false, true, neverGenerated, unreadableCubes));
                 }
                 prev = s;
-                if (cutOff) break;
+                if (cutOff || endedPending) break;
                 continue;
             }
 
