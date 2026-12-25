@@ -1649,8 +1649,41 @@ public final class WorldQueryService {
     /** The store for a level (created on first use). */
     public WorldQueryStore storeFor(ServerLevel level) { return store(level); }
 
-    /** The fine reader for a level and target set (package-visible for the route). */
-    public CoarseQuery.FineMatch fineFor(ServerLevel level, String[] targets) { return matchedFine(level, targets); }
+    /**
+     * The fine reader for a level and target set (package-visible for the route).
+     * A loaded chunk reads the live block; an unloaded chunk whose saved data has
+     * settled READY is confirmed from that saved section (run 9 §12e.1: a
+     * saved-only column answers a common-block query without loading its chunk).
+     * A column that is not settled yet is unconfirmed (not a hit).
+     */
+    public CoarseQuery.FineMatch fineFor(ServerLevel level, String[] targets) {
+        CoarseQuery.FineMatch live = matchedFine(level, targets);
+        String key = dimKey(level);
+        return (x, y, z, t) -> {
+            if (level.hasChunk(x >> 4, z >> 4)) return live.isTarget(x, y, z, t);
+            GhostSource.ColumnStore cs = columnStores.get(key);
+            if (cs == null) return false;
+            return savedTarget(cs.state(x >> 4, z >> 4), y, x, z, targets, t);
+        };
+    }
+
+    /** Confirm target {@code t} at (x,y,z) from a settled saved section (saved-only column). */
+    static boolean savedTarget(GhostSource.State st, int y, int x, int z,
+                               String[] targets, int t) {
+        if (st == null || st.status() != GhostSource.Status.READY || st.sections() == null) return false;
+        int sy = y >> 4;
+        SavedSections.ParsedSection ps = null;
+        for (SavedSections.ParsedSection s : st.sections()) {
+            if (s != null && s.y() == sy) { ps = s; break; }
+        }
+        if (ps == null || ps.codes() == null || ps.labels() == null) return false;
+        int idx = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
+        if (idx < 0 || idx >= ps.codes().length) return false;
+        int code = ps.codes()[idx];
+        if (code <= 0 || code >= ps.labels().length) return false;
+        String label = ps.labels()[code];
+        return label != null && !label.isEmpty() && label.equals(targets[t]);
+    }
 
     /** Apply a walk's recorded queue requests on the calling (server) thread. */
     public void applyWalkRequests(WorldQueryStore store, QueryEngine.Walk walk) {

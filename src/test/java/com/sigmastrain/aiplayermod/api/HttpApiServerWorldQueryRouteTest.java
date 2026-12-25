@@ -266,6 +266,57 @@ class HttpApiServerWorldQueryRouteTest {
         srv.boundedRoute(h).handle(ex);
     }
 
+    // ── 12e.5: a route walk is accounted like a direct walk ─────────────────
+
+    /**
+     * Run 9 §12e.5 (task 9.6): the route's second half — awaiting the issued
+     * off-thread walk and recording its accounting through
+     * recordSearchAccounting(0L, walkNs, …) — is the same code HttpApiServer
+     * runs. Red at 6558e09: the route never called recordSearchAccounting, so
+     * its walk was invisible in the accounting line (walk_ms 0).
+     *
+     * <p>Drives the production {@link HttpApiServer#awaitAndAnswerWorldQuery}
+     * (no re-implemented twin): the walk is issued by the real
+     * {@link HttpApiServer#issueWalkFor} seam, the answer is written as the
+     * 200 JSON body, and the accounting line carries the worker's walk_ms.
+     */
+    @Test
+    void a_route_walk_records_query_ms_and_walk_ms_like_a_direct_walk() throws Exception {
+        String oak = com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK;
+        var world = new com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.FakeWorld();
+        world.put(3, 70, 0, oak);
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var store = new com.sigmastrain.aiplayermod.worldquery.WorldQueryStore("minecraft:overworld",
+                world::fillCube, clock::get, 8192);
+        var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
+        com.sigmastrain.aiplayermod.worldquery.AccountingProbe.clear();
+        com.sigmastrain.aiplayermod.worldquery.AccountingProbe.putStore("minecraft:overworld", store);
+        com.sigmastrain.aiplayermod.worldquery.AccountingProbe.windowStart(System.nanoTime());
+        HttpApiServer srv = server();
+        HttpApiServer.Issued issued = srv.issueWalkFor(svc, store,
+                (x, y, z, t) -> oak.equals(world.fineAt(x, y, z)), 64, 0, 0, new String[]{oak});
+        FakeExchange ex = new FakeExchange("POST", "{}");
+        srv.awaitAndAnswerWorldQuery(ex, null, issued);
+        assertEquals(200, ex.status, "the route answers 200 with the walk's answer: " + ex.bodyText());
+        assertTrue(ex.bodyText().contains("\"nearest\""), "the 200 body is the answer JSON");
+        long now = System.nanoTime();
+        // The tick that drains the walk's fine reads (fineNs > 0 makes the tick
+        // active, §12e.2): query_ms inside the identity drain+build+live+query+other.
+        long elapsedNs = 300_000L, fineNs = 250_000L;
+        com.sigmastrain.aiplayermod.worldquery.AccountingProbe.recordTick(elapsedNs, fineNs, now);
+        // Let the 5 s accounting window elapse and flush through the next tick.
+        com.sigmastrain.aiplayermod.worldquery.AccountingProbe.recordTick(0L, 0L, now + 6_000_000_000L);
+        assertTrue(com.sigmastrain.aiplayermod.worldquery.AccountingProbe.hasLine(),
+                "the 5 s accounting window flushed a line");
+        var a = com.sigmastrain.aiplayermod.worldquery.AccountingProbe.lastLine();
+        assertTrue(a.queryNs > 0, "query_ms is the tick's drained fine-read work, got " + a.queryNs);
+        assertEquals(fineNs, a.queryNs, "query_ms is the fine drain only (inside the identity)");
+        assertTrue(a.walkNs > 0, "the route walk's walk_ms is recorded (was invisible at 6558e09), got "
+                + a.walkNs);
+        assertTrue(a.activeTicks >= 1, "the window was active");
+        com.sigmastrain.aiplayermod.worldquery.AccountingProbe.clear();
+    }
+
     @Test
     void the_route_cap_timeout_reaches_BoundedHandler_as_503_naming_400ms() throws Exception {
         // The B1 path: the 400 ms cap (or the shared join) throws

@@ -432,22 +432,58 @@ public final class WorldQueryStore {
         private final String dimension;
         private final Map<Key, Mask> masks;
         private final Key inProgress;
+        /**
+         * Run 9 §12e.1: the saved-data status of every chunk column the column
+         * store had a record for when this snapshot was published (key
+         * {@code chunkX<<32|chunkZ}); a column with no record is never read
+         * (unknown). Null when the store has no saved-data source: an absent
+         * cube is then absent world.
+         */
+        private final java.util.Map<Long, com.sigmastrain.aiplayermod.worldquery.GhostSource.Status> columnStatuses;
 
         /** Per-key mask generation (run 9 §12e.1); null on the constructor used before generations existed. */
         private long[] maskGenBySlot;
         private final java.util.Map<Key, Integer> slotOf;
 
         MaskSnapshot(String dimension, Map<Key, Mask> masks, Key inProgress) {
-            this(dimension, masks, inProgress, new long[0], java.util.Collections.emptyMap());
+            this(dimension, masks, inProgress, new long[0], java.util.Collections.emptyMap(), null);
         }
 
         MaskSnapshot(String dimension, Map<Key, Mask> masks, Key inProgress, long[] maskGenBySlot,
                      java.util.Map<Key, Integer> slotOf) {
+            this(dimension, masks, inProgress, maskGenBySlot, slotOf, null);
+        }
+
+        MaskSnapshot(String dimension, Map<Key, Mask> masks, Key inProgress, long[] maskGenBySlot,
+                     java.util.Map<Key, Integer> slotOf, java.util.Map<Long, com.sigmastrain.aiplayermod.worldquery.GhostSource.Status> columnStatuses) {
             this.dimension = dimension;
             this.masks = masks;
             this.inProgress = inProgress;
             this.maskGenBySlot = maskGenBySlot;
             this.slotOf = slotOf;
+            this.columnStatuses = columnStatuses;
+        }
+
+        /**
+         * Run 9 §12e.1: whether a key this snapshot does not hold has saved
+         * data on disk that may answer it — any of the cube's 16 chunk columns
+         * is unknown (no record: never read) or PENDING (in flight / errored),
+         * not settled ABSENT/READY/UNREADABLE. A bounded walk's provider counts
+         * such an absent cube as pending and the ring wait queues it; a cube
+         * over settled-absent columns is never-generated world (not pending),
+         * as is any absent cube when the store has no saved-data source.
+         */
+        public boolean savedUnknown(Key k) {
+            java.util.Map<Long, com.sigmastrain.aiplayermod.worldquery.GhostSource.Status> cols = columnStatuses;
+            if (cols == null) return false;
+            int cx0 = k.cx() * 4, cz0 = k.cz() * 4;
+            for (int dx = 0; dx < 4; dx++) {
+                for (int dz = 0; dz < 4; dz++) {
+                    com.sigmastrain.aiplayermod.worldquery.GhostSource.Status st = cols.get((long) (cx0 + dx) << 32 | (cz0 + dz) & 0xFFFFFFFFL);
+                    if (st == null || st == com.sigmastrain.aiplayermod.worldquery.GhostSource.Status.PENDING) return true;
+                }
+            }
+            return false;
         }
 
         /** The key's generation in this snapshot; null when the key is not in it. */
@@ -570,10 +606,7 @@ public final class WorldQueryStore {
      * posting. Otherwise awaits the store's change signal for at most
      * {@code maxSliceNanos} (the walk passes min(remaining bound, 25 ms)), then
      * re-checks the same conditions: the caller re-reads
-     * {@link #maskSnapshot()} and re-checks its ring. {@code notify} wakes the
-     * wait when the fine-read queue on the server thread needs draining even
-     * though nothing was published (the walk's wait must not hide fine reads
-     * from the tick).
+     * {@link #maskSnapshot()} and re-checks its ring.
      */
     public void waitForChange(long sinceGen, Map<Key, Long> posted, long maxSliceNanos) {
         changeLock.lock();
@@ -597,7 +630,9 @@ public final class WorldQueryStore {
         for (Map.Entry<Key, Long> en : posted.entrySet()) {
             long now = maskGenOf(en.getKey());
             Long was = en.getValue();
-            if (now == 0L || was == null || was.longValue() != now) return true;
+            // A key posted while absent (gen 0L) is unchanged while it stays
+            // absent; only a moved generation counts as a change.
+            if (was == null || was.longValue() != now) return true;
         }
         return false;
     }
@@ -628,8 +663,19 @@ public final class WorldQueryStore {
     /** Run 9 §12e.3: the ghost read state (set by the tick from the store's ghost source); null = no skip. */
     private volatile GhostSource readState;
 
-    /** Set the ghost read state consulted by {@link #applyQueueRequests} (run 9 §12e.3). */
-    public void setReadState(GhostSource rs) { this.readState = rs; }
+    /**
+     * Set the ghost read state consulted by {@link #applyQueueRequests} (run 9
+     * §12e.3) and published into the mask snapshot's column statuses (12e.1:
+     * so a walk can tell a saved-only cube from never-generated world). A
+     * fresh store has published nothing yet; publish once here so the very
+     * first snapshot a walk reads carries the column statuses (all columns
+     * unknown: never read, PENDING) instead of a null map that would make
+     * every absent cube look like never-generated world.
+     */
+    public void setReadState(GhostSource rs) {
+        this.readState = rs;
+        publish();
+    }
 
     /** Called by the build before it first stores the cube (run 9 §12e.2): the shared per-tick budget check. */
     private volatile java.util.function.BooleanSupplier buildBudget = () -> true;
@@ -705,8 +751,16 @@ public final class WorldQueryStore {
             }
             gens[i++] = g;
         }
+        // Run 9 §12e.1: a cube absent from the snapshot whose column's saved
+        // data is still unknown to the store (never read, in flight or due) is
+        // something a bounded walk waits for: publish the column store's
+        // column statuses with the snapshot so the walk can tell a saved-only
+        // cube from never-generated world. Null when the store has no
+        // saved-data source (any absent cube is then absent world).
+        GhostSource rs = readState;
+        java.util.Map<Long, com.sigmastrain.aiplayermod.worldquery.GhostSource.Status> cols = rs != null ? rs.columnStatuses() : null;
         MaskSnapshot next = new MaskSnapshot(dimension, java.util.Collections.unmodifiableMap(masks), inProgressKey,
-                gens, slots);
+                gens, slots, cols == null ? null : java.util.Collections.unmodifiableMap(cols));
         maskSnapshot = next;
         changeLock.lock();
         try {
@@ -825,6 +879,7 @@ public final class WorldQueryStore {
         if (changed) publish();
         return skipped;
     }
+
 
     /** The last published counters; safe to call from any thread. */
     public Snapshot snapshot() { return snapshot; }
@@ -971,6 +1026,14 @@ public final class WorldQueryStore {
          * flight, or a retry due. Default false (sources without columns).
          */
         default boolean readInFlightOrDue(WorldQueryStore.Key k) { return false; }
+        /**
+         * Run 9 §12e.1: the saved-data status of every chunk column this source
+         * has a record for (key {@code chunkX<<32|chunkZ}), copied into the
+         * mask snapshot at publish so the walk's provider can tell an absent
+         * cube whose saved data may still answer it from never-generated
+         * world. Default null (no saved-data source: absent cubes are absent).
+         */
+        default java.util.Map<Long, com.sigmastrain.aiplayermod.worldquery.GhostSource.Status> columnStatuses() { return null; }
     }
 
     /**

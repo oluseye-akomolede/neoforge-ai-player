@@ -114,7 +114,15 @@ public final class QueryEngine {
                 Map.Entry<WorldQueryStore.Key, Long> en = it.next();
                 long now = store.maskGenOf(en.getKey());
                 Long was = en.getValue();
-                if (now == 0L || was == null || was.longValue() != now) {
+                // Run 9 §12e.1: a key is outstanding only while its mask
+                // generation is UNCHANGED. A ring cube that was absent when
+                // posted has posted gen 0L; it moves only when a publish
+                // first gives it a generation (or answers it). Comparing
+                // "now == 0 means gone" would drop every not-yet-queued ring
+                // cube from Requests.queue right after the first publish
+                // (the hand-back accepting a sibling cube), so only the
+                // moved generation drops it.
+                if (was == null || was.longValue() != now) {
                     it.remove();
                     queue.remove(en.getKey());
                 }
@@ -485,21 +493,32 @@ public final class QueryEngine {
 
             @Override
             public boolean ringPending(java.util.List<int[]> ring, int s) {
-                // Any cube in the ring pending? If so, wait on the whole ring
-                // (post every missing cube's request) until none is pending or
-                // the bound ends.
-                // Only a ring with a cube queued (or built-with-unknown) has
-                // something to wait for; a ring pending only because a cube
-                // was never queued is not posted or waited on here.
-                boolean any = false;
-                WorldQueryStore.MaskSnapshot snap = snapRef.get();
-                for (int[] c : ring) {
-                    if (snap.waitable(c[0], c[1], c[2], s)) { any = true; break; }
-                }
-                if (!any) return false;
+                // Run 9 §12e.1: a ring is pending when any cube is pending in
+                // the snapshot — queued, in progress, dirty rebuild, built
+                // with an unknown column — OR is absent from the snapshot but
+                // has saved data that may still answer it (an unloaded column
+                // never read: the saved-only case). A pending ring is waited
+                // for inside the walk's bound: the ring wait posts the ring's
+                // cubes (the tick's hand-back queues them and builds them, from
+                // saved data when that is all there is) and re-checks against
+                // the published snapshot after each change signal. It returns
+                // true only when the ring is still pending at the bound (or
+                // the caller cancelled); an unbounded walk (boundNs == 0) has
+                // no bound to wait inside and answers pending at once.
+                if (boundNs <= 0) return ringIsPending(snapRef.get(), ring, s, dimension, targets);
                 return waitRing(ring, s, store, reqs, targets, snapRef, deadline(), clock, walk);
             }
         };
+    }
+
+    private static boolean ringIsPending(WorldQueryStore.MaskSnapshot snap, java.util.List<int[]> ring, int s,
+                                         String dimension, String[] targets) {
+        for (int[] c : ring) {
+            WorldQueryStore.Key key = WorldQueryStore.Key.of(dimension, c[0], c[1], c[2]);
+            if (snap.pending(c[0], c[1], c[2], s)) return true;
+            if (snap.cube(c[0], c[1], c[2], targets) == null && snap.savedUnknown(key)) return true;
+        }
+        return false;
     }
 
     private static boolean waitRing(java.util.List<int[]> ring, int s, WorldQueryStore store, Requests reqs,
@@ -507,22 +526,34 @@ public final class QueryEngine {
                                     java.util.concurrent.atomic.AtomicReference<WorldQueryStore.MaskSnapshot> snapRef,
                                     long deadline, CoarseQuery.Ticker clock, Walk walk) {
         String dimension = store.dimension();
+        // Run 9 §12e.1: post each pending ring cube ONCE. Re-posting every
+        // ring cube on every slice (every 25 ms, for every shell the walk
+        // reaches) replays the hand-back on the server thread and stalls the
+        // tick — the walk posted 54 then 126 then 390 ring cubes while the
+        // previous ring's hand-back was still being applied. Keep the posted
+        // keys and post only a ring cube not already posted.
+        java.util.Set<WorldQueryStore.Key> postedRing = new java.util.HashSet<>();
         for (;;) {
             WorldQueryStore.MaskSnapshot snap = snapRef.get();
             boolean anyPending = false;
-            boolean anyWaitable = false;
             for (int[] c : ring) {
-                if (!snap.pending(c[0], c[1], c[2], s)) continue;
-                anyPending = true;
-                if (!snap.waitable(c[0], c[1], c[2], s)) continue;
-                anyWaitable = true;
                 WorldQueryStore.Key key = WorldQueryStore.Key.of(dimension, c[0], c[1], c[2]);
+                boolean pendingNow = snap.pending(c[0], c[1], c[2], s)
+                        || (snap.cube(c[0], c[1], c[2], targets) == null && snap.savedUnknown(key));
+                if (!pendingNow) continue;
+                anyPending = true;
+                if (!postedRing.add(key)) continue;
+                // Post every pending ring cube — a queued, in-progress or
+                // dirty cube, a built cube with an unknown column, and an
+                // absent cube whose saved data is not known ABSENT (an
+                // unloaded column never read: the saved-only case). The tick's
+                // hand-back queues it (skipping a key already queued or with a
+                // read in flight, 12e.3) and the next ticks build it.
                 String[] ts = snap.targetsOf(c[0], c[1], c[2]);
                 if (ts == null || ts.length == 0) ts = targets;
                 postAndRecord(store, reqs, key, ts);
             }
             if (!anyPending) return false;
-            if (!anyWaitable) return true; // pending with nothing reading it: not waited on
             if (walk.cancelled) return true;
             long remaining = deadline == Long.MAX_VALUE ? Long.MAX_VALUE : deadline - clock.nanoTime();
             if (remaining <= 0L) return true;

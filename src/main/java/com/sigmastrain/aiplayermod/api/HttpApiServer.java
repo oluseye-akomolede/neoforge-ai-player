@@ -2391,6 +2391,20 @@ public class HttpApiServer {
         if (walk == null) {
             throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS, issued.inProgress() ? "in_progress" : "cut_off");
         }
+        awaitAndAnswerWorldQuery(exchange, server, issued);
+    }
+
+    /**
+     * The second half of {@link #dispatchWorldQuery}: await the issued walk
+     * under the cap, record the route walk's accounting (run 9 §12e.5, task
+     * 9.6), and write the answer. Package-private seam so the route
+     * accounting test drives this exact code with an already-issued walk and
+     * a fake exchange (no MinecraftServer in the unit test).
+     */
+    void awaitAndAnswerWorldQuery(HttpExchange exchange,
+                                  net.minecraft.server.MinecraftServer server,
+                                  Issued issued) throws IOException {
+        var walk = issued.walk();
         com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer answer = null;
         boolean expired = false;
         try {
@@ -2398,8 +2412,10 @@ public class HttpApiServer {
             // Apply the walk's queue requests on the server thread: the
             // handler never mutates the store, so hop it to the server thread
             // as a tiny task and do not wait on it (fire-and-forget).
-            server.execute(() -> com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
-                    .applyWalkRequests(issued.store(), walk));
+            if (server != null) {
+                server.execute(() -> com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
+                        .applyWalkRequests(issued.store(), walk));
+            }
             if (outcome != null && outcome.answer() != null) {
                 // Run 9 §12e.5 (task 9.6): a route walk is accounted like a
                 // direct walk, minus the server-thread wait (the HTTP handler

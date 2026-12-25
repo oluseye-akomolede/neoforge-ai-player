@@ -57,10 +57,12 @@ class WorldQueryRun9Test {
         world.put(3, 70, 0, oak);
         AtomicLong clock = new AtomicLong();
         WorldQueryStore store = new WorldQueryStore("minecraft:overworld", world::fillCube, clock::get, 8192);
-        // The ring (1 cube at 0,1,0) is pending: queued, not built.
-        WorldQueryStore.Key k = WorldQueryStore.Key.of("minecraft:overworld", 0, 1, 0);
+        // The whole R=64 ring (every cube of the ring) is pending: queued,
+        // not built. The planted oak is in cube (0,1,0).
         Map<WorldQueryStore.Key, String[]> q = new LinkedHashMap<>();
-        q.put(k, new String[]{oak});
+        for (int[] c : com.sigmastrain.aiplayermod.worldquery.ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+            q.put(WorldQueryStore.Key.of("minecraft:overworld", c[0], c[1], c[2]), new String[]{oak});
+        }
         store.applyQueueRequests(q);
 
         // A builder thread builds the cube after a short delay and publishes.
@@ -72,81 +74,139 @@ class WorldQueryRun9Test {
 
         WorldQueryService svc = WorldQueryService.get();
         svc.clearForTest();
+        long t0 = System.nanoTime();
         QueryEngine.Outcome out = svc.queryStoreOffThread(store,
                 (x, y, z, t) -> oak.equals(world.fineAt(x, y, z)), 0, 0, 64, new String[]{oak}, 400, null);
+        long totalMs = (System.nanoTime() - t0) / 1_000_000L;
         try { builder.join(2000); } catch (InterruptedException ignored) { }
-        try { java.nio.file.Files.writeString(java.nio.file.Path.of("/tmp/dbgw2.txt"), "after: size="+store.size()+" qd="+store.queueDepth()+" pu="+store.pendingUnknownCount()+" cube="+store.cube(0,1,0,new String[]{oak})+" snapcube="+store.maskSnapshot().cube(0,1,0,new String[]{oak})+" builtTick="+store.maskSnapshot().staleTargets(0,1,0,store.nowTick())+"\n"); } catch (Exception ignored) {}
 
         assertNotNull(out.answer(), "the walk answered once the ring settled (not pending)");
-        assertFalse(out.answer().pendingAny(), "the ring settled inside the bound: not pending");
+        // The walk answers as soon as the ring settles (the builder's 60 ms
+        // delay), with the rest of its 400 ms bound unused: without the ring
+        // wait it answered pending at ~0 ms.
+        assertTrue(totalMs >= 60, "the walk waited for the ring to settle, took " + totalMs + " ms");
+        CoarseQuery.ShellHit h = out.answer().targets().get(oak).shells().get(0);
+        assertEquals(64, h.radius(), "the R=64 ring is the settled shell");
+        assertTrue(h.built(), "the ring that settled inside the bound answers built (not pending)");
+        assertFalse(h.pending(), "the shell that holds the block is not pending");
         assertNotNull(out.answer().targets().get(oak).nearest(), "the settled ring answers the planted oak");
+        // Shells 128/256/512 are still pending (never built), so the whole
+        // answer carries a pending shell too — that is not this ring's state.
+        assertTrue(out.answer().pendingAny(), "larger unbuilt shells stay pending in the answer");
     }
 
     @Test
-    void a_ring_still_pending_at_the_bound_answers_pending() {
+    void a_ring_still_pending_at_the_bound_answers_pending() throws Exception {
         // §12e.1: the ring answers pending only when the bound ends while still
         // pending. A store that never builds leaves the ring pending; the walk
-        // waits out a short bound and then answers pending.
+        // waits out a short bound and then answers pending with built:false.
+        // Driven through QueryEngine.start directly: the service seam
+        // (QueryEngine.run) maps an expired walk to a null answer, while
+        // Outcome.answer() from the walk itself is the pending answer.
         String oak = WorldQueryCoreTest.OAK;
         WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
-        AtomicLong clock = new AtomicLong();
-        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", world::fillCube, clock::get, 8192);
+        // The walk's bound is checked on the ticker: a frozen test clock
+        // would never reach the 150 ms bound, so use the real monotonic clock.
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", world::fillCube, System::nanoTime, 8192);
         WorldQueryStore.Key k = WorldQueryStore.Key.of("minecraft:overworld", 0, 1, 0);
         Map<WorldQueryStore.Key, String[]> q = new LinkedHashMap<>();
         q.put(k, new String[]{oak});
         store.applyQueueRequests(q);
-        WorldQueryService svc = WorldQueryService.get();
-        svc.clearForTest();
+        List<String> fineCalls = new ArrayList<>();
+        CoarseQuery.FineMatch fineMatch = (x, y, z, t) -> { fineCalls.add(x + "," + y + "," + z); return true; };
+        QueryEngine.FineReadQueue fineQ = new QueryEngine.FineReadQueue();
+        QueryEngine.Walk walk = QueryEngine.start(store, fineQ, fineMatch, 0, 0, 64,
+                new String[]{oak}, 150, null);
         long t0 = System.nanoTime();
-        QueryEngine.Outcome out = svc.queryStoreOffThread(store,
-                (x, y, z, t) -> oak.equals(world.fineAt(x, y, z)), 0, 0, 64, new String[]{oak}, 150, null);
+        QueryEngine.Outcome out = walk.future().get(5, java.util.concurrent.TimeUnit.SECONDS);
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
-        assertNotNull(out.answer(), "the bound ended with the ring pending: a pending answer");
+        assertNotNull(out, "the walk answered at the bound");
+        assertNotNull(out.answer(), "a pending answer is non-null");
         assertTrue(out.answer().pendingAny(), "the ring answered pending (bound ended while still pending)");
+        assertFalse(out.answer().cutOff(), "the walk ended pending, not cut off");
+        CoarseQuery.ShellHit h = out.answer().targets().get(oak).shells().get(0);
+        assertFalse(h.built(), "a ring still pending at the bound is not built");
+        assertTrue(h.pending(), "the ring is pending in the answer");
         assertTrue(elapsedMs >= 100, "the walk waited inside its bound before answering pending, took " + elapsedMs + " ms");
+        assertTrue(fineCalls.isEmpty(), "no further fine read was applied after the bound");
+        assertEquals(0, fineQ.depth(), "the walk ends at the bound and applies no further requests");
     }
 
     @Test
     void a_saved_only_column_answers_r64_common_block_without_loading_its_chunk() {
         // §12e.1: a saved-only column (a chunk generated on disk, NOT loaded)
         // answers a common block R=64 with a non-null nearest within
-        // WORLD_QUERY_CAP_MS, built true, pending false, no chunk loaded.
+        // WORLD_QUERY_CAP_MS, built true and pending false, and the chunk is
+        // never loaded (only the saved-data read answers it).
         String stone = "minecraft:stone";
         WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
         // The column at (3, 0) (world x 48..63, z 0..15) is unloaded in the live
-        // world (not loaded) but saved on disk with stone at (50, 64, 0).
+        // view (not loaded) but saved on disk with all stone in section y=64.
         world.unloadedColumns.add(WorldQueryCoreTest.FakeWorld.columnKey(3, 0));
-        world.put(50, 64, 0, stone);
-        AtomicLong clock = new AtomicLong();
-        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", world::fillCube, clock::get, 8192);
-        // Saved reader: the column (3, 0) has saved data with stone at y=64.
-        SavedSections.ParsedSection saved = savedStoneSection(stone, 64);
+        // Every other column of the cube is loaded and air.
+        WorldQueryService.LoadedColumns loaded = (cx, cy, cz) -> new WorldQueryService.LoadedChunks() {
+            @Override public boolean columnLoaded(int col, int row) {
+                return !(cx * 4 + col == 3 && cz * 4 + row == 0);
+            }
+            @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int col, int row, int s) { return null; }
+            @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) { return null; }
+            @Override public int minSection() { return 4; }
+        };
         GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
-                (cx, cz) -> CompletableFuture.completedFuture(Optional.<CompoundTag>of(new CompoundTag())),
-                (tag, targets) -> new SavedSections.ParsedSection[]{saved});
-        cs.setTickClock(clock::get);
-
+                (cx, cz) -> CompletableFuture.completedFuture(Optional.of(
+                        WorldQueryGhostLoadTest.savedChunk(cx, cz, List.of(
+                                WorldQueryGhostLoadTest.section(4, new String[]{stone}, WorldQueryGhostLoadTest.allOf(0)))))),
+                SavedSections::parse);
         WorldQueryService svc = WorldQueryService.get();
         svc.clearForTest();
+        WorldQueryStore store = svc.newStore("minecraft:overworld", loaded, cs, System::nanoTime);
         svc.putStoreForTest("minecraft:overworld", store);
         svc.putColumnStoreForTest("minecraft:overworld", cs);
+
+        // The production walk wiring: the walk is off-thread and its requests
+        // are handed back by the server thread's tick (handBackWalks → apply),
+        // the fine reads are drained at the shared budget. The walk waits
+        // inside its bound (WORLD_QUERY_CAP_MS=400 ms) for the ring to build
+        // from saved data.
+        CoarseQuery.FineMatch fine = (x, y, z, t) -> stone.equals(world.fineAt(x, y, z))
+                || WorldQueryService.savedTarget(cs.state(x >> 4, z >> 4), y, x, z, new String[]{stone}, t);
+        QueryEngine.Walk walk = svc.startStoreOffThread(store, fine, 0, 0, 64,
+                new String[]{stone}, WORLD_QUERY_CAP_MS, null);
         long t0 = System.nanoTime();
-        QueryEngine.Outcome out = null;
-        for (int i = 0; i < 400 && System.nanoTime() - t0 < 400_000_000L; i++) {
-            svc.tickUnguarded(k -> true);
-            QueryEngine.Outcome o = svc.queryStoreOffThread(store,
-                    (x, y, z, t) -> stone.equals(world.fineAt(x, y, z)), 0, 0, 64, new String[]{stone}, 400, null);
-            if (o != null && o.answer() != null && !o.answer().pendingAny()) { out = o; break; }
-            try { Thread.sleep(2); } catch (InterruptedException ignored) { break; }
+        Thread ticker = new Thread(() -> {
+            int ticks = 0;
+            for (int i = 0; i < 2000 && !walk.future().isDone(); i++) {
+                svc.tickUnguarded(k -> true);
+                ticks++;
+                try { Thread.sleep(1); } catch (InterruptedException ignored) { return; }
+            }
+        }, "run9-test-ticker");
+        ticker.start();
+        QueryEngine.Outcome out;
+        try {
+            out = walk.future().get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new AssertionError("the saved-only walk did not answer: " + e, e);
+        } finally {
+            ticker.interrupt();
+            try { ticker.join(2000); } catch (InterruptedException ignored) { }
         }
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
         assertNotNull(out, "a saved-only column answers within the bound");
-        assertNotNull(out.answer().targets().get(stone).nearest(), "the saved stone is found (non-null nearest)");
-        assertFalse(out.answer().pendingAny(), "the shell is not pending");
-        assertTrue(elapsedMs <= 400, "answered within WORLD_QUERY_CAP_MS, took " + elapsedMs + " ms");
+        assertNotNull(out.answer(), "the walk answers (not cut off)");
+        CoarseQuery.TargetResult tr = out.answer().targets().get(stone);
+        assertNotNull(tr.nearest(), "the saved stone is found (non-null nearest)");
+        CoarseQuery.ShellHit h = tr.shells().get(0);
+        assertEquals(64, h.radius(), "the R=64 shell is the answer");
+        assertTrue(h.built(), "the shell that holds the block answers built");
+        assertFalse(h.pending(), "the shell that holds the block is not pending");
+        assertTrue(elapsedMs <= WORLD_QUERY_CAP_MS, "answered within WORLD_QUERY_CAP_MS, took " + elapsedMs + " ms");
         assertTrue(world.unloadedColumns.contains(WorldQueryCoreTest.FakeWorld.columnKey(3, 0)),
                 "the chunk stays unloaded (never hosted/loaded)");
+        assertEquals(GhostSource.Status.READY, cs.state(3, 0).status(), "the column was answered from saved data");
     }
+
+    private static final long WORLD_QUERY_CAP_MS = 400L;
 
     // ---- 12e.2: one shared per-tick budget ----
 
@@ -191,6 +251,7 @@ class WorldQueryRun9Test {
 
     private static final long TICK_BUDGET_MS_CEILING = 9L;
 
+
     // ---- 12e.3: no re-request of a queued key or a built-unknown cube with a read in flight/due ----
 
     @Test
@@ -201,15 +262,13 @@ class WorldQueryRun9Test {
         // keys are not counted walk-requested. Red at 6558e09: both were
         // re-added (walk-requested 20k–52k per 5 s).
         String oak = WorldQueryCoreTest.OAK;
-        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
-        world.unloadedColumns.add(WorldQueryCoreTest.FakeWorld.columnKey(0, 0));
-        AtomicLong clock = new AtomicLong();
-        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", world::fillCube, clock::get, 8192);
-        GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> new CompletableFuture<>(),
-                SavedSections::parse);
-        cs.setTickClock(clock::get);
         WorldQueryService svc = WorldQueryService.get();
         svc.clearForTest();
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> new CompletableFuture<>(),
+                SavedSections::parse);
+        // Production store + stepper: the unloaded column (0,0) is marked
+        // unknown on build and its saved-data read is requested.
+        WorldQueryStore store = svc.newStore("minecraft:overworld", loadedColumnsExcept(0, 0), cs, () -> 0L);
         svc.putStoreForTest("minecraft:overworld", store);
         svc.putColumnStoreForTest("minecraft:overworld", cs);
 
@@ -224,7 +283,9 @@ class WorldQueryRun9Test {
         // Build through the service (feedGhostOrUnknownSlot) so the cube's
         // unloaded column (0,0) is marked unknown AND its saved read (pending
         // future above) is issued: the read is in flight.
-        svc.tickUnguarded(k -> true);
+        // The first tick can spend the 2 ms budget on JIT/class loading;
+        // tick until the cube is built (a cut-off build resumes next tick).
+        for (int i = 0; i < 50 && store.size() == 0; i++) svc.tickUnguarded(k -> true);
         assertTrue(store.pendingUnknownCount() >= 1, "the cube has an unknown column");
         assertEquals(1, cs.inFlightTotal(), "a saved-data read is in flight for the unknown column");
         assertTrue(cs.readInFlightOrDue(k010), "the cube's column read is in flight");
@@ -237,7 +298,7 @@ class WorldQueryRun9Test {
 
         // (a2) A key already queued covering the request is skipped too.
         WorldQueryCoreTest.FakeWorld w2 = new WorldQueryCoreTest.FakeWorld();
-        WorldQueryStore store2 = new WorldQueryStore("minecraft:overworld", w2::fillCube, clock::get, 8192);
+        WorldQueryStore store2 = new WorldQueryStore("minecraft:overworld", w2::fillCube, () -> 0L, 8192);
         WorldQueryStore.Key k2 = WorldQueryStore.Key.of("minecraft:overworld", 1, 1, 1);
         store2.applyQueueRequests(Map.of(k2, new String[]{oak}));
         assertEquals(1, store2.queueDepth(), "the key is queued");
@@ -258,34 +319,33 @@ class WorldQueryRun9Test {
         // pending_unknown reaches 0 at idle. Red at 6558e09: retryErrored
         // skipped cap-reached columns without settling them.
         String oak = WorldQueryCoreTest.OAK;
-        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
-        world.unloadedColumns.add(WorldQueryCoreTest.FakeWorld.columnKey(0, 0));
-        AtomicLong clock = new AtomicLong();
-        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", world::fillCube, clock::get, 8192);
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
         AtomicInteger reads = new AtomicInteger();
         GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> {
             reads.incrementAndGet();
             return CompletableFuture.failedFuture(new IllegalStateException("persistent parse fault"));
         }, SavedSections::parse);
-        cs.setTickClock(clock::get);
-        WorldQueryService svc = WorldQueryService.get();
-        svc.clearForTest();
+        // Production store + stepper over a loaded view where column (0,0) is
+        // unloaded: the build marks it unknown and requests its saved read.
+        WorldQueryStore store = svc.newStore("minecraft:overworld", loadedColumnsExcept(0, 0), cs, () -> 0L);
         svc.putStoreForTest("minecraft:overworld", store);
         svc.putColumnStoreForTest("minecraft:overworld", cs);
 
-        // Build the cube holding the unknown column; request the read.
-        // The service's tick clock is what tickRetry reads: advance it by the
-        // backoff after each failed attempt (the column's error is stamped at
-        // the service clock's current tick). The store's cube clock is the
-        // same AtomicLong, so the holding cube's staleness does not matter.
+        // The service's tick clock is tickCount (one per tickUnguarded), and
+        // tickRetry retries an errored column at least COLUMN_RETRY_TICKS
+        // after its last error, so drive enough ticks past the backoff until
+        // the cap settles.
         Map<WorldQueryStore.Key, String[]> q = new LinkedHashMap<>();
-        q.put(WorldQueryStore.Key.of("minecraft:overworld", 0, 1, 0), new String[]{oak});
+        for (int[] rc : ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+            q.put(WorldQueryStore.Key.of("minecraft:overworld", rc[0], rc[1], rc[2]), new String[]{oak});
+        }
         store.applyQueueRequests(q);
         long deadline = System.nanoTime() + 2_000_000_000L;
         // The build itself requests the unloaded column's read (attempt 1).
-        svc.tickUnguarded(k -> true);
+        for (int i = 0; i < 100 && store.hasPending(); i++) svc.tickUnguarded(k -> true);
         while (cs.inFlightTotal() > 0 && System.nanoTime() < deadline) Thread.yield();
-        // Advance the tick clock past the retry backoff until the cap settles.
+        // Drive the tick clock past the retry backoff until the cap settles.
         for (int i = 0; i < (GhostSource.ColumnStore.MAX_COLUMN_READ_ATTEMPTS + 2) * (GhostSource.ColumnStore.COLUMN_RETRY_TICKS + 2)
                 && cs.state(0, 0).status() != GhostSource.Status.UNREADABLE; i++) {
             svc.tickUnguarded(k -> true);
@@ -297,8 +357,7 @@ class WorldQueryRun9Test {
                 "the column at the cap settles UNREADABLE (never stays pending)");
         assertEquals(1, cs.unreadableTotal(), "counted unreadable");
         // Tick until the holding cube rebuilds: pending_unknown reaches 0.
-        for (int i = 0; i < 60 && store.pendingUnknownCount() > 0; i++) {
-            clock.addAndGet(1);
+        for (int i = 0; i < 200 && store.pendingUnknownCount() > 0; i++) {
             svc.tickUnguarded(k -> true);
         }
         assertEquals(0, store.pendingUnknownCount(), "pending_unknown reaches 0 at idle after the column settles");
@@ -309,55 +368,28 @@ class WorldQueryRun9Test {
         CoarseQuery.Answer a = CoarseQuery.runMatched(0, 0, 64, new String[]{oak},
                 (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
                 (x, y, z, t) -> false, (cx, cy, cz, s) -> store.pending(cx, cy, cz, s));
-        assertFalse(a.pendingAny(), "the shell finishes once the column settled");
-        int unreadable = a.targets().get(oak).shells().stream().mapToInt(CoarseQuery.ShellHit::unreadable).sum();
-        assertTrue(unreadable >= 1, "the shell answers with the unreadable count, got " + unreadable);
+        CoarseQuery.ShellHit at64 = a.targets().get(oak).shells().stream()
+                .filter(sh -> sh.radius() == 64).findFirst().orElseThrow();
+        // The ring rebuilds to a finished cube: the column settled (unreadable,
+        // not unknown), so the cube is not pending and the shell answers it.
+        assertFalse(at64.pending(), "the shell's cube settled (no unknown column left pending)");
+        assertTrue(at64.unreadable() >= 1, "the shell answers with the unreadable count, got " + at64.unreadable());
     }
 
-    // ---- 12e.5: a route walk is accounted like a direct walk ----
-
-    @Test
-    void a_route_walk_records_query_ms_and_walk_ms_like_a_direct_walk() throws Exception {
-        // §12e.5: the route's off-thread walk records accounting through
-        // recordSearchAccounting(0L, walkNs, …) like the direct path; the
-        // accounting line shows non-zero query_ms (the walk's shared-budget
-        // drain work) and walk_ms. Red at 6558e09: the route never called
-        // recordSearchAccounting, so its walk was invisible in the line.
-        String oak = WorldQueryCoreTest.OAK;
-        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
-        world.put(3, 70, 0, oak);
-        AtomicLong clock = new AtomicLong();
-        WorldQueryStore store = new WorldQueryStore("minecraft:overworld", world::fillCube, clock::get, 8192);
-        WorldQueryService svc = WorldQueryService.get();
-        svc.clearForTest();
-        svc.accWindowStartForTest(System.nanoTime());
-        svc.putStoreForTest("minecraft:overworld", store);
-        // The route's walk (startStoreOffThread with ROUTE_BOUND_MS), completed
-        // on its worker; the route handler awaits it and records accounting.
-        QueryEngine.Walk walk = svc.startStoreOffThread(store,
-                (x, y, z, t) -> oak.equals(world.fineAt(x, y, z)), 0, 0, 64, new String[]{oak},
-                WorldQueryService.ROUTE_BOUND_MS, null);
-        QueryEngine.Outcome out = walk.future().get(2, java.util.concurrent.TimeUnit.SECONDS);
-        assertNotNull(out);
-        // The route handler's accounting call (same call HttpApiServer makes).
-        svc.recordSearchAccounting(0L, out.walkNs(), store.queueDepth(), System.nanoTime());
-        // The route walk alone made the window active (recordSearchAccounting):
-        // the next flush (6 s later) emits its line.
-        svc.accWindowStartForTest(System.nanoTime() - 6_000_000_000L);
-        svc.recordSearchAccounting(0L, 0L, 0, System.nanoTime());
-        List<WorldQueryService.Accounting> lines = svc.accountingLines();
-        assertFalse(lines.isEmpty(), "an accounting line was emitted");
-        WorldQueryService.Accounting a = lines.get(lines.size() - 1);
-        assertTrue(a.walkNs > 0, "the route walk's walk_ms is recorded (was invisible at 6558e09)");
-        svc.clearForTest();
-    }
-
-    // ---- helper: a saved section with stone at y=64 ----
-
-    private static SavedSections.ParsedSection savedStoneSection(String id, int y) {
-        String[] labels = new String[]{id};
-        int[] codes = new int[4096];
-        java.util.Arrays.fill(codes, 0);
-        return new SavedSections.ParsedSection(y >> 4, labels, codes);
+    /**
+     * A {@link WorldQueryService.LoadedColumns} view in which every cube's
+     * column is loaded and all-air, except the one cube-local column
+     * ({@code col}, {@code row}) of the cube at (0,1,0), which is unloaded
+     * (for a saved-data read to answer).
+     */
+    private static WorldQueryService.LoadedColumns loadedColumnsExcept(int col, int row) {
+        return (cx, cy, cz) -> new WorldQueryService.LoadedChunks() {
+            @Override public boolean columnLoaded(int c, int r) {
+                return !(cx == 0 && cy == 1 && cz == 0 && c == col && r == row);
+            }
+            @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int c, int r, int s) { return null; }
+            @Override public WorldQueryService.SectionData sectionData(int c, int r, int s) { return null; }
+            @Override public int minSection() { return 4; }
+        };
     }
 }

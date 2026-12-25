@@ -342,6 +342,14 @@ public final class CoarseQuery {
             // been republished with the ring's cubes now answerable.
             boolean checkedRingPending = false;
             boolean endedPending = false;
+            // A target settled in an earlier shell: later shells are reported
+            // for their counts only (no hit scan, no fine reads), so a later
+            // ring is never waited for — nothing in it can change the answer.
+            // Only a shell with an open target waits for a pending ring.
+            boolean targetsOpen = false;
+            for (int t = 0; t < n; t++) {
+                if (overall[t] == null) { targetsOpen = true; break; }
+            }
             for (int[] c : ring) {
                 if (boundNs > 0 && clock.nanoTime() >= boundAt) {
                     if (shellPending || checkedRingPending) {
@@ -357,13 +365,16 @@ public final class CoarseQuery {
                 CoarseCube cube = provider.cube(c[0], c[1], c[2], targets);
                 if (!checkedRingPending && (cube == null || pending.pending(c[0], c[1], c[2], s))) {
                     // Run 9 §12e.1: this ring is pending (a cube is not built
-                    // or a rebuild is queued / unknown column reading). A ring
-                    // with something to wait on is waited for inside the walk's
-                    // bound: post its requests and await the store's change
-                    // signal. A ring pending only because a cube was never
-                    // queued (nothing to wait on) is not waited on here.
+                    // or a rebuild is queued / unknown column reading). A
+                    // BOUNDED walk waits for a ring with something to wait on
+                    // inside its bound: the probe posts the ring's requests
+                    // and the walk awaits the store's change signal. An
+                    // unbounded walk (boundNs == 0) has no bound to wait
+                    // inside: the ring is simply reported pending, as before
+                    // run 9. A ring pending only because a cube was never
+                    // queued (nothing to wait on) is not waited on.
                     checkedRingPending = true;
-                    if (pending.ringPending(ring, s)) {
+                    if (boundNs > 0 && targetsOpen && pending.ringPending(ring, s)) {
                         // Still pending when the bound ran out (or the caller
                         // cancelled): this ring answers pending and the walk
                         // ends at the bound — no further requests.
@@ -384,6 +395,10 @@ public final class CoarseQuery {
                     shellPending = true;
                     continue;
                 }
+                // Run 9 §12e.4: every settled-unreadable column of the shell is
+                // carried in the shell's unreadable count (whether the cube
+                // has loaded columns or not), alongside never_generated.
+                unreadableCubes += cube.unreadableCount();
                 if (cube.noneLoaded()) {
                     // A cube whose columns were never generated (no saved data)
                     // is finished-and-empty world: it does not hold the shell
@@ -393,9 +408,7 @@ public final class CoarseQuery {
                     // too: counted as unreadable, not pending and not unloaded.
                     if (cube.neverGeneratedCount() > 0) {
                         neverGenerated++;
-                    } else if (cube.unreadableCount() > 0) {
-                        unreadableCubes++;
-                    } else {
+                    } else if (cube.unreadableCount() == 0) {
                         unloaded++;
                     }
                     continue;

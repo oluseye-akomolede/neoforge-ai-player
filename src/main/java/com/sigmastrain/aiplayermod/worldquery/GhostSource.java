@@ -10,6 +10,7 @@ import net.minecraft.world.level.ChunkPos;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -339,6 +340,21 @@ final class GhostSource {
                 }
             }
             return false;
+        }
+
+        /**
+         * Run 9 §12e.1: the saved-data status of every column the store has
+         * a record for (chunk-column key {@code chunkX<<32|chunkZ} → state's
+         * status at the call), copied for the mask snapshot. A column with no
+         * record is never read: its saved data is unknown.
+         */
+        @Override
+        public Map<Long, Status> columnStatuses() {
+            Map<Long, Status> out = new HashMap<>();
+            for (Map.Entry<Long, AtomicColumn> en : columns.entrySet()) {
+                out.put(en.getKey(), en.getValue().state.status());
+            }
+            return out;
         }
 
         /** Completion of one saved-data read (worker thread): the read is no longer in flight. */
