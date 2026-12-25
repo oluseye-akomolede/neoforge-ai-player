@@ -139,6 +139,8 @@ public final class QueryEngine {
         final int[] xs, ys, zs;
         final int target;
         final boolean[] hits;
+        /** Per-position source of a hit: true = confirmed from saved data (not a live read). */
+        final boolean[] saved;
         final Object lock = new Object();
         /** Next position in the batch for the tick's drain to run (resumes across ticks). */
         int cursor;
@@ -152,10 +154,19 @@ public final class QueryEngine {
             this.fine = fine; this.xs = xs; this.ys = ys; this.zs = zs;
             this.target = target;
             this.hits = new boolean[xs.length];
+            this.saved = new boolean[xs.length];
         }
 
         FineTask(CoarseQuery.FineMatch fine, int x, int y, int z, int target) {
             this(fine, new int[]{x}, new int[]{y}, new int[]{z}, target);
+        }
+
+        /** Worker side: the per-position saved-data marks of the answered batch (null when cancelled). */
+        boolean[] awaitSaved() {
+            synchronized (lock) {
+                if (cancelled || !answered) return null;
+                return saved.clone();
+            }
         }
 
         /** Worker side: post this task and park until the server thread answers or the walk is cancelled. */
@@ -212,8 +223,12 @@ public final class QueryEngine {
                     cursor = i + 1;
                 }
                 boolean r = fine.isTarget(xs[i], ys[i], zs[i], target);
+                // The source of a hit travels with its answer (run 9 §12e.1):
+                // asked right after the read, on the read's own thread.
+                boolean s = r && fine.isSaved(xs[i], ys[i], zs[i]);
                 synchronized (lock) {
                     hits[i] = r;
+                    saved[i] = s;
                     if (cursor >= xs.length) {
                         answered = true;
                         lock.notifyAll();
@@ -581,9 +596,36 @@ public final class QueryEngine {
                 long f0 = System.nanoTime();
                 fineQueue.post(task);
                 boolean[] r = task.awaitBatch();
+                lastSaved = r != null ? task.awaitSaved() : null;
+                lastXs = xs;
+                lastYs = ys;
+                lastZs = zs;
                 walk.fineWaitNs += System.nanoTime() - f0;
                 walk.currentFine = null;
                 return r != null ? r : out;
+            }
+
+            /** Saved marks of the last answered batch (run 9 §12e.1); only read right after isTargetBatch. */
+            private boolean[] lastSaved;
+            private int[] lastXs, lastYs, lastZs;
+
+            @Override
+            public boolean isSaved(int x, int y, int z) {
+                if (lastSaved == null) return false;
+                for (int i = 0; i < lastXs.length; i++) {
+                    if (lastXs[i] == x && lastYs[i] == y && lastZs[i] == z) return lastSaved[i];
+                }
+                return false;
+            }
+
+            @Override
+            public boolean[] isSavedBatch(int[] xs, int[] ys, int[] zs, boolean[] savedOut) {
+                // The batch just answered by isTargetBatch: carry its marks over
+                // (the walk calls isSavedBatch with the same arrays right after).
+                boolean[] src = lastSaved;
+                if (src == null || src.length != savedOut.length) return savedOut;
+                System.arraycopy(src, 0, savedOut, 0, savedOut.length);
+                return savedOut;
             }
         };
     }

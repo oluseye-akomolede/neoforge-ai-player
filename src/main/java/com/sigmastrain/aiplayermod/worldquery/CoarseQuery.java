@@ -28,7 +28,12 @@ import java.util.Map;
 public final class CoarseQuery {
 
     /** One fine hit confirmed by the live block states. */
-    public record Hit(int x, int y, int z, double dist, int shell) {}
+    public record Hit(int x, int y, int z, double dist, int shell, boolean fromSaved) {
+        /** A hit with no saved-data mark (the live read confirmed it, or the caller does not distinguish). */
+        public Hit(int x, int y, int z, double dist, int shell) {
+            this(x, y, z, dist, shell, false);
+        }
+    }
 
     /**
      * One shell's answer for one target. {@code neverGenerated} is the number
@@ -110,6 +115,28 @@ public final class CoarseQuery {
             boolean[] out = new boolean[xs.length];
             for (int i = 0; i < xs.length; i++) out[i] = isTarget(xs[i], ys[i], zs[i], targetIndex);
             return out;
+        }
+
+        /**
+         * Whether the match at this position was confirmed from the chunk's
+         * saved data rather than from a live read (run 9 §12e.1: an unloaded
+         * chunk's hit is reported from saved data without loading it). Asked
+         * only for a position {@link #isTarget} confirmed, on the same thread
+         * that ran the read. The default is a live read.
+         */
+        default boolean isSaved(int x, int y, int z) {
+            return false;
+        }
+
+        /**
+         * Batch form of {@link #isSaved}: fills {@code savedOut} (same length
+         * as the positions) and returns it. The default answers each position
+         * by {@link #isSaved}; an implementation that batches its reads
+         * overrides it to carry the source with the batch answer.
+         */
+        default boolean[] isSavedBatch(int[] xs, int[] ys, int[] zs, boolean[] savedOut) {
+            for (int i = 0; i < xs.length; i++) savedOut[i] = isSaved(xs[i], ys[i], zs[i]);
+            return savedOut;
         }
     }
 
@@ -568,11 +595,15 @@ public final class CoarseQuery {
         if (n == 0) return null;
         if (stats != null) stats.addReads(n);
         boolean[] hits = fine.isTargetBatch(xs, ys, zs, t);
+        boolean[] saved = null;
+        for (int i = 0; i < n; i++) {
+            if (hits[i]) { saved = fine.isSavedBatch(xs, ys, zs, new boolean[n]); break; }
+        }
         Hit best = null;
         for (int i = 0; i < n; i++) {
             if (!hits[i]) continue;
             double d = ShellGeometry.distance(xs[i], zs[i], originX, originZ);
-            Hit h = new Hit(xs[i], ys[i], zs[i], d, s);
+            Hit h = new Hit(xs[i], ys[i], zs[i], d, s, saved != null && saved[i]);
             if (better(h, best)) best = h;
         }
         return best;

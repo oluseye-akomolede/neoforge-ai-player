@@ -210,9 +210,13 @@ finished-and-empty (settled, reported as a count), never created.
   so the caller can see how much of the shell was empty world; nothing is
   created for it.
 - **Saved data may be stale**: an unloaded chunk's disk copy can be older than
-  its last live state; it is used as a hint (the coarse mask), and the fine
-  read repeats the loaded-chunk path before reporting a hit. A hit from saved
-  data is confirmed by a loaded read before it is reported.
+  its last live state. A hit in a chunk that is not loaded is reported from the
+  chunk's saved data without loading it, and the answer marks that hit as from
+  saved data (it may be stale): the hit's `nearest` object carries
+  `"source": "saved"`. A chunk that is loaded is read live and its hit carries
+  no `source` field. Loading a chunk to confirm a hit is never done: loading is
+  what lagged the server. The caller handles staleness when it arrives (a block
+  that is gone means a normal re-search), not the query.
 - **Bounded per tick**: the build runs at most ≤ 2 ms of server-thread work per
   tick, measured on every cube it builds; a cube needing more time is finished
   over later ticks (still pending until whole); the disk reads run on a worker
@@ -242,6 +246,21 @@ finished-and-empty (settled, reported as a count), never created.
   its section palettes and builds the cube entry for that column, then discards
   the parsed data; the server thread never reads the region file; the chunk
   stays unloaded
+
+#### Scenario: A hit in an unloaded chunk is reported from saved data and marked saved
+
+- **WHEN** the targeted block is in a chunk that is not loaded, whose saved
+  data holds that block, and the search answers
+- **THEN** the chunk is not loaded to confirm the hit; the answer's `nearest`
+  names the block and carries `"source": "saved"` (the hit may be stale); the
+  same applies to a shell `nearest`
+
+#### Scenario: A hit in a loaded chunk is read live and not marked saved
+
+- **WHEN** the targeted block is in a chunk that is loaded and the search
+  answers
+- **THEN** the hit is confirmed by the live level read and its `nearest` object
+  carries no `source` field
 
 #### Scenario: A never-generated chunk is finished-and-empty, never created
 

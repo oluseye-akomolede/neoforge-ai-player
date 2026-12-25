@@ -1657,13 +1657,34 @@ public final class WorldQueryService {
      * A column that is not settled yet is unconfirmed (not a hit).
      */
     public CoarseQuery.FineMatch fineFor(ServerLevel level, String[] targets) {
-        CoarseQuery.FineMatch live = matchedFine(level, targets);
-        String key = dimKey(level);
-        return (x, y, z, t) -> {
-            if (level.hasChunk(x >> 4, z >> 4)) return live.isTarget(x, y, z, t);
-            GhostSource.ColumnStore cs = columnStores.get(key);
-            if (cs == null) return false;
-            return savedTarget(cs.state(x >> 4, z >> 4), y, x, z, targets, t);
+        return fineFor(level::hasChunk, matchedFine(level, targets), dimKey(level), targets);
+    }
+
+    /**
+     * Walk-usable fine match for a route: a chunk that is loaded reads live;
+     * one that is not is confirmed from its saved data and its hit is marked
+     * saved (spec delta: saved data may be stale — an unloaded chunk is never
+     * loaded to confirm a hit). Package-visible seam so tests drive this exact
+     * path without a ServerLevel.
+     */
+    CoarseQuery.FineMatch fineFor(java.util.function.BiPredicate<Integer, Integer> chunkLoaded,
+                                  CoarseQuery.FineMatch live, String key, String[] targets) {
+        return new CoarseQuery.FineMatch() {
+            @Override
+            public boolean isTarget(int x, int y, int z, int t) {
+                if (chunkLoaded.test(x >> 4, z >> 4)) return live.isTarget(x, y, z, t);
+                // An unloaded chunk is confirmed from its saved data, never
+                // loaded (run 9 §12e.1).
+                GhostSource.ColumnStore cs = columnStores.get(key);
+                return cs != null && savedTarget(cs.state(x >> 4, z >> 4), y, x, z, targets, t);
+            }
+
+            @Override
+            public boolean isSaved(int x, int y, int z) {
+                // The saved-data path is taken exactly when the chunk is not
+                // loaded (a loaded chunk is read live).
+                return !chunkLoaded.test(x >> 4, z >> 4);
+            }
         };
     }
 

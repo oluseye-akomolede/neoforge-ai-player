@@ -53,6 +53,7 @@ public final class WorldQueryJson {
             n.addProperty("z", tr.nearest().z());
             n.addProperty("dist", round1(tr.nearest().dist()));
             n.addProperty("shell", tr.nearest().shell());
+            addSource(n, tr.nearest());
             o.add("nearest", n);
         }
         o.addProperty("hits", tr.hits());
@@ -88,6 +89,7 @@ public final class WorldQueryJson {
                 n.addProperty("y", sh.nearest().y());
                 n.addProperty("z", sh.nearest().z());
                 n.addProperty("dist", round1(sh.nearest().dist()));
+                addSource(n, sh.nearest());
                 s.add("nearest", n);
             }
             s.addProperty("hits", sh.hits());
@@ -136,5 +138,14 @@ public final class WorldQueryJson {
 
     private static double round1(double d) {
         return Math.round(d * 10.0) / 10.0;
+    }
+
+    /**
+     * Mark a hit confirmed from an unloaded chunk's saved data (run 9 §12e.1):
+     * {@code "source": "saved"}, possibly stale. A live-read hit carries no
+     * source field (the normal case; the body stays as it was).
+     */
+    private static void addSource(JsonObject nearest, CoarseQuery.Hit hit) {
+        if (hit.fromSaved()) nearest.addProperty("source", "saved");
     }
 }

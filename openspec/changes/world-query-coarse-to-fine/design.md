@@ -357,10 +357,13 @@ from its saved data on the real 1.21.1 API:
   ... )`) is `(levelStorageAccess.getLevelId(), dimension, "chunk")`
   (`ChunkMap.java:173`); the per-level id is the level's storage name
   (`ChunkMap.getStorageName()` / `level.getServer()...`).
-- Staleness: an unloaded column's disk copy is a hint (coarse mask only); a
-  fine hit in an unloaded column is not reported without a loaded read, and a
-  column that becomes loaded is re-read live. The chunk is discarded after the
-  cube is built.
+- Staleness: an unloaded column's disk copy can be older than its last live
+  state. A hit in an unloaded column IS reported from its saved data without
+  loading the chunk (loading is what lagged the server), and the answer marks
+  it `"source": "saved"` (the hit may be stale); a column that is loaded is
+  read live and its hit carries no `source` field. The caller handles
+  staleness when it arrives (a block that is gone means a normal re-search),
+  not the query. The chunk is discarded after the cube is built.
 
 ## 10. Risks
 

@@ -72,6 +72,26 @@ class WorldQueryRun9Test {
         WorldQueryService svc = WorldQueryService.get();
         svc.clearForTest();
 
+        // Warm the store's build path (class loading + JIT of tickBuildNanos,
+        // the stepper and CoarseCube.feedSection) with a throwaway store,
+        // BEFORE the builder is started: on a cold JVM the first tickBuild
+        // took ~430 ms for the ring (~54 cubes), which exceeded the walk's
+        // 400 ms bound and expired the walk before the ring settled. The
+        // warm-up store is separate so the real store's ring stays queued.
+        {
+            WorldQueryCoreTest.FakeWorld warmWorld = new WorldQueryCoreTest.FakeWorld();
+            warmWorld.put(3, 70, 0, oak);
+            AtomicLong warmClock = new AtomicLong();
+            WorldQueryStore warm = new WorldQueryStore("minecraft:overworld", warmWorld::fillCube,
+                    warmClock::get, 8192);
+            Map<WorldQueryStore.Key, String[]> wq = new LinkedHashMap<>();
+            for (int[] c : com.sigmastrain.aiplayermod.worldquery.ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+                wq.put(WorldQueryStore.Key.of("minecraft:overworld", c[0], c[1], c[2]), new String[]{oak});
+            }
+            warm.applyQueueRequests(wq);
+            warm.tickBuild(60_000);
+        }
+
         // A builder thread builds the cube after a short delay and publishes.
         Thread builder = new Thread(() -> {
             try { Thread.sleep(60); } catch (InterruptedException ignored) { }
@@ -85,7 +105,8 @@ class WorldQueryRun9Test {
         long totalMs = (System.nanoTime() - t0) / 1_000_000L;
         try { builder.join(2000); } catch (InterruptedException ignored) { }
 
-        assertNotNull(out.answer(), "the walk answered once the ring settled (not pending)");
+        assertNotNull(out.answer(), "the walk answered once the ring settled (not pending); out=" + out
+                + " totalMs=" + totalMs + " walkNs=" + out.walkNs() + " waitNs=" + out.waitNs());
         // The walk answers as soon as the ring settles (the builder's 60 ms
         // delay), with the rest of its 400 ms bound unused: without the ring
         // wait it answered pending at ~0 ms.
@@ -209,6 +230,110 @@ class WorldQueryRun9Test {
         assertTrue(world.unloadedColumns.contains(WorldQueryCoreTest.FakeWorld.columnKey(3, 0)),
                 "the chunk stays unloaded (never hosted/loaded)");
         assertEquals(GhostSource.Status.READY, cs.state(3, 0).status(), "the column was answered from saved data");
+    }
+
+    @Test
+    void a_hit_in_an_unloaded_chunk_is_answered_from_saved_data_and_marked_saved() {
+        // Lead 12-25 20:57Z / spec delta (saved data may be stale): a hit in a
+        // chunk that is not loaded is reported from saved data without loading
+        // it, and the answer marks it as from saved data ("source": "saved");
+        // a hit in a loaded chunk is read live and carries no source field.
+        String stone = "minecraft:stone";
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(3, 70, 0, stone); // loaded chunk (0, 0)
+        world.unloadedColumns.add(WorldQueryCoreTest.FakeWorld.columnKey(3, 0));
+        WorldQueryService.LoadedColumns loaded = (cx, cy, cz) -> new WorldQueryService.LoadedChunks() {
+            @Override public boolean columnLoaded(int col, int row) {
+                return !(cx * 4 + col == 3 && cz * 4 + row == 0);
+            }
+            @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int col, int row, int s) { return null; }
+            @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) {
+                // Only chunk (0, 0), section 0 (world y 64..79) holds the loaded
+                // stone at (3, 70, 0): in-section index x | z<<4 | y<<8 = 3 | 6<<8.
+                if (cx * 4 + col == 0 && cz * 4 + row == 0 && s == 0) {
+                    int[] codes = new int[4096];
+                    codes[3 | (6 << 8)] = 1;
+                    return new WorldQueryService.SectionData(new String[]{"", stone}, codes, 1);
+                }
+                return null;
+            }
+            @Override public int minSection() { return 4; }
+        };
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> CompletableFuture.completedFuture(Optional.of(
+                        WorldQueryGhostLoadTest.savedChunk(cx, cz, List.of(
+                                WorldQueryGhostLoadTest.section(4, new String[]{stone}, WorldQueryGhostLoadTest.allOf(0)))))),
+                SavedSections::parse);
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        WorldQueryStore store = svc.newStore("minecraft:overworld", loaded, cs, System::nanoTime);
+        svc.putStoreForTest("minecraft:overworld", store);
+        svc.putColumnStoreForTest("minecraft:overworld", cs);
+        // The production fine match (WorldQueryService.fineFor, the real
+        // seam): a loaded chunk is read live; an unloaded chunk is confirmed
+        // from saved data and its hit is marked saved.
+        CoarseQuery.FineMatch liveFine = (x, y, z, t) -> stone.equals(world.fineAt(x, y, z));
+        CoarseQuery.FineMatch fine = svc.fineFor(
+                (cx, cz) -> !world.unloadedColumns.contains(WorldQueryCoreTest.FakeWorld.columnKey(cx, cz)),
+                liveFine, "minecraft:overworld", new String[]{stone});
+        // Loaded-chunk hit: the item at (3, 70, 0) is loaded → no source field.
+        CoarseQuery.Answer live = walkToAnswer(svc, store, fine, 64, new String[]{stone});
+        CoarseQuery.TargetResult liveTr = live.targets().get(stone);
+        assertNotNull(liveTr.nearest(), "the loaded stone is found");
+        assertFalse(liveTr.nearest().fromSaved(), "a loaded-chunk hit is a live read");
+        assertFalse(WorldQueryJson.answer(live).getAsJsonObject("targets")
+                        .getAsJsonObject(stone).getAsJsonObject("nearest").has("source"),
+                "a live hit carries no source field: " + WorldQueryJson.answer(live));
+
+        // Unloaded-chunk hit: (51, 70, 0) is in unloaded column (3, 0) → saved.
+        // Remove the loaded stone so the nearest is the saved one.
+        world.blocks.remove(WorldQueryCoreTest.FakeWorld.key(3, 70, 0));
+        world.put(51, 70, 0, stone);
+        svc.clearForTest();
+        // clearForTest() drops the service's column stores: re-register the same
+        // store and column store, then re-create fineFor (its isTarget looks the
+        // column store up by dimension key at call time).
+        svc.putStoreForTest("minecraft:overworld", store);
+        svc.putColumnStoreForTest("minecraft:overworld", cs);
+        fine = svc.fineFor(
+                (cx, cz) -> !world.unloadedColumns.contains(WorldQueryCoreTest.FakeWorld.columnKey(cx, cz)),
+                liveFine, "minecraft:overworld", new String[]{stone});
+        CoarseQuery.Answer saved = walkToAnswer(svc, store, fine, 64, new String[]{stone});
+        CoarseQuery.TargetResult savedTr = saved.targets().get(stone);
+        assertNotNull(savedTr.nearest(), "the unloaded stone is found from saved data");
+        assertTrue(savedTr.nearest().fromSaved(), "the unloaded-chunk hit is marked from saved data");
+        assertEquals("saved", WorldQueryJson.answer(saved).getAsJsonObject("targets")
+                        .getAsJsonObject(stone).getAsJsonObject("nearest").get("source").getAsString(),
+                "the hit's nearest carries \"source\": \"saved\": " + WorldQueryJson.answer(saved));
+        assertTrue(world.unloadedColumns.contains(WorldQueryCoreTest.FakeWorld.columnKey(3, 0)),
+                "the unloaded chunk stays unloaded");
+    }
+
+    /** Drive one real walk (deferred fine reads, the tick's drain) and return its answer. */
+    private static CoarseQuery.Answer walkToAnswer(WorldQueryService svc, WorldQueryStore store,
+                                                    CoarseQuery.FineMatch fine, int radius,
+                                                    String[] targets, int... originX) {
+        int ox = originX.length > 0 ? originX[0] : 0;
+        QueryEngine.Walk walk = svc.startStoreOffThread(store, fine, ox, 0, radius,
+                targets, WORLD_QUERY_CAP_MS, null);
+        Thread ticker = new Thread(() -> {
+            for (int i = 0; i < 2000 && !walk.future().isDone(); i++) {
+                svc.tickUnguarded(k -> true);
+                try { Thread.sleep(1); } catch (InterruptedException ignored) { return; }
+            }
+        }, "run9-source-ticker");
+        ticker.start();
+        try {
+            QueryEngine.Outcome out = walk.future().get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertNotNull(out, "the walk answered");
+            assertNotNull(out.answer(), "the walk answered (not cut off)");
+            return out.answer();
+        } catch (Exception e) {
+            throw new AssertionError("the source walk did not answer: " + e, e);
+        } finally {
+            ticker.interrupt();
+            try { ticker.join(2000); } catch (InterruptedException ignored) { }
+        }
     }
 
     private static final long WORLD_QUERY_CAP_MS = 400L;
