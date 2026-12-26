@@ -1256,11 +1256,15 @@ the column store, so the index build may reuse them, but the walk's answer
 does not depend on the index build.
 
 Loaded chunks are still read live on the server thread under the shared 2 ms
-per-tick budget. All of a shell's live fine cells go on ONE batched fine task
-that one tick drains: one round-trip per shell, not one per cell. A task is
-capped at `FineTask.MAX_BATCH_CELLS = 1024` cells; when the per-tick budget
-runs out mid-batch, the remainder carries to the next tick and
-`fine_batch_carry` counts the carried-over batches.
+per-tick budget. For each shell the walk posts at most ONE batched fine task
+carrying the shell's live candidate cells (one fine cell has up to 512
+candidate positions; a batch is capped at 1024 fine cells, reserving up to
+512 Chunk reads per fine cell). If the shell has more live fine cells than
+the cap, the rest is posted as the next batch after this one is answered.
+The tick drains the batch until the per-tick budget is spent; when the
+budget runs out mid-batch the remainder carries to the next tick from the
+position reached, and `fine_batch_carry` counts the batches cut by the
+budget and carried (one per batch per cut, not cells).
 
 ### 12f.3 Accounting — count every walk once (settles the run-10 8-vs-1 discrepancy)
 
@@ -1269,13 +1273,18 @@ http summary counted 1×200: `recordSearchAccounting` ran only on the
 handler's success branch, so a walk whose Outcome the handler never read
 (walk `expire()`d, or expiring after the handler left) left no record, and
 the reviewer's N1 showed the 8 could not be attributed to the direct path.
-The fix: the worker records the walk's wall time per walk **once**, at
-completion, into the search accounting (`recordWalkAccounting(walkNs)`,
-independent of whether the handler read the Outcome). A walk that was
-expired before any record increments `walks_expired` instead. The
-accounting line gains `walks_expired` (0 at idle in a healthy run), so the
-number of walks and the number of 200s reconcile: every walk is counted
-once, whether its handler read it or not.
+The fix is a partition of every walk, each counted at most once per field:
+the worker records the walk's wall time **once**, at completion, into the
+search accounting (`recordWalkAccounting(walkNs)`, independent of whether
+the handler read the Outcome — read or not, the walk is in `walk_ms` exactly
+once). Expiry is evaluated **once**, at the handler deadline: if the walk
+had no Outcome at that instant it is counted once in `walks_expired`, even
+if its worker completes a few ms later (then that walk is counted in both
+fields, once each). A walk the handler read before the deadline is in
+`walk_ms` only; a walk whose worker completed after the deadline and was
+expired is in both. The accounting line gains `walks_expired` (0 at idle in
+a healthy run), so every walk is counted once in `walk_ms` and once in
+`walks_expired` if and only if it had no Outcome at the handler deadline.
 
 ### 12f.4 Requirements (added to the api-http and bot-behaviors specs)
 
@@ -1284,14 +1293,19 @@ once, whether its handler read it or not.
   `startedNs + WORLD_QUERY_CAP_MS + WALK_OUTCOME_GRACE_MS (50 ms)`; a 503
   happens only when the walk produced no Outcome by that deadline; expiry
   cancels the walk and `CoarseQuery.run` stops at its next bound check.
-- **R-12f.2** (api-http): every walk whose worker completes with an Outcome
-  is recorded once in `walk_ms`, read by the handler or not; an expired walk
-  with no record increments `walks_expired`.
+- **R-12f.2** (api-http): every walk is counted once in `walk_ms` at its
+  worker's completion, read by the handler or not; a walk that had no
+  Outcome when the handler deadline passed is counted once in
+  `walks_expired` (expiry evaluated once, at the deadline), even if its
+  worker completes afterwards — such a walk is counted once in each field.
 - **R-12f.3** (bot-behaviors): an unloaded generated column's saved data is
   answered on the worker (coarse + fine block check on the worker, no
   fine-read task for those cells, hit `"source": "saved"`); never-generated
   is finished-empty; the walk's answer does not depend on cube builds.
 - **R-12f.4** (bot-behaviors): loaded chunks are read live on the server
-  thread under the shared per-tick budget; one batched fine task per shell;
-  cap 1024 cells; a budget cut-off mid-batch carries the rest to the next
-  tick and `fine_batch_carry` counts it.
+  thread under the shared per-tick budget; a shell posts at most one
+  batched fine task (up to 1024 fine cells across its candidate cells, one
+  fine cell up to 512 positions); the tick drains the batch until the
+  per-tick budget is spent; a budget cut-off mid-batch carries the
+  remainder to the next tick; `fine_batch_carry` counts the batches that
+  were cut by the budget and carried (one per batch per cut, not cells).

@@ -219,11 +219,16 @@ finished-and-empty (settled, reported as a count), never created.
   finished-empty.
 - **Loaded chunks are read live, one batched fine task per shell**: a loaded
   chunk is read live on the server thread under the shared 2 ms per-tick
-  budget. All of a shell's live fine cells go on one batched fine task that
-  one tick drains: one task per shell, not one task per cell. A batch is
-  capped at 1024 cells; when the per-tick budget runs out mid-batch, the
-  remainder carries to the next tick and each carried-over batch is counted
-  (`fine_batch_carry`).
+  budget. For each shell the walk posts at most ONE batched fine task that
+  carries the shell's live candidate cells (fine cells) — one fine cell has
+  up to 512 candidate positions (Chunk reads of that position), so a batch
+  is capped at 1024 fine cells, reserving up to 512 Chunk reads per fine
+  cell. If the shell has more live fine cells than the cap, the remaining
+  cells are posted as the next batch when this one is answered. The tick
+  drains a batch until the per-tick budget is spent; when the budget runs
+  out mid-batch, the remainder carries to the next tick and the batch is
+  counted once in `fine_batch_carry` (a carry unit = one batch cut by the
+  budget, not one cell).
 - **Saved data may be stale**: an unloaded chunk's disk copy can be older than
   its last live state. A hit in a chunk that is not loaded is reported from the
   chunk's saved data without loading it, and the answer marks that hit as from
@@ -281,10 +286,14 @@ finished-and-empty (settled, reported as a count), never created.
 
 #### Scenario: One batched fine task per shell for loaded chunks
 
-- **WHEN** a shell has several live fine cells in loaded chunks
-- **THEN** the shell posts at most one fine-read task, drained by the tick
-  under the shared per-tick budget; when the budget runs out mid-batch the
-  rest carries to the next tick and `fine_batch_carry` counts the carry-over
+- **WHEN** a shell has several live fine cells in loaded chunks, up to 1024
+  fine cells (each up to 512 candidate positions)
+- **THEN** the shell posts ONE batched fine task, not one per cell; the tick
+  drains it until the per-tick budget is spent; when the budget runs out
+  mid-batch the remainder carries to the next tick from the position
+  reached and the batch is counted once in `fine_batch_carry` per cut; a
+  shell with more than 1024 live fine cells posts the rest as the next
+  batch after this one is answered
 
 #### Scenario: A hit in a loaded chunk is read live and not marked saved
 
@@ -580,11 +589,13 @@ the skipped keys so `applyRequests` drops them from the walk's request map
 for (absent, dirty, unknown, not covering the targets) and the per-tick
 hand-back only those. The store's own stale read (`cube()` past
 `REVERIFY_TICKS`) still re-queues the cube for `re-verify` in the
-background; a walk hand-back never counts it. A candidate cell's fine reads SHALL be posted as one batch to
-the server thread and the tick SHALL drain as many reads as fit in the
-per-tick budget (`FINE_READ_MS_PER_TICK = 2` ms) — reads per tick are
-bounded by the budget, never by a count of 1 — resuming a batch that hits
-the budget from the position reached. A walk started off the server thread
+background; a walk hand-back never counts it. A shell's live candidate cells' fine reads SHALL be posted as
+one batch per shell to the server thread (up to 1024 fine cells, each fine
+cell up to 512 candidate positions) and the tick SHALL drain as many reads
+as fit in the per-tick budget (`FINE_READ_MS_PER_TICK = 2` ms) — reads per
+tick are bounded by the budget, never by a count of 1 — resuming a batch
+that hits the budget from the position reached, counted once in
+`fine_batch_carry` per cut. A walk started off the server thread
 SHALL carry its caller's bound (the route's `ROUTE_BOUND_MS = 400`, the
 value the api-http handler awaits as `WORLD_QUERY_CAP_MS`; the direct
 path's `DIRECT_BOUND_MS = 50`) and SHALL end (answer or cut-off) when the
@@ -605,13 +616,14 @@ and `pending` SHALL fall to 0 with no block changes.
 
 #### Scenario: A cell's fine reads drain at the 2 ms budget, not one per tick
 
-- **WHEN** a candidate 8³ cell has 512 candidate positions and the walk
-  posts them as the cell's batch
-- **THEN** the tick's drain runs the cell's reads until the 2 ms budget is
+- **WHEN** a candidate 8³ cell has 512 candidate positions and the shell's
+  batch (one task for the shell, up to 1024 fine cells) carries it
+- **THEN** the tick's drain runs the batch's reads until the 2 ms budget is
   spent (all 512 in one tick when they fit) and returns the answers in one
   reply to the worker; reads per tick are bounded by
   `FINE_READ_MS_PER_TICK` alone, never by a count of 1; a batch that hits
-  the budget resumes next tick from the position reached
+  the budget resumes next tick from the position reached and counts once in
+  `fine_batch_carry`
 
 #### Scenario: A common block near spawn answers 200 with a hit inside the handler await
 

@@ -103,17 +103,21 @@ no answer by the handler's deadline.
   issuing server-thread task), not when the worker thread starts. The bound
   and the handler's wait are on the same clock.
 - **Handler wait**: the handler SHALL wait until the walk's start plus the
-  route bound plus a fixed grace of 50 ms (`WALK_OUTCOME_GRACE_MS = 50`, on top
-  of the single configured api-http timeout value `WORLD_QUERY_CAP_MS`). The
-  walk's own bounded answer (a pending shell, `cutOff = false`) therefore
-  always reaches the handler as a 200, never a 503.
-- **Expiry stops the walk**: when the handler's deadline passes, expiry stops
+  route bound plus a fixed grace of 50 ms for the walk's Outcome. The grace
+  is a separate fixed value (`WALK_OUTCOME_GRACE_MS = 50`), added on top of
+  the single configured api-http timeout `WORLD_QUERY_CAP_MS`; it is not a
+  second configurable timeout. A walk that produces its bounded answer
+  (for example a pending shell, `cutOff = false`) inside its bound
+  therefore returns that answer as a 200, not a 503.
+- **Expiry stops the walk**: when the handler deadline passes, expiry stops
   the walk: the walk checks cancellation at its bound checks as well as its
   clock bound, so a cancelled walk ends without waiting for the bound.
-- **Accounting counts every walk once**: a walk whose worker produced an
-  Outcome is recorded once in `walk_ms`, whether the handler read it or not
-  (the handler can no longer time out before the walk's answer exists; an
-  expired walk with no per-walk record is counted in `walks_expired`).
+- **Accounting counts every walk once**: the search accounting SHALL count
+  each walk once in `walk_ms`, at the worker's completion, whether the
+  handler read the Outcome or not. Expiry is evaluated once, at the handler
+  deadline: a walk that had no Outcome at that instant is counted once in
+  `walks_expired`, even if its worker completes afterwards (that walk is
+  then counted once in each field).
 
 #### Scenario: A walk's bounded answer is a 200, not a 503
 
@@ -134,8 +138,13 @@ no answer by the handler's deadline.
 
 #### Scenario: Every walk is accounted once
 
-- **GIVEN** a walk whose worker completed with an Outcome
+- **GIVEN** a walk whose worker completes with an Outcome, whether the
+  handler read it or not
 - **WHEN** the accounting window flushes
-- **THEN** `walk_ms` includes exactly that walk's wall time once, independent
-  of whether the handler read the Outcome; a walk that was expired before any
-  Outcome was recorded increments `walks_expired` instead
+- **THEN** `walk_ms` includes that walk's wall time exactly once
+- **AND** a walk that had no Outcome when the handler deadline passed is
+  counted once in `walks_expired` (expiry evaluated once, at the deadline),
+  including a walk whose worker completes afterwards — that walk is counted
+  once in `walk_ms` and once in `walks_expired`
+- **AND** a walk the handler read before the deadline is counted in
+  `walk_ms` only, never in `walks_expired`
