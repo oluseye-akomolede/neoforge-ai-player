@@ -104,11 +104,14 @@ no answer by the handler's deadline.
   and the handler's wait are on the same clock.
 - **Handler wait**: the handler SHALL wait until the walk's start plus the
   route bound plus a fixed grace of 50 ms for the walk's Outcome. The grace
-  is a separate fixed value (`WALK_OUTCOME_GRACE_MS = 50`), added on top of
-  the single configured api-http timeout `WORLD_QUERY_CAP_MS`; it is not a
-  second configurable timeout. A walk that produces its bounded answer
-  (for example a pending shell, `cutOff = false`) inside its bound
-  therefore returns that answer as a 200, not a 503.
+  is `WALK_OUTCOME_GRACE_MS = 50`, added on top of the single configured
+  api-http timeout `WORLD_QUERY_CAP_MS`; it is a fixed value, not a second
+  configurable timeout.
+- **Bounded walk answers are 200**: a walk that produces an Outcome
+  (including its own bounded answer — a pending shell, `cutOff = false`)
+  before the handler deadline is answered 200 with that Outcome's answer
+  body, never 503. A 503 is returned only when the walk produced no Outcome
+  by the handler deadline.
 - **Expiry stops the walk**: when the handler deadline passes, expiry stops
   the walk: the walk checks cancellation at its bound checks as well as its
   clock bound, so a cancelled walk ends without waiting for the bound.
@@ -129,8 +132,9 @@ no answer by the handler's deadline.
 
 #### Scenario: A 503 happens only when the walk produced no answer by the handler deadline
 
-- **GIVEN** the server thread is stalled and the walk cannot finish or reach
-  its bound before the handler's deadline (start + bound + 50 ms)
+- **GIVEN** a walk that produces no Outcome before the handler's deadline
+  (start + bound + 50 ms) — its worker has not finished and has not reached
+  its own bound
 - **WHEN** the deadline passes
 - **THEN** the handler returns the documented 503 (`"reason": "cut_off" |
   "in_progress"`) and expiry cancels the walk, which stops at its next bound
