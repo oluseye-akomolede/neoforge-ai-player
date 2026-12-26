@@ -90,3 +90,52 @@ without limit is removed.
 - WHEN the configured bound expires for those waits
 - THEN all four pool threads MUST become available again within the bound
 - AND the four requests MUST each receive the timeout outcome rather than an open connection
+
+## ADDED Requirements
+
+### Requirement: The World Query Handler Waits for the Walk's Own Bounded Answer
+
+`POST /api/world_query` SHALL return the walk's own answer whenever the walk
+produces one inside its bound. A 503 is returned only when the walk produced
+no answer by the handler's deadline.
+
+- **One clock**: the walk's bound starts when the walk is issued (on the
+  issuing server-thread task), not when the worker thread starts. The bound
+  and the handler's wait are on the same clock.
+- **Handler wait**: the handler SHALL wait until the walk's start plus the
+  route bound plus a fixed grace of 50 ms (`WALK_OUTCOME_GRACE_MS = 50`, on top
+  of the single configured api-http timeout value `WORLD_QUERY_CAP_MS`). The
+  walk's own bounded answer (a pending shell, `cutOff = false`) therefore
+  always reaches the handler as a 200, never a 503.
+- **Expiry stops the walk**: when the handler's deadline passes, expiry stops
+  the walk: the walk checks cancellation at its bound checks as well as its
+  clock bound, so a cancelled walk ends without waiting for the bound.
+- **Accounting counts every walk once**: a walk whose worker produced an
+  Outcome is recorded once in `walk_ms`, whether the handler read it or not
+  (the handler can no longer time out before the walk's answer exists; an
+  expired walk with no per-walk record is counted in `walks_expired`).
+
+#### Scenario: A walk's bounded answer is a 200, not a 503
+
+- **GIVEN** a world_query whose walk ends at its bound with a pending shell
+  (bound passed, `cutOff = false`)
+- **WHEN** the bound is reached within the handler's wait (start + bound +
+  50 ms)
+- **THEN** the handler answers 200 with the walk's answer body, not 503
+
+#### Scenario: A 503 happens only when the walk produced no answer by the handler deadline
+
+- **GIVEN** the server thread is stalled and the walk cannot finish or reach
+  its bound before the handler's deadline (start + bound + 50 ms)
+- **WHEN** the deadline passes
+- **THEN** the handler returns the documented 503 (`"reason": "cut_off" |
+  "in_progress"`) and expiry cancels the walk, which stops at its next bound
+  check without running further reads
+
+#### Scenario: Every walk is accounted once
+
+- **GIVEN** a walk whose worker completed with an Outcome
+- **WHEN** the accounting window flushes
+- **THEN** `walk_ms` includes exactly that walk's wall time once, independent
+  of whether the handler read the Outcome; a walk that was expired before any
+  Outcome was recorded increments `walks_expired` instead

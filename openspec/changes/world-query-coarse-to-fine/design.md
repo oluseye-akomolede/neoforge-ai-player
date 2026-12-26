@@ -1201,3 +1201,97 @@ rebuilds with the column settled (unreadable, not unknown) and finishes —
   therefore never adds server-thread time to `query_ms`: its fine reads
   are drained by the tick's own `fineQueue.drain` and counted in
   `query_ms` there, and the route's own calls pass `elapsedNs = 0`.
+
+## 12f. Run 11: every route call 503 `in_progress`/`cut_off` (run 10 FAIL on 82254c0; lead 12-26 02:54Z; row qitem-20261226025404-94266d065091923d)
+
+Report: `docs/world-query/run10-live-path-stop.md` (PASS `4a02ce8` at
+`fd6b1e8`). Lag is fixed at 82254c0; the 503s remain. Lead design call:
+A (align the deadlines) + B1 (answer saved columns on the worker, one
+batched live fine task per shell), plus the accounting settlement.
+
+### 12f.1 Root cause A — the handler's deadline and the walk's bound are on two clocks
+
+The walk's bound clock is `w0 = System.nanoTime()` on the **worker**
+(`QueryEngine.start`), and `CoarseQuery.run` takes `t0 = clock.nanoTime()` on
+the worker again. The handler's wait starts after the `server.execute` hop
+that issues the walk (`HttpApiServer.issueWorldQuery` awaits `issued` for the
+cap, then `awaitAndAnswerWorldQuery` waits `ROUTE_BOUND_MS`). So the handler
+deadline is `H + 400 ms` and the walk bound is `W + 400 ms` with `W >= H`:
+the handler usually expires first and the walk's own bounded answer (a
+pending shell, `cutOff = false`) is discarded by `walk.expire()`. In run 10
+every one of 263 route calls returned 503; the only 200 was a walk that
+finished just inside the handler's wait.
+
+The fix (A): the walk's bound starts when the walk is issued — `walk.startedNs`
+on the issuing thread — and is passed into `CoarseQuery.run` as the origin
+of the walking clock (`CoarseQuery.Options.startedNs`), so the walk's
+`boundAt` is `startedNs + bound`. The handler waits until
+`startedNs + bound + WALK_OUTCOME_GRACE_MS` (50 ms; the single value is
+pinned in the api-http spec and in `WorldQueryService.WALK_OUTCOME_GRACE_MS`).
+A 503 is returned only if the walk produced no Outcome by that deadline.
+Expiry also stops the walk: `CoarseQuery.run` checks `cancel.isCancelled()`
+next to its bound checks, so an expired walk ends at its next check rather
+than running to its bound.
+
+### 12f.2 Root cause B1 — saved columns are answered by tick-budgeted cube builds and per-cell fine round-trips
+
+The walk reads the cube index only. A cold, unloaded ring of R=64 is 54
+cubes (54/2 = 27 per 2 ms build slice ≈ 0.6–1 s), and even a settled ring
+answers an unloaded column through a fine-read task per cell: `fineFor` runs
+its fine lambda through `FineReadQueue` with one task per `isTargetBatch`
+call, each needing a tick to drain (`scanAsync` one cube per step, then one
+fine round-trip per step). At 400 ms a call cannot reach a non-pending
+answer from either path.
+
+The fix (B1): an unloaded generated column's saved data is read by the walk
+itself on the worker thread through the existing off-thread
+`ChunkStorage.read` path (`GhostSource.ColumnStore`), the coarse check and
+the fine block check run on the worker, no fine-read task is posted for
+those cells, and a hit is marked `"source": "saved"` (run 9 section 12e.1
+policy: an unloaded chunk is never loaded to confirm a hit). A column with
+no saved data counts finished-empty. A cube whose columns are saved answers
+from the saved cell without waiting for a tick-budgeted build; the saved
+reads the walk issues are recorded in the ghost-load accounting and feed
+the column store, so the index build may reuse them, but the walk's answer
+does not depend on the index build.
+
+Loaded chunks are still read live on the server thread under the shared 2 ms
+per-tick budget. All of a shell's live fine cells go on ONE batched fine task
+that one tick drains: one round-trip per shell, not one per cell. A task is
+capped at `FineTask.MAX_BATCH_CELLS = 1024` cells; when the per-tick budget
+runs out mid-batch, the remainder carries to the next tick and
+`fine_batch_carry` counts the carried-over batches.
+
+### 12f.3 Accounting — count every walk once (settles the run-10 8-vs-1 discrepancy)
+
+In run 10, 8 walk-accounting records (`walk_ms > 0`) were written while the
+http summary counted 1×200: `recordSearchAccounting` ran only on the
+handler's success branch, so a walk whose Outcome the handler never read
+(walk `expire()`d, or expiring after the handler left) left no record, and
+the reviewer's N1 showed the 8 could not be attributed to the direct path.
+The fix: the worker records the walk's wall time per walk **once**, at
+completion, into the search accounting (`recordWalkAccounting(walkNs)`,
+independent of whether the handler read the Outcome). A walk that was
+expired before any record increments `walks_expired` instead. The
+accounting line gains `walks_expired` (0 at idle in a healthy run), so the
+number of walks and the number of 200s reconcile: every walk is counted
+once, whether its handler read it or not.
+
+### 12f.4 Requirements (added to the api-http and bot-behaviors specs)
+
+- **R-12f.1** (api-http): the handler returns the walk's own bounded answer
+  as 200 whenever the walk produces one inside its bound; the wait is
+  `startedNs + WORLD_QUERY_CAP_MS + WALK_OUTCOME_GRACE_MS (50 ms)`; a 503
+  happens only when the walk produced no Outcome by that deadline; expiry
+  cancels the walk and `CoarseQuery.run` stops at its next bound check.
+- **R-12f.2** (api-http): every walk whose worker completes with an Outcome
+  is recorded once in `walk_ms`, read by the handler or not; an expired walk
+  with no record increments `walks_expired`.
+- **R-12f.3** (bot-behaviors): an unloaded generated column's saved data is
+  answered on the worker (coarse + fine block check on the worker, no
+  fine-read task for those cells, hit `"source": "saved"`); never-generated
+  is finished-empty; the walk's answer does not depend on cube builds.
+- **R-12f.4** (bot-behaviors): loaded chunks are read live on the server
+  thread under the shared per-tick budget; one batched fine task per shell;
+  cap 1024 cells; a budget cut-off mid-batch carries the rest to the next
+  tick and `fine_batch_carry` counts it.

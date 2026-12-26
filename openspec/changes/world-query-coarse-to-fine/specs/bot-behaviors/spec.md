@@ -209,6 +209,21 @@ finished-and-empty (settled, reported as a count), never created.
   pending), and the count of never-generated columns in each shell is reported
   so the caller can see how much of the shell was empty world; nothing is
   created for it.
+- **Saved columns are answered on the worker**: the walk itself reads the
+  saved data of an unloaded generated column (the same off-thread
+  `ChunkStorage.read` path the ghost load uses, never on the server thread),
+  runs the coarse check and the fine block check on the worker thread, and
+  posts no fine-read task for those cells. It does not wait for tick-budgeted
+  cube builds to answer from saved data. A saved data hit is marked
+  `"source": "saved"`. A column with no saved data (never generated) counts as
+  finished-empty.
+- **Loaded chunks are read live, one batched fine task per shell**: a loaded
+  chunk is read live on the server thread under the shared 2 ms per-tick
+  budget. All of a shell's live fine cells go on one batched fine task that
+  one tick drains: one task per shell, not one task per cell. A batch is
+  capped at 1024 cells; when the per-tick budget runs out mid-batch, the
+  remainder carries to the next tick and each carried-over batch is counted
+  (`fine_batch_carry`).
 - **Saved data may be stale**: an unloaded chunk's disk copy can be older than
   its last live state. A hit in a chunk that is not loaded is reported from the
   chunk's saved data without loading it, and the answer marks that hit as from
@@ -254,6 +269,22 @@ finished-and-empty (settled, reported as a count), never created.
 - **THEN** the chunk is not loaded to confirm the hit; the answer's `nearest`
   names the block and carries `"source": "saved"` (the hit may be stale); the
   same applies to a shell `nearest`
+
+#### Scenario: Saved columns of a shell are answered on the worker in one pass
+
+- **WHEN** an R=64 search round an origin with unloaded generated columns
+  runs from an idle, cold index (no cube built yet)
+- **THEN** the walk answers within `ROUTE_BOUND_MS` (400 ms) with a hit from
+  saved data, marked `"source": "saved"`; no fine-read task is posted for
+  the unloaded cells; no chunk is loaded; a never-generated column counts as
+  finished-empty, not pending
+
+#### Scenario: One batched fine task per shell for loaded chunks
+
+- **WHEN** a shell has several live fine cells in loaded chunks
+- **THEN** the shell posts at most one fine-read task, drained by the tick
+  under the shared per-tick budget; when the budget runs out mid-batch the
+  rest carries to the next tick and `fine_batch_carry` counts the carry-over
 
 #### Scenario: A hit in a loaded chunk is read live and not marked saved
 
