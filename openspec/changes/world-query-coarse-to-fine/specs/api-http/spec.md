@@ -96,8 +96,8 @@ without limit is removed.
 ### Requirement: The World Query Handler Waits for the Walk's Own Bounded Answer
 
 `POST /api/world_query` SHALL return the walk's own answer whenever the walk
-produces one inside its bound. A 503 is returned only when the walk produced
-no answer by the handler's deadline.
+produces one by the handler deadline (below). A 503 is returned only when the
+walk produced no answer by that deadline.
 
 - **One clock**: the walk's bound starts when the walk is issued (on the
   issuing server-thread task), not when the worker thread starts. The bound

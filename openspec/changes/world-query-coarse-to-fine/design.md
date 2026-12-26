@@ -730,6 +730,8 @@ append-only request map every tick
 
 ### 12d.2 Root cause B — the fine-read pace: reads per tick bounded by time, not by count 1
 
+> (superseded by §12f.2: one batched fine task per shell of up to 1024 fine cells, not one task per cell)
+
 `FineReadQueue.drain(budgetNs)` (`QueryEngine.java:159-171`) already
 drains until the 2 ms budget or an empty queue; the one-per-tick pace is
 not the drain's, it is the walk's: the worker posts one `FineTask`, parks,
@@ -1211,7 +1213,7 @@ batched live fine task per shell), plus the accounting settlement.
 
 ### 12f.1 Root cause A — the handler's deadline and the walk's bound are on two clocks
 
-The walk's bound clock is `w0 = System.nanoTime()` on the **worker**
+Before the fix, the walk's bound clock is `w0 = System.nanoTime()` on the **worker**
 (`QueryEngine.start`), and `CoarseQuery.run` takes `t0 = clock.nanoTime()` on
 the worker again. The handler's wait starts after the `server.execute` hop
 that issues the walk (`HttpApiServer.issueWorldQuery` awaits `issued` for the
@@ -1252,6 +1254,10 @@ policy: an unloaded chunk is never loaded to confirm a hit). A column with
 no saved data counts finished-empty. A cube whose columns are saved answers
 from the saved cell without waiting for a tick-budgeted build; the saved
 reads the walk issues are recorded in the ghost-load accounting and feed
+the column store through the existing ghost-read landing (the saved-read
+result is landed as the column's settled state, as the ghost load does
+today), so the index build may reuse them, but the walk's answer does not
+depend on the index build.
 the column store, so the index build may reuse them, but the walk's answer
 does not depend on the index build.
 
