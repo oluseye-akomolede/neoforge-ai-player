@@ -129,13 +129,17 @@ public final class CoarseQuery {
         }
 
         /**
-         * Batch form of {@link #isSaved}: fills {@code savedOut} (same length
-         * as the positions) and returns it. The default answers each position
-         * by {@link #isSaved}; an implementation that batches its reads
-         * overrides it to carry the source with the batch answer.
+         * Batch form of {@link #isSaved}: fills the first {@code savedOut.length}
+         * positions and returns it. The position arrays may be a larger buffer
+         * (the 8³ cell: 512 slots) with only the first {@code savedOut.length}
+         * entries in use, so the loop is bounded by {@code savedOut.length}, not
+         * by {@code xs.length}. The default answers each position by
+         * {@link #isSaved}; an implementation that batches its reads overrides
+         * it to carry the source with the batch answer.
          */
         default boolean[] isSavedBatch(int[] xs, int[] ys, int[] zs, boolean[] savedOut) {
-            for (int i = 0; i < xs.length; i++) savedOut[i] = isSaved(xs[i], ys[i], zs[i]);
+            int m = Math.min(savedOut.length, Math.min(xs.length, Math.min(ys.length, zs.length)));
+            for (int i = 0; i < m; i++) savedOut[i] = isSaved(xs[i], ys[i], zs[i]);
             return savedOut;
         }
     }

@@ -319,6 +319,53 @@ class WorldQueryRun9Test {
                 "the unloaded chunk stays unloaded");
     }
 
+    @Test
+    void a_saved_hit_in_a_partial_cell_is_still_marked_saved() {
+        // Review round-2 B2: on a partial 8³ cell the walk's fine task answers a
+        // 512-slot buffer while isSavedBatch is asked about the length-n view
+        // (n < 512). deferredFine.isSavedBatch dropped the marks when the
+        // lengths differed, so a saved hit in a partial cell came back
+        // fromSaved=false with no "source": "saved".
+        // Origin (0, 0) at R=64: the cell at (64, y0, 0) intersects the ring in
+        // x=64, z=0..7 only → n=8 (a partial cell). Chunk (4, 0) is unloaded and
+        // its saved section (y 64..79) is all stone → the hit is (64, 64, 0).
+        String stone = "minecraft:stone";
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.unloadedColumns.add(WorldQueryCoreTest.FakeWorld.columnKey(4, 0));
+        WorldQueryService.LoadedColumns loaded = (cx, cy, cz) -> new WorldQueryService.LoadedChunks() {
+            @Override public boolean columnLoaded(int col, int row) {
+                return !(cx * 4 + col == 4 && cz * 4 + row == 0);
+            }
+            @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int col, int row, int s) { return null; }
+            @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) { return null; }
+            @Override public int minSection() { return 4; }
+        };
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> CompletableFuture.completedFuture(Optional.of(
+                        WorldQueryGhostLoadTest.savedChunk(cx, cz, List.of(
+                                WorldQueryGhostLoadTest.section(4, new String[]{stone}, WorldQueryGhostLoadTest.allOf(0)))))),
+                SavedSections::parse);
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        WorldQueryStore store = svc.newStore("minecraft:overworld", loaded, cs, System::nanoTime);
+        svc.putStoreForTest("minecraft:overworld", store);
+        svc.putColumnStoreForTest("minecraft:overworld", cs);
+        CoarseQuery.FineMatch liveFine = (x, y, z, t) -> stone.equals(world.fineAt(x, y, z));
+        CoarseQuery.FineMatch fine = svc.fineFor(
+                (cx, cz) -> !world.unloadedColumns.contains(WorldQueryCoreTest.FakeWorld.columnKey(cx, cz)),
+                liveFine, "minecraft:overworld", new String[]{stone});
+        CoarseQuery.Answer saved = walkToAnswer(svc, store, fine, 64, new String[]{stone});
+        CoarseQuery.TargetResult tr = saved.targets().get(stone);
+        assertNotNull(tr.nearest(), "the saved stone is found in the partial cell");
+        assertEquals(64, tr.nearest().x(), "the saved hit is at x=64 (the ring border)");
+        assertTrue(tr.nearest().fromSaved(), "a saved hit in a partial cell is marked from saved data");
+        assertEquals("saved", WorldQueryJson.answer(saved).getAsJsonObject("targets")
+                        .getAsJsonObject(stone).getAsJsonObject("nearest").get("source").getAsString(),
+                "the partial-cell hit's nearest carries \"source\": \"saved\": " + WorldQueryJson.answer(saved));
+        assertTrue(world.unloadedColumns.contains(WorldQueryCoreTest.FakeWorld.columnKey(4, 0)),
+                "the unloaded chunk stays unloaded");
+    }
+
     /** Drive one real walk (deferred fine reads, the tick's drain) and return its answer. */
     private static CoarseQuery.Answer walkToAnswer(WorldQueryService svc, WorldQueryStore store,
                                                     CoarseQuery.FineMatch fine, int radius,

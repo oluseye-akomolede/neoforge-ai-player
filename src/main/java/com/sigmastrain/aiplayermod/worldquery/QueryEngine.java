@@ -625,9 +625,12 @@ public final class QueryEngine {
             public boolean[] isSavedBatch(int[] xs, int[] ys, int[] zs, boolean[] savedOut) {
                 // The batch just answered by isTargetBatch: carry its marks over
                 // (the walk calls isSavedBatch with the same arrays right after).
+                // For a partial 8³ cell the task answered a 512-slot buffer but
+                // savedOut is the length-n view (n < 512): copy the shared prefix.
                 boolean[] src = lastSaved;
-                if (src == null || src.length != savedOut.length) return savedOut;
-                System.arraycopy(src, 0, savedOut, 0, savedOut.length);
+                if (src == null) return savedOut;
+                int m = Math.min(src.length, savedOut.length);
+                System.arraycopy(src, 0, savedOut, 0, m);
                 return savedOut;
             }
         };
