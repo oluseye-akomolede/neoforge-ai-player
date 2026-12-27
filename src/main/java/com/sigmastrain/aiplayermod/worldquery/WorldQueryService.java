@@ -961,11 +961,11 @@ public final class WorldQueryService {
             feedLiveSection(cube, wx0, wy0, wz0, sy, cube.cy(), chunk, level.minSection());
             return true;
         }
-        return feedGhostOrUnknownSlot(cube, col, row, chunkX, chunkZ, wx0, wy0, wz0, colStore);
+        return feedGhostOrUnknownSlot(cube, col, row, sy, chunkX, chunkZ, wx0, wy0, wz0, colStore);
     }
 
     /** The unloaded-column half of a section slot: ghost feed, pending, or never-generated. */
-    private static boolean feedGhostOrUnknownSlot(CoarseCube cube, int col, int row,
+    private static boolean feedGhostOrUnknownSlot(CoarseCube cube, int col, int row, int sy,
                                                   int chunkX, int chunkZ, int wx0, int wy0, int wz0,
                                                   GhostSource.ColumnStore colStore) {
         if (colStore == null) {
@@ -975,13 +975,15 @@ public final class WorldQueryService {
         GhostSource.State st = colStore.state(chunkX, chunkZ);
         if (st.status() == GhostSource.Status.READY) {
             // Run 11: the column's read landed while this cube's build was
-            // mid-column (an earlier slot saw PENDING and marked the column
-            // unknown). This slot's section cannot be reconstructed now — its
-            // section was the one marked unknown — so leave the column
-            // unknown: the cube stays pending and is rebuilt whole from the
-            // now-READY column (a ghost feed here would clear the unknown
-            // flag with the saved data's bits missing).
-            if (cube.columnUnknown(row * CoarseCube.COLUMNS + col)) return false;
+            // mid-column (an earlier slot of THIS pass saw PENDING and marked
+            // the column unknown). This slot's section is not the slot 0 that
+            // was skipped, so leave the column unknown: the cube stays pending
+            // and is rebuilt whole from the now-READY column (a ghost feed here
+            // would clear the unknown flag with the saved data's bits missing).
+            // A slot 0 (sy == 0) of a column left unknown by an earlier pass IS
+            // fed whole here: the stepper is restarting the column from its
+            // first section.
+            if (sy > 0 && cube.columnUnknown(row * CoarseCube.COLUMNS + col)) return false;
             SavedSections.ParsedSection ps = null;
             if (st.sections() != null) {
                 for (SavedSections.ParsedSection s : st.sections()) {
@@ -1032,7 +1034,7 @@ public final class WorldQueryService {
             feedLiveSection(cube, wx0, wy0, wz0, sy, cube.cy(), view, col, row, view.minSection());
             return true;
         }
-        return feedGhostOrUnknownSlot(cube, col, row, chunkX, chunkZ, wx0, wy0, wz0, colStore);
+        return feedGhostOrUnknownSlot(cube, col, row, sy, chunkX, chunkZ, wx0, wy0, wz0, colStore);
     }
 
     /** Feed section {@code sy} of one loaded chunk column from the live chunk. */

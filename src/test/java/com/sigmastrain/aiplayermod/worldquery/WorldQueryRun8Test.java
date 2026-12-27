@@ -280,8 +280,16 @@ class WorldQueryRun8Test {
             Thread.onSpinWait(); Thread.yield();
         }
         assertFalse(walk.isRunning(), "the walk ended once its bound was spent (mutant boundMs 0: never ends)");
-        assertNull(walk.future().join().answer(),
-                "the live walk ended cut-off, not with the answer (mutant boundMs 0: answers the hit)");
+        // Run 11: a cut-off walk still carries its bounded answer body (the
+        // spec's "cut off, cutOff flag", 200 at the handler); what says the walk
+        // was cut off is the answer's cutOff flag, and the target is not built
+        // (!anyPending && !cutOff). A bound-0 walk (mutant) would answer
+        // first, cutOff false, built true.
+        QueryEngine.Outcome cutAnswer = walk.future().join();
+        assertTrue(cutAnswer.answer() != null && cutAnswer.answer().cutOff(),
+                "the live walk ended cut-off (cutOff flag), not with a complete answer (mutant boundMs 0: answers the hit)");
+        assertFalse(cutAnswer.answer().targets().values().stream().anyMatch(tr -> tr.built()),
+                "a cut-off walk's target is not built");
         assertFalse(walk.future().join().inProgress(), "a cut-off walk is not reported in-progress");
         for (int i = 0; i < 3; i++) svc.tickUnguarded(k -> true);
         assertEquals(0, svc.activeWalksForTest(), "the done walk left the active set");
