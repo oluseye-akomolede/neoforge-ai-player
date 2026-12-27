@@ -255,14 +255,23 @@ class WorldQueryRun11Test {
         int answered = 0;
         for (int i = 0; i < n; i++) {
             svc.clearForTest();
-            GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> saved(cx, cz, STONE),
-                    SavedSections::parse);
+            java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+            GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> {
+                reads.incrementAndGet();
+                return saved(cx, cz, STONE);
+            }, SavedSections::parse);
             WorldQueryStore store = svc.newStore(SW, NONE_LOADED, cs, System::nanoTime);
             svc.putStoreForTest(SW, store);
             svc.putColumnStoreForTest(SW, cs);
             startDriver(svc);
+            long t0 = System.nanoTime();
             WorldQueryRouteDriver.Result r = postSaved(svc, store, STONE);
+            long ms = (System.nanoTime() - t0) / 1_000_000L;
             stopDriver();
+            if (r.status != 200 || i < 3) {
+                System.out.println("RACELOOP i=" + i + " ms=" + ms + " reads=" + reads.get() + " status="
+                        + r.status + " body=" + r.body.substring(0, Math.min(400, r.body.length())));
+            }
             assertEquals(200, r.status, "iteration " + i + ": the walk's bounded Outcome is a 200, got "
                     + r.status + ": " + r.body);
             answered++;

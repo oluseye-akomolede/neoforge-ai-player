@@ -531,7 +531,11 @@ public final class WorldQueryStore {
             Key k = Key.of(dimension, cx, cy, cz);
             if (k.equals(inProgress)) return true;
             Mask m = masks.get(k);
-            return m != null && m.pending();
+            if (m != null && m.pending()) return true;
+            // Run 11 B1 (design §12f.2): an unloaded cube whose columns are saved
+            // and not yet read is pending too — the walk answers it from the
+            // saved cell on the worker, or waits for the saved columns to land.
+            return m == null && savedUnknown(k);
         }
 
         /** Run 9 §12e.1: pending AND something to wait on (queued, in progress, dirty rebuild, unknown read in flight). */

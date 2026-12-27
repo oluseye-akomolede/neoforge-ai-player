@@ -474,6 +474,7 @@ public final class QueryEngine {
                                                int startRadius, String[] targets, long boundMs,
                                                CoarseQuery.Ticker ticker, Walk walk, long startedNs) {
         String dimension = store.dimension();
+        final String dbgDim = dimension;
         CoarseQuery.Ticker clock = ticker != null ? ticker : System::nanoTime;
         // Run 9 §12e.1: the walk re-reads the store's published snapshot after
         // each waitForChange (a pending ring settles while the walk is inside
@@ -488,10 +489,18 @@ public final class QueryEngine {
         // Run 11 A: one cancel flag for the walk (the handler's walk.expire()
         // sets walk.cancelled), polled by the engine and the saved reader.
         java.util.function.BooleanSupplier cancel = () -> walk.cancelled;
+        final int[] dbg = DEBUG ? new int[6] : null; // 0 calls 1 cold 2 null 3 nonnull 4 savedUnknown 5 pending
         CoarseQuery.CubeProvider provider = (cx, cy, cz, ts) -> {
             WorldQueryStore.MaskSnapshot snap = snapRef.get();
             CoarseCube c = snap.cube(cx, cy, cz, ts);
             WorldQueryStore.Key key = WorldQueryStore.Key.of(dimension, cx, cy, cz);
+            if (dbg != null) {
+                dbg[0]++;
+                if (c == null) {
+                    dbg[2]++;
+                    if (snap.pending(cx, cy, cz, startRadius)) dbg[5]++;
+                } else dbg[3]++;
+            }
             if (c == null) {
                 // Run 11 B1 (§12f.2): a cold cube is answered from saved data
                 // on this (worker) thread when every column it spans is
@@ -526,11 +535,33 @@ public final class QueryEngine {
         long deadlineNs = boundMs > 0 ? startedNs + boundMs * 1_000_000L : Long.MAX_VALUE;
         CoarseQuery.SavedReader saved = colStore == null ? null
                 : new CoarseQuery.SavedReader(colStore, targets, store, clock, deadlineNs, cancel);
-        return CoarseQuery.run(originX, originZ, startRadius, targets, provider,
+        CoarseQuery.Answer answer = CoarseQuery.run(originX, originZ, startRadius, targets, provider,
                 deferredFine(fine, fineQueue, walk),
                 pendingProbe(store, reqs, targets, snapRef, clock, walk), boundMs,
                 clock, null, options, saved);
+        if (DEBUG) {
+            StringBuilder sb = new StringBuilder("WALKPROBE s=" + startRadius + " ms=" + answer.ms()
+                    + " pending=" + answer.pendingAny() + " cut=" + answer.cutOff() + " fineWaitMs="
+                    + walk.fineWaitNs / 1_000_000L);
+            for (CoarseQuery.TargetResult tr : answer.targets().values()) {
+                CoarseQuery.Hit h = tr.nearest();
+                sb.append(" | ").append(tr.target()).append(" hit=").append(h == null ? "null"
+                        : (h.x() + "," + h.y() + "," + h.z() + " s=" + h.shell() + " saved=" + h.fromSaved()))
+                        .append(" first=").append(tr.firstShell()).append(" shells=").append(tr.shells().size())
+                        .append(" built=").append(tr.built());
+                for (CoarseQuery.ShellHit sh : tr.shells()) {
+                    sb.append(" [r=").append(sh.radius()).append(" hit=").append(sh.nearest() != null)
+                            .append(" built=").append(sh.built()).append(" pend=").append(sh.pending())
+                            .append(" ms=").append(sh.ms()).append("]");
+                }
+            }
+            System.out.println(sb);
+        }
+        return answer;
     }
+
+    /** Temporary probe flag (run 11 diagnosis). */
+    private static final boolean DEBUG = Boolean.getBoolean("wq11.debug") || System.getenv("WQ11_DEBUG") != null;
 
     /** Whether any of the cube's 16 chunk columns is loaded (already-loaded lookup on the match). */
     private static boolean anyColumnLoaded(CoarseQuery.FineMatch fine, int cubeX, int cubeZ) {
