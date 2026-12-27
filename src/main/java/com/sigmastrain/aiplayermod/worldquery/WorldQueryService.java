@@ -974,6 +974,14 @@ public final class WorldQueryService {
         }
         GhostSource.State st = colStore.state(chunkX, chunkZ);
         if (st.status() == GhostSource.Status.READY) {
+            // Run 11: the column's read landed while this cube's build was
+            // mid-column (an earlier slot saw PENDING and marked the column
+            // unknown). This slot's section cannot be reconstructed now — its
+            // section was the one marked unknown — so leave the column
+            // unknown: the cube stays pending and is rebuilt whole from the
+            // now-READY column (a ghost feed here would clear the unknown
+            // flag with the saved data's bits missing).
+            if (cube.columnUnknown(row * CoarseCube.COLUMNS + col)) return false;
             SavedSections.ParsedSection ps = null;
             if (st.sections() != null) {
                 for (SavedSections.ParsedSection s : st.sections()) {
