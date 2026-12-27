@@ -207,8 +207,18 @@ class WorldQueryRun11Test {
         WorldQueryStore store = svc.newStore(SW, ALL_LOADED, cs, System::nanoTime);
         svc.putStoreForTest(SW, store);
         svc.putColumnStoreForTest(SW, cs);
-        // Settle the index first (on the server thread) so only the fine read happens.
-        for (int i = 0; i < 500 && store.hasPending(); i++) store.tickBuild(60);
+        // Settle the index first (on the server thread) so only the fine read
+        // happens: queue the whole R=64 ring and build it to completion before
+        // the walk starts (a cold ring cannot be built inside the 400 ms walk
+        // budget on a 50 ms tick cadence).
+        java.util.Map<WorldQueryStore.Key, String[]> ringQ = new java.util.LinkedHashMap<>();
+        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+            ringQ.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{oak});
+        }
+        ringQ.put(WorldQueryStore.Key.of(SW, 0, 1, 0), new String[]{oak});
+        store.applyQueueRequests(ringQ);
+        for (int i = 0; i < 5000 && (store.hasPending() || store.hasInProgress()); i++) store.tickBuild(60);
+        assertFalse(store.hasPending() || store.hasInProgress(), "the R=64 ring index settled before the walk");
         long before = svc.fineQueueForTest().drainedCount();
         startDriver(svc);
         CoarseQuery.FineMatch fine = svc.fineFor((cx, cz) -> true,
@@ -267,10 +277,13 @@ class WorldQueryRun11Test {
             long t0 = System.nanoTime();
             WorldQueryRouteDriver.Result r = postSaved(svc, store, STONE);
             long ms = (System.nanoTime() - t0) / 1_000_000L;
+            long qdAtAnswer = store.queueDepth();
+            int csPending = cs.pendingCount();
             stopDriver();
-            if (r.status != 200 || i < 3) {
+            if (r.status != 200 || i < 6) {
                 System.out.println("RACELOOP i=" + i + " ms=" + ms + " reads=" + reads.get() + " status="
-                        + r.status + " body=" + r.body.substring(0, Math.min(400, r.body.length())));
+                        + r.status + " qdAtAnswer=" + qdAtAnswer + " csPending=" + csPending + " body="
+                        + r.body.substring(0, Math.min(300, r.body.length())));
             }
             assertEquals(200, r.status, "iteration " + i + ": the walk's bounded Outcome is a 200, got "
                     + r.status + ": " + r.body);
