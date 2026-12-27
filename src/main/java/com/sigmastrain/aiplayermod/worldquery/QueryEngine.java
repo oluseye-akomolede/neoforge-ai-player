@@ -424,21 +424,17 @@ public final class QueryEngine {
         walk.startedNs = origin;
         WorldQueryStore.MaskSnapshot snap = store.maskSnapshot();
         long nowTick = store.nowTick();
-        final long boundOrigin = origin;
+        final long boundOrigin = startedNs;
         WORKERS.execute(() -> {
             walk.worker = Thread.currentThread();
             long w0 = System.nanoTime();
-            // The walk's bound checks read the walk clock (the test seam
-            // included): that clock must be on the bound's own origin
-            // (startedNs, stamped on the issuing thread), not on a test
-            // clock's arbitrary nanoTime base. An injected ticker is rebased
-            // so tick() - startedNs is the time spent since issue, exactly
-            // as System.nanoTime() - startedNs is for the production clock.
-            long base = w0 - boundOrigin;
-            CoarseQuery.Ticker walkTicker = ticker == null ? null : () -> ticker.nanoTime() - base;
             try {
+                // Run 11 A: the walk clock is the caller's (System.nanoTime in
+                // production); the bound origin is startedNs (stamped on the
+                // issuing thread, same clock) or, when none was given, the
+                // clock's first read at the walk's start.
                 CoarseQuery.Answer answer = walkSync(snap, store, nowTick, walk.reqs, fineQueue,
-                        fine, originX, originZ, startRadius, targets, boundMs, walkTicker, walk, origin);
+                        fine, originX, originZ, startRadius, targets, boundMs, ticker, walk, boundOrigin);
                 if (!walk.cancelled) {
                     long walkTime = System.nanoTime() - w0;
                     walk.finished = true;
@@ -541,11 +537,15 @@ public final class QueryEngine {
         // store to publish, re-checking the ring on the fresh snapshot. The
         // ring answers pending only when the bound ends while still pending
         // (or the caller cancelled).
-        CoarseQuery.Options options = new CoarseQuery.Options(startedNs, cancel);
+        // Run 11 A: the bound origin is startedNs (stamped on the issuing
+        // thread) when the route gave one; otherwise the walk's own clock at
+        // its issue (one read, shared with CoarseQuery and the saved reader
+        // so all three use the same t0).
+        long t0 = startedNs != 0L ? startedNs : clock.nanoTime();
+        CoarseQuery.Options options = new CoarseQuery.Options(t0, cancel);
         // Run 11 B1: the worker-side saved reader shares the walk's bound
-        // (startedNs + boundMs) and its cancel flag. The deadline is on the
-        // same clock as the walk's bound origin.
-        long deadlineNs = boundMs > 0 ? startedNs + boundMs * 1_000_000L : Long.MAX_VALUE;
+        // (t0 + boundMs) and its cancel flag.
+        long deadlineNs = boundMs > 0 ? t0 + boundMs * 1_000_000L : Long.MAX_VALUE;
         CoarseQuery.SavedReader saved = colStore == null ? null
                 : new CoarseQuery.SavedReader(colStore, targets, store, clock, deadlineNs, cancel);
         return CoarseQuery.run(originX, originZ, startRadius, targets, provider,

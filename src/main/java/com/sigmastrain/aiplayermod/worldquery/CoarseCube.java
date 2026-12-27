@@ -153,11 +153,7 @@ public final class CoarseCube {
             }
             if (!ghostColumn[ci]) {
                 ghostColumn[ci] = true;
-                // Run 11: a column whose earlier section saw the read still
-                // PENDING is half-fed (unknown); a later section seeing the
-                // read landed must NOT clear the unknown flag, or the cube
-                // settles with the pending sections' bits silently missing.
-                // The column stays unknown until the cube is rebuilt whole.
+                unknownColumn[ci] = false; // saved data answered this column
                 neverGenerated[ci] = false;
                 unreadable[ci] = false;
             }
