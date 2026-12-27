@@ -74,12 +74,26 @@ class WorldQueryRun11Test {
                 @Override public int minSection() { return 4; }
             };
 
-    /** Every chunk loaded. */
+    /**
+     * Every chunk loaded; chunk (0, 0), section 0 (world y 64..79) holds one
+     * oak at world (3, 70, 0) so the loaded cube's coarse mask has the cell bit
+     * (a loaded cube is indexed from the loaded view; the fine read is what
+     * confirms the cell).
+     */
     private static final WorldQueryService.LoadedColumns ALL_LOADED = (cx, cy, cz) ->
             new WorldQueryService.LoadedChunks() {
                 @Override public boolean columnLoaded(int col, int row) { return true; }
                 @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int col, int row, int s) { return null; }
-                @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) { return null; }
+                @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) {
+                    // chunk (0, 0), section index 0 (world y 64..79): x | z<<4 | y<<8 = 3 | 6<<8
+                    if (cx * 4 + col == 0 && cz * 4 + row == 0 && s == 0) {
+                        int[] codes = new int[4096];
+                        codes[3 | (6 << 8)] = 1;
+                        return new WorldQueryService.SectionData(
+                                new String[]{"", WorldQueryCoreTest.OAK}, codes, 1);
+                    }
+                    return null;
+                }
                 @Override public int minSection() { return 4; }
             };
 

@@ -2405,26 +2405,34 @@ public class HttpApiServer {
                                   net.minecraft.server.MinecraftServer server,
                                   Issued issued) throws IOException {
         var walk = issued.walk();
+        var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
         com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer answer = null;
         boolean expired = false;
         var hop = worldQueryServerExecutor(server);
         try {
-            var outcome = walk.future().get(WORLD_QUERY_CAP_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            // Run 11 A (design §12f.1, spec "The World Query Handler Waits
+            // for the Walk's Own Bounded Answer"): the handler waits until the
+            // walk's start (stamped on the issuing thread) + the route bound +
+            // the fixed grace for the walk's Outcome. One clock: the walk's
+            // own bound ends at start + bound, so the wait outlives it by the
+            // grace and the walk's bounded Outcome is read instead of a 503
+            // firing before the walk's bound has ended.
+            long deadlineNs = walk.startedNs()
+                    + (WORLD_QUERY_CAP_MS + com.sigmastrain.aiplayermod.worldquery.WorldQueryService.WALK_OUTCOME_GRACE_MS)
+                    * 1_000_000L;
+            long remainingNs = deadlineNs - System.nanoTime();
+            var outcome = remainingNs > 0L
+                    ? walk.future().get(remainingNs, java.util.concurrent.TimeUnit.NANOSECONDS)
+                    : walk.future().getNow(null);
             // Apply the walk's queue requests on the server thread: the
             // handler never mutates the store, so hop it to the server thread
             // as a tiny task and do not wait on it (fire-and-forget).
             if (hop != null) {
-                hop.execute(() -> com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
-                        .applyWalkRequests(issued.store(), walk));
+                hop.execute(() -> svc.applyWalkRequests(issued.store(), walk));
             }
-            if (outcome != null && outcome.answer() != null) {
-                // Run 9 §12e.5 (task 9.6): a route walk is accounted like a
-                // direct walk, minus the server-thread wait (the HTTP handler
-                // thread waited, not the server thread): elapsed 0, walkNs.
-                com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
-                        .recordSearchAccounting(0L, outcome.walkNs(), issued.store().queueDepth(),
-                                System.nanoTime());
-            }
+            // Run 11 §12f.3 (task 10.6): walk_ms is recorded once by the
+            // worker at completion (QueryEngine.start), whether the handler
+            // read the Outcome or not; the route records no second copy.
             answer = outcome == null ? null : outcome.answer();
         } catch (java.util.concurrent.TimeoutException te) {
             expired = true;
@@ -2434,7 +2442,12 @@ public class HttpApiServer {
             Thread.currentThread().interrupt();
             expired = true;
         }
+        // The deadline passed (or the wait was interrupted) without an
+        // Outcome. Expiry is evaluated once, at the handler deadline: a walk
+        // with no Outcome at that instant is counted once in walks_expired,
+        // even if its worker completes afterwards.
         if (expired || answer == null) {
+            if (!walk.future().isDone()) svc.recordWalkExpired(System.nanoTime());
             boolean inProgress = walk.expire();
             throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS, inProgress ? "in_progress" : "cut_off");
         }
@@ -2497,6 +2510,10 @@ public class HttpApiServer {
         final int fRadius = requestedRadius;
         final int fOx = ox, fOz = oz;
         final String[] fTargets = targets.toArray(new String[0]);
+        // Run 11 A (design §12f.1): the walk's bound origin is stamped here
+        // on the issuing (server) thread, before the hop's queue wait — the
+        // walk's bound and the handler's wait are on this one clock.
+        final long fStartedNs = System.nanoTime();
         var issued = new java.util.concurrent.CompletableFuture<Issued>();
         var hop = worldQueryServerExecutor(server);
         if (hop == null) {
@@ -2506,13 +2523,17 @@ public class HttpApiServer {
             try {
                 var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
                 var in = worldQueryInputs(level, fTargets);
-                issued.complete(issueWalkFor(svc, in.store(), in.fine(), fRadius, fOx, fOz, fTargets));
+                issued.complete(issueWalkFor(svc, in.store(), in.fine(), fRadius, fOx, fOz, fTargets, fStartedNs));
             } catch (Exception e) {
                 issued.complete(new Issued(null, null, false));
             }
         });
         try {
-            return issued.get(WORLD_QUERY_CAP_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            // The issue hop is bounded by the issue bound (the walk's origin
+            // already ticks), not by a fresh full cap.
+            long leftNs = fStartedNs + WORLD_QUERY_CAP_MS * 1_000_000L - System.nanoTime();
+            if (leftNs <= 0L) return new Issued(null, null, false);
+            return issued.get(leftNs, java.util.concurrent.TimeUnit.NANOSECONDS);
         } catch (Exception e) {
             return new Issued(null, null, false);
         }
@@ -2528,8 +2549,20 @@ public class HttpApiServer {
                         com.sigmastrain.aiplayermod.worldquery.WorldQueryStore store,
                         com.sigmastrain.aiplayermod.worldquery.CoarseQuery.FineMatch fine,
                         int radius, int ox, int oz, String[] targets) {
+        return issueWalkFor(svc, store, fine, radius, ox, oz, targets, System.nanoTime());
+    }
+
+    /**
+     * Run 11 A (design §12f.1, task 10.3): issue the walk with its bound
+     * origin already stamped on the issuing thread ({@code startedNs}) — the
+     * walk's bound and the handler's wait share that clock.
+     */
+    Issued issueWalkFor(com.sigmastrain.aiplayermod.worldquery.WorldQueryService svc,
+                        com.sigmastrain.aiplayermod.worldquery.WorldQueryStore store,
+                        com.sigmastrain.aiplayermod.worldquery.CoarseQuery.FineMatch fine,
+                        int radius, int ox, int oz, String[] targets, long startedNs) {
         var walk = svc.startStoreOffThread(store, fine, ox, oz, radius, targets,
-                com.sigmastrain.aiplayermod.worldquery.WorldQueryService.ROUTE_BOUND_MS, null);
+                com.sigmastrain.aiplayermod.worldquery.WorldQueryService.ROUTE_BOUND_MS, null, startedNs);
         return new Issued(walk, store, false);
     }
 

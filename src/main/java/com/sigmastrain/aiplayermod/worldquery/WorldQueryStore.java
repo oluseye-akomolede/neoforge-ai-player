@@ -677,6 +677,16 @@ public final class WorldQueryStore {
         publish();
     }
 
+    /**
+     * Run 11 B1 (design §12f.2): the column store behind this store's read
+     * state, for the off-thread walk's worker-side saved-data answers (null
+     * when none is wired).
+     */
+    public com.sigmastrain.aiplayermod.worldquery.GhostSource.ColumnStore readStateColumnStore() {
+        GhostSource rs = readState;
+        return rs == null ? null : rs.columnStoreForWalk();
+    }
+
     /** Called by the build before it first stores the cube (run 9 §12e.2): the shared per-tick budget check. */
     private volatile java.util.function.BooleanSupplier buildBudget = () -> true;
 
@@ -1034,6 +1044,13 @@ public final class WorldQueryStore {
          * world. Default null (no saved-data source: absent cubes are absent).
          */
         default java.util.Map<Long, com.sigmastrain.aiplayermod.worldquery.GhostSource.Status> columnStatuses() { return null; }
+        /**
+         * Run 11 B1 (design §12f.2): the column store behind this read state,
+         * so the off-thread walk can answer unloaded columns from saved data
+         * on the worker (cold cubes, saved cells). Null for sources without
+         * columns (the walk falls back to the store's pending path).
+         */
+        default com.sigmastrain.aiplayermod.worldquery.GhostSource.ColumnStore columnStoreForWalk() { return null; }
     }
 
     /**

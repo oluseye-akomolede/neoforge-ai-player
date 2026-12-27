@@ -152,6 +152,28 @@ public final class CoarseQuery {
         default int maxBatchCells() {
             return 1;
         }
+
+        /**
+         * Run 11 B1 (design §12f.2): whether this match knows which chunks
+         * are loaded (the production {@code fineFor} does; a bare test lambda
+         * does not). Only a match that knows may take the worker-side
+         * saved-cube path for a cold cube: taking it without knowing would
+         * answer a cold cube from the column store even when its chunks are
+         * loaded (a loaded chunk is read live, spec R-12f.4).
+         */
+        default boolean knowsLoadedChunks() {
+            return false;
+        }
+
+        /**
+         * The already-loaded view of the fine cell at (x, y, z): the chunk
+         * column {@code (x>>4, z>>4)}. May be called on the worker thread:
+         * the implementation must be a thread-safe already-loaded lookup
+         * (production: {@code ServerLevel.hasChunk}).
+         */
+        default boolean chunkLoaded(int chunkX, int chunkZ) {
+            return false;
+        }
     }
 
     /** Monotonic clock for the query's time bound; {@code nanoTime} when absent. */
@@ -599,7 +621,14 @@ public final class CoarseQuery {
                 // carried in the shell's unreadable count (whether the cube
                 // has loaded columns or not), alongside never_generated.
                 unreadableCubes += cube.unreadableCount();
-                if (cube.noneLoaded()) {
+                // Run 11 B1 (design §12f.2): a cube whose columns are all
+                // unloaded-but-saved (ghost columns, ghostCount > 0) is
+                // answered from saved data and SCANNED (its cells go to the
+                // saved reader / live fine match), never skipped as "unloaded
+                // unknown". Only a cube with no loaded and no ghost column
+                // (all never-generated / unreadable / never-fed) is the
+                // finished-empty or unloaded-unknown case below.
+                if (cube.noneLoaded() && cube.ghostCount() == 0) {
                     // A cube whose columns were never generated (no saved data)
                     // is finished-and-empty world: it does not hold the shell
                     // pending and is counted as never_generated, not unloaded

@@ -135,6 +135,14 @@ public final class QueryEngine {
      * the worker waiting for its answer.
      */
     public static final class FineTask {
+        /**
+         * Run 11 B2 (design §12f.2): one batched fine task carries at most this
+         * many fine cells (a fine cell is a candidate 8³ cell, up to 512
+         * positions); one fine task is one round-trip to the server thread and
+         * one drain unit on the tick.
+         */
+        public static final int MAX_BATCH_CELLS = 1024;
+
         final CoarseQuery.FineMatch fine;
         final int[] xs, ys, zs;
         final int target;
@@ -260,11 +268,24 @@ public final class QueryEngine {
     public static final class FineReadQueue {
         private final Queue<FineTask> tasks = new ConcurrentLinkedQueue<>();
         private final AtomicLong drained = new AtomicLong();
+        /**
+         * Run 11 B2 (design §12f.2 / task 10.5): the batches cut by the
+         * per-tick budget and carried to the next tick, counted once per cut
+         * (not per cell). The accounting line reports it as
+         * {@code fine_batch_carry}.
+         */
+        private final AtomicLong carry = new AtomicLong();
 
         void post(FineTask t) { tasks.add(t); }
 
         /** Number of tasks drained so far (test seam). */
         public long drainedCount() { return drained.get(); }
+
+        /** Batches cut by the per-tick budget and carried to the next tick (test seam). */
+        public long carryCount() { return carry.get(); }
+
+        /** Drain and return the carry count (per-window accounting). */
+        public long drainCarry() { return carry.getAndSet(0L); }
 
         /** Number of tasks still queued (test seam). */
         public int depth() { return tasks.size(); }
@@ -289,6 +310,10 @@ public final class QueryEngine {
                 // no walk starves: reads per tick are bounded by time, not a count.
                 boolean done = t.runBatch(deadline);
                 if (!done) {
+                    // Run 11 B2 (task 10.5): the budget cut this batch off
+                    // mid-batch — the remainder carries to the next tick from
+                    // the position reached, counted once per cut (not per cell).
+                    carry.incrementAndGet();
                     tasks.add(t);
                     break;
                 }
@@ -335,6 +360,13 @@ public final class QueryEngine {
         public long walkNsSoFar() { return walkNs.get(); }
 
         /**
+         * Run 11 A (design §12f.1): the walk's bound origin, stamped on the
+         * issuing thread when the walk is issued — the handler deadline and
+         * the walk's bound are on the same clock ({@code nanoTime}).
+         */
+        public long startedNs() { return startedNs; }
+
+        /**
          * Expire this walk at its caller's await: cancels any queued fine
          * task (no live read runs after the await), stops the worker, completes
          * the future exceptionally, and returns whether a fine read was still
@@ -373,20 +405,37 @@ public final class QueryEngine {
     public static Walk start(WorldQueryStore store, FineReadQueue fineQueue, CoarseQuery.FineMatch fine,
                              int originX, int originZ, int startRadius, String[] targets,
                              long boundMs, CoarseQuery.Ticker ticker) {
+        return start(store, fineQueue, fine, originX, originZ, startRadius, targets, boundMs, ticker, 0L);
+    }
+
+    /**
+     * Run 11 A (design §12f.1): the walk's bound origin is {@code startedNs}
+     * when given (stamped on the issuing thread before the server-thread hop
+     * that issues the walk), else the moment the walk is issued here. The
+     * walk's completion wall time is recorded exactly once, on the worker
+     * (`WorldQueryService.recordWalkAccounting`) — whether the caller reads
+     * the Outcome or not (design §12f.3).
+     */
+    public static Walk start(WorldQueryStore store, FineReadQueue fineQueue, CoarseQuery.FineMatch fine,
+                             int originX, int originZ, int startRadius, String[] targets,
+                             long boundMs, CoarseQuery.Ticker ticker, long startedNs) {
         Walk walk = new Walk(fineQueue, store);
+        long origin = startedNs != 0L ? startedNs : walk.startedNs;
+        walk.startedNs = origin;
         WorldQueryStore.MaskSnapshot snap = store.maskSnapshot();
         long nowTick = store.nowTick();
-        long startNs = walk.startedNs;
         WORKERS.execute(() -> {
             walk.worker = Thread.currentThread();
             long w0 = System.nanoTime();
             try {
                 CoarseQuery.Answer answer = walkSync(snap, store, nowTick, walk.reqs, fineQueue,
-                        fine, originX, originZ, startRadius, targets, boundMs, ticker, walk);
+                        fine, originX, originZ, startRadius, targets, boundMs, ticker, walk, origin);
                 if (!walk.cancelled) {
+                    long walkTime = System.nanoTime() - w0;
                     walk.finished = true;
+                    WorldQueryService.get().recordWalkAccounting(walkTime);
                     walk.future.complete(new Outcome(answer != null && !answer.cutOff() ? answer : null,
-                            walk.fineWaitNs, System.nanoTime() - w0, false));
+                            walk.fineWaitNs, walkTime, false));
                 }
             } catch (Throwable t) {
                 if (!walk.future.isDone()) walk.future.completeExceptionally(t);
@@ -423,7 +472,7 @@ public final class QueryEngine {
                                                long nowTick, Requests reqs, FineReadQueue fineQueue,
                                                CoarseQuery.FineMatch fine, int originX, int originZ,
                                                int startRadius, String[] targets, long boundMs,
-                                               CoarseQuery.Ticker ticker, Walk walk) {
+                                               CoarseQuery.Ticker ticker, Walk walk, long startedNs) {
         String dimension = store.dimension();
         CoarseQuery.Ticker clock = ticker != null ? ticker : System::nanoTime;
         // Run 9 §12e.1: the walk re-reads the store's published snapshot after
@@ -432,11 +481,30 @@ public final class QueryEngine {
         // snapshot captured at start.
         java.util.concurrent.atomic.AtomicReference<WorldQueryStore.MaskSnapshot> snapRef =
                 new java.util.concurrent.atomic.AtomicReference<>(snap0);
+        // Run 11 B1 (§12f.2): the walk answers unloaded columns' cells on the
+        // worker from the column store's saved data. The store's read state
+        // is the ColumnStore the route/build path registered.
+        GhostSource.ColumnStore colStore = store.readStateColumnStore();
+        // Run 11 A: one cancel flag for the walk (the handler's walk.expire()
+        // sets walk.cancelled), polled by the engine and the saved reader.
+        java.util.function.BooleanSupplier cancel = () -> walk.cancelled;
         CoarseQuery.CubeProvider provider = (cx, cy, cz, ts) -> {
             WorldQueryStore.MaskSnapshot snap = snapRef.get();
             CoarseCube c = snap.cube(cx, cy, cz, ts);
             WorldQueryStore.Key key = WorldQueryStore.Key.of(dimension, cx, cy, cz);
             if (c == null) {
+                // Run 11 B1 (§12f.2): a cold cube is answered from saved data
+                // on this (worker) thread when every column it spans is
+                // settled in the column store (READY saved sections, ABSENT
+                // never-generated, UNREADABLE): no tick-budgeted build is
+                // waited for. A cold cube with any PENDING column falls back
+                // to the store's pending path (request + wait inside the
+                // bound). Only a match that knows which chunks are loaded may
+                // take this path, and only when NONE of the cube's columns is
+                // loaded (a loaded chunk is read live, spec R-12f.4).
+                CoarseCube cold = fine.knowsLoadedChunks() && !anyColumnLoaded(fine, cx, cz)
+                        ? savedCubeOnWorker(colStore, cx, cy, cz, ts) : null;
+                if (cold != null) return cold;
                 postAndRecord(store, reqs, key, ts);
             } else {
                 // Reveal-while-stale: a cube past its re-verify stamp is
@@ -451,16 +519,108 @@ public final class QueryEngine {
         // store to publish, re-checking the ring on the fresh snapshot. The
         // ring answers pending only when the bound ends while still pending
         // (or the caller cancelled).
-        return runWalk(originX, originZ, startRadius, targets, provider, deferredFine(fine, fineQueue, walk),
-                pendingProbe(store, reqs, targets, snapRef, clock, walk), boundMs, clock, walk);
+        CoarseQuery.Options options = new CoarseQuery.Options(startedNs, cancel);
+        // Run 11 B1: the worker-side saved reader shares the walk's bound
+        // (startedNs + boundMs) and its cancel flag. The deadline is on the
+        // same clock as the walk's bound origin.
+        long deadlineNs = boundMs > 0 ? startedNs + boundMs * 1_000_000L : Long.MAX_VALUE;
+        CoarseQuery.SavedReader saved = colStore == null ? null
+                : new CoarseQuery.SavedReader(colStore, targets, store, clock, deadlineNs, cancel);
+        return CoarseQuery.run(originX, originZ, startRadius, targets, provider,
+                deferredFine(fine, fineQueue, walk),
+                pendingProbe(store, reqs, targets, snapRef, clock, walk), boundMs,
+                clock, null, options, saved);
     }
 
-    private static CoarseQuery.Answer runWalk(int originX, int originZ, int startRadius, String[] targets,
-                                              CoarseQuery.CubeProvider provider, CoarseQuery.FineMatch deferred,
-                                              CoarseQuery.PendingProbe pending, long boundMs,
-                                              CoarseQuery.Ticker clock, Walk walk) {
-        return CoarseQuery.run(originX, originZ, startRadius, targets, provider, deferred, pending, boundMs,
-                clock, null);
+    /** Whether any of the cube's 16 chunk columns is loaded (already-loaded lookup on the match). */
+    private static boolean anyColumnLoaded(CoarseQuery.FineMatch fine, int cubeX, int cubeZ) {
+        int baseX = cubeX * 4, baseZ = cubeZ * 4;
+        for (int col = 0; col < 4; col++) {
+            for (int row = 0; row < 4; row++) {
+                if (fine.chunkLoaded(baseX + col, baseZ + row)) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Run 11 B1 (design §12f.2): build the cube at (cx, cy, cz) on this
+     * (worker) thread from the column store's saved data — no tick-budgeted
+     * build waited for, no chunk loaded. Every column the cube spans is read
+     * through the same ghost decision as the builder ({@link
+     * WorldQueryService#feedGhostOrUnknownSlot} is the live builder's; here
+     * only its settled branches apply):
+     * <ul>
+     *   <li>READY: the column's saved sections become ghost hint bits
+     *       ({@code feedGhostSection}); a saved block at a cell the mask
+     *       holds is confirmed by {@link CoarseQuery.SavedCells} on this
+     *       thread (never a live read).</li>
+     *   <li>ABSENT: the column is never-generated (finished-and-empty);</li>
+     *   <li>UNREADABLE: settled unreadable (finished, counted per shell);</li>
+     *   <li>PENDING: the saved read is not known yet — the cube is NOT
+     *       answered here (returns null; the store's pending path requests
+     *       and waits inside the walk's bound).</li>
+     * </ul>
+     * A cube whose columns are all never-generated returns the never-generated
+     * cube (none loaded, finished-and-empty). Returns null when any column is
+     * PENDING.
+     *
+     * <p>A column never requested is PENDING: it is requested here first (the
+     * read runs off the server thread, on the IO worker). When the read has
+     * already landed synchronously (a completed future) the state is settled
+     * by the time it is re-read; an asynchronous read leaves the cube to the
+     * store's pending path.
+     */
+    static CoarseCube savedCubeOnWorker(GhostSource.ColumnStore colStore, int cx, int cy, int cz,
+                                        String[] targets) {
+        if (colStore == null) return null;
+        for (int row = 0; row < CoarseCube.COLUMNS; row++) {
+            for (int col = 0; col < CoarseCube.COLUMNS; col++) {
+                int chunkX = cx * 4 + col;
+                int chunkZ = cz * 4 + row;
+                GhostSource.State st = colStore.state(chunkX, chunkZ);
+                if (st != null && st.status() == GhostSource.Status.PENDING) {
+                    colStore.request(chunkX, chunkZ, targets);
+                }
+            }
+        }
+        CoarseCube cube = CoarseCube.create(cx, cy, cz, targets);
+        int cubeY0 = cy * com.sigmastrain.aiplayermod.worldquery.ShellGeometry.CUBE;
+        for (int row = 0; row < CoarseCube.COLUMNS; row++) {
+            for (int col = 0; col < CoarseCube.COLUMNS; col++) {
+                int chunkX = cx * 4 + col;
+                int chunkZ = cz * 4 + row;
+                int wx0 = chunkX * 16;
+                int wz0 = chunkZ * 16;
+                int ci = row * CoarseCube.COLUMNS + col;
+                GhostSource.State st = colStore.state(chunkX, chunkZ);
+                if (st == null || st.status() == GhostSource.Status.PENDING) {
+                    // Not settled: leave the cube to the store's pending path.
+                    return null;
+                }
+                if (st.status() == GhostSource.Status.READY) {
+                    for (int sy = 0; sy < 4; sy++) {
+                        int wy0 = cubeY0 + sy * 16;
+                        SavedSections.ParsedSection ps = null;
+                        if (st.sections() != null) {
+                            for (SavedSections.ParsedSection s : st.sections()) {
+                                if (s != null && s.y() == (wy0 >> 4)) { ps = s; break; }
+                            }
+                        }
+                        if (ps == null) {
+                            cube.feedGhostSection(wx0, wy0, wz0, null, null);
+                        } else {
+                            cube.feedGhostSection(wx0, wy0, wz0, ps.labels(), ps.codes());
+                        }
+                    }
+                } else if (st.status() == GhostSource.Status.ABSENT) {
+                    cube.markNeverGenerated(ci, wx0, wz0);
+                } else {
+                    cube.markUnreadableColumn(ci, wx0, wz0);
+                }
+            }
+        }
+        return cube;
     }
 
     private static CoarseQuery.PendingProbe pendingProbe(WorldQueryStore store, Requests reqs, String[] targets,
@@ -589,6 +749,21 @@ public final class QueryEngine {
             public boolean isTarget(int x, int y, int z, int t) {
                 return isTargetBatch(new int[]{x}, new int[]{y}, new int[]{z}, t)[0];
             }
+
+            /**
+             * Run 11 B2 (design §12f.2, task 10.5): all of a shell's live
+             * fine cells go in ONE batched fine task capped at
+             * {@link FineTask#MAX_BATCH_CELLS} fine cells (the CoarseQuery
+             * scan groups the candidate cells by this cap).
+             */
+            @Override
+            public int maxBatchCells() { return FineTask.MAX_BATCH_CELLS; }
+
+            @Override
+            public boolean knowsLoadedChunks() { return fine.knowsLoadedChunks(); }
+
+            @Override
+            public boolean chunkLoaded(int chunkX, int chunkZ) { return fine.chunkLoaded(chunkX, chunkZ); }
 
             @Override
             public boolean[] isTargetBatch(int[] xs, int[] ys, int[] zs, int targetIndex) {

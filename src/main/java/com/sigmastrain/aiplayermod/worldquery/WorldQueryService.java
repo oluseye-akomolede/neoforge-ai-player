@@ -174,6 +174,15 @@ public final class WorldQueryService {
     private int accFirstBuilt;
     private int accPriorityBuilds;
     private int accUnreadable;
+    // Run 11 (design §12f.3, §12f.2; tasks 10.5, 10.6): walks expired at the
+    // handler deadline (once per walk, evaluated once at the deadline) and
+    // fine batches cut by the per-tick budget and carried to the next tick
+    // (once per batch per cut, not per cell).
+    private int accWalksExpired;
+    private int accFineBatchCarry;
+    // Guard for the worker-side walk completion record (workers and the tick
+    // thread both record into the same 5 s window).
+    private final Object accLock = new Object();
 
     /** One accounting line's numbers; the sink is the logger in production and a test recorder in tests. */
     static final class Accounting {
@@ -199,6 +208,9 @@ public final class WorldQueryService {
         int priorityBuilds;
         int columnReadErrors;
         int unreadable;
+        // Run 11 (design §12f.3, §12f.2; tasks 10.5, 10.6).
+        int walksExpired;
+        int fineBatchCarry;
     }
 
     private final java.util.List<Accounting> accountingLog = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -278,10 +290,56 @@ public final class WorldQueryService {
      * walk no longer runs on the server thread).
      */
     public void recordSearchAccounting(long elapsedNs, long walkNs, int pending, long nowNs) {
-        accumulateAccounting(elapsedNs, 0, 0);
-        if (elapsedNs > 0) accQueryNs += elapsedNs;
-        if (walkNs > 0) accWalkNs += walkNs;
-        flushAccounting(pending, nowNs);
+        synchronized (accLock) {
+            accumulateAccounting(elapsedNs, 0, 0);
+            if (elapsedNs > 0) accQueryNs += elapsedNs;
+            if (walkNs > 0) accWalkNs += walkNs;
+            lastPending = pending;
+            flushAccounting(pending, nowNs);
+        }
+    }
+
+    /**
+     * Run 11 (design §12f.3, task 10.6): record one walk's wall time at its
+     * worker's completion — exactly once per walk, whether the handler read
+     * the Outcome or not. A walk that completed after the handler deadline
+     * was already counted in {@code walks_expired}; it is counted in both
+     * fields, once each.
+     */
+    public void recordWalkAccounting(long walkNs) {
+        if (walkNs <= 0) return;
+        synchronized (accLock) {
+            accWalkNs += walkNs;
+            // A walk completion does not make a tick active by itself (the
+            // walk is off the server thread); the line flushes on the window
+            // boundary like any other record.
+            maybeFlush(System.nanoTime());
+        }
+    }
+
+    /** Last pending value seen by a tick/search accounting flush (reported on a walk-only flush). */
+    private volatile int lastPending;
+
+    /**
+     * Run 11 (design §12f.3, task 10.6): count one walk that had no Outcome
+     * at the handler deadline. Called once per expired walk, at the deadline
+     * (expiry is evaluated once, at the deadline).
+     */
+    public void recordWalkExpired(long nowNs) {
+        synchronized (accLock) {
+            accWalksExpired++;
+            maybeFlush(nowNs);
+        }
+    }
+
+    /** Flush the window if the interval elapsed (the line is emitted only with active ticks). */
+    private void maybeFlush(long nowNs) {
+        if (nowNs - accWindowStart >= ACCOUNTING_INTERVAL_NS) flushAccounting(lastPending, nowNs);
+    }
+
+    /** Run 11 B2 (task 10.5): the fine-read queue's carry counter for the current window. */
+    private int fineBatchCarryTotal() {
+        return (int) fineQueue.carryCount();
     }
 
     private void accumulateAccounting(long elapsedNs, int cubesBuiltDelta, int columnsReadDelta) {
@@ -318,13 +376,16 @@ public final class WorldQueryService {
                 a.priorityBuilds = drainPriorityBuildTotal();
                 a.columnReadErrors = columnReadErrorTotal();
                 a.unreadable = unreadableColumnTotal();
+                a.walksExpired = accWalksExpired;
+                a.fineBatchCarry = fineBatchCarryTotal();
                 accountingLog.add(a);
-                LOGGER.info("world_query tick accounting: active_ticks={} avg_ms={} max_ms={} drain_ms={} build_ms={} live_ms={} query_ms={} walk_ms={} other_ms={} cubes_built={} columns_read={} pending={} pending_unknown={} ghost_in_flight={} cubes_requeued={} cubes_first_built={} priority_builds={} column_read_errors={} unreadable={}",
+                LOGGER.info("world_query tick accounting: active_ticks={} avg_ms={} max_ms={} drain_ms={} build_ms={} live_ms={} query_ms={} walk_ms={} other_ms={} cubes_built={} columns_read={} pending={} pending_unknown={} ghost_in_flight={} cubes_requeued={} cubes_first_built={} priority_builds={} column_read_errors={} unreadable={} walks_expired={} fine_batch_carry={}",
                         a.activeTicks, a.avgNs / 1_000_000.0, a.maxNs / 1_000_000.0,
                         a.drainNs / 1_000_000.0, a.buildNs / 1_000_000.0, a.liveNs / 1_000_000.0,
                         a.queryNs / 1_000_000.0, a.walkNs / 1_000_000.0, a.otherNs / 1_000_000.0,
                         a.cubesBuilt, a.columnsRead, a.pending, a.pendingUnknown, a.ghostInFlight,
-                        a.cubesRequeued, a.cubesFirstBuilt, a.priorityBuilds, a.columnReadErrors, a.unreadable);
+                        a.cubesRequeued, a.cubesFirstBuilt, a.priorityBuilds, a.columnReadErrors, a.unreadable,
+                        a.walksExpired, a.fineBatchCarry);
                 if (accountingLog.size() > 64) accountingLog.remove(0);
             }
             accWindowStart = nowNs;
@@ -339,6 +400,10 @@ public final class WorldQueryService {
             accQueryNs = 0;
             accWalkNs = 0;
             accOtherNs = 0;
+            accWalksExpired = 0;
+            // fine_batch_carry drains the queue's cumulative counter once per
+            // window flush so each cut is counted in exactly one line.
+            fineQueue.drainCarry();
         }
     }
 
@@ -1320,6 +1385,8 @@ public final class WorldQueryService {
         accQueryNs = 0;
         accWalkNs = 0;
         accOtherNs = 0;
+        accWalksExpired = 0;
+        fineQueue.drainCarry();
         liveColumnsRead.set(0);
         liveColumnsReadNs.set(0);
         accountingLog.clear();
@@ -1475,6 +1542,17 @@ public final class WorldQueryService {
     public static final long ROUTE_BOUND_MS = 400;
 
     /**
+     * Run 11 A (design §12f.1, task 10.3; pinned in the api-http spec): the
+     * route handler waits for the walk's own bounded Outcome until
+     * {@code walk.startedNs + WORLD_QUERY_CAP_MS + WALK_OUTCOME_GRACE_MS}. The
+     * grace is a fixed 50 ms on top of the single configured timeout, not a
+     * second configurable timeout: the walk's bound and the handler's wait
+     * start on the same clock ({@code walk.startedNs}), and the grace is the
+     * time for the worker to hand its Outcome over after its bound ends.
+     */
+    public static final long WALK_OUTCOME_GRACE_MS = 50;
+
+    /**
      * Resolve the time bound for a query path: the route path (HTTP) uses
      * {@link #ROUTE_BOUND_MS} (400 ms); the behaviour direct path uses
      * {@link #DIRECT_BOUND_MS} (50 ms). An explicit positive bound is honoured
@@ -1574,6 +1652,18 @@ public final class WorldQueryService {
     public QueryEngine.Walk startStoreOffThread(WorldQueryStore store, CoarseQuery.FineMatch fine,
                                          int originX, int originZ, int radius, String[] targets,
                                          long boundMs, CoarseQuery.Ticker ticker) {
+        return startStoreOffThread(store, fine, originX, originZ, radius, targets, boundMs, ticker, 0L);
+    }
+
+    /**
+     * Run 11 A (design §12f.1, task 10.3): {@code startedNs} is the walk's
+     * bound origin, stamped on the issuing thread before the server-thread
+     * hop (0 = stamp now, the moment the walk is issued here), so the walk's
+     * bound and the handler's wait are on the same clock.
+     */
+    public QueryEngine.Walk startStoreOffThread(WorldQueryStore store, CoarseQuery.FineMatch fine,
+                                         int originX, int originZ, int radius, String[] targets,
+                                         long boundMs, CoarseQuery.Ticker ticker, long startedNs) {
         // Run 8 §12d.2 (task 8.7): the walk carries its caller's bound, not 0.
         // A bound-0 walk never ended (run-8 churn: an alive walk re-applied
         // its request map forever). The caller passes its configured await:
@@ -1582,7 +1672,7 @@ public final class WorldQueryService {
         // activeWalks (it is no longer running) and applies no more requests.
         long walkBoundMs = boundMs > 0 ? boundMs : ROUTE_BOUND_MS;
         QueryEngine.Walk walk = QueryEngine.start(store, fineQueue, fine, originX, originZ, radius, targets,
-                walkBoundMs, ticker);
+                walkBoundMs, ticker, startedNs);
         activeWalks.put(walk, store);
         return walk;
     }
@@ -1625,7 +1715,9 @@ public final class WorldQueryService {
                 if (!walk.future().isCompletedExceptionally()) {
                     QueryEngine.Outcome out = walk.future().getNow(null);
                     answer = out == null ? null : out.answer();
-                    WorldQueryService.get().recordSearchAccounting(0L, out == null ? 0L : out.walkNs(),
+                    // Run 11 §12f.3: walk_ms is recorded once by the worker at
+                    // completion (QueryEngine.start), so it is not repeated here.
+                    WorldQueryService.get().recordSearchAccounting(0L, 0L,
                             store.queueDepth(), System.nanoTime());
                 }
             }
@@ -1688,6 +1780,19 @@ public final class WorldQueryService {
                 // loaded (a loaded chunk is read live).
                 return !chunkLoaded.test(x >> 4, z >> 4);
             }
+
+            @Override
+            public boolean knowsLoadedChunks() {
+                return true;
+            }
+
+            @Override
+            public boolean chunkLoaded(int chunkX, int chunkZ) {
+                // Already-loaded lookup only (hasChunk); a cold cube whose
+                // columns are loaded is built by the store's tick path, never
+                // answered from saved data (spec R-12f.4).
+                return chunkLoaded.test(chunkX, chunkZ);
+            }
         };
     }
 
@@ -1740,8 +1845,9 @@ public final class WorldQueryService {
             return out;
         } finally {
             lastQueryInProgress = out != null && out.answer() == null && out.inProgress();
-            recordSearchAccounting(System.nanoTime() - waitStart,
-                    out == null ? 0L : out.walkNs(), store.queueDepth(), System.nanoTime());
+            // Run 11 §12f.3: the worker records walk_ms once at completion; the
+            // caller's server-thread wait is query_ms only.
+            recordSearchAccounting(System.nanoTime() - waitStart, 0L, store.queueDepth(), System.nanoTime());
         }
     }
 

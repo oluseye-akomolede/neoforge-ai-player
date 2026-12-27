@@ -376,6 +376,10 @@ final class GhostSource {
             return out;
         }
 
+        /** Run 11 B1 (design §12f.2): the walk's worker-side saved-data source. */
+        @Override
+        public ColumnStore columnStoreForWalk() { return this; }
+
         /** Completion of one saved-data read (worker thread): the read is no longer in flight. */
         private void land(long k, AtomicColumn col, Optional<CompoundTag> opt, Throwable err, String[] targets) {
             State s;
