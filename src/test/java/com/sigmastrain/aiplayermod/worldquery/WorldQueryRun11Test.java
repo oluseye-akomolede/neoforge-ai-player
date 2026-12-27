@@ -244,6 +244,66 @@ class WorldQueryRun11Test {
                 + drained);
     }
 
+    /**
+     * Run 11 B2 (design §12f.2, task 10.5): a shell with more than one live
+     * candidate cell posts ONE batched fine task for all of its cells (a
+     * per-cell batch would post one task per cell; MAX_BATCH_CELLS 1024 holds
+     * every candidate cell of one shell in a single task).
+     */
+    @Test
+    void a_shell_with_two_live_candidate_cells_posts_one_batched_fine_task() throws Exception {
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        String oak = WorldQueryCoreTest.OAK;
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(3, 70, 0, oak);
+        world.put(10, 70, 0, oak);
+        // Same loaded view as ALL_LOADED, with the second oak in the 8³ cell
+        // at x 8..15 of the same cube (0, 1, 0): two live candidate cells in
+        // one R=64 shell.
+        WorldQueryService.LoadedColumns twoCells = (cx, cy, cz) ->
+                new WorldQueryService.LoadedChunks() {
+                    @Override public boolean columnLoaded(int col, int row) { return true; }
+                    @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int col, int row, int s) { return null; }
+                    @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) {
+                        if (cx * 4 + col == 0 && cz * 4 + row == 0 && s == 0) {
+                            int[] codes = new int[4096];
+                            codes[3 | (6 << 8)] = 1;
+                            codes[10 | (6 << 8)] = 1;
+                            return new WorldQueryService.SectionData(
+                                    new String[]{"", oak}, codes, 2);
+                        }
+                        return null;
+                    }
+                    @Override public int minSection() { return 4; }
+                };
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> CompletableFuture.completedFuture(Optional.empty()), SavedSections::parse);
+        WorldQueryStore store = svc.newStore(SW, twoCells, cs, System::nanoTime);
+        svc.putStoreForTest(SW, store);
+        svc.putColumnStoreForTest(SW, cs);
+        java.util.Map<WorldQueryStore.Key, String[]> ringQ = new java.util.LinkedHashMap<>();
+        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+            ringQ.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{oak});
+        }
+        ringQ.put(WorldQueryStore.Key.of(SW, 0, 1, 0), new String[]{oak});
+        store.applyQueueRequests(ringQ);
+        for (int i = 0; i < 5000 && (store.hasPending() || store.hasInProgress()); i++) store.tickBuild(60);
+        assertFalse(store.hasPending() || store.hasInProgress(), "the R=64 ring index settled before the walk");
+        long before = svc.fineQueueForTest().drainedCount();
+        startDriver(svc);
+        CoarseQuery.FineMatch fine = svc.fineFor((cx, cz) -> true,
+                (x, y, z, t) -> oak.equals(world.fineAt(x, y, z)), SW, new String[]{oak});
+        WorldQueryRouteDriver.Result r = WorldQueryRouteDriver.post(serverThread, store, fine, body(64, oak));
+        assertEquals(200, r.status, "loaded hits answer 200: " + r.body);
+        JsonObject nearest = json(r).getAsJsonObject("targets").getAsJsonObject(oak)
+                .getAsJsonObject("nearest");
+        assertNotNull(nearest, "the nearest loaded oak is found: " + r.body);
+        assertEquals(3, nearest.get("x").getAsInt(), "nearest is the inner cell's oak: " + r.body);
+        long drained = svc.fineQueueForTest().drainedCount() - before;
+        assertEquals(1, drained, "the shell's two live candidate cells go in ONE batched fine task");
+    }
+
     // ── (4) absent target over saved columns: 200 pending or empty ─────────────
 
     @Test
