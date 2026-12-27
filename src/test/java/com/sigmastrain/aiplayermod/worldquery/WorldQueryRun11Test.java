@@ -256,7 +256,13 @@ class WorldQueryRun11Test {
         svc.clearForTest();
         String oak = WorldQueryCoreTest.OAK;
         WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
-        world.put(3, 70, 0, oak);
+        // Cell 0 (x 0..7, z 0..7) holds the nearest oak at (7,70,7), d² = 98.
+        // Cell 1 (x 8..15, z 0..7) also holds an oak at (10,70,0), d² = 100:
+        // its cell lower bound (64) is inside cell 0's hit distance, so the
+        // scan may not stop after cell 0 and must read BOTH candidate cells.
+        // With one batched fine task both cells are one round-trip (drained
+        // 1); with a per-cell cap the walk posts two (drained 2).
+        world.put(7, 70, 7, oak);
         world.put(10, 70, 0, oak);
         // Same loaded view as ALL_LOADED, with the second oak in the 8³ cell
         // at x 8..15 of the same cube (0, 1, 0): two live candidate cells in
@@ -268,8 +274,8 @@ class WorldQueryRun11Test {
                     @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) {
                         if (cx * 4 + col == 0 && cz * 4 + row == 0 && s == 0) {
                             int[] codes = new int[4096];
-                            codes[3 | (6 << 8)] = 1;
-                            codes[10 | (6 << 8)] = 1;
+                            codes[7 | (7 << 4) | (6 << 8)] = 1;   // (7, 70, 7), cell 0
+                            codes[10 | (0 << 4) | (6 << 8)] = 1;   // (10, 70, 0), cell 1
                             return new WorldQueryService.SectionData(
                                     new String[]{"", oak}, codes, 2);
                         }
@@ -299,7 +305,9 @@ class WorldQueryRun11Test {
         JsonObject nearest = json(r).getAsJsonObject("targets").getAsJsonObject(oak)
                 .getAsJsonObject("nearest");
         assertNotNull(nearest, "the nearest loaded oak is found: " + r.body);
-        assertEquals(3, nearest.get("x").getAsInt(), "nearest is the inner cell's oak: " + r.body);
+        assertEquals(7, nearest.get("x").getAsInt(), "nearest is cell 0's oak: " + r.body);
+        assertEquals(70, nearest.get("y").getAsInt(), "nearest is cell 0's oak: " + r.body);
+        assertEquals(7, nearest.get("z").getAsInt(), "nearest is cell 0's oak: " + r.body);
         long drained = svc.fineQueueForTest().drainedCount() - before;
         assertEquals(1, drained, "the shell's two live candidate cells go in ONE batched fine task");
     }
