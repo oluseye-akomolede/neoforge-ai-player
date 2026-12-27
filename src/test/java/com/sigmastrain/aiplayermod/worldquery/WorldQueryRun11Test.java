@@ -11,7 +11,10 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -677,6 +680,78 @@ class WorldQueryRun11Test {
         WorldQueryService.Accounting a2 = svc.accountingLines().get(svc.accountingLines().size() - 1);
         assertEquals(0, a2.walksExpired, "an answered walk is never counted in walks_expired");
         assertTrue(a2.walkNs > 0, "an answered walk is counted in walk_ms by its worker");
+    }
+
+    // ── (7) a cancelled walk stops at its own coarse check ───────────────────
+
+    /**
+     * Run 11 task 10.3: expiry stops the walk — {@code CoarseQuery.run} checks
+     * cancellation next to its bound checks, so a walk cancelled part-way
+     * returns at once as cut off. This test calls {@code CoarseQuery.run}
+     * directly (no QueryEngine ringPending/deferredFine check between it and
+     * the walk) with an unbounded walk (boundMs 0, fake clock frozen at 0) and
+     * no pending probe: the ONLY thing that can end it is CoarseQuery's own
+     * cancel check. The ghost cube has one candidate cell (0,0,0) in saved
+     * column (0,0) whose read never lands, so the walk sits in SavedReader's
+     * pending wait; the cancel flips ~150 ms later. With the check present the
+     * walk ends within a few 25 ms slices and answers cutOff; with every
+     * cancel check removed it waits forever (future.get times out).
+     */
+    @Test
+    void a_cancelled_walk_stops_at_its_coarse_check_without_its_own_bound_firing() throws Exception {
+        String oak = WorldQueryCoreTest.OAK;
+        String[] ts = {STONE, oak};
+        CoarseCube cube = CoarseCube.create(0, 1, 0, ts);
+        cube.feedGhostSection(0, 64, 0, new String[]{"", oak}, WorldQueryGhostLoadTest.allOf(1));
+        for (int col = 0; col < 4; col++)
+            for (int row = 0; row < 4; row++)
+                if (!(col == 0 && row == 0))
+                    for (int sy = 0; sy < 4; sy++)
+                        cube.feedSection(col * 16, 64 + sy * 16, row * 16, null, null, true);
+        cube.cachedBytesAll();
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> new CompletableFuture<>(), SavedSections::parse);
+        cs.request(0, 0, ts); // column (0,0) is PENDING with a read that never lands
+        WorldQueryStore store = new WorldQueryStore(SW, c -> { }, new AtomicLong()::get);
+        CoarseQuery.Ticker clock = () -> 0L;
+        AtomicBoolean cancel = new AtomicBoolean(false);
+        CoarseQuery.SavedReader saved = new CoarseQuery.SavedReader(
+                cs, ts, store, clock, Long.MAX_VALUE, cancel::get);
+        CoarseQuery.CubeProvider provider = (cx, cy, cz, t) ->
+                (cx == 0 && cy == 1 && cz == 0) ? cube : CoarseCube.create(cx, cy, cz, t);
+        CoarseQuery.FineMatch fine = (x, y, z, t) -> false;
+        CoarseQuery.PendingProbe pending = (cx, cy, cz, s) -> false;
+        ExecutorService walkPool = Executors.newSingleThreadExecutor(r -> {
+            Thread th = new Thread(r, "run11-cancel-walk");
+            th.setDaemon(true);
+            return th;
+        });
+        ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread th = new Thread(r, "run11-cancel-timer");
+            th.setDaemon(true);
+            return th;
+        });
+        try {
+            java.util.concurrent.Future<CoarseQuery.Answer> f = walkPool.submit(() -> CoarseQuery.run(
+                    0, 0, 32, ts, provider, fine, pending, 0L, clock, null,
+                    CoarseQuery.Options.at(1L, cancel::get), saved));
+            timer.schedule(() -> cancel.set(true), 150, TimeUnit.MILLISECONDS);
+            long t0 = System.nanoTime();
+            CoarseQuery.Answer a;
+            try {
+                a = f.get(3, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.TimeoutException te) {
+                f.cancel(true);
+                throw new AssertionError("a cancelled walk did not stop at its coarse check "
+                        + "(unbounded walk, no pending probe, cancel set 150 ms in)");
+            }
+            long wallMs = (System.nanoTime() - t0) / 1_000_000L;
+            assertTrue(a.cutOff(), "the cancelled walk's answer is cut off: " + a);
+            assertTrue(wallMs < 3_000, "the walk ended shortly after the cancel: " + wallMs + " ms");
+        } finally {
+            timer.shutdownNow();
+            walkPool.shutdownNow();
+        }
     }
 
     /**
