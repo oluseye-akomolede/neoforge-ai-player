@@ -125,11 +125,18 @@ class WorldQueryRun11Test {
     private static final long TICK_BUDGET_NS = (long) (WorldQueryService.TICK_BUDGET_MS * 1_000_000.0);
 
     @AfterEach
-    void stopDriver() {
+    void afterEach() {
+        stopDriver();
+        WorldQueryService.get().clearForTest();
+    }
+
+    /** Stop the tick driver (the test thread is a JUnit worker, not a tick). */
+    private void stopDriver() {
         ticking = false;
         if (driver != null) driver.interrupt();
         if (serverThread != null) serverThread.shutdownNow();
-        WorldQueryService.get().clearForTest();
+        driver = null;
+        serverThread = null;
     }
 
     private static JsonObject json(WorldQueryRouteDriver.Result r) {
@@ -517,6 +524,91 @@ class WorldQueryRun11Test {
             answered++;
         }
         assertEquals(n, answered, "all " + n + " iterations answered with the walk's Outcome");
+    }
+
+    // ── (6) no Outcome at the handler deadline: walks_expired once, walk_ms once ─
+
+    /**
+     * Run 11 task 10.6 (design §12f.3): expiry is evaluated once at the
+     * handler deadline, and the two fields are independent. A walk whose
+     * columns never land (and whose clock never reaches its bound) is still
+     * running when the handler deadline (start + 400 ms + 50 ms grace) ends:
+     * the handler answers 503 reason "cut_off" and counts the walk ONCE in
+     * walks_expired. Its worker completes shortly after, cancellation ending
+     * it, and records the walk ONCE in walk_ms — so the walk appears in both
+     * fields, once each. A later walk the handler reads before the deadline
+     * is in walk_ms only.
+     */
+    @Test
+    void no_outcome_at_the_handler_deadline_counts_walks_expired_once_and_walk_ms_once_later() throws Exception {
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        svc.accountingLines().clear();
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> new CompletableFuture<>(), SavedSections::parse);
+        WorldQueryStore store = svc.newStore(SW, NONE_LOADED, cs, System::nanoTime);
+        svc.putStoreForTest(SW, store);
+        svc.putColumnStoreForTest(SW, cs);
+        // The walk's own bound is pushed out (24 h) so the walk cannot end
+        // itself: it waits on the pending ring until the handler's deadline
+        // expires it. (The handler deadline is System.nanoTime based, not the
+        // walk clock.)
+        svc.putWalkClockForTest(() -> System.nanoTime() - 86_400_000_000_000L);
+        long windowStart = System.nanoTime();
+        svc.accWindowStartForTest(windowStart);
+        startDriver(svc);
+        long t0 = System.nanoTime();
+        WorldQueryRouteDriver.Result r = postSaved(svc, store, STONE);
+        long wallMs = (System.nanoTime() - t0) / 1_000_000L;
+        long deadlineMs = CAP_MS + WorldQueryService.WALK_OUTCOME_GRACE_MS;
+        assertEquals(503, r.status, "no Outcome at the handler deadline is the documented 503: " + r.body);
+        JsonObject body = json(r);
+        assertEquals("cut_off", body.get("reason").getAsString(),
+                "the walk was still walking with nothing queued: " + r.body);
+        assertEquals(deadlineMs, body.get("timeout_ms").getAsLong(),
+                "the 503 names the handler's full deadline (cap + grace): " + r.body);
+        assertTrue(wallMs >= deadlineMs - 5,
+                "the handler waited until its deadline, not for the 400 ms cap: " + wallMs + " ms");
+        stopDriver();
+
+        // The window that held the expiry flushes once: walks_expired is 1.
+        // The walk's worker finishes right after the handler's expire()
+        // cancels it and records walk_ms (before the Outcome is published;
+        // for an expired walk the Outcome is never published), so the
+        // expired walk is in both fields, once each.
+        long flushAt = windowStart + WorldQueryService.ACCOUNTING_INTERVAL_NS;
+        svc.recordSearchAccounting(1L, 0, flushAt); // one active tick: the window emits its line
+        WorldQueryService.Accounting a = svc.accountingLines().get(svc.accountingLines().size() - 1);
+        assertEquals(1, a.walksExpired, "the expired walk is counted once in walks_expired");
+        long waitUntil = System.nanoTime() + 5_000_000_000L;
+        while (a.walkNs == 0 && System.nanoTime() < waitUntil) {
+            Thread.sleep(20);
+            flushAt += WorldQueryService.ACCOUNTING_INTERVAL_NS;
+            svc.recordSearchAccounting(1L, 0, flushAt);
+            a = svc.accountingLines().get(svc.accountingLines().size() - 1);
+            assertEquals(0, a.walksExpired, "the expiry was counted in the first window only");
+        }
+        assertTrue(a.walkNs / 1_000_000L >= CAP_MS,
+                "the expired walk's worker still records walk_ms once, its wall time to completion "
+                        + "after cancellation: " + (a.walkNs / 1_000_000L) + " ms");
+        // (2) An answered walk is walk_ms only, never walks_expired. Run in
+        // a fresh window of its own.
+        svc.clearForTest();
+        svc.putWalkClockForTest(null);
+        long w2 = System.nanoTime();
+        svc.accWindowStartForTest(w2);
+        GhostSource.ColumnStore cs2 = new GhostSource.ColumnStore(
+                (cx, cz) -> saved(cx, cz, STONE), SavedSections::parse);
+        WorldQueryStore store2 = svc.newStore(SW, NONE_LOADED, cs2, System::nanoTime);
+        svc.putStoreForTest(SW, store2);
+        svc.putColumnStoreForTest(SW, cs2);
+        startDriver(svc);
+        WorldQueryRouteDriver.Result r2 = postSaved(svc, store2, STONE);
+        assertEquals(200, r2.status, "the answered walk is a 200: " + r2.body);
+        svc.recordSearchAccounting(1L, 0, w2 + WorldQueryService.ACCOUNTING_INTERVAL_NS);
+        WorldQueryService.Accounting a2 = svc.accountingLines().get(svc.accountingLines().size() - 1);
+        assertEquals(0, a2.walksExpired, "an answered walk is never counted in walks_expired");
+        assertTrue(a2.walkNs > 0, "an answered walk is counted in walk_ms by its worker");
     }
 
     /**

@@ -435,10 +435,16 @@ public final class QueryEngine {
                 // clock's first read at the walk's start.
                 CoarseQuery.Answer answer = walkSync(snap, store, nowTick, walk.reqs, fineQueue,
                         fine, originX, originZ, startRadius, targets, boundMs, ticker, walk, boundOrigin);
+                long walkTime = System.nanoTime() - w0;
+                // Run 11 (design §12f.3, task 10.6): the worker records the
+                // walk's wall time once at its completion, before the Outcome
+                // is published, whether the handler read the Outcome or
+                // expired the walk at its deadline (a walk with no Outcome at
+                // the deadline is counted once in walks_expired and once in
+                // walk_ms — the two fields are independent).
+                WorldQueryService.get().recordWalkAccounting(walkTime);
                 if (!walk.cancelled) {
-                    long walkTime = System.nanoTime() - w0;
                     walk.finished = true;
-                    WorldQueryService.get().recordWalkAccounting(walkTime);
                     // Run 11 A (api-http spec, "Bounded walk answers are 200"):
                     // the Outcome carries the walk's own answer whether its
                     // bound ended it in a pending shell (cutOff = false) or

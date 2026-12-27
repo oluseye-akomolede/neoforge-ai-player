@@ -2408,6 +2408,9 @@ public class HttpApiServer {
         var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
         com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer answer = null;
         boolean expired = false;
+        // Run 11 (design §12f.3, task 10.6): whether the walk had no Outcome at
+        // the handler deadline — captured at the deadline, not re-read later.
+        boolean noOutcome = false;
         var hop = worldQueryServerExecutor(server);
         try {
             // Run 11 A (design §12f.1, spec "The World Query Handler Waits
@@ -2434,13 +2437,18 @@ public class HttpApiServer {
             // worker at completion (QueryEngine.start), whether the handler
             // read the Outcome or not; the route records no second copy.
             answer = outcome == null ? null : outcome.answer();
+            // getNow(null) returned null: the deadline passed with no Outcome.
+            noOutcome = expired || outcome == null;
         } catch (java.util.concurrent.TimeoutException te) {
             expired = true;
+            noOutcome = true;
         } catch (java.util.concurrent.ExecutionException ee) {
             expired = true;
+            noOutcome = true;
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             expired = true;
+            noOutcome = !walk.future().isDone();
         }
         // The deadline passed (or the wait was interrupted) without an
         // Outcome. Expiry is evaluated once, at the handler deadline: a walk
@@ -2452,7 +2460,6 @@ public class HttpApiServer {
             // documented 503 reasons stay "in_progress" (a fine read was
             // queued for the tick when the handler gave up) and "cut_off"
             // (the worker was still walking with nothing queued).
-            boolean noOutcome = !walk.future().isDone();
             if (noOutcome) svc.recordWalkExpired(System.nanoTime());
             boolean inProgress = walk.expire();
             throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS
