@@ -89,6 +89,10 @@ public final class WorldQueryService {
      * answer).
      */
     private final Map<QueryEngine.Walk, WorldQueryStore> activeWalks = new java.util.concurrent.ConcurrentHashMap<>();
+    /** Run 11: the latest walk started by {@link #startStoreOffThread} (test seam). */
+    private volatile QueryEngine.Walk lastStartedWalk;
+    /** Test seam (run 11): a clock for walks started off-thread (null = System::nanoTime). */
+    private volatile CoarseQuery.Ticker walkClockForTest;
 
     /** Test seam: the shared fine-read queue. */
     public QueryEngine.FineReadQueue fineQueueForTest() { return fineQueue; }
@@ -1349,6 +1353,12 @@ public final class WorldQueryService {
     /** Test seam: the active off-thread walk map size. */
     int activeWalksForTest() { return activeWalks.size(); }
 
+    /** Test seam (run 11): the walk most recently started off-thread (null before any). */
+    QueryEngine.Walk lastStartedWalkForTest() { return lastStartedWalk; }
+
+    /** Test seam (run 11): replace the walk's clock (null = system clock). */
+    void putWalkClockForTest(CoarseQuery.Ticker clock) { walkClockForTest = clock; }
+
     /** Test seam: a store under its dimension key, as the route/build path registers it. */
     public void putStoreForTest(String dimKey, WorldQueryStore store) {
         stores.put(dimKey, store);
@@ -1370,6 +1380,7 @@ public final class WorldQueryService {
         stores.clear();
         columnStores.clear();
         activeWalks.clear();
+        walkClockForTest = null;
         storeEvents.clear();
         // Also zero the current 5 s window's accumulated counters: a prior test
         // that ticked through tickUnguarded would otherwise carry its active
@@ -1619,7 +1630,11 @@ public final class WorldQueryService {
                                   int radius, String[] targets, long resolvedBoundMs) {
         QueryEngine.Outcome out = queryStoreOffThread(store, fine, originX, originZ, radius, targets,
                 resolvedBoundMs, null);
-        return out.answer();
+        // Run 11 A: the Outcome carries a bounded cut-off answer too; the
+        // direct path keeps its contract ("a cut-off answer is never 'none'"):
+        // a cut-off walk returns null so the caller falls back to its scan.
+        CoarseQuery.Answer answer = out.answer();
+        return answer == null || answer.cutOff() ? null : answer;
     }
 
     /**
@@ -1671,9 +1686,11 @@ public final class WorldQueryService {
         // Once spent the walk stops and completes cut-off; it leaves
         // activeWalks (it is no longer running) and applies no more requests.
         long walkBoundMs = boundMs > 0 ? boundMs : ROUTE_BOUND_MS;
+        CoarseQuery.Ticker t = ticker != null ? ticker : walkClockForTest;
         QueryEngine.Walk walk = QueryEngine.start(store, fineQueue, fine, originX, originZ, radius, targets,
-                walkBoundMs, ticker, startedNs);
+                walkBoundMs, t, startedNs);
         activeWalks.put(walk, store);
+        lastStartedWalk = walk;
         return walk;
     }
 
@@ -1714,7 +1731,10 @@ public final class WorldQueryService {
                 QueryEngine.applyRequests(store, walk);
                 if (!walk.future().isCompletedExceptionally()) {
                     QueryEngine.Outcome out = walk.future().getNow(null);
-                    answer = out == null ? null : out.answer();
+                    CoarseQuery.Answer a = out == null ? null : out.answer();
+                    // Run 11 A: a cut-off walk is null here (the caller keeps
+                    // its scan fallback; a cut-off answer is never "none").
+                    answer = a == null || a.cutOff() ? null : a;
                     // Run 11 §12f.3: walk_ms is recorded once by the worker at
                     // completion (QueryEngine.start), so it is not repeated here.
                     WorldQueryService.get().recordSearchAccounting(0L, 0L,

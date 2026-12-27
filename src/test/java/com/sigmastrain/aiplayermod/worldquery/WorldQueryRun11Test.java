@@ -256,6 +256,64 @@ class WorldQueryRun11Test {
         assertTrue(absentOrPending, "absent shell (nearest null) or pending: " + r.body);
     }
 
+    // ── (4b) a walk cut off mid-shell by its own bound is a bounded 200 ────────
+
+    @Test
+    void a_walk_cut_off_mid_shell_by_its_own_bound_is_a_200_not_a_503() throws Exception {
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        // No tick driver: the column store's reads land on the IO worker
+        // (complete asynchronously), so the first ring (R=64) is unread and
+        // pending with nothing to wait on — that ends the walk pending at the
+        // bound (cutOff = false). To exercise the CUT-OFF ending (cutOff =
+        // true) the walk's fine scan must start and still be running when the
+        // bound passes. Prime the ring's cubes so the shell is settled (the
+        // saved-only cubes are built by the tick path: applyQueueRequests +
+        // tickBuild), then give the walk a test clock that jumps past its
+        // bound in the middle of the first shell's scan (the walk's clock is
+        // read at every bound check: shell, ring cube, candidate, fine group).
+        // The walk then ends cut off inside the handler's wait.
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> saved(cx, cz, STONE), SavedSections::parse);
+        WorldQueryStore store = svc.newStore(SW, NONE_LOADED, cs, System::nanoTime);
+        svc.putStoreForTest(SW, store);
+        svc.putColumnStoreForTest(SW, cs);
+        java.util.Map<WorldQueryStore.Key, String[]> ringQ = new java.util.LinkedHashMap<>();
+        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+            ringQ.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{STONE});
+        }
+        store.applyQueueRequests(ringQ);
+        for (int i = 0; i < 5000 && (store.hasPending() || store.hasInProgress()); i++) store.tickBuild(60);
+        assertFalse(store.hasPending() || store.hasInProgress(), "the R=64 ring index settled before the walk");
+        // The walk's clock is read ~56 times before its first fine group
+        // (shell top + one per ring cube + one per candidate cube). From the
+        // 60th read on the jump is armed, so the next bound check (the next
+        // group or the next shell) sees the bound passed mid-shell.
+        final java.util.concurrent.atomic.AtomicLong jumpAt = new java.util.concurrent.atomic.AtomicLong(-1L);
+        final java.util.concurrent.atomic.AtomicInteger clockReads = new java.util.concurrent.atomic.AtomicInteger();
+        svc.putWalkClockForTest(() -> {
+            long now = System.nanoTime();
+            // Bound checks before the candidates: the shell top and each ring
+            // cube (~54). From the 60th read on, arm the jump.
+            if (clockReads.incrementAndGet() > 60) jumpAt.compareAndSet(-1L, now);
+            long j = jumpAt.get();
+            return j < 0L ? now : j + 401_000_000L;
+        });
+        CoarseQuery.FineMatch routeFine = savedFine(svc, STONE);
+        WorldQueryRouteDriver.Result r = WorldQueryRouteDriver.post(null, store, routeFine, body(64, STONE));
+        QueryEngine.Walk w = svc.lastStartedWalkForTest();
+        assertNotNull(w, "the route issued a walk");
+        assertTrue(w.future().isDone(), "the walk completed inside the handler's wait");
+        QueryEngine.Outcome wOut = w.future().getNow(null);
+        assertNotNull(wOut, "the walk produced an Outcome");
+        assertNotNull(wOut.answer(), "the Outcome carries the walk's bounded answer");
+        assertTrue(wOut.answer().cutOff(), "this case exercises the cut-off ending");
+        assertEquals(200, r.status, "a bounded (cut-off) walk Outcome is 200, not 503: " + r.body);
+        JsonObject out = json(r);
+        assertTrue(out.has("targets"), "the cut-off answer body carries the target entry: " + r.body);
+        assertTrue(out.has("pending"), "the shell the bound ended in is reported pending: " + r.body);
+    }
+
     // ── (5) handler deadline vs walk bound: the walk's Outcome is read ─────────
 
     @Test

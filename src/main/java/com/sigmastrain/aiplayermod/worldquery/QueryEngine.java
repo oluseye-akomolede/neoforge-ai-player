@@ -36,7 +36,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class QueryEngine {
 
-    /** Result of a finished walk: the answer, the server-thread fine-read work, the worker walk wall time. */
+    /** Result of a finished walk: the answer (also a cut-off one, its {@code cutOff} flag set), the server-thread fine-read work, the worker walk wall time. */
     public record Outcome(CoarseQuery.Answer answer, long waitNs, long walkNs, boolean inProgress) {}
 
     private static final AtomicLong LABEL = new AtomicLong();
@@ -434,7 +434,12 @@ public final class QueryEngine {
                     long walkTime = System.nanoTime() - w0;
                     walk.finished = true;
                     WorldQueryService.get().recordWalkAccounting(walkTime);
-                    walk.future.complete(new Outcome(answer != null && !answer.cutOff() ? answer : null,
+                    // Run 11 A (api-http spec, "Bounded walk answers are 200"):
+                    // the Outcome carries the walk's own answer whether its
+                    // bound ended it in a pending shell (cutOff = false) or
+                    // cut it off mid-shell (cutOff = true); the answer's own
+                    // cutOff flag tells the two apart.
+                    walk.future.complete(new Outcome(answer,
                             walk.fineWaitNs, walkTime, false));
                 }
             } catch (Throwable t) {
@@ -872,7 +877,11 @@ public final class QueryEngine {
             try { out = walk.future.getNow(null); } catch (RuntimeException ignored) {}
         }
         CoarseQuery.Answer answer = out == null ? null : out.answer();
-        if (expired || out == null || answer == null || answer.cutOff()) {
+        // Run 11 A: every Outcome the worker produced is the walk's answer,
+        // cut off by its own bound or not (the direct path's caller reads
+        // the answer's cutOff flag). Null only when the walk was expired or
+        // produced no Outcome.
+        if (expired || out == null || answer == null) {
             boolean queuedAtExpiry = false;
             if (expired) {
                 FineTask t = walk.currentFine;
