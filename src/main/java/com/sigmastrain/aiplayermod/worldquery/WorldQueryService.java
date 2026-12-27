@@ -313,11 +313,11 @@ public final class WorldQueryService {
     public void recordWalkAccounting(long walkNs) {
         if (walkNs <= 0) return;
         synchronized (accLock) {
+            // The worker has no tick clock: it only accumulates into the
+            // window. The line flushes on the window boundary through the
+            // tick/search accounting (which carries the caller's nowNs), so
+            // a row with no active tick yet cannot roll the window early.
             accWalkNs += walkNs;
-            // A walk completion does not make a tick active by itself (the
-            // walk is off the server thread); the line flushes on the window
-            // boundary like any other record.
-            maybeFlush(System.nanoTime());
         }
     }
 

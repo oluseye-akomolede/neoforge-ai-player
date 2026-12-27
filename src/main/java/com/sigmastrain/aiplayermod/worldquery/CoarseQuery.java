@@ -193,10 +193,24 @@ public final class CoarseQuery {
     public static final class Options {
         public final long startedNs;
         public final java.util.function.BooleanSupplier cancel;
+        /** True when {@code startedNs} is the origin even if its value is 0 (a
+         *  zero-based test clock: the origin itself read 0). */
+        public final boolean hasStart;
 
         public Options(long startedNs, java.util.function.BooleanSupplier cancel) {
+            this(startedNs, cancel, startedNs != 0L);
+        }
+
+        private Options(long startedNs, java.util.function.BooleanSupplier cancel, boolean hasStart) {
             this.startedNs = startedNs;
             this.cancel = cancel;
+            this.hasStart = hasStart;
+        }
+
+        /** Options anchored at {@code startedNs} on the caller's clock, even
+         *  when that value is 0. */
+        public static Options at(long startedNs, java.util.function.BooleanSupplier cancel) {
+            return new Options(startedNs, cancel, true);
         }
 
         public static final Options NONE = new Options(0L, null);
@@ -496,7 +510,7 @@ public final class CoarseQuery {
         // Run 11 A (12f.1): the origin is the issuing thread's stamp, so the
         // walk's bound is on the handler's clock. A bound already spent at the
         // issuing stamp cuts the walk off at its first check.
-        if (opts.startedNs != 0L) {
+        if (opts.hasStart) {
             t0 = opts.startedNs;
             boundAt = boundNs > 0 ? t0 + boundNs : Long.MAX_VALUE;
         } else {
@@ -628,7 +642,10 @@ public final class CoarseQuery {
                 // unknown". Only a cube with no loaded and no ghost column
                 // (all never-generated / unreadable / never-fed) is the
                 // finished-empty or unloaded-unknown case below.
-                if (cube.noneLoaded() && cube.ghostCount() == 0) {
+                // A caller with no saved reader (every pre-run-11 caller) keeps
+                // the old rule: a ghost-only cube is unloaded, never scanned
+                // (a ghost bit is a hint only, confirmed by a loaded read).
+                if (cube.noneLoaded() && (saved == null || cube.ghostCount() == 0)) {
                     // A cube whose columns were never generated (no saved data)
                     // is finished-and-empty world: it does not hold the shell
                     // pending and is counted as never_generated, not unloaded

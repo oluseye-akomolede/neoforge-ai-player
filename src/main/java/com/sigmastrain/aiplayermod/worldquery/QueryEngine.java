@@ -542,7 +542,7 @@ public final class QueryEngine {
         // its issue (one read, shared with CoarseQuery and the saved reader
         // so all three use the same t0).
         long t0 = startedNs != 0L ? startedNs : clock.nanoTime();
-        CoarseQuery.Options options = new CoarseQuery.Options(t0, cancel);
+        CoarseQuery.Options options = CoarseQuery.Options.at(t0, cancel);
         // Run 11 B1: the worker-side saved reader shares the walk's bound
         // (t0 + boundMs) and its cancel flag.
         long deadlineNs = boundMs > 0 ? t0 + boundMs * 1_000_000L : Long.MAX_VALUE;
