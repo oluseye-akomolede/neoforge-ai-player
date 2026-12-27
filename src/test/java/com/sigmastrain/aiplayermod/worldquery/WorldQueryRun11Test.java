@@ -1,0 +1,244 @@
+package com.sigmastrain.aiplayermod.worldquery;
+
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.sigmastrain.aiplayermod.api.WorldQueryRouteDriver;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Run 11 (lead row qitem-20261226025404-94266d065091923d): the real route
+ * path, failing-first. api's WorldQueryRouteDriver drives
+ * {@code POST /api/world_query} through the production bounded route,
+ * {@code handleWorldQuery}, the server-thread issue hop
+ * ({@code issueWorldQuery} -> {@code issueWalkFor}), and the handler step
+ * ({@code awaitAndAnswerWorldQuery}, with its fire-and-forget applyWalkRequests
+ * hop), with the server-thread executor overridden to this test's tick driver.
+ * A real tick driver runs {@link WorldQueryService#tickUnguarded} every 50 ms
+ * (20 TPS) on one server thread, and the client thread posts the request. The
+ * only seams are the level/server references (a {@code MinecraftServer} and a
+ * {@code ServerLevel} cannot be constructed in a unit-test JVM); no reflection.
+ */
+class WorldQueryRun11Test {
+
+    private static final String SW = "minecraft:overworld";
+    private static final String STONE = "minecraft:stone";
+    private static final long CAP_MS = 400;
+
+    private ExecutorService serverThread;
+    private volatile boolean ticking;
+    private Thread driver;
+
+    private static String body(int radius, String target) {
+        return "{\"targets\":[\"" + target + "\"],\"origin\":{\"x\":0,\"z\":0},\"radius\":" + radius + "}";
+    }
+
+    /** A saved chunk: everything in section 4 (y 64..79) is the given block. */
+    private static CompletableFuture<Optional<net.minecraft.nbt.CompoundTag>> saved(int cx, int cz, String block) {
+        return CompletableFuture.completedFuture(Optional.of(
+                WorldQueryGhostLoadTest.savedChunk(cx, cz, List.of(
+                        WorldQueryGhostLoadTest.section(4, new String[]{block},
+                                WorldQueryGhostLoadTest.allOf(0))))));
+    }
+
+    /** None of the chunks are loaded (saved-only world). */
+    private static final WorldQueryService.LoadedColumns NONE_LOADED = (cx, cy, cz) ->
+            new WorldQueryService.LoadedChunks() {
+                @Override public boolean columnLoaded(int col, int row) { return false; }
+                @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int col, int row, int s) { return null; }
+                @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) { return null; }
+                @Override public int minSection() { return 4; }
+            };
+
+    /** Every chunk loaded. */
+    private static final WorldQueryService.LoadedColumns ALL_LOADED = (cx, cy, cz) ->
+            new WorldQueryService.LoadedChunks() {
+                @Override public boolean columnLoaded(int col, int row) { return true; }
+                @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int col, int row, int s) { return null; }
+                @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) { return null; }
+                @Override public int minSection() { return 4; }
+            };
+
+    /** The real tick driver: one server-thread tick every 50 ms. */
+    private void startDriver(WorldQueryService svc) {
+        serverThread = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "wq11-server");
+            t.setDaemon(true);
+            return t;
+        });
+        ticking = true;
+        driver = new Thread(() -> {
+            while (ticking) {
+                try {
+                    serverThread.submit(() -> svc.tickUnguarded(k -> true)).get(2, TimeUnit.SECONDS);
+                    Thread.sleep(50);
+                } catch (InterruptedException e) {
+                    return;
+                } catch (Exception e) {
+                    if (!ticking) return;
+                }
+            }
+        }, "wq11-ticker");
+        driver.setDaemon(true);
+        driver.start();
+    }
+
+    @AfterEach
+    void stopDriver() {
+        ticking = false;
+        if (driver != null) driver.interrupt();
+        if (serverThread != null) serverThread.shutdownNow();
+        WorldQueryService.get().clearForTest();
+    }
+
+    private static JsonObject json(WorldQueryRouteDriver.Result r) {
+        return JsonParser.parseString(r.body).getAsJsonObject();
+    }
+
+    /** Fine match for a saved-only world: the production saved-data branch. */
+    private static CoarseQuery.FineMatch savedFine(WorldQueryService svc, String target) {
+        return svc.fineFor((cx, cz) -> false, (x, y, z, t) -> false, SW, new String[]{target});
+    }
+
+    private WorldQueryRouteDriver.Result postSaved(WorldQueryService svc, WorldQueryStore store, String target)
+            throws Exception {
+        return WorldQueryRouteDriver.post(serverThread, store, savedFine(svc, target), body(64, target));
+    }
+
+    // ── (1) R64 saved-only common block: 200, nearest saved, wall < 400 ms ─────
+
+    @Test
+    void r64_saved_only_common_block_answers_200_with_saved_nearest_under_400ms() throws Exception {
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> saved(cx, cz, STONE),
+                SavedSections::parse);
+        WorldQueryStore store = svc.newStore(SW, NONE_LOADED, cs, System::nanoTime);
+        svc.putStoreForTest(SW, store);
+        svc.putColumnStoreForTest(SW, cs);
+        startDriver(svc);
+        long t0 = System.nanoTime();
+        WorldQueryRouteDriver.Result r = postSaved(svc, store, STONE);
+        long wallMs = (System.nanoTime() - t0) / 1_000_000L;
+        assertEquals(200, r.status, "saved-only R64 call answers 200 (not 503): " + r.body);
+        JsonObject target = json(r).getAsJsonObject("targets").getAsJsonObject(STONE);
+        assertNotNull(target, "target entry present: " + r.body);
+        JsonObject nearest = target.getAsJsonObject("nearest");
+        assertNotNull(nearest, "nearest non-null: " + r.body);
+        assertEquals("saved", nearest.get("source").getAsString(), "marked source saved: " + r.body);
+        assertTrue(wallMs < CAP_MS, "wall under 400 ms, took " + wallMs + " ms");
+    }
+
+    // ── (2) the same with the ring cold (nothing built) ────────────────────────
+
+    @Test
+    void r64_saved_only_ring_cold_still_answers_200_from_saved_data_under_400ms() throws Exception {
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> saved(cx, cz, STONE),
+                SavedSections::parse);
+        WorldQueryStore store = svc.newStore(SW, NONE_LOADED, cs, System::nanoTime);
+        assertEquals(0, store.queueDepth(), "the ring is cold: nothing built or queued");
+        svc.putStoreForTest(SW, store);
+        svc.putColumnStoreForTest(SW, cs);
+        startDriver(svc);
+        long t0 = System.nanoTime();
+        WorldQueryRouteDriver.Result r = postSaved(svc, store, STONE);
+        long wallMs = (System.nanoTime() - t0) / 1_000_000L;
+        assertEquals(200, r.status, "cold ring saved-only R64 answers 200, not 503: " + r.body);
+        JsonObject target = json(r).getAsJsonObject("targets").getAsJsonObject(STONE);
+        JsonObject nearest = target == null ? null : target.getAsJsonObject("nearest");
+        assertNotNull(nearest, "nearest non-null from saved data: " + r.body);
+        assertEquals("saved", nearest.get("source").getAsString(), "marked source saved: " + r.body);
+        assertTrue(wallMs < CAP_MS, "wall under 400 ms, took " + wallMs + " ms");
+    }
+
+    // ── (3) loaded-chunk hit: 200, no source field, one fine round-trip/shell ──
+
+    @Test
+    void a_loaded_chunk_hit_answers_200_with_no_source_field_and_one_fine_round_trip_per_shell() throws Exception {
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        String oak = WorldQueryCoreTest.OAK;
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(3, 70, 0, oak);
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> CompletableFuture.completedFuture(Optional.empty()), SavedSections::parse);
+        WorldQueryStore store = svc.newStore(SW, ALL_LOADED, cs, System::nanoTime);
+        svc.putStoreForTest(SW, store);
+        svc.putColumnStoreForTest(SW, cs);
+        // Settle the index first (on the server thread) so only the fine read happens.
+        for (int i = 0; i < 500 && store.hasPending(); i++) store.tickBuild(60);
+        long before = svc.fineQueueForTest().drainedCount();
+        startDriver(svc);
+        CoarseQuery.FineMatch fine = svc.fineFor((cx, cz) -> true,
+                (x, y, z, t) -> oak.equals(world.fineAt(x, y, z)), SW, new String[]{oak});
+        WorldQueryRouteDriver.Result r = WorldQueryRouteDriver.post(serverThread, store, fine, body(64, oak));
+        assertEquals(200, r.status, "loaded hit answers 200: " + r.body);
+        JsonObject nearest = json(r).getAsJsonObject("targets").getAsJsonObject(oak)
+                .getAsJsonObject("nearest");
+        assertNotNull(nearest, "the loaded oak is found: " + r.body);
+        assertFalse(nearest.has("source"), "a loaded-chunk hit carries no source field: " + r.body);
+        long drained = svc.fineQueueForTest().drainedCount() - before;
+        assertTrue(drained <= 1, "at most one fine round-trip (one batched task) for the one shell, was "
+                + drained);
+    }
+
+    // ── (4) absent target over saved columns: 200 pending or empty ─────────────
+
+    @Test
+    void absent_target_answers_200_pending_or_empty_never_503() throws Exception {
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> saved(cx, cz, "minecraft:dirt"),
+                SavedSections::parse);
+        WorldQueryStore store = svc.newStore(SW, NONE_LOADED, cs, System::nanoTime);
+        svc.putStoreForTest(SW, store);
+        svc.putColumnStoreForTest(SW, cs);
+        startDriver(svc);
+        WorldQueryRouteDriver.Result r = postSaved(svc, store, STONE);
+        assertEquals(200, r.status, "absent target is 200 pending or empty, not 503: " + r.body);
+        JsonObject out = json(r);
+        JsonObject target = out.getAsJsonObject("targets").getAsJsonObject(STONE);
+        assertNotNull(target, "target entry present: " + r.body);
+        boolean absentOrPending = (target.has("nearest") && target.get("nearest").isJsonNull())
+                || out.has("pending");
+        assertTrue(absentOrPending, "absent shell (nearest null) or pending: " + r.body);
+    }
+
+    // ── (5) handler deadline vs walk bound: the walk's Outcome is read ─────────
+
+    @Test
+    void the_handler_reads_the_walks_own_bounded_outcome_in_every_run_of_the_race_loop() throws Exception {
+        WorldQueryService svc = WorldQueryService.get();
+        int n = 200;
+        int answered = 0;
+        for (int i = 0; i < n; i++) {
+            svc.clearForTest();
+            GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> saved(cx, cz, STONE),
+                    SavedSections::parse);
+            WorldQueryStore store = svc.newStore(SW, NONE_LOADED, cs, System::nanoTime);
+            svc.putStoreForTest(SW, store);
+            svc.putColumnStoreForTest(SW, cs);
+            startDriver(svc);
+            WorldQueryRouteDriver.Result r = postSaved(svc, store, STONE);
+            stopDriver();
+            assertEquals(200, r.status, "iteration " + i + ": the walk's bounded Outcome is a 200, got "
+                    + r.status + ": " + r.body);
+            answered++;
+        }
+        assertEquals(n, answered, "all " + n + " iterations answered with the walk's Outcome");
+    }
+}

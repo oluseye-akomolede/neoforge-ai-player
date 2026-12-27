@@ -2407,13 +2407,14 @@ public class HttpApiServer {
         var walk = issued.walk();
         com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer answer = null;
         boolean expired = false;
+        var hop = worldQueryServerExecutor(server);
         try {
             var outcome = walk.future().get(WORLD_QUERY_CAP_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
             // Apply the walk's queue requests on the server thread: the
             // handler never mutates the store, so hop it to the server thread
             // as a tiny task and do not wait on it (fire-and-forget).
-            if (server != null) {
-                server.execute(() -> com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
+            if (hop != null) {
+                hop.execute(() -> com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
                         .applyWalkRequests(issued.store(), walk));
             }
             if (outcome != null && outcome.answer() != null) {
@@ -2445,6 +2446,31 @@ public class HttpApiServer {
         return BotManager.getServer();
     }
 
+    /**
+     * Seam (run 11, task 10.1): the server-thread hop for the world_query
+     * route ({@code server.execute} in production; overridden by the run-11
+     * route test with its 50 ms tick driver — a MinecraftServer cannot be
+     * constructed in a unit-test JVM). Null when there is no server.
+     */
+    java.util.concurrent.Executor worldQueryServerExecutor(net.minecraft.server.MinecraftServer server) {
+        return server == null ? null : server::execute;
+    }
+
+    /** The store and fine match a route walk reads at its level (production: the level's store and fineFor). */
+    record WalkInputs(com.sigmastrain.aiplayermod.worldquery.WorldQueryStore store,
+                      com.sigmastrain.aiplayermod.worldquery.CoarseQuery.FineMatch fine) {}
+
+    /**
+     * Seam (run 11, task 10.1): the level-dependent store/fine lookup of a
+     * route walk. Production resolves the level's store and fine match; the
+     * run-11 route test overrides it with its store seams (a ServerLevel
+     * cannot be constructed in a unit-test JVM).
+     */
+    WalkInputs worldQueryInputs(net.minecraft.server.level.ServerLevel level, String[] targets) {
+        var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
+        return new WalkInputs(svc.storeFor(level), svc.fineFor(level, targets));
+    }
+
     /** Seam: resolve the request's dimension against the server (null = unknown). */
     net.minecraft.server.level.ServerLevel worldQueryLevel(net.minecraft.server.MinecraftServer server,
                                                             net.minecraft.resources.ResourceLocation location) {
@@ -2472,12 +2498,15 @@ public class HttpApiServer {
         final int fOx = ox, fOz = oz;
         final String[] fTargets = targets.toArray(new String[0]);
         var issued = new java.util.concurrent.CompletableFuture<Issued>();
-        server.execute(() -> {
+        var hop = worldQueryServerExecutor(server);
+        if (hop == null) {
+            return new Issued(null, null, false);
+        }
+        hop.execute(() -> {
             try {
                 var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
-                var store = svc.storeFor(level);
-                var fine = svc.fineFor(level, fTargets);
-                issued.complete(issueWalkFor(svc, store, fine, fRadius, fOx, fOz, fTargets));
+                var in = worldQueryInputs(level, fTargets);
+                issued.complete(issueWalkFor(svc, in.store(), in.fine(), fRadius, fOx, fOz, fTargets));
             } catch (Exception e) {
                 issued.complete(new Issued(null, null, false));
             }
