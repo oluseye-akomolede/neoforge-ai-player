@@ -830,7 +830,11 @@ public final class CoarseQuery {
         int liveN = 0;
         for (int gi = 0; gi < group.size(); gi++) {
             Cand c = group.get(gi);
-            if (c.cube.cellLoaded(c.cell)) {
+            // A cell the covering index answered from saved NBT (a ghost-fed
+            // column) is confirmed from saved data on the worker too; that
+            // answer is marked source "saved". Only a column whose mask bits
+            // came from a live read (loadedLive) takes the live fine path.
+            if (c.cube.cellLoaded(c.cell) && !c.cube.cellGhost(c.cell)) {
                 live[liveN++] = gi;
             } else {
                 out[gi] = nearestInCellSaved(c.cube, c.ox, c.oy, c.oz, t, originX, originZ, s, prev, saved, stats);

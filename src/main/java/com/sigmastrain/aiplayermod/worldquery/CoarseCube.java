@@ -153,7 +153,11 @@ public final class CoarseCube {
             }
             if (!ghostColumn[ci]) {
                 ghostColumn[ci] = true;
-                unknownColumn[ci] = false; // saved data answered this column
+                // Run 11: a column whose earlier section saw the read still
+                // PENDING is half-fed (unknown); a later section seeing the
+                // read landed must NOT clear the unknown flag, or the cube
+                // settles with the pending sections' bits silently missing.
+                // The column stays unknown until the cube is rebuilt whole.
                 neverGenerated[ci] = false;
                 unreadable[ci] = false;
             }
@@ -372,6 +376,14 @@ public final class CoarseCube {
         int lz = (cell >>> 3) & 7;
         int ci = (lz >> 1) * COLUMNS + (lx >> 1);
         return loadedLive[ci];
+    }
+
+    /** Run 11 B1: whether the chunk column under {@code cell} was fed from saved NBT off the server thread (ghost). */
+    public boolean cellGhost(int cell) {
+        int lx = (cell >>> 6) & 7;
+        int lz = (cell >>> 3) & 7;
+        int ci = (lz >> 1) * COLUMNS + (lx >> 1);
+        return ghostColumn[ci];
     }
 
     /**

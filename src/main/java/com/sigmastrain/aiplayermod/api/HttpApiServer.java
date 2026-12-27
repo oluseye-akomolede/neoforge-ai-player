@@ -2447,9 +2447,17 @@ public class HttpApiServer {
         // with no Outcome at that instant is counted once in walks_expired,
         // even if its worker completes afterwards.
         if (expired || answer == null) {
-            if (!walk.future().isDone()) svc.recordWalkExpired(System.nanoTime());
+            // The walk produced no Outcome by the handler deadline (start +
+            // bound + grace) and is counted once in walks_expired here. The
+            // documented 503 reasons stay "in_progress" (a fine read was
+            // queued for the tick when the handler gave up) and "cut_off"
+            // (the worker was still walking with nothing queued).
+            boolean noOutcome = !walk.future().isDone();
+            if (noOutcome) svc.recordWalkExpired(System.nanoTime());
             boolean inProgress = walk.expire();
-            throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS, inProgress ? "in_progress" : "cut_off");
+            throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS
+                    + com.sigmastrain.aiplayermod.worldquery.WorldQueryService.WALK_OUTCOME_GRACE_MS,
+                    inProgress ? "in_progress" : "cut_off");
         }
         writeWorldQueryAnswer(exchange, answer);
     }

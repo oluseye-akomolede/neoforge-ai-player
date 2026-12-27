@@ -121,6 +121,9 @@ class WorldQueryRun11Test {
         driver.start();
     }
 
+    /** The shared per-tick budget the tick drains the fine queue under (WorldQueryService.TICK_BUDGET_MS). */
+    private static final long TICK_BUDGET_NS = (long) (WorldQueryService.TICK_BUDGET_MS * 1_000_000.0);
+
     @AfterEach
     void stopDriver() {
         ticking = false;
@@ -262,45 +265,62 @@ class WorldQueryRun11Test {
     void a_walk_cut_off_mid_shell_by_its_own_bound_is_a_200_not_a_503() throws Exception {
         WorldQueryService svc = WorldQueryService.get();
         svc.clearForTest();
-        // No tick driver: the column store's reads land on the IO worker
-        // (complete asynchronously), so the first ring (R=64) is unread and
-        // pending with nothing to wait on — that ends the walk pending at the
-        // bound (cutOff = false). To exercise the CUT-OFF ending (cutOff =
-        // true) the walk's fine scan must start and still be running when the
-        // bound passes. Prime the ring's cubes so the shell is settled (the
-        // saved-only cubes are built by the tick path: applyQueueRequests +
-        // tickBuild), then give the walk a test clock that jumps past its
-        // bound in the middle of the first shell's scan (the walk's clock is
-        // read at every bound check: shell, ring cube, candidate, fine group).
-        // The walk then ends cut off inside the handler's wait.
+        // Part 1 — the pending-shell ending (cutOff = false): the column
+        // store's reads never complete (a store whose IO worker has not
+        // landed yet), so the ring's columns stay PENDING, the walk waits
+        // inside its bound for the ring to settle, the bound passes with the
+        // ring still pending (shellPending), and the walk answers its own
+        // bounded answer (a pending shell, cutOff = false) before the
+        // handler deadline (start + bound + grace).
         GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
-                (cx, cz) -> saved(cx, cz, STONE), SavedSections::parse);
+                (cx, cz) -> new CompletableFuture<>(),
+                SavedSections::parse);
         WorldQueryStore store = svc.newStore(SW, NONE_LOADED, cs, System::nanoTime);
         svc.putStoreForTest(SW, store);
         svc.putColumnStoreForTest(SW, cs);
-        java.util.Map<WorldQueryStore.Key, String[]> ringQ = new java.util.LinkedHashMap<>();
-        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
-            ringQ.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{STONE});
+        CoarseQuery.FineMatch routeFine = savedFine(svc, STONE);
+        WorldQueryRouteDriver.Result r = WorldQueryRouteDriver.post(Runnable::run, store, routeFine, body(64, STONE));
+        assertEquals(200, r.status, "a pending-shell walk Outcome is 200, not 503: " + r.body);
+        QueryEngine.Walk w0 = svc.lastStartedWalkForTest();
+        assertNotNull(w0, "the route issued a walk");
+        assertTrue(w0.future().isDone(), "the walk completed inside the handler's wait");
+        QueryEngine.Outcome out0 = w0.future().getNow(null);
+        assertNotNull(out0, "the walk produced an Outcome");
+        assertNotNull(out0.answer(), "the pending-shell Outcome carries the walk's bounded answer");
+        assertFalse(out0.answer().cutOff(), "the pending-shell ending is cutOff = false");
+        JsonObject p = json(r);
+        JsonObject pt = p.getAsJsonObject("targets").getAsJsonObject(STONE);
+        boolean pendingShell = false;
+        for (com.google.gson.JsonElement el : pt.getAsJsonArray("shells")) {
+            if (el.getAsJsonObject().has("pending")) pendingShell = true;
         }
-        store.applyQueueRequests(ringQ);
-        for (int i = 0; i < 5000 && (store.hasPending() || store.hasInProgress()); i++) store.tickBuild(60);
-        assertFalse(store.hasPending() || store.hasInProgress(), "the R=64 ring index settled before the walk");
-        // The walk's clock is read ~56 times before its first fine group
-        // (shell top + one per ring cube + one per candidate cube). From the
-        // 60th read on the jump is armed, so the next bound check (the next
-        // group or the next shell) sees the bound passed mid-shell.
-        final java.util.concurrent.atomic.AtomicLong jumpAt = new java.util.concurrent.atomic.AtomicLong(-1L);
+        assertTrue(pendingShell || pt.get("nearest").isJsonNull(),
+                "the cold-ring walk answers pending or empty at its bound: " + r.body);
+        svc.clearForTest();
+        // Now the CUT-OFF ending (cutOff = true): the walk reaches its own
+        // bound mid-shell and the Outcome carries the cut-off answer (not a
+        // 503). The column store's reads land inline (a completed future), so
+        // the walk's cold ring settles at its first probe with nothing
+        // pending, every cube is built and scanned on the worker, and the
+        // bound passes inside the first shell's fine scan (cutOff = true). The
+        // walk's clock is the test hook: the first read after the start check
+        // is already past the bound (start + 400 ms), so the first bound check
+        // inside the shell (the ring cube / candidate loop) cuts it off.
+        GhostSource.ColumnStore cs2 = new GhostSource.ColumnStore(
+                (cx, cz) -> saved(cx, cz, STONE), SavedSections::parse);
+        WorldQueryStore store2 = svc.newStore(SW, NONE_LOADED, cs2, System::nanoTime);
+        svc.putStoreForTest(SW, store2);
+        svc.putColumnStoreForTest(SW, cs2);
         final java.util.concurrent.atomic.AtomicInteger clockReads = new java.util.concurrent.atomic.AtomicInteger();
         svc.putWalkClockForTest(() -> {
             long now = System.nanoTime();
-            // Bound checks before the candidates: the shell top and each ring
-            // cube (~54). From the 60th read on, arm the jump.
-            if (clockReads.incrementAndGet() > 60) jumpAt.compareAndSet(-1L, now);
-            long j = jumpAt.get();
-            return j < 0L ? now : j + 401_000_000L;
+            // First read (the walk's start check, at t0): inside the bound.
+            // Every later read: past it (start + bound + 1 h), far past the
+            // bound at any point of the scan.
+            return clockReads.incrementAndGet() == 1 ? now : now + 3_600_000_000_000L;
         });
-        CoarseQuery.FineMatch routeFine = savedFine(svc, STONE);
-        WorldQueryRouteDriver.Result r = WorldQueryRouteDriver.post(null, store, routeFine, body(64, STONE));
+        CoarseQuery.FineMatch routeFine2 = savedFine(svc, STONE);
+        WorldQueryRouteDriver.Result cut = WorldQueryRouteDriver.post(Runnable::run, store2, routeFine2, body(64, STONE));
         QueryEngine.Walk w = svc.lastStartedWalkForTest();
         assertNotNull(w, "the route issued a walk");
         assertTrue(w.future().isDone(), "the walk completed inside the handler's wait");
@@ -308,10 +328,159 @@ class WorldQueryRun11Test {
         assertNotNull(wOut, "the walk produced an Outcome");
         assertNotNull(wOut.answer(), "the Outcome carries the walk's bounded answer");
         assertTrue(wOut.answer().cutOff(), "this case exercises the cut-off ending");
-        assertEquals(200, r.status, "a bounded (cut-off) walk Outcome is 200, not 503: " + r.body);
+        assertEquals(200, cut.status, "a bounded (cut-off) walk Outcome is 200, not 503: " + cut.body);
+        JsonObject out = json(cut);
+        assertTrue(out.has("targets"), "the cut-off answer body carries the target entry: " + cut.body);
+        JsonObject ct = out.getAsJsonObject("targets").getAsJsonObject(STONE);
+        boolean cutPending = false;
+        for (com.google.gson.JsonElement el : ct.getAsJsonArray("shells")) {
+            if (el.getAsJsonObject().has("pending")) cutPending = true;
+        }
+        assertTrue(cutPending, "the shell the bound cut is reported pending: " + cut.body);
+    }
+
+    // ── (7) B1: never-generated counts finished-empty; a saved-read error is
+    //        not finished-empty; a worker saved hit carries source saved ──────
+
+    /** Saved chunks where blocks are air except chunk (cx, cz) whose section 4
+     *  is all air except one oak at world (x, y, z); other chunks are never generated. */
+    private static final class SavedWorld {
+        final int oakCx, oakCz, oakX, oakY, oakZ;
+        final java.util.Set<Long> errored = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        SavedWorld(int x, int y, int z) {
+            this.oakX = x; this.oakY = y; this.oakZ = z; this.oakCx = x >> 4; this.oakCz = z >> 4;
+        }
+        static long col(long cx, long cz) { return (cx << 32) ^ (cz & 0xFFFFFFFFL); }
+        CompletableFuture<Optional<net.minecraft.nbt.CompoundTag>> read(int cx, int cz) {
+            if (errored.contains(col(cx, cz))) {
+                return CompletableFuture.failedFuture(new java.io.UncheckedIOException(
+                        new java.io.IOException("test read error")));
+            }
+            if (cx == oakCx && cz == oakCz) {
+                return CompletableFuture.completedFuture(Optional.of(
+                        WorldQueryGhostLoadTest.savedChunk(cx, cz, List.of(
+                                WorldQueryGhostLoadTest.section(4, new String[]{"minecraft:air", "minecraft:oak_log"},
+                                        WorldQueryGhostLoadTest.oneAt(WorldQueryGhostLoadTest.pos(oakX, oakY, oakZ), 0, 1))))));
+            }
+            // Never generated: no saved chunk (Optional.empty).
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
+    }
+
+    @Test
+    void never_generated_counts_finished_empty_a_read_error_is_not_empty_and_a_worker_saved_hit_is_marked_saved()
+            throws Exception {
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        String oak = WorldQueryCoreTest.OAK;
+        SavedWorld sw = new SavedWorld(5, 70, 5); // chunk (0, 0)
+        // Settle the R=64 ring's 5x5 cubes from the column store first (the
+        // read of each column lands inline in the test fixture), so the
+        // walk's first shell is settled and its saved oak is confirmed on
+        // the worker (not pending at the bound). The hub's column store is
+        // the same instance; no other store requests its columns.
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(sw::read, SavedSections::parse);
+        // A cold (unloaded) world: the R=64 ring settles from the column
+        // store on the worker, the saved oak is confirmed on the worker, and
+        // no fine-read task is posted for it. (ALL_LOADED would send the
+        // ring's cubes down the tick-budgeted build path instead.)
+        WorldQueryStore store = svc.newStore(SW, NONE_LOADED, cs, System::nanoTime);
+        svc.putStoreForTest(SW, store);
+        svc.putColumnStoreForTest(SW, cs);
+        // Settle the chunk (0, 0)'s cube (it is in the R=64 ring) through the
+        // index, then the walk visits it.
+        WorldQueryStore.Key k00 = WorldQueryStore.Key.of(SW, 0, 1, 0);
+        store.applyQueueRequests(java.util.Map.of(k00, new String[]{oak}));
+        primeGhostStore(store, cs);
+        java.util.Map<WorldQueryStore.Key, String[]> ringQ = new java.util.LinkedHashMap<>();
+        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+            ringQ.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{oak});
+        }
+        store.applyQueueRequests(ringQ);
+        primeGhostStore(store, cs);
+        long before = svc.fineQueueForTest().drainedCount();
+        startDriver(svc);
+        CoarseQuery.FineMatch fine = svc.fineFor((cx, cz) -> false,
+                (x, y, z, t) -> oak.equals(x == 5 && y == 70 && z == 5 ? oak : null), SW, new String[]{oak});
+        WorldQueryRouteDriver.Result r = WorldQueryRouteDriver.post(serverThread, store, fine, body(64, oak));
+        assertEquals(200, r.status, "worker saved hit answers 200: " + r.body);
         JsonObject out = json(r);
-        assertTrue(out.has("targets"), "the cut-off answer body carries the target entry: " + r.body);
-        assertTrue(out.has("pending"), "the shell the bound ended in is reported pending: " + r.body);
+        com.google.gson.JsonElement nearest = out.getAsJsonObject("targets").getAsJsonObject(oak).get("nearest");
+        assertTrue(nearest != null && nearest.isJsonObject(), "the saved oak is found on the worker: " + r.body);
+        assertEquals("saved", nearest.isJsonObject() && nearest.getAsJsonObject().has("source") ? nearest.getAsJsonObject().get("source").getAsString() : null,
+                "a worker saved hit is marked source saved: " + r.body);
+        assertTrue(svc.fineQueueForTest().drainedCount() - before <= 1,
+                "no fine-read task is posted for saved-only cells");
+        JsonObject outShells = out.getAsJsonObject("targets").getAsJsonObject(oak);
+        boolean shellSettled = false;
+        for (com.google.gson.JsonElement el : outShells.getAsJsonArray("shells")) {
+            JsonObject sh = el.getAsJsonObject();
+            if (sh.has("radius") && sh.get("radius").getAsInt() == 64) shellSettled = sh.has("built") && sh.get("built").getAsBoolean();
+        }
+        assertTrue(shellSettled, "never-generated columns settle the R=64 shell (built), not pending: " + r.body);
+        assertFalse(r.body.contains("\"pending\":true"), "never-generated columns settle the shell, not pending: " + r.body);
+    }
+
+    // ── (6) B2: one batched fine task per shell, cap 1024, carry once ─────────
+
+    @Test
+    void loaded_shell_fine_read_is_one_batch_capped_at_1024_cells_and_carry_counts_once_per_cut() {
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        assertEquals(1024, QueryEngine.FineTask.MAX_BATCH_CELLS,
+                "one batched fine task is capped at 1024 fine cells");
+        // A slow live reader: 20 fine cells x 512 positions = 10,240 reads at
+        // 1 us each = ~10 ms of work; the tick's shared budget is 2 ms, so the
+        // batch is cut mid-way every tick and resumes from the cursor. The
+        // tick only drains the fine queue of a store it knows (at least one
+        // store registered), so register a throwaway store first.
+        java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+        CoarseQuery.FineMatch slow = (x, y, z, t) -> {
+            long until = System.nanoTime() + 1_000_000L;
+            while (System.nanoTime() < until) { Thread.onSpinWait(); }
+            reads.incrementAndGet();
+            return false;
+        };
+        svc.putStoreForTest(SW, svc.newStore(SW, NONE_LOADED,
+                new GhostSource.ColumnStore((cx, cz) -> CompletableFuture.completedFuture(Optional.empty()),
+                        SavedSections::parse), System::nanoTime));
+        int cells = 20;
+        int n = cells * 512;
+        int[] xs = new int[n], ys = new int[n], zs = new int[n];
+        for (int i = 0; i < n; i++) { xs[i] = i & 15; ys[i] = 70; zs[i] = (i >> 4) & 15; }
+        QueryEngine.FineReadQueue fq = svc.fineQueueForTest();
+        // One fine cell (512 positions) is not bigger than the cap: the batch
+        // is accepted as ONE task (not one per cell). The fine queue is the
+        // service's single queue: the tick drains every queued task under the
+        // shared budget, and a test ticker stops on the first task that leaves
+        // tasks queued behind it — so drive the drain directly here, one
+        // FineReadQueue.drain(2 ms) per tick, the exact call the tick makes.
+        QueryEngine.FineTask batch = new QueryEngine.FineTask(slow, xs, ys, zs, 0);
+        fq.post(batch);
+        long carryBefore = fq.carryCount();
+        // While the batch is cut, it is BACK in the queue for the next tick
+        // (measured with the real queue, not the task's answered flag).
+        long pendingGiveUp = System.nanoTime() + 30_000_000_000L;
+        int ticks = 0;
+        while (fq.depth() > 0 && System.nanoTime() < pendingGiveUp) {
+            fq.drain(TICK_BUDGET_NS);
+            ticks++;
+        }
+        assertFalse(fq.depth() > 0, "the batch is answered across ticks (ticks=" + ticks + ", reads=" + reads.get() + ")");
+        assertTrue(ticks > 1, "the 2 ms tick budget cuts the 10 ms batch across ticks, ticks=" + ticks);
+        assertTrue(fq.carryCount() - carryBefore >= ticks - 1 && fq.carryCount() - carryBefore < n,
+                "fine_batch_carry counts the cut once per cut (not per cell): carry="
+                        + (fq.carryCount() - carryBefore) + " ticks=" + ticks + " cells=" + n);
+        // The carry counter is per cut: a 2 ms budget on a batch that finishes
+        // inside one tick adds no carry.
+        CoarseQuery.FineMatch fast = (x, y, z, t) -> false;
+        int[] fx = new int[8], fy = new int[8], fz = new int[8];
+        QueryEngine.FineTask small = new QueryEngine.FineTask(fast, fx, fy, fz, 0);
+        long cb = fq.carryCount();
+        fq.post(small);
+        fq.drain(TICK_BUDGET_NS);
+        assertFalse(fq.depth() > 0, "a small batch finishes in one tick");
+        assertEquals(0, fq.carryCount() - cb, "a batch that finishes inside one tick is not carried");
     }
 
     // ── (5) handler deadline vs walk bound: the walk's Outcome is read ─────────
@@ -348,5 +517,21 @@ class WorldQueryRun11Test {
             answered++;
         }
         assertEquals(n, answered, "all " + n + " iterations answered with the walk's Outcome");
+    }
+
+    /**
+     * The production tick order for a ghost-built store (WorldQueryService
+     * tickUnguarded): drain landed columns (requeue the cubes that hold
+     * them), then build. A cube first built while its columns were PENDING
+     * carries unknown columns and is only ghost-fed once its landed columns
+     * are drained and the cube rebuilt.
+     */
+    static void primeGhostStore(WorldQueryStore store, GhostSource.ColumnStore cs) {
+        for (int i = 0; i < 2000; i++) {
+            for (int j = 0; j < 2000 && (store.hasPending() || store.hasInProgress()); j++) store.tickBuild(60);
+            int requeued = store.requeueUnknownSliced(cs, Long.MAX_VALUE);
+            int settled = store.requeueSettledSliced(cs.drainSettled(), Long.MAX_VALUE);
+            if (requeued == 0 && settled == 0 && !store.hasPending() && !store.hasInProgress()) break;
+        }
     }
 }

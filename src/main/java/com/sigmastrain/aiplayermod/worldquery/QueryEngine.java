@@ -424,12 +424,21 @@ public final class QueryEngine {
         walk.startedNs = origin;
         WorldQueryStore.MaskSnapshot snap = store.maskSnapshot();
         long nowTick = store.nowTick();
+        final long boundOrigin = origin;
         WORKERS.execute(() -> {
             walk.worker = Thread.currentThread();
             long w0 = System.nanoTime();
+            // The walk's bound checks read the walk clock (the test seam
+            // included): that clock must be on the bound's own origin
+            // (startedNs, stamped on the issuing thread), not on a test
+            // clock's arbitrary nanoTime base. An injected ticker is rebased
+            // so tick() - startedNs is the time spent since issue, exactly
+            // as System.nanoTime() - startedNs is for the production clock.
+            long base = w0 - boundOrigin;
+            CoarseQuery.Ticker walkTicker = ticker == null ? null : () -> ticker.nanoTime() - base;
             try {
                 CoarseQuery.Answer answer = walkSync(snap, store, nowTick, walk.reqs, fineQueue,
-                        fine, originX, originZ, startRadius, targets, boundMs, ticker, walk, origin);
+                        fine, originX, originZ, startRadius, targets, boundMs, walkTicker, walk, origin);
                 if (!walk.cancelled) {
                     long walkTime = System.nanoTime() - w0;
                     walk.finished = true;
@@ -510,6 +519,14 @@ public final class QueryEngine {
                 CoarseCube cold = fine.knowsLoadedChunks() && !anyColumnLoaded(fine, cx, cz)
                         ? savedCubeOnWorker(colStore, cx, cy, cz, ts) : null;
                 if (cold != null) return cold;
+                // Run 11 B1: a cold cube whose columns were requested by the
+                // ring wait but are not settled yet (a read still in flight)
+                // is pending; it is not posted to the server thread — the
+                // ring wait keeps waiting inside the bound and the walk ends
+                // pending there when the bound passes.
+                if (fine.knowsLoadedChunks() && colStore != null && !anyColumnLoaded(fine, cx, cz)) {
+                    return null;
+                }
                 postAndRecord(store, reqs, key, ts);
             } else {
                 // Reveal-while-stale: a cube past its re-verify stamp is
@@ -533,7 +550,7 @@ public final class QueryEngine {
                 : new CoarseQuery.SavedReader(colStore, targets, store, clock, deadlineNs, cancel);
         return CoarseQuery.run(originX, originZ, startRadius, targets, provider,
                 deferredFine(fine, fineQueue, walk),
-                pendingProbe(store, reqs, targets, snapRef, clock, walk), boundMs,
+                pendingProbe(store, reqs, targets, snapRef, clock, walk, colStore, fine), boundMs,
                 clock, null, options, saved);
     }
 
@@ -599,6 +616,13 @@ public final class QueryEngine {
                 int wz0 = chunkZ * 16;
                 int ci = row * CoarseCube.COLUMNS + col;
                 GhostSource.State st = colStore.state(chunkX, chunkZ);
+                if (st != null && st.status() == GhostSource.Status.PENDING) {
+                    // A column the ring's request just issued may land while
+                    // this cube is being built (asynchronous store): ask once
+                    // more before leaving the cube to the pending path.
+                    colStore.request(chunkX, chunkZ, targets);
+                    st = colStore.state(chunkX, chunkZ);
+                }
                 if (st == null || st.status() == GhostSource.Status.PENDING) {
                     // Not settled: leave the cube to the store's pending path.
                     return null;
@@ -630,7 +654,8 @@ public final class QueryEngine {
 
     private static CoarseQuery.PendingProbe pendingProbe(WorldQueryStore store, Requests reqs, String[] targets,
                                                          java.util.concurrent.atomic.AtomicReference<WorldQueryStore.MaskSnapshot> snapRef,
-                                                         CoarseQuery.Ticker clock, Walk walk) {
+                                                         CoarseQuery.Ticker clock, Walk walk,
+                                                         GhostSource.ColumnStore colStore, CoarseQuery.FineMatch fine) {
         String dimension = store.dimension();
         return new CoarseQuery.PendingProbe() {
             private volatile long t0;
@@ -676,22 +701,68 @@ public final class QueryEngine {
 
             @Override
             public boolean ringPending(java.util.List<int[]> ring, int s) {
-                // Run 9 §12e.1: a ring is pending when any cube is pending in
-                // the snapshot — queued, in progress, dirty rebuild, built
-                // with an unknown column — OR is absent from the snapshot but
-                // has saved data that may still answer it (an unloaded column
-                // never read: the saved-only case). A pending ring is waited
-                // for inside the walk's bound: the ring wait posts the ring's
-                // cubes (the tick's hand-back queues them and builds them, from
-                // saved data when that is all there is) and re-checks against
-                // the published snapshot after each change signal. It returns
-                // true only when the ring is still pending at the bound (or
-                // the caller cancelled); an unbounded walk (boundNs == 0) has
-                // no bound to wait inside and answers pending at once.
                 if (boundNs <= 0) return ringIsPending(snapRef.get(), ring, s, dimension, targets);
+                if (colStore != null && fine.knowsLoadedChunks()) {
+                    // Run 11 B1 (design §12f.2): a cold ring is answered on
+                    // this (worker) thread from the column store when every
+                    // cube of it can be (no column of the ring is loaded: a
+                    // loaded column takes the store's build path). The ring's
+                    // columns are requested at once (the store's landing is
+                    // inline when the read is complete) and the walk waits
+                    // inside its bound for them to settle on the store's
+                    // change signal; the ring's cubes are then built cold by
+                    // the provider, which scans the snapshot cube when the
+                    // index already built that cube. No cube is posted to the
+                    // server thread for such a ring. A cube the index knows
+                    // as waiting on a server-side read (waitable) keeps the
+                    // store's wait.
+                    boolean cold = true;
+                    for (int[] c : ring) {
+                        if (anyColumnLoaded(fine, c[0], c[2])) { cold = false; break; }
+                    }
+                    if (cold) {
+                        for (int[] c : ring) {
+                            for (int row = 0; row < 4; row++) for (int col = 0; col < 4; col++) {
+                                int chunkX = c[0] * 4 + col, chunkZ = c[2] * 4 + row;
+                                GhostSource.State st = colStore.state(chunkX, chunkZ);
+                                if (st == null || st.status() == GhostSource.Status.PENDING) {
+                                    colStore.request(chunkX, chunkZ, targets);
+                                }
+                            }
+                        }
+                        for (int[] c : ring) {
+                            if (snapRef.get().waitable(c[0], c[1], c[2], s)) {
+                                return waitRing(ring, s, store, reqs, targets, snapRef, deadline(), clock, walk);
+                            }
+                        }
+                        long dl = deadline();
+                        long gen = store.changeGenNow();
+                        for (;;) {
+                            boolean unsettled = false;
+                            for (int[] c : ring) {
+                                if (cubeColdUnsettled(c[0], c[2], colStore)) { unsettled = true; break; }
+                            }
+                            if (!unsettled) return false;
+                            if (walk.cancelled) return true;
+                            long remaining = dl == Long.MAX_VALUE ? Long.MAX_VALUE : dl - clock.nanoTime();
+                            if (remaining <= 0L) return true;
+                            store.waitForChange(gen, java.util.Collections.emptyMap(), Math.min(remaining, 25_000_000L));
+                            gen = store.changeGenNow();
+                        }
+                    }
+                }
                 return waitRing(ring, s, store, reqs, targets, snapRef, deadline(), clock, walk);
             }
         };
+    }
+
+    /** Run 11 B1: whether any of the cube's 4x4 chunk columns is not settled in the column store. */
+    private static boolean cubeColdUnsettled(int cx, int cz, GhostSource.ColumnStore colStore) {
+        for (int row = 0; row < 4; row++) for (int col = 0; col < 4; col++) {
+            GhostSource.State st = colStore.state(cx * 4 + col, cz * 4 + row);
+            if (st == null || st.status() == GhostSource.Status.PENDING) return true;
+        }
+        return false;
     }
 
     private static boolean ringIsPending(WorldQueryStore.MaskSnapshot snap, java.util.List<int[]> ring, int s,
