@@ -142,12 +142,132 @@ public final class CoarseQuery {
             for (int i = 0; i < m; i++) savedOut[i] = isSaved(xs[i], ys[i], zs[i]);
             return savedOut;
         }
+
+        /**
+         * Run 11 B2 (design §12f.2): the fine cells one fine round-trip may
+         * carry for this match. 1 for a live read (every cell is its own
+         * round-trip); the walk's deferred match raises it (1024 cells) so a
+         * shell's live candidate cells go in ONE batched task.
+         */
+        default int maxBatchCells() {
+            return 1;
+        }
     }
 
     /** Monotonic clock for the query's time bound; {@code nanoTime} when absent. */
     @FunctionalInterface
     public interface Ticker {
         long nanoTime();
+    }
+
+    /**
+     * Run 11 A (design §12f.1): the walk's options. {@code startedNs} is the
+     * walk's bound origin on the same clock the caller waits on (the issuing
+     * thread's {@code System.nanoTime()}); 0 means "start now" (the walk's
+     * first clock read). {@code cancel} is polled next to the walk's bound
+     * checks: a cancelled walk stops at its next check without running further
+     * reads.
+     */
+    public static final class Options {
+        public final long startedNs;
+        public final java.util.function.BooleanSupplier cancel;
+
+        public Options(long startedNs, java.util.function.BooleanSupplier cancel) {
+            this.startedNs = startedNs;
+            this.cancel = cancel;
+        }
+
+        public static final Options NONE = new Options(0L, null);
+    }
+
+    /**
+     * Run 11 B1 (design §12f.2): the fine cells of a walk whose columns are
+     * not loaded, answered on the worker from their saved data (the
+     * {@link GhostSource.ColumnStore}, never the server thread) and marked
+     * {@code "source":"saved"}. {@code matches} fills {@code out} for the
+     * given positions and returns it; {@code null} answers no positions.
+     */
+    @FunctionalInterface
+    public interface SavedCells {
+        boolean[] matches(int[] xs, int[] ys, int[] zs, int targetIndex, boolean[] out);
+
+        /** Whether the position at (x, y, z) was confirmed from saved data (only asked for a hit). */
+        default boolean isSaved(int x, int y, int z) { return true; }
+    }
+
+    /**
+     * Run 11 B1 (design §12f.2): the saved-data reads of one walk, on the
+     * worker thread, through the column store's own landing (so the index
+     * build may reuse the result): a column already READY answers at once; a
+     * column unknown or PENDING is requested and the walk parks on the store's
+     * change signal until it settles or the walk's bound/cancel ends.
+     */
+    public static final class SavedReader implements SavedCells {
+        private final GhostSource.ColumnStore colStore;
+        private final String[] targets;
+        private final WorldQueryStore store;
+        private final CoarseQuery.Ticker clock;
+        private final long deadline;
+        private final java.util.function.BooleanSupplier cancel;
+
+        public SavedReader(GhostSource.ColumnStore colStore, String[] targets, WorldQueryStore store,
+                           CoarseQuery.Ticker clock, long deadline, java.util.function.BooleanSupplier cancel) {
+            this.colStore = colStore;
+            this.targets = targets;
+            this.store = store;
+            this.clock = clock;
+            this.deadline = deadline;
+            this.cancel = cancel;
+        }
+
+        @Override
+        public boolean[] matches(int[] xs, int[] ys, int[] zs, int t, boolean[] out) {
+            java.util.Arrays.fill(out, false);
+            if (colStore == null) return out;
+            // Group by column (chunk): one saved-data read per column per cell.
+            java.util.Map<Integer, java.util.List<Integer>> byCol = new java.util.LinkedHashMap<>();
+            for (int i = 0; i < xs.length; i++) {
+                int cx = xs[i] >> 4, cz = zs[i] >> 4;
+                int key = (cx << 16) ^ (cz & 0xFFFF);
+                byCol.computeIfAbsent(key, k -> new java.util.ArrayList<>()).add(i);
+            }
+            for (java.util.List<Integer> bucket : byCol.values()) {
+                int i0 = bucket.get(0);
+                int cx = xs[i0] >> 4, cz = zs[i0] >> 4;
+                GhostSource.State st = savedState(cx, cz);
+                if (st == null) continue;
+                for (int i : bucket) {
+                    if (st.status() == GhostSource.Status.READY
+                            && WorldQueryService.savedTarget(st, ys[i], xs[i], zs[i], targets, t)) {
+                        out[i] = true;
+                    }
+                }
+            }
+            return out;
+        }
+
+        @Override
+        public boolean isSaved(int x, int y, int z) { return true; }
+
+        /** The settled saved state of the column (cx, cz), reading it on this (worker) thread when needed; null when unknown/unreadable/out of bound. */
+        private GhostSource.State savedState(int cx, int cz) {
+            GhostSource.State st = colStore.state(cx, cz);
+            if (st == null) return null;
+            if (st.status() != GhostSource.Status.PENDING) return st;
+            colStore.request(cx, cz, targets);
+            long gen0 = store.changeGenNow();
+            long gen = gen0;
+            for (;;) {
+                st = colStore.state(cx, cz);
+                if (st != null && st.status() != GhostSource.Status.PENDING) return st;
+                if (cancel != null && cancel.getAsBoolean()) return null;
+                long remaining = deadline == Long.MAX_VALUE ? Long.MAX_VALUE : deadline - clock.nanoTime();
+                if (remaining <= 0L) return null;
+                long slice = Math.min(remaining, 25_000_000L);
+                store.waitForChange(gen, java.util.Collections.emptyMap(), slice);
+                gen = store.changeGenNow();
+            }
+        }
     }
 
     /**
@@ -313,12 +433,58 @@ public final class CoarseQuery {
     public static Answer run(int originX, int originZ, int startRadius, String[] targets,
                              CubeProvider provider, FineMatch fine, PendingProbe pending,
                              long boundMs, Ticker ticker, Stats stats) {
+        return run(originX, originZ, startRadius, targets, provider, fine, pending, boundMs, ticker, stats,
+                Options.NONE, null);
+    }
+
+    /**
+     * Run 11 A + B1 (design §12f.1, §12f.2): the one query implementation with
+     * the walk's bound origin on the issuing thread and its cancel flag
+     * ({@code options}), and the worker-side saved-data cells ({@code saved},
+     * may be null).
+     *
+     * <ul>
+     *   <li><b>A</b> — the bound starts at {@code options.startedNs} (0 = start
+     *       on this call's first clock read), so the handler's deadline and the
+     *       walk's bound are on the same clock; {@code options.cancel} is
+     *       polled next to every bound check and stops the walk at its next
+     *       check (cut off, no further reads).</li>
+     *   <li><b>B1</b> — a candidate cell whose columns are not all loaded is
+     *       answered from {@code saved} on this (worker) thread; a cell that
+     *       is only partly saved asks {@code fine} for the live positions
+     *       only. A cell answered by {@code saved} posts no fine-read task.</li>
+     * </ul>
+     *
+     * <p>Run 11 B2: the fine layer's {@link FineMatch#maxBatchCells()}
+     * caps the cells one fine round-trip carries; the scan calls
+     * {@code fine.isTargetBatch} once per cap-sized group of cells rather
+     * than once per cell.
+     */
+    public static Answer run(int originX, int originZ, int startRadius, String[] targets,
+                             CubeProvider provider, FineMatch fine, PendingProbe pending,
+                             long boundMs, Ticker ticker, Stats stats,
+                             Options options, SavedCells saved) {
         boolean clamped = ShellGeometry.radiusClamped(startRadius);
         int n = targets.length;
         Ticker clock = ticker != null ? ticker : System::nanoTime;
-        long t0 = clock.nanoTime();
+        Options opts = options != null ? options : Options.NONE;
         long boundNs = boundMs > 0 ? boundMs * 1_000_000L : 0L;
-        long boundAt = boundNs > 0 ? t0 + boundNs : Long.MAX_VALUE;
+        long t0;
+        long boundAt;
+        // Run 11 A (12f.1): the origin is the issuing thread's stamp, so the
+        // walk's bound is on the handler's clock. A bound already spent at the
+        // issuing stamp cuts the walk off at its first check.
+        if (opts.startedNs != 0L) {
+            t0 = opts.startedNs;
+            boundAt = boundNs > 0 ? t0 + boundNs : Long.MAX_VALUE;
+        } else {
+            long now = clock.nanoTime();
+            t0 = now;
+            boundAt = boundNs > 0 ? t0 + boundNs : Long.MAX_VALUE;
+        }
+        // Run 11 A: the walk stops when its bound is spent OR the caller
+        // cancelled it (an expired route walk ends at its next check).
+        java.util.function.BooleanSupplier cancel = opts.cancel;
         // Run 9 §12e.1: the probe shares the walk's anchored start and clock.
         if (pending != null) pending.walkBound(t0, boundNs);
 
@@ -331,7 +497,8 @@ public final class CoarseQuery {
         // assembly below, so the Answer is one cut-off answer (cutOff=true)
         // built by the single path, not an early-return twin that could drift
         // from it. No shell is recorded: the shell loop is skipped.
-        boolean spentAtStart = boundNs > 0 && clock.nanoTime() >= boundAt;
+        boolean spentAtStart = (boundNs > 0 && clock.nanoTime() >= boundAt)
+                || (cancel != null && cancel.getAsBoolean());
         if (spentAtStart) {
             if (stats != null) stats.cut();
         }
@@ -352,7 +519,8 @@ public final class CoarseQuery {
         boolean cutOff = spentAtStart;
 
         for (int si = 0; si < (spentAtStart ? 0 : shells.length); si++) {
-            if (boundNs > 0 && si > 0 && clock.nanoTime() >= boundAt) {
+            if ((boundNs > 0 && si > 0 && clock.nanoTime() >= boundAt)
+                    || (cancel != null && cancel.getAsBoolean())) {
                 cutOff = true;
                 break;
             }
@@ -382,7 +550,8 @@ public final class CoarseQuery {
                 if (overall[t] == null) { targetsOpen = true; break; }
             }
             for (int[] c : ring) {
-                if (boundNs > 0 && clock.nanoTime() >= boundAt) {
+                if ((boundNs > 0 && clock.nanoTime() >= boundAt)
+                        || (cancel != null && cancel.getAsBoolean())) {
                     if (shellPending || checkedRingPending) {
                         // Run 9 §12e.1: the bound ended while this ring was
                         // pending: the ring answers pending (built: false) and
@@ -487,7 +656,8 @@ public final class CoarseQuery {
                     List<Cand> tc = new ArrayList<>();
                     build:
                     for (CoarseCube cube : cubes) {
-                        if (boundNs > 0 && clock.nanoTime() >= boundAt) {
+                        if ((boundNs > 0 && clock.nanoTime() >= boundAt)
+                                || (cancel != null && cancel.getAsBoolean())) {
                             cutOff = true;
                             break build;
                         }
@@ -509,23 +679,38 @@ public final class CoarseQuery {
                         return Integer.compare(a.oy, b.oy);
                     });
                     int limit = tc.size();
-                    for (int i = 0; i < limit; i++) {
-                        if (boundNs > 0 && clock.nanoTime() >= boundAt) {
+                    int cap = Math.max(1, fine.maxBatchCells());
+                    int i = 0;
+                    while (i < limit && !cutOff) {
+                        if ((boundNs > 0 && clock.nanoTime() >= boundAt)
+                                || (cancel != null && cancel.getAsBoolean())) {
                             cutOff = true;
                             break;
                         }
-                        Cand c = tc.get(i);
-                        Hit h = nearestInCellMatched(c.ox, c.oy, c.oz, t, originX, originZ,
-                                s, prev, fine, stats);
-                        if (h == null) continue;
-                        shellHits[t]++;
-                        if (better(h, shellNearest[t])) {
-                            shellNearest[t] = h;
-                            // Stop after the last candidate whose lower bound
-                            // can still reach the best hit (equal distance
-                            // included: the tie-break needs those cells).
-                            limit = Math.min(limit, lastReaching(tc, i, d2(h.x(), h.z(), originX, originZ)) + 1);
+                        // Run 11 B2: up to {@code cap} candidate cells in one
+                        // fine round-trip (the shipped deferred match: 1024
+                        // cells, 512 positions each); a live-read match has
+                        // cap 1 and keeps one round-trip per cell.
+                        int groupEnd = Math.min(limit, i + cap);
+                        List<Cand> group = tc.subList(i, groupEnd);
+                        Hit[] gh = nearestInCellsMatched(group, t, originX, originZ, s, prev,
+                                fine, saved, stats);
+                        boolean widened = false;
+                        for (int j = 0; j < gh.length; j++) {
+                            Hit h = gh[j];
+                            if (h == null) continue;
+                            shellHits[t]++;
+                            if (better(h, shellNearest[t])) {
+                                shellNearest[t] = h;
+                                // Stop after the last candidate whose lower
+                                // bound can still reach the best hit (equal
+                                // distance included: the tie-break needs those
+                                // cells). Only ever shrinks the limit.
+                                int reach = lastReaching(tc, i + j, d2(h.x(), h.z(), originX, originZ)) + 1;
+                                if (reach < limit) { limit = reach; widened = true; }
+                            }
                         }
+                        i = widened ? Math.min(groupEnd, limit) : groupEnd;
                     }
                     if (cutOff) break;
                 }
@@ -574,6 +759,131 @@ public final class CoarseQuery {
             }
         }
         return ans;
+    }
+
+    /**
+     * Run 11 B2 (design §12f.2): the nearest confirmed hit of target index
+     * {@code t} in each of the candidate cells {@code group}, in one fine
+     * round-trip for the live positions and, when {@code saved} is given, the
+     * saved-data check on this (worker) thread for the positions of unloaded
+     * columns.
+     *
+     * <p>A cell is "saved" when any column under it is not loaded (the fine
+     * layer answers saved data for those; {@link FineMatch#isSavedBatch} marks
+     * them). The rule (run 9 §12e.1): an unloaded chunk is never loaded to
+     * confirm a hit — its positions are answered from saved data on the
+     * worker, no live read is posted for them. A loaded position is read live
+     * through {@code fine} (the deferred batched task). A caller that passes no
+     * {@code saved} reader (every pre-run-11 caller) sends every position to
+     * {@code fine}, as before.
+     */
+    static Hit[] nearestInCellsMatched(List<Cand> group, int t, int originX, int originZ,
+                                       int s, int prev, FineMatch fine, SavedCells saved, Stats stats) {
+        Hit[] out = new Hit[group.size()];
+        if (saved == null) {
+            // Pre-run-11 path: one fine round-trip per cell, the fine layer
+            // answers saved or live data itself.
+            for (int gi = 0; gi < group.size(); gi++) {
+                Cand c = group.get(gi);
+                out[gi] = nearestInCellMatched(c.ox, c.oy, c.oz, t, originX, originZ, s, prev, fine, stats);
+            }
+            return out;
+        }
+        // Run 11 B1: a candidate cell over unloaded columns is answered from
+        // saved data on this (worker) thread — no fine-read task is posted
+        // for it; a cell entirely inside loaded columns takes the batched
+        // live path (B2: ONE fine round-trip for the whole group).
+        int[] live = new int[group.size()];
+        int liveN = 0;
+        for (int gi = 0; gi < group.size(); gi++) {
+            Cand c = group.get(gi);
+            if (c.cube.cellLoaded(c.cell)) {
+                live[liveN++] = gi;
+            } else {
+                out[gi] = nearestInCellSaved(c.cube, c.ox, c.oy, c.oz, t, originX, originZ, s, prev, saved, stats);
+            }
+        }
+        if (liveN > 0) nearestLiveGroup(group, live, liveN, t, originX, originZ, s, prev, fine, stats, out);
+        return out;
+    }
+
+    /**
+     * The saved-data answer for one 8³ candidate cell (run 11 B1): the
+     * in-ring positions the arm's saved data says are target {@code t}; the
+     * block check runs on this (worker) thread through {@code saved}.
+     */
+    static Hit nearestInCellSaved(CoarseCube cube, int ox, int oy, int oz, int t, int originX, int originZ,
+                                  int s, int prev, SavedCells saved, Stats stats) {
+        int[] xs = new int[512], ys = new int[512], zs = new int[512];
+        int n = 0;
+        for (int dy = 0; dy < 8; dy++) {
+            for (int dz = 0; dz < 8; dz++) {
+                for (int dx = 0; dx < 8; dx++) {
+                    int x = ox + dx, y = oy + dy, z = oz + dz;
+                    if (!ShellGeometry.inBlockRing(x, z, originX, originZ, s, prev)) continue;
+                    xs[n] = x;
+                    ys[n] = y;
+                    zs[n] = z;
+                    n++;
+                }
+            }
+        }
+        if (n == 0) return null;
+        if (stats != null) stats.addReads(n);
+        boolean[] hits = saved.matches(xs, ys, zs, t, new boolean[n]);
+        Hit best = null;
+        for (int i = 0; i < n; i++) {
+            if (!hits[i]) continue;
+            double d = ShellGeometry.distance(xs[i], zs[i], originX, originZ);
+            Hit h = new Hit(xs[i], ys[i], zs[i], d, s, true);
+            if (better(h, best)) best = h;
+        }
+        return best;
+    }
+
+    /** One batched live fine task for the given cells (run 11 B2). */
+    static void nearestLiveGroup(List<Cand> group, int[] idx, int idxN, int t, int originX, int originZ,
+                                 int s, int prev, FineMatch fine, Stats stats, Hit[] out) {
+        // Per cell, the in-ring positions; one flat array for the whole batch.
+        int[] xs = new int[idxN * 512], ys = new int[idxN * 512], zs = new int[idxN * 512];
+        int[] cellStart = new int[idxN + 1];
+        int n = 0;
+        for (int k = 0; k < idxN; k++) {
+            cellStart[k] = n;
+            Cand c = group.get(idx[k]);
+            for (int dy = 0; dy < 8; dy++) {
+                for (int dz = 0; dz < 8; dz++) {
+                    for (int dx = 0; dx < 8; dx++) {
+                        int x = c.ox + dx, y = c.oy + dy, z = c.oz + dz;
+                        if (!ShellGeometry.inBlockRing(x, z, originX, originZ, s, prev)) continue;
+                        xs[n] = x;
+                        ys[n] = y;
+                        zs[n] = z;
+                        n++;
+                    }
+                }
+            }
+        }
+        cellStart[idxN] = n;
+        if (n == 0) return;
+        int[] bx = java.util.Arrays.copyOf(xs, n), by = java.util.Arrays.copyOf(ys, n),
+                bz = java.util.Arrays.copyOf(zs, n);
+        if (stats != null) stats.addReads(n);
+        boolean[] hits = fine.isTargetBatch(bx, by, bz, t);
+        boolean[] saved = null;
+        for (int i = 0; i < n; i++) {
+            if (hits[i]) { saved = fine.isSavedBatch(bx, by, bz, new boolean[n]); break; }
+        }
+        for (int k = 0; k < idxN; k++) {
+            Hit best = null;
+            for (int i = cellStart[k]; i < cellStart[k + 1]; i++) {
+                if (!hits[i]) continue;
+                double d = ShellGeometry.distance(bx[i], bz[i], originX, originZ);
+                Hit h = new Hit(bx[i], by[i], bz[i], d, s, saved != null && saved[i]);
+                if (better(h, best)) best = h;
+            }
+            out[idx[k]] = best;
+        }
     }
 
     /** Nearest confirmed hit of target index {@code t} in the 8³ cell, comparing the block state. */

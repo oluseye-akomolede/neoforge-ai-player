@@ -53,6 +53,18 @@ class WorldQueryRun11Test {
                                 WorldQueryGhostLoadTest.allOf(0))))));
     }
 
+    /**
+     * A saved chunk whose section 4 (y 64..79) holds one target block at
+     * world (x, y, z), every other block air, and no other sections.
+     */
+    private static CompletableFuture<Optional<net.minecraft.nbt.CompoundTag>> savedAt(
+            int cx, int cz, int x, int y, int z, String block) {
+        return CompletableFuture.completedFuture(Optional.of(
+                WorldQueryGhostLoadTest.savedChunk(cx, cz, List.of(
+                        WorldQueryGhostLoadTest.section(4, new String[]{"minecraft:air", block},
+                                WorldQueryGhostLoadTest.oneAt(WorldQueryGhostLoadTest.pos(x, y, z), 0, 1))))));
+    }
+
     /** None of the chunks are loaded (saved-only world). */
     private static final WorldQueryService.LoadedColumns NONE_LOADED = (cx, cy, cz) ->
             new WorldQueryService.LoadedChunks() {
@@ -123,7 +135,8 @@ class WorldQueryRun11Test {
     void r64_saved_only_common_block_answers_200_with_saved_nearest_under_400ms() throws Exception {
         WorldQueryService svc = WorldQueryService.get();
         svc.clearForTest();
-        GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> saved(cx, cz, STONE),
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> (cx == 0 && cz == 0) ? savedAt(cx, cz, 3, 66, 0, STONE) : saved(cx, cz, STONE),
                 SavedSections::parse);
         WorldQueryStore store = svc.newStore(SW, NONE_LOADED, cs, System::nanoTime);
         svc.putStoreForTest(SW, store);
@@ -147,7 +160,8 @@ class WorldQueryRun11Test {
     void r64_saved_only_ring_cold_still_answers_200_from_saved_data_under_400ms() throws Exception {
         WorldQueryService svc = WorldQueryService.get();
         svc.clearForTest();
-        GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> saved(cx, cz, STONE),
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> (cx == 0 && cz == 0) ? savedAt(cx, cz, 3, 66, 0, STONE) : saved(cx, cz, STONE),
                 SavedSections::parse);
         WorldQueryStore store = svc.newStore(SW, NONE_LOADED, cs, System::nanoTime);
         assertEquals(0, store.queueDepth(), "the ring is cold: nothing built or queued");

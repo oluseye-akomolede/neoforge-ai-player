@@ -38,6 +38,12 @@ public final class CoarseCube {
     /** Which of the 16 chunk columns (4×4) have been fed at least one section. */
     private final boolean[] columnSeen = new boolean[COLUMNS * COLUMNS];
     /**
+     * Run 11 B1: which chunk columns of this cube were read LIVE (a loaded
+     * chunk, set by {@link #feedSection} with loaded=true). An unloaded
+     * column's tiles are answered from saved data on the walk's worker.
+     */
+    private final boolean[] loadedLive = new boolean[COLUMNS * COLUMNS];
+    /**
      * Columns whose mask bits came from saved NBT off the server thread (ghost
      * load, task 3.2): a hint only, never a loaded read; a hit is confirmed by
      * a live read (see {@code CoarseQuery}'s fine probe).
@@ -121,6 +127,7 @@ public final class CoarseCube {
                 unknownColumn[ci] = false;
                 unreadable[ci] = false;
                 neverGenerated[ci] = false;
+                loadedLive[ci] = true;
             }
         }
         if (!loaded) return;
@@ -352,6 +359,19 @@ public final class CoarseCube {
         int ly = cell & 7;
         return new int[]{cx * ShellGeometry.CUBE + lx * 8, cy * ShellGeometry.CUBE + ly * 8,
                 cz * ShellGeometry.CUBE + lz * 8};
+    }
+
+    /**
+     * Run 11 B1: whether the 8³ candidate cell lies in a chunk column of this
+     * cube that was read LIVE (a loaded chunk). An 8³ cell is inside one
+     * chunk column (two cells per 16-block column axis); a cell in an unloaded
+     * (or never-fed) column is answered from saved data on the walk's worker.
+     */
+    public boolean cellLoaded(int cell) {
+        int lx = (cell >>> 6) & 7;
+        int lz = (cell >>> 3) & 7;
+        int ci = (lz >> 1) * COLUMNS + (lx >> 1);
+        return loadedLive[ci];
     }
 
     /**
