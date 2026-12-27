@@ -635,7 +635,11 @@ public final class CoarseQuery {
                     // (unloaded is "may hold data not yet read"). A cube whose
                     // unreadable columns settled after the read cap is finished
                     // too: counted as unreadable, not pending and not unloaded.
-                    if (cube.neverGeneratedCount() > 0) {
+                    // Run 11 B1 (task 10.4): a never-generated column counts
+                    // finished-empty ONLY when nothing else in the cube is
+                    // unreadable or unfinished: any unreadable column keeps
+                    // the cube unreadable/unknown, not a satisfied empty.
+                    if (cube.neverGeneratedCount() > 0 && cube.unreadableCount() == 0) {
                         neverGenerated++;
                     } else if (cube.unreadableCount() == 0) {
                         unloaded++;

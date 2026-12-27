@@ -1379,8 +1379,8 @@ public final class WorldQueryService {
     public void clearForTest() {
         stores.clear();
         columnStores.clear();
-        activeWalks.clear();
         walkClockForTest = null;
+        activeWalks.clear();
         storeEvents.clear();
         // Also zero the current 5 s window's accumulated counters: a prior test
         // that ticked through tickUnguarded would otherwise carry its active
