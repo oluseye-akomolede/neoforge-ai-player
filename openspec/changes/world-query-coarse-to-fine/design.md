@@ -1231,6 +1231,12 @@ of the walking clock (`CoarseQuery.Options.startedNs`), so the walk's
 `startedNs + bound + WALK_OUTCOME_GRACE_MS` (50 ms; the single value is
 pinned in the api-http spec and in `WorldQueryService.WALK_OUTCOME_GRACE_MS`).
 A 503 is returned only if the walk produced no Outcome by that deadline.
+The Outcome carries the walk's own answer whether it ended in a pending
+shell (`cutOff = false`) or cut off mid-shell by its bound (`cutOff = true`):
+both are bounded answers and both reach the route handler as 200; a cut-off
+answer is never turned into a `cut_off` 503 once the walk has completed.
+The direct (in-Kraken) path keeps its own rule (a cut-off walk falls back to
+its scan), which reads the answer's `cutOff` flag, not the Outcome.
 Expiry also stops the walk: `CoarseQuery.run` checks `cancel.isCancelled()`
 next to its bound checks, so an expired walk ends at its next check rather
 than running to its bound.

@@ -108,10 +108,13 @@ walk produced no answer by that deadline.
   api-http timeout `WORLD_QUERY_CAP_MS`; it is a fixed value, not a second
   configurable timeout.
 - **Bounded walk answers are 200**: a walk that produces an Outcome
-  (including its own bounded answer — a pending shell, `cutOff = false`)
   before the handler deadline is answered 200 with that Outcome's answer
-  body, never 503. A 503 is returned only when the walk produced no Outcome
-  by the handler deadline.
+  body, never 503. That includes the walk's own bounded answer, whether its
+  bound ended the walk in a pending shell (`cutOff = false`) or cut it off
+  mid-shell (`cutOff = true`): a route walk cut off by its own bound is a
+  bounded 200 (the shells it scanned and the ones it reports pending), not a
+  503. A 503 is returned only when the walk produced no Outcome by the
+  handler deadline (or was cancelled by expiry).
 - **Expiry stops the walk**: when the handler deadline passes, expiry stops
   the walk: the walk checks cancellation at its bound checks as well as its
   clock bound, so a cancelled walk ends without waiting for the bound.
@@ -129,6 +132,16 @@ walk produced no answer by that deadline.
 - **WHEN** the bound is reached within the handler's wait (start + bound +
   50 ms)
 - **THEN** the handler answers 200 with the walk's answer body, not 503
+
+#### Scenario: A walk cut off by its own bound is a 200, not a 503
+
+- **GIVEN** a world_query whose walk reaches its bound mid-shell and ends
+  cut off (`cutOff = true`)
+- **WHEN** the handler reads the walk's Outcome at its wait (start + bound +
+  50 ms)
+- **THEN** the handler answers 200 with that cut-off answer body (the shells
+  scanned before the bound, the rest pending), not 503; a 503 `cut_off` is
+  returned only when the walk produced no Outcome by the handler deadline
 
 #### Scenario: A 503 happens only when the walk produced no answer by the handler deadline
 
