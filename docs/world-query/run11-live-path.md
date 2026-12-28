@@ -76,7 +76,8 @@ Decoding the fields (`WorldQueryService.java:386-392`): `active_ticks` = ticks i
 5 s window that **completed** a fine-read task (`fineNs > 0`, i.e. at least one
 `FineTask` finished), built a cube, or read a live column — `accumulateAccounting`
 is called only when `cubesBuiltDelta > 0 || columnsReadDelta > 0 || fine > 0`
-(line 263), and `fineNs` is `fineDrained > 0 ? now - f0 : 0` (line 1263); **it is not
+(line 263), and also on the walk-finish path (line 298); `fineNs` is
+`fineDrained > 0 ? now - f0 : 0` (line 1263); **it is not
 the server tick rate** (region engine: `ticks=200` per 10 s = 20 tps throughout); a
 tick that cut a batch (`fineDrained == 0`) is not counted as active at all, its elapsed
 is dropped from the window; `walks_expired` = route walks with no Outcome at the
@@ -193,9 +194,10 @@ Reading each column:
 
 ## 5. Why the real-route 50 ms-tick test passed (task 10.x) while live fails
 
-`WorldQueryRun11Test.a_route_walk_on_a_50ms_tick_hook_answers_its_own_bounded_partial`
-(real `HttpApiServer` + real `WorldQueryService` + `WorldQueryStore` + `FineReadQueue`,
-ghost column store, a test ticker that runs `svc.tickUnguarded` every 50 ms — 20 tps).
+`WorldQueryRun11Test` (real `HttpApiServer` + real `WorldQueryService` +
+`WorldQueryStore` + `FineReadQueue`, ghost column store, a test ticker that runs
+`svc.tickUnguarded` every 50 ms — 20 tps; the driver is `startDriver`,
+`WorldQueryRun11Test.java:104-115`).
 Differences from the live server:
 
 1. **The live server ticks 20/s too — the difference is what else is in the 2 ms
@@ -271,9 +273,9 @@ shared with everything else, while the walk's bound is 400 ms. Two changes addre
 `WorldQueryRun11Test.a_route_walk_fine_batch_survives_a_shared_tick_budget`
 (new test; should FAIL at `faccf00`, pass after fix 1):
 
-- Same harness as `a_route_walk_on_a_50ms_tick_hook_answers_its_own_bounded_partial`
-  (real `HttpApiServer` + `WorldQueryService` + `WorldQueryStore` + `FineReadQueue`,
-  the 50 ms tick hook), with two changes that make it the live shape:
+- Same harness as `WorldQueryRun11Test` (real `HttpApiServer` + `WorldQueryService` +
+  `WorldQueryStore` + `FineReadQueue`, the 50 ms tick hook driven by `startDriver`),
+  with two changes that make it the live shape:
   - A fine queue that is already busy: drive **several concurrent route walks**
     (one per origin in the test's loaded area, or seed several `FineTask`s through
     the `FineTask` seam) over a shell that yields hundreds of hit cells (a common
