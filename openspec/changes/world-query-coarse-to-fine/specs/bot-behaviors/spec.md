@@ -762,8 +762,10 @@ work phases, runs every tick and is not budgeted (its cost is in
 phases and is not budgeted either (its cost is in `other_ms`; the walk,
 not the hand-back, waits for the settle and drops its own `posted` keys
 whose `maskGen` moved, 12e.1). No phase SHALL carry its own separate budget. Each
-phase SHALL receive what the previous phases left of the shared budget; a
-phase that starts with no budget left SHALL NOT run. When cubes are queued
+phase SHALL receive what the previous phases left of the shared budget —
+except the build slice, which when cubes are queued receives its reserved
+0.75 ms slice as stated below — and a phase that starts with no budget
+left SHALL NOT run. When cubes are queued
 to build (a store with a non-empty queue or a build in progress), the fine
 drain SHALL be limited to `TICK_BUDGET_MS − BUILD_RESERVE_MS` (run 12, §12g.3:
 `BUILD_RESERVE_MS = 0.75` ms) so the build slice is always given its
