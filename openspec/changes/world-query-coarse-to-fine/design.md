@@ -1321,3 +1321,158 @@ a healthy run), so every walk is counted once in `walk_ms` and once in
   per-tick budget is spent; a budget cut-off mid-batch carries the
   remainder to the next tick; `fine_batch_carry` counts the batches that
   were cut by the budget and carried (one per batch per cut, not cells).
+
+## 12g. Run 12 — nearest-first fine scan with early exit, read-capped tasks, build slice reserved (lead row qitem-20261228060029-7de767f6c73797e5)
+
+Root cause (accepted, `docs/world-query/run11-live-path.md` at 2782328): run 11
+bounded fine tasks by CELLS (`FineTask.MAX_BATCH_CELLS = 1024`, one fine cell =
+up to 512 positions → up to 524,288 live `getBlockState` reads in ONE task),
+the tick drains it FIRST out of the ONE shared 2 ms budget (run 9 §12e.2),
+and the walk parks on `task.awaitBatch()` until the whole batch is answered.
+The 2 ms/tick budget cannot finish a 524k-read batch inside the 400 ms walk
+bound (200 ticks × 2 ms = 400 ms of budget shared by every walk, with ~8
+walks queued at once in the live run), so `fine_batch_carry` was 60-93 per 5 s
+window, `cubes_built` was 0 in 36 of 119 windows with a fine backlog, the
+build starved (the drain spent the whole budget before `tickBuildNanos`), and
+every walk hit its 400 ms bound → 200 bounded-partial (nearest null, shells
+pending) or 503 `cut_off` at the 450 ms handler deadline.
+
+The lead's design call has five parts; this section is the spec delta (reviewer
+PASS on the delta before any code, task 11.1).
+
+### 12g.1 Nearest-first fine scan with early exit (the main fix)
+
+The scan ALREADY sorts the shell's candidate cells by their minimum possible
+distance to the origin (`CoarseQuery.run`: `tc.sort` by `minD2`,
+`CoarseQuery.java:726-734`) and ALREADY stops once no remaining candidate can
+reach the best confirmed hit (`lastReaching`, lines 763-764). The problem is
+the GRANULARITY of the early-exit check: it runs only after a whole `cap`-cell
+group is answered (1024 cells). The fix is to send a GREEN group small enough
+that it is answered in one or two ticks, nearest first, and to re-check the
+early-exit condition after each group:
+
+- The candidate cells of a shell, per target, are sorted nearest-first by
+  `minD2` (unchanged).
+- The walk sends them in SMALL batches (see 12g.2 for the size: both a cell
+  cap and a position cap).
+- After each batch is answered the walk updates `shellNearest[t]` and the
+  limit (`lastReaching`); as soon as the best confirmed hit is closer than
+  the minimum distance of EVERY cell not yet read — `tc.get(i).minD2 >
+  d2(best)` — the walk answers and posts NO MORE batches for that target in
+  that shell. A common block near spawn (an all-hit shell) must be answered
+  from the first batch or two.
+- The early-exit condition is the existing one (strict reach: the equality
+  case keeps reading because the tie-break needs every equal-distance cell —
+  tie-break by lower x, then lower z, then lower y, design §5.2). No change
+  to the tie-break or to the distance rule.
+- A rare target (inner cells empty) keeps reading outward: a batch with no
+  hit leaves `shellNearest` null, the limit stays, the next batch is the
+  next-nearest cells; the nearest hit found in an outer cell ends the scan
+  once no unread cell can reach it.
+
+### 12g.2 Bound each fine task by reads (positions), not cells
+
+A fine task is capped at a fixed number of POSITIONS, not cells:
+
+`FineTask.MAX_BATCH_POSITIONS = 4096` (the value the lead suggested; the
+walk's deferred match reports it via `FineMatch.maxBatchPositions()`, the
+read cap), and a task never carries more positions than that. Cells per task
+follow from the position cap: an 8³ fine cell has up to 512 in-ring
+positions, so a task carries at most `4096 / 512 = 8` full cells (more when
+the cells are partial — the cap is on the actual positions `xs.length`, not
+on `cells × 512`).
+
+Justification from the run-11 budget and measured read cost: a full 1024-cell
+batch (up to 524,288 positions) did not finish in 60+ ticks of 2 ms each
+(120+ ms of drain work) in the live run, i.e. ≥ ~230 ns per position read
+(live `getBlockState` plus loop overhead). 4096 positions × ~250 ns ≈ 1 ms,
+so a full task completes within about ONE 2 ms tick's drain slice (two at
+the 20%-reserved build slice, see 12g.3) and a budget cut resumes the next
+tick at its cursor. The cap is a constant with the justification in its
+javadoc; a test pins that a task never exceeds it. One batch = one
+round-trip to the server thread and one drain unit; the existing cursor
+resume (run 8 §12d.2) stays.
+
+The cell cap (`maxBatchCells`, 1024) is no longer the binding limit for a
+batched match; for a match that does not report a position cap (the
+live-read default) the old behaviour holds (one cell per round-trip).
+
+### 12g.3 Reserve the build its slice of the ONE shared 2 ms tick budget
+
+Run 9 §12e.2 keeps ONE shared per-tick budget `TICK_BUDGET_MS = 2.0` for the
+fine drain, the column drain slices and the cube build, run in that order.
+Run 12 changes the split inside that one budget:
+
+- When cubes are queued to build (any store has `queueDepth() > 0` or
+  `hasInProgress()`), the fine drain SHALL be given at most
+  `TICK_BUDGET_MS − BUILD_RESERVE_MS` of the tick's budget,
+  `BUILD_RESERVE_MS = 0.75` ms (the lead's "first ~0.5-0.75 ms to
+  tickBuildNanos when cubes are queued"; 0.75 ms keeps the drain to 1.25 ms
+  = about one 4096-position task). When no cube is queued the drain keeps
+  the whole 2 ms.
+- The unused part of the build slice returns to the drain: after
+  `tickBuildNanos` (and the column drain slices) the tick gives the fine
+  drain the remaining time, so the total is still one 2 ms budget per tick
+  (`drain + build + live + query + other == elapsed`, unchanged).
+- The order stays: fine drain slice, then the per-store column drain slices,
+  then the build (with the reserved slice), then a second fine-drain slice
+  with whatever budget is left, then the walk hand-back loop. `pending` is
+  read after the build (unchanged).
+- A window with queued fine work MUST still build cubes: with cubes queued,
+  `build_ms > 0` and `cubes_built > 0` in a window with `fine_batch_carry >
+  0` (measured; the run-11 failure was `build_ms = 0.0` with carry 60+).
+
+No phase gets a budget of its own (run 9 §12e.2 stands): one budget, split.
+
+### 12g.4 Starvation warning
+
+The accounting line (one per 5 s window when it flushes) logs, once per
+window, a warning line when BOTH `build_ms == 0.0` AND a store still has
+queued cubes (the window's `pending > 0` at the last tick) AND
+`fine_batch_carry > 0`. The warning names the window's numbers
+(`fine_batch_carry`, `pending`, `query_ms`) and is logged ONCE per window
+(not per tick). This is a tripwire for the run-11 failure shape; a healthy
+run never logs it.
+
+### 12g.5 Cold warm-up at server start
+
+One throwaway build at server start (a store constructed and one cube built
+once, right after the server's level is available / on the first tick hook
+with a level) so the first real cube build does not pay the ~430 ms cold-JIT
+stall measured in run 11 (`tickBuildNanos` 430 ms on the first tick,
+swallowing the whole 400 ms walk bound). The warm-up is NOT on any query's
+clock: it runs once per server start, before/independently of any walk, under
+the same tick budget (it may span ticks as a normal build does), and is
+counted in no query's `walk_ms`/`query_ms`. It uses a throwaway store (or a
+scratch cube) whose result is discarded and which is never served by the
+route. The warm-up is logged once (`warmup_ms`).
+
+### 12g.6 Not in scope (lead's words, unchanged)
+
+No widening of the 50 ms handler grace (`WALK_OUTCOME_GRACE_MS`) or the
+400 ms route bound (`ROUTE_BOUND_MS` / `WORLD_QUERY_CAP_MS`) — no raised
+timeouts. No change to "never-generated = finished-empty", the
+saved-source marker (`"source": "saved"`), or the server-thread-never-waits
+rule. The 2 ms budget stays ONE budget.
+
+### 12g.7 Requirements (added to the bot-behaviors spec)
+
+- **R-12g.1** (nearest-first early exit): a shell's candidate cells are sent
+  nearest-first in small batches; after each answered batch, once the best
+  confirmed hit is closer than the minimum distance of every cell not yet
+  read, the walk answers and posts no more batches; a common block near
+  spawn (all-hit shell) answers from the first batch or two; a rare target is
+  still found in an outer cell after inner cells read empty.
+- **R-12g.2** (read cap): one fine task carries at most
+  `MAX_BATCH_POSITIONS = 4096` candidate positions (the read cap); cells per
+  task follow from it; a task completes inside a few ticks; the existing
+  cursor resume stays.
+- **R-12g.3** (build slice): inside the ONE 2 ms per-tick budget, when cubes
+  are queued the fine drain is limited so the build gets its slice
+  (`BUILD_RESERVE_MS = 0.75` ms) and the unused slice returns to the drain;
+  one budget; a window with fine carry > 0 and cubes queued has
+  `cubes_built > 0`.
+- **R-12g.4** (starvation warning): one warning line per 5 s window when
+  `build_ms == 0` with cubes queued and `fine_batch_carry > 0`.
+- **R-12g.5** (cold warm-up): one throwaway build at server start, off every
+  query's clock, logged once.

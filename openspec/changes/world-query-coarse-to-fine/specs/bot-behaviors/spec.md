@@ -845,3 +845,107 @@ accounting and not reported as `query_ms=0, walk_ms=0`.
   walk wall time) are non-zero for that window, `query_ms` is inside the
   tick identity `drain + build + live + query + other = elapsed`, and
   `walk_ms` is reported beside it, not inside it
+
+### Requirement: The Fine Scan Is Nearest-First With Early Exit (run 12)
+
+For each open target in a shell, the walk SHALL visit the shell's candidate
+cells nearest-first (by the cell's minimum possible squared distance to the
+origin) in SMALL batches, and SHALL stop and answer as soon as a confirmed
+hit is closer than the minimum distance of every candidate cell not yet read:
+the walk SHALL NOT post a further batch for that target once no remaining
+cell can reach the best confirmed hit (the existing strict-reach rule — equal
+distance still reads, so the tie-break by lower x, then lower z, then lower y
+is exact). A common block near spawn (an all-hit shell) MUST be answered from
+the first batch or two; a rare target whose inner cells read empty SHALL
+still be found in an outer cell and end the scan once no unread cell can
+reach it.
+
+#### Scenario: A common block near spawn answers from the first batch or two
+
+- **GIVEN** an all-hit shell around the origin for a common target (stone or
+  dirt) and a route walk over a loaded area
+- **WHEN** the walk sends the shell's candidate cells nearest-first in small
+  batches
+- **THEN** after the first (or second) answered batch the best confirmed hit
+  is closer than the minimum distance of every unread cell, the walk answers
+  with a non-null `nearest`, and it posts no further batch for that target
+  (the count of fine tasks posted before the answer is small)
+
+#### Scenario: A rare target found in an outer cell ends the scan
+
+- **GIVEN** a target whose inner cells read empty and whose only hit is in an
+  outer cell of the shell
+- **WHEN** the walk has read the inner cells (no hit), then reads the outer
+  cell
+- **THEN** the nearest hit in the outer cell is recorded, no unread cell can
+  reach it, the walk stops reading and answers with that hit, and the per-task
+  read cap was never exceeded
+
+### Requirement: A Fine Task Is Capped by Reads, Not Cells (run 12)
+
+One fine task SHALL carry at most `MAX_BATCH_POSITIONS = 4096` candidate
+positions (the read cap; cells per task follow from it — an 8³ fine cell has
+up to 512 in-ring positions, so at most 8 full cells), so any one task
+completes in about one 2 ms tick's drain slice (or two with the build slice
+reserved) and a budget cut resumes it at its cursor on the next tick. The
+read cap is a single constant; the position count `xs.length` of a posted
+task SHALL NOT exceed it.
+
+#### Scenario: A task never carries more than the read cap
+
+- **WHEN** a route walk scans a shell with many live candidate cells
+- **THEN** every fine task it posts carries at most `MAX_BATCH_POSITIONS =
+  4096` positions, the cell count per task follows from the position cap (at
+  most 8 full 512-position cells), and a task that hits the tick budget is
+  carried and resumed from its cursor
+
+### Requirement: The Build Slice Is Reserved Inside the One 2 ms Tick Budget (run 12)
+
+The tick SHALL keep ONE shared per-tick budget `TICK_BUDGET_MS = 2.0` (run 9
+§12e.2) and, when cubes are queued to build (a store with a non-empty queue
+or a build in progress), SHALL limit the fine drain so the build gets a
+reserved slice of that budget (`BUILD_RESERVE_MS = 0.75` ms): the drain is
+given at most `2.0 − 0.75 = 1.25` ms, the build runs next in the same
+budget, and the unused part of the slice returns to the fine drain for the
+rest of the tick. When no cube is queued the drain keeps the whole 2 ms. No
+phase has a budget of its own: the total stays one 2 ms per tick
+(`drain + build + live + query + other == elapsed`). A window with queued fine
+work (fine carry > 0) MUST still build cubes: `cubes_built > 0` and
+`build_ms > 0` whenever cubes are queued.
+
+#### Scenario: A window with fine carry still builds cubes
+
+- **WHEN** concurrent route walks keep the fine queue carrying (fine carry >
+  0) while cubes are queued to build
+- **THEN** the tick still spends its reserved slice in `tickBuildNanos`,
+  `cubes_built > 0` and `build_ms > 0` in that window, the total per-tick
+  budget is one 2 ms, and the unused slice returns to the fine drain
+
+### Requirement: A Starvation Warning Is Logged Once Per Window (run 12)
+
+When a 5 s accounting window flushes with `build_ms == 0.0`, cubes still
+queued (`pending > 0`) and `fine_batch_carry > 0`, the service SHALL log one
+warning line for that window naming the window's numbers; a healthy window
+logs no warning, and the warning is never logged more than once per window.
+
+#### Scenario: The run-11 failure shape logs one warning per window
+
+- **WHEN** a tick window has queued cubes, fine carry > 0, and no build ran
+- **THEN** one warning line is logged for that window with the numbers, and
+  no second warning is logged for the same window
+
+### Requirement: The First Cube Build Is Warmed Up Off Every Query's Clock (run 12)
+
+At server start the service SHALL run one throwaway cube build (a scratch
+store/cube whose result is discarded and never served by the route) so the
+first real build does not pay the cold-JIT stall (~430 ms measured in run 11).
+The warm-up runs once per server start, is not on any query's clock (it
+contributes to no query's `walk_ms` or `query_ms`), and is logged once as
+`warmup_ms`.
+
+#### Scenario: The first real query does not pay the cold-JIT build stall
+
+- **WHEN** the server has just started and the first route query arrives
+- **THEN** the throwaway warm-up build has already run, the first query's
+  shell build runs in the normal tick budget (not 430 ms), and the warm-up
+  appears in no walk's or query's timing
