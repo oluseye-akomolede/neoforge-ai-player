@@ -237,6 +237,17 @@ public final class WorldQueryService {
     long accWindowStartForTest() { return accWindowStart; }
 
     /**
+     * Test seam: the current 5 s window's accumulators (activeTicks, queryNs,
+     * walkNs, totalNs), read without flushing. Run 12 §12g.5 (task 11.7): a
+     * test checks that the cold warm-up charged none of them.
+     */
+    long[] accumulatorsForTest() {
+        synchronized (accLock) {
+            return new long[]{accActiveTicks, accQueryNs, accWalkNs, accTotalNs};
+        }
+    }
+
+    /**
      * Record one server tick's worldquery work; elapsedNs is the wall time of
      * the tick's build (and requeue). A tick is active only when it built a
      * cube or read a live column: an idle store's microsecond loop is not

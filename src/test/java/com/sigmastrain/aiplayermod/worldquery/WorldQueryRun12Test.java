@@ -345,11 +345,19 @@ class WorldQueryRun12Test {
     }
 
     /**
-     * 12g.3, the unused build slice returns to the fine drain: a build that
-     * finishes early leaves the rest of the 2 ms to a second fine-drain slice
-     * in the same tick. Here the first slice cuts a slow batch (1.25 ms), the
-     * one-cube build finishes almost immediately, and the leftover slice
-     * continues the cut batch (reads keep rising within the tick).
+     * 12g.3, the unused build slice returns to the fine drain. A cube is
+     * queued (so the tick reserves the 0.75 ms build slice and caps the first
+     * fine slice at 1.25 ms) but the store's level is not loaded
+     * ({@code hasLevel} false), so the build slice does nothing: the whole
+     * 0.75 ms reserve is left over and returns to a second fine-drain slice
+     * in the same tick. A 400-read batch at 10 µs = 4 ms is cut once by the
+     * first slice (~125 reads); the second slice resumes it (~75 more). At
+     * 2782328 there is no slice split: the single drain would take the whole
+     * 2 ms and leave no second slice, and a one-slice tick makes the same
+     * ~200 reads total — the discriminating evidence is the split itself:
+     * the first slice stops at the 1.25 ms mark and the second runs after
+     * the skipped build, so reads lie in (125, 400) and the batch is still
+     * cut (carry >= 2, one per slice).
      */
     @Test
     void the_unused_build_slice_returns_to_the_fine_drain() {
@@ -357,24 +365,31 @@ class WorldQueryRun12Test {
         svc.clearForTest();
         AtomicInteger lookups = new AtomicInteger();
         WorldQueryStore store = storeWithQueuedCubes(svc, lookups, 1);
-        for (int n = 0; n < 8 && lookups.get() == 0; n++) svc.tickUnguarded(k -> true); // warm
-        assertEquals(0, store.queueDepth(), "the warm ticks emptied the one-cube queue");
+        // warm the tick path (resource-key/stepper classes load on the first
+        // tick) and empty the queue, then re-queue one cube for the timed tick.
+        for (int n = 0; n < 8 && lookups.get() == 0; n++) svc.tickUnguarded(k -> true);
+        assertTrue(lookups.get() > 0, "the warm tick built the one queued cube");
         int before = lookups.get();
+        store.applyQueueRequests(Map.of(WorldQueryStore.Key.of(SW, 0, 1, 0), new String[]{WorldQueryCoreTest.OAK}));
         AtomicInteger reads = new AtomicInteger();
         QueryEngine.FineReadQueue fq = svc.fineQueueForTest();
-        // One cube to build (short), plus a 400-read batch at 10 µs = 4 ms:
-        // the first 1.25 ms slice cuts it (~125 reads), the build runs in its
-        // reserve, and the leftover of the 2 ms budget returns to the fine
-        // drain (a second slice) — reads keep rising within the same tick.
-        store.applyQueueRequests(Map.of(WorldQueryStore.Key.of(SW, 0, 1, 0), new String[]{WorldQueryCoreTest.OAK}));
+        long carryBefore = fq.carryCount();
         fq.post(slowBatch(400, 10_000L, reads));
-        svc.tickUnguarded(k -> true);
+        svc.tickUnguarded(k -> false); // level not loaded: the build slice runs but builds nothing
         System.out.println("T3b reads=" + reads.get() + " lookups+" + (lookups.get() - before)
-                + " queueDepth=" + store.queueDepth() + " carry=" + fq.carryCount());
-        assertTrue(lookups.get() > before, "the build ran (lookups+" + (lookups.get() - before) + ")");
-        assertEquals(0, store.queueDepth(), "the one-cube build finished in the tick");
+                + " queueDepth=" + store.queueDepth() + " carry+" + (fq.carryCount() - carryBefore) + " depth=" + fq.depth());
+        assertEquals(0, lookups.get() - before, "the build slice was unused (hasLevel false): lookups+" + (lookups.get() - before));
+        assertTrue(store.queueDepth() > 0, "the cube is still queued for a later tick");
+        // Two cuts in one tick = two fine-drain slices ran: the first stopped
+        // at the 1.25 ms cap, the build slice was skipped (hasLevel false) so
+        // its 0.75 ms reserve came back as a second slice that resumed the
+        // batch and cut it again at the 2 ms deadline. A single unsplit drain
+        // (2782328) cuts the batch once. Wall time is not asserted: on a busy
+        // VM reads per 1.25 ms vary, but the cut count is the slice split.
         assertTrue(reads.get() > 0, "the fine batch ran (reads=" + reads.get() + ")");
-        assertTrue(reads.get() < 400, "the batch was cut by the slice, not finished (reads=" + reads.get() + ")");
+        assertTrue(reads.get() < 400, "the batch was cut, not finished (reads=" + reads.get() + ")");
+        assertTrue(fq.carryCount() - carryBefore >= 2, "the batch was cut at both slices (carry+" + (fq.carryCount() - carryBefore) + ")");
+        assertTrue(fq.depth() > 0, "the cut batch is still queued");
     }
 
     // ── T4 (12g.4): starvation warning once per window ───────────────────────
@@ -461,8 +476,8 @@ class WorldQueryRun12Test {
      */
     @Test
     void the_cold_warmup_runs_once_logs_warmup_ms_and_registers_nothing() throws Exception {
-        String java = System.getProperty("java.home") + "/bin/java";
-        ProcessBuilder cb = new ProcessBuilder(java, "-cp", System.getProperty("java.class.path"),
+        String javaBin = System.getProperty("java.home") + "/bin/java";
+        ProcessBuilder cb = new ProcessBuilder(javaBin, "-cp", System.getProperty("java.class.path"),
                 "com.sigmastrain.aiplayermod.worldquery.WorldQueryRun12Test$WarmupProbe");
         cb.redirectErrorStream(true);
         Process p = cb.start();
@@ -503,6 +518,10 @@ class WorldQueryRun12Test {
         assertEquals(afterFirst, views.get(), "the warm-up's once-guard: the second call does nothing");
         assertTrue(svc.accountingLines().isEmpty(), "the warm-up writes no accounting line: " + svc.accountingLines());
         assertSame(walkBefore, svc.lastStartedWalkForTest(), "the warm-up runs no walk");
+        long[] acc = svc.accumulatorsForTest();
+        assertEquals(0L, acc[0] + acc[1] + acc[2] + acc[3],
+                "the warm-up is off every query's clock: no active tick, query time, walk time or tick total: "
+                        + java.util.Arrays.toString(acc));
         svc.clearForTest();
         svc.warmupIfNeeded(view, () -> 0L);
         assertTrue(views.get() > afterFirst, "clearForTest re-arms the once-guard");
