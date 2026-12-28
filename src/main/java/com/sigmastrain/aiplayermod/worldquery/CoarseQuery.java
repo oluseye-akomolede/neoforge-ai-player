@@ -221,9 +221,10 @@ public final class CoarseQuery {
      * not loaded, answered on the worker from their saved data (the
      * {@link GhostSource.ColumnStore}, never the server thread) and marked
      * {@code "source":"saved"}. {@code matches} fills {@code out[i]} for the
-     * given positions {@code xs[i], ys[i], zs[i]} (i in
-     * {@code [0, xs.length)}, so {@code out} must be at least that long) and
-     * returns it; {@code null} answers no positions.
+     * first {@code out.length} positions {@code xs[i], ys[i], zs[i]} and
+     * returns it. The position arrays may be a 512-slot buffer with only the
+     * first {@code out.length} entries in use (the rest are zero fillers), so
+     * the loop is bounded by {@code out.length}, not {@code xs.length}.
      */
     @FunctionalInterface
     public interface SavedCells {
@@ -264,7 +265,8 @@ public final class CoarseQuery {
             if (colStore == null) return out;
             // Group by column (chunk): one saved-data read per column per cell.
             java.util.Map<Integer, java.util.List<Integer>> byCol = new java.util.LinkedHashMap<>();
-            for (int i = 0; i < xs.length; i++) {
+            int m = Math.min(out.length, Math.min(xs.length, Math.min(ys.length, zs.length)));
+            for (int i = 0; i < m; i++) {
                 int cx = xs[i] >> 4, cz = zs[i] >> 4;
                 int key = (cx << 16) ^ (cz & 0xFFFF);
                 byCol.computeIfAbsent(key, k -> new java.util.ArrayList<>()).add(i);
@@ -886,9 +888,10 @@ public final class CoarseQuery {
         }
         if (n == 0) return null;
         if (stats != null) stats.addReads(n);
-        // matches writes out[i] for i in [0, xs.length); only the first n
-        // positions are in the ring (the rest are zero fillers).
-        boolean[] hits = saved.matches(xs, ys, zs, t, new boolean[xs.length]);
+        // matches writes out[i] for i in [0, out.length); the first n
+        // positions are in the ring, the rest of the 512-slot buffer are zero
+        // fillers and are not passed on.
+        boolean[] hits = saved.matches(xs, ys, zs, t, new boolean[n]);
         Hit best = null;
         for (int i = 0; i < n; i++) {
             if (!hits[i]) continue;

@@ -755,43 +755,63 @@ class WorldQueryRun11Test {
     }
 
     /**
-     * Regression (reviewer finding at 3cd53e8): a saved hit in a PARTIAL ring
-     * cell. The ring (origin (8,8), s=2) clips the 8³ cell (0,0,0) to the 32
-     * positions x,z in {6,7}; the last saved column is READY, so the worker's
-     * SavedReader.matches is asked about all 512 slots of the cell's arrays.
-     * The 32 ring positions are compacted into xs[0..31]; slots 32..511 are
-     * zero fillers, i.e. the position (0,0,0). The saved chunk holds an oak at
-     * (0,0,0) (so the fillers match) and one in the ring at (6,1,6) (the real
-     * hit). With a 32-entry out array nearestInCellSaved threw
-     * ArrayIndexOutOfBoundsException at out[32] on the worker (a 503 on the
-     * route); with out sized to xs.length the fillers are ignored and the ring
-     * oak comes back marked saved.
+     * Regression (reviewer findings at 3cd53e8 and 29ae66d): a saved hit in a
+     * PARTIAL ring cell. The ring (origin (22,8), s=2) clips the 8³ cell
+     * (16,0,0) to 64 positions x in 20..23, z in 6..7; that cell's saved column
+     * is chunk (1,0). The 64 ring positions are compacted into xs[0..63] of
+     * the 512-slot arrays; slots 64..511 are zero fillers, i.e. position
+     * (0,0,0) in chunk column (0,0). The saved world has an oak at the filler
+     * coordinate (0,0,0) in chunk (0,0) and one in the ring at (21,1,6) in
+     * chunk (1,0).
+     * - At 3cd53e8 nearestInCellSaved passed new boolean[n] while matches
+     *   wrote out[i] over all 512 slots: out[64] threw
+     *   ArrayIndexOutOfBoundsException on the worker (a 503 on the route).
+     * - At 29ae66d the hit array was 512 long, so the walk also asked for
+     *   chunk (0,0)'s saved data (the fillers' column) — a column not in the
+     *   ring cell — and could stall on it up to the walk's bound.
+     * Contract: matches is bounded by out.length, chunk (0,0) is never read,
+     * and the ring oak comes back marked saved.
      */
     @Test
     void a_saved_hit_in_a_partial_ring_cell_is_returned_not_an_index_error() throws Exception {
         String oak = WorldQueryCoreTest.OAK;
         String[] ts = {STONE, oak};
-        int[] vals = WorldQueryGhostLoadTest.allOf(0);
-        vals[WorldQueryGhostLoadTest.pos(0, 0, 0)] = 1; // the filler coordinate: (0,0,0)
-        vals[WorldQueryGhostLoadTest.pos(6, 1, 6)] = 1; // a ring position (x,z in {6,7})
         String[] pal = {"", oak};
+        // Chunk (0,0): an oak at the filler coordinate (0,0,0) only.
+        int[] fillerVals = WorldQueryGhostLoadTest.allOf(0);
+        fillerVals[WorldQueryGhostLoadTest.pos(0, 0, 0)] = 1;
+        // Chunk (1,0): an oak in the ring at world (21,1,6) -> local (5,1,6).
+        int[] ringVals = WorldQueryGhostLoadTest.allOf(0);
+        ringVals[WorldQueryGhostLoadTest.pos(5, 1, 6)] = 1;
         CoarseCube cube = CoarseCube.create(0, 0, 0, ts);
-        cube.feedGhostSection(0, 0, 0, pal, vals);
+        cube.feedGhostSection(16, 0, 0, pal, ringVals);
+        cube.feedGhostSection(0, 0, 0, pal, fillerVals);
         for (int col = 0; col < 4; col++)
             for (int row = 0; row < 4; row++)
-                if (!(col == 0 && row == 0))
+                if (!(col == 0 && row == 0) && !(col == 1 && row == 0))
                     for (int sy = 0; sy < 4; sy++)
                         cube.feedSection(col * 16, sy * 16, row * 16, null, null, true);
         cube.cachedBytesAll();
+        java.util.Set<String> readCols = java.util.concurrent.ConcurrentHashMap.newKeySet();
         GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
-                (cx, cz) -> CompletableFuture.completedFuture(cx == 0 && cz == 0
-                        ? Optional.of(WorldQueryGhostLoadTest.savedChunk(0, 0, List.of(
-                                WorldQueryGhostLoadTest.section(0,
-                                        new String[]{"minecraft:air", "minecraft:oak_log"}, vals))))
-                        : Optional.<net.minecraft.nbt.CompoundTag>empty()),
+                (cx, cz) -> {
+                    readCols.add(cx + "," + cz);
+                    if (cx == 1 && cz == 0)
+                        return CompletableFuture.completedFuture(Optional.of(
+                                WorldQueryGhostLoadTest.savedChunk(1, 0, List.of(
+                                        WorldQueryGhostLoadTest.section(0,
+                                                new String[]{"minecraft:air", "minecraft:oak_log"}, ringVals)))));
+                    if (cx == 0 && cz == 0)
+                        return CompletableFuture.completedFuture(Optional.of(
+                                WorldQueryGhostLoadTest.savedChunk(0, 0, List.of(
+                                        WorldQueryGhostLoadTest.section(0,
+                                                new String[]{"minecraft:air", "minecraft:oak_log"}, fillerVals)))));
+                    return CompletableFuture.completedFuture(Optional.<net.minecraft.nbt.CompoundTag>empty());
+                },
                 SavedSections::parse);
-        // Land chunk (0,0)'s column synchronously (the reader's future is already complete).
-        cs.request(0, 0, ts);
+        // Land chunk (1,0)'s column synchronously (the reader's future is already complete).
+        cs.request(1, 0, ts);
+        readCols.clear();
         WorldQueryStore store = new WorldQueryStore(SW, c -> { }, new AtomicLong()::get);
         CoarseQuery.Ticker clock = () -> 0L;
         CoarseQuery.SavedReader saved = new CoarseQuery.SavedReader(
@@ -807,7 +827,7 @@ class WorldQueryRun11Test {
         });
         try {
             java.util.concurrent.Future<CoarseQuery.Answer> f = walkPool.submit(() -> CoarseQuery.run(
-                    8, 8, 2, ts, provider, fine, pending, 0L, clock, null,
+                    22, 8, 2, ts, provider, fine, pending, 0L, clock, null,
                     CoarseQuery.Options.at(1L, null), saved));
             CoarseQuery.Answer a;
             try {
@@ -819,11 +839,13 @@ class WorldQueryRun11Test {
             CoarseQuery.TargetResult tr = a.targets().get(oak);
             assertNotNull(tr, "the oak has a target result: " + a);
             CoarseQuery.Hit hit = tr.nearest();
-            assertNotNull(hit, "the saved oak at (6,1,6) is found in the partial ring cell: " + a);
-            assertEquals(6, hit.x());
+            assertNotNull(hit, "the saved oak at (21,1,6) is found in the partial ring cell: " + a);
+            assertEquals(21, hit.x());
             assertEquals(1, hit.y());
             assertEquals(6, hit.z());
             assertTrue(hit.fromSaved(), "a worker saved hit is marked saved");
+            assertFalse(readCols.contains("0,0"),
+                    "the fillers' column chunk (0,0) is not part of the ring cell and must not be read: " + readCols);
         } finally {
             walkPool.shutdownNow();
         }
