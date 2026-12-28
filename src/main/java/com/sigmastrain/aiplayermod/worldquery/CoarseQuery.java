@@ -220,8 +220,10 @@ public final class CoarseQuery {
      * Run 11 B1 (design §12f.2): the fine cells of a walk whose columns are
      * not loaded, answered on the worker from their saved data (the
      * {@link GhostSource.ColumnStore}, never the server thread) and marked
-     * {@code "source":"saved"}. {@code matches} fills {@code out} for the
-     * given positions and returns it; {@code null} answers no positions.
+     * {@code "source":"saved"}. {@code matches} fills {@code out[i]} for the
+     * given positions {@code xs[i], ys[i], zs[i]} (i in
+     * {@code [0, xs.length)}, so {@code out} must be at least that long) and
+     * returns it; {@code null} answers no positions.
      */
     @FunctionalInterface
     public interface SavedCells {
@@ -884,7 +886,9 @@ public final class CoarseQuery {
         }
         if (n == 0) return null;
         if (stats != null) stats.addReads(n);
-        boolean[] hits = saved.matches(xs, ys, zs, t, new boolean[n]);
+        // matches writes out[i] for i in [0, xs.length); only the first n
+        // positions are in the ring (the rest are zero fillers).
+        boolean[] hits = saved.matches(xs, ys, zs, t, new boolean[xs.length]);
         Hit best = null;
         for (int i = 0; i < n; i++) {
             if (!hits[i]) continue;

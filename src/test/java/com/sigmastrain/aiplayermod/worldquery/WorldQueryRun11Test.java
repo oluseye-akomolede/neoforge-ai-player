@@ -755,6 +755,81 @@ class WorldQueryRun11Test {
     }
 
     /**
+     * Regression (reviewer finding at 3cd53e8): a saved hit in a PARTIAL ring
+     * cell. The ring (origin (8,8), s=2) clips the 8³ cell (0,0,0) to the 32
+     * positions x,z in {6,7}; the last saved column is READY, so the worker's
+     * SavedReader.matches is asked about all 512 slots of the cell's arrays.
+     * The 32 ring positions are compacted into xs[0..31]; slots 32..511 are
+     * zero fillers, i.e. the position (0,0,0). The saved chunk holds an oak at
+     * (0,0,0) (so the fillers match) and one in the ring at (6,1,6) (the real
+     * hit). With a 32-entry out array nearestInCellSaved threw
+     * ArrayIndexOutOfBoundsException at out[32] on the worker (a 503 on the
+     * route); with out sized to xs.length the fillers are ignored and the ring
+     * oak comes back marked saved.
+     */
+    @Test
+    void a_saved_hit_in_a_partial_ring_cell_is_returned_not_an_index_error() throws Exception {
+        String oak = WorldQueryCoreTest.OAK;
+        String[] ts = {STONE, oak};
+        int[] vals = WorldQueryGhostLoadTest.allOf(0);
+        vals[WorldQueryGhostLoadTest.pos(0, 0, 0)] = 1; // the filler coordinate: (0,0,0)
+        vals[WorldQueryGhostLoadTest.pos(6, 1, 6)] = 1; // a ring position (x,z in {6,7})
+        String[] pal = {"", oak};
+        CoarseCube cube = CoarseCube.create(0, 0, 0, ts);
+        cube.feedGhostSection(0, 0, 0, pal, vals);
+        for (int col = 0; col < 4; col++)
+            for (int row = 0; row < 4; row++)
+                if (!(col == 0 && row == 0))
+                    for (int sy = 0; sy < 4; sy++)
+                        cube.feedSection(col * 16, sy * 16, row * 16, null, null, true);
+        cube.cachedBytesAll();
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> CompletableFuture.completedFuture(cx == 0 && cz == 0
+                        ? Optional.of(WorldQueryGhostLoadTest.savedChunk(0, 0, List.of(
+                                WorldQueryGhostLoadTest.section(0,
+                                        new String[]{"minecraft:air", "minecraft:oak_log"}, vals))))
+                        : Optional.<net.minecraft.nbt.CompoundTag>empty()),
+                SavedSections::parse);
+        // Land chunk (0,0)'s column synchronously (the reader's future is already complete).
+        cs.request(0, 0, ts);
+        WorldQueryStore store = new WorldQueryStore(SW, c -> { }, new AtomicLong()::get);
+        CoarseQuery.Ticker clock = () -> 0L;
+        CoarseQuery.SavedReader saved = new CoarseQuery.SavedReader(
+                cs, ts, store, clock, Long.MAX_VALUE, () -> false);
+        CoarseQuery.CubeProvider provider = (cx, cy, cz, t) ->
+                (cx == 0 && cy == 0 && cz == 0) ? cube : CoarseCube.create(cx, cy, cz, t);
+        CoarseQuery.FineMatch fine = (x, y, z, t) -> false;
+        CoarseQuery.PendingProbe pending = (cx, cy, cz, s) -> false;
+        ExecutorService walkPool = Executors.newSingleThreadExecutor(r -> {
+            Thread th = new Thread(r, "run11-partial-ring-walk");
+            th.setDaemon(true);
+            return th;
+        });
+        try {
+            java.util.concurrent.Future<CoarseQuery.Answer> f = walkPool.submit(() -> CoarseQuery.run(
+                    8, 8, 2, ts, provider, fine, pending, 0L, clock, null,
+                    CoarseQuery.Options.at(1L, null), saved));
+            CoarseQuery.Answer a;
+            try {
+                a = f.get(5, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.ExecutionException ee) {
+                throw new AssertionError("the saved check over a partial ring cell threw on the worker: "
+                        + ee.getCause(), ee.getCause());
+            }
+            CoarseQuery.TargetResult tr = a.targets().get(oak);
+            assertNotNull(tr, "the oak has a target result: " + a);
+            CoarseQuery.Hit hit = tr.nearest();
+            assertNotNull(hit, "the saved oak at (6,1,6) is found in the partial ring cell: " + a);
+            assertEquals(6, hit.x());
+            assertEquals(1, hit.y());
+            assertEquals(6, hit.z());
+            assertTrue(hit.fromSaved(), "a worker saved hit is marked saved");
+        } finally {
+            walkPool.shutdownNow();
+        }
+    }
+
+    /**
      * The production tick order for a ghost-built store (WorldQueryService
      * tickUnguarded): drain landed columns (requeue the cubes that hold
      * them), then build. A cube first built while its columns were PENDING
