@@ -451,21 +451,6 @@ class WorldQueryRun12Test {
 
     // ── T5 (12g.5): cold warm-up at server start, off every query's clock ────
 
-    /** One scratch cube build through the real path; prints warmup_ms. */
-    private static long scratchWarmupOnce(WorldQueryService svc) {
-        GhostSource.ColumnStore scratchCols = new GhostSource.ColumnStore(
-                (cx, cz) -> CompletableFuture.completedFuture(Optional.empty()), SavedSections::parse);
-        WorldQueryStore scratch = svc.newStore("warmup", loadedWithOaks(), scratchCols, System::nanoTime);
-        Map<WorldQueryStore.Key, String[]> req = new LinkedHashMap<>();
-        req.put(new WorldQueryStore.Key("warmup", 0, 0, 0), new String[]{"minecraft:stone"});
-        scratch.applyQueueRequests(req);
-        long w0 = System.nanoTime();
-        scratch.tickBuildNanos((long) (WorldQueryService.TICK_BUDGET_MS * 1_000_000.0));
-        long ns = System.nanoTime() - w0;
-        System.out.println("world query warmup_ms=" + ns / 1_000_000.0);
-        return ns;
-    }
-
     /**
      * 12g.5: one throwaway warm-up at server start, measured and logged as
      * warmup_ms on its own line, runs once (the second call does nothing), and
