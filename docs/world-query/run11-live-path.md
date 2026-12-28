@@ -16,27 +16,43 @@ Sources (read from the two evidence files, identical to my copies —
 
 ## 1. Verdict in one paragraph
 
-The route path at `af5f895` works as designed only when the tick hook gets CPU time
-with an EMPTY query queue. On the live server the tick hook ran at ~1.5 ticks/s in
-quiet windows (`active_ticks` 7–12 per 5 s) and, once a route walk was running, spent
-its whole 2 ms budget on the fine-read backlog (`fine_batch_carry` 60–93, never 0).
-The cube build (`store.tickBuildNanos`, `WorldQueryService.java:1303`) comes AFTER the
-fine drain in the same budget (`WorldQueryService.java:1262`), so during every query
-burst it got 0 ms: `cubes_built=0` in 36 of 119 windows, including the whole 04:22:47–04:23:32
-and 04:24:02–04:24:48 stretches. A route walk NEVER builds its own cubes (the route
-cannot: the worker posts cube requests, and `handBackWalks` at the END of the tick
-applies them, `WorldQueryService.java:1312→1325-1335`, 2 ticks later at ~1.5 tps). A
-walk that cannot get its ring cubes built waits inside its own 400 ms bound for
-`waitForChange` slices (`QueryEngine.java:663-700`) that never publish, and ends with
-NO Outcome at the handler deadline (450 ms): the handler then raises
-`BoundedWait.Timeout(450, "cut_off")` (`HttpApiServer.java:2465-2467`). That is the
-503 body the evidence shows: `"timeout_ms": 450, "reason": "cut_off"`, wall median
-452–453 ms. It is NOT the issue-hop timeout (`timeout_ms: 400`, `HttpApiServer.java:2392`):
-the cold probes and the few 200s in the second origin run show the issue hop completes
-(server ms 400, status 200 with a pending shell).
+The route path at `af5f895` works as designed only when the tick hook gets enough of
+its 2 ms budget to do the work a walk waits on. The server itself ran at a healthy
+20 tps (region engine `ticks=200` every 10 s lines, 04:21:38–04:22:20). The tick hook
+runs on every server tick, but it has ONE 2 ms budget per tick, and the fine-read
+drain runs FIRST and can spend all of it (`fineQueue.drain(Math.min(remaining,
+budgetNs))`, `WorldQueryService.java:1262`, budget `TICK_BUDGET_MS=2.0` line 65). Once
+walks are in their fine-scan phase, each tick's 2 ms is eaten by the fine-read backlog
+(`fine_batch_carry` 60–93 cuts per 5 s window, never 0 while queries run) and the
+per-tick accounting `max_ms` sits at 2.18–2.28 ms — the full budget. The cube build
+(`store.tickBuildNanos`, line 1303) comes AFTER the fine drain in the same budget, so
+when the drain spends it the build gets 0 ms: `cubes_built=0` in 36 of 119 windows,
+including the whole 04:22:47–04:23:32 and 04:24:02–04:24:48 stretches — and in those
+same 36 windows `cubes_requeued={}`: no cube was queued either, because the walks were
+already past their ring and parked in the fine scan.
 
-So the failure is a budget-ORDER + start-latency problem, not a request-application bug.
-Why the 200 counts are tiny and "built: False" everywhere: section 4.
+The fine scan is the wait that produces the 450 ms cut_off. A batched fine task
+(`deferredFine.isTargetBatch`, `QueryEngine.java:851-866`) carries up to
+`FineTask.MAX_BATCH_CELLS=1024` candidate cells, each expanded to up to 512 in-ring
+positions (`CoarseQuery.nearestLiveGroup`, `CoarseQuery.java:909-933`) — up to
+524,288 position reads — and it is answered only by the tick's
+`FineReadQueue.drain` (`QueryEngine.java:300-325`). The walk worker parks in
+`task.awaitBatch()` (line 858) until the whole batch is answered or the walk is
+cancelled. The tick runs 2 ms per tick at 20 tps = ~40 ms of drain work per second,
+shared by every live walk's queued batch, and a cut batch is re-queued at the tail
+and breaks, so the queue does not catch up. The walk's 400 ms bound passes while its
+batch is still cut: `CoarseQuery.run` sees the bound/cancel at the next check
+(`CoarseQuery.java:739-742`) and returns a cut-off Answer, or the handler deadline
+(450 ms) passes first and the handler raises `BoundedWait.Timeout(450, "cut_off")`
+(`HttpApiServer.java:2465-2467`) — the 503 body the evidence shows: `"timeout_ms":
+450, "reason": "cut_off"`, wall median 452–453 ms. It is NOT the issue-hop timeout
+(`timeout_ms: 400`, `HttpApiServer.java:2392`): the cold probes and the 200s in the
+second origin run show the issue hop completes (server ms 400, status 200 with a
+pending shell).
+
+So the failure is a tick-budget starvation (fine drain vs. build) + fine-batch size
+problem, not a request-application bug. Why the 200 counts are tiny and "built: False"
+everywhere: section 4.
 
 ## 2. One R=64 all-hit call, live path, step by step (second origin run, first R=64)
 
@@ -57,15 +73,19 @@ Why the 200 counts are tiny and "built: False" everywhere: section 4.
 ## 3. What the accounting lines say (the numbers the lead asked about)
 
 Decoding the fields (`WorldQueryService.java:386-392`): `active_ticks` = ticks in the
-5 s window that did any accounted work (budget elapsed > 0 or a build/read happened —
-`accumulateAccounting`, line 349-357); `walks_expired` = route walks with no Outcome at
-the handler deadline (`HttpApiServer.java:2462`); `fine_batch_carry` = fine batches cut
-by the per-tick budget, carried to the next tick (`QueryEngine.java:312-318`, cumulative
-counter drained once per window flush, line 408-410; it is the value at the flush, so
-the reported number is the count since the previous flush); `cubes_built` = cubes built
-by `tickBuildNanos` (the tick build only, not the worker's `savedCubeOnWorker`);
-`cubes_requeued` = requeue reasons (`walk-requested` = a walk's request applied by
-`handBackWalks`, `unknown-landed`, `dirty`); `query_ms` = pool threads' wait time;
+5 s window that **completed** a fine-read task (`fineNs > 0`, i.e. at least one
+`FineTask` finished), built a cube, or read a live column — `accumulateAccounting`
+is called only when `cubesBuiltDelta > 0 || columnsReadDelta > 0 || fine > 0`
+(line 263), and `fineNs` is `fineDrained > 0 ? now - f0 : 0` (line 1263); **it is not
+the server tick rate** (region engine: `ticks=200` per 10 s = 20 tps throughout); a
+tick that cut a batch (`fineDrained == 0`) is not counted as active at all, its elapsed
+is dropped from the window; `walks_expired` = route walks with no Outcome at the
+handler deadline (`HttpApiServer.java:2462`); `fine_batch_carry` = fine batches cut by
+the per-tick budget (`QueryEngine.drain`, line 316), cumulative counter drained once per
+window flush (line 408-410); `cubes_built` = cubes built by `tickBuildNanos` (the tick
+build only, not the worker's `savedCubeOnWorker`); `cubes_requeued` = requeue reasons
+(`walk-requested` = a walk's request applied by `handBackWalks`, `unknown-landed`,
+`dirty`); `query_ms` = fine drain time (`fineNs`) plus handler wait;
 `walk_ms` = worker walk wall time summed (`recordWalkAccounting`, line 313).
 
 | window (Z) | active_ticks | avg_ms | other_ms | query_ms | walk_ms | exp | carry | built | cols | req |
@@ -94,26 +114,28 @@ Whole log (119 lines): `walks_expired` 0–12 per window (0 in 8 windows, median
 
 Reading each column:
 
-- **`active_ticks` 7–12 per 5 s = 1.4–2.4 ticks/s.** Vanilla is 20/s. Quiet-window
-  `avg_ms` is 0.03–0.7 ms and `other_ms` 0.2–2.4 ms, so the hook itself is NOT slow;
-  the server thread is busy elsewhere (`sigma_region_engine` stats: ~444 mutations
-  per tick across the pack; the 04:22:20 line shows ~436 600 mutations in 1000 ticks
-  — this is the tps the test server runs at independent of world_query). With
-  ~1.5 tps a 400 ms walk bound is only ~0.6 server ticks: the walk gets at most one
-  tick between its start and its expiry.
-- **`cubes_built=0` while `walks_expired` equals `active_ticks`** (31 of 38 windows
-  with `active_ticks` ≤ 11): those ticks spent the whole 2 ms budget on the fine drain
-  (`fineQueue.drain(min(remaining, 2 ms))` is `Math.min(remaining, budgetNs)` at line
-  1262, with `remaining` = the same budget, so the drain can consume all of it), then
-  `remainingBuild = budgetDeadline − now ≤ 0` → `tickBuildNanos` never ran. `carry`
-  60–93 in exactly those windows = batches cut mid-batch and re-queued (`runBatch`
-  returns false when the deadline passed, line 245, 311-318). A cut batch at the
-  HEAD of the queue holds the queue: `drain` polls it, runs it to the deadline,
-  re-adds it at the tail and `break`s (line 311-318), so every following tick starts
-  with the same unfinished batch, one cell per tick if one cell takes ≥ the budget.
-  `cols=0` in those windows means the fine drain did 0 cells (no live read done) — its
-  cost is inside `fineNs`, not in `columns_read`; with `build_ms=0.0` the whole budget
-  went there (the `query_ms` 0.02–4.0 ms is the handler's wait, outside the tick).
+- **`active_ticks` 7–12 per 5 s is NOT the tick rate.** The server ticked at 20 tps
+  throughout (`sigma_region_engine` `ticks=200` per 10 s, 04:21:38–04:22:20). The hook
+  runs every tick; `active_ticks` counts only the ticks that completed a fine task
+  (`fineNs > 0`), built a cube, or read a live column (line 263). In the zero-build
+  windows `active_ticks` 8 and `fine_batch_carry` 60–70 sum to ~68–78 of the ~100
+  ticks per 5 s: 8 ticks finished a fine task, ~60 ticks cut a batch mid-way and are
+  NOT in the accounting at all (their elapsed is dropped). Quiet-window `avg_ms`
+  0.03–0.7 ms is the elapsed of those 8 active ticks only; the cut ticks' elapsed
+  is invisible in the line. The per-tick `max_ms` 2.18–2.28 ms is the one hard number:
+  the 2 ms `TICK_BUDGET_MS` is fully spent.
+- **`cubes_built=0` in the 36 zero-build windows: the budget was spent by the fine
+  drain, and in those same windows `cubes_requeued={}`** — no cube was queued either.
+  (`fineQueue.drain(Math.min(remaining, budgetNs))` at line 1262 can consume the whole
+  2 ms; then `remainingBuild = budgetDeadline − now ≤ 0` → `tickBuildNanos` never
+  ran.) These are the windows where the walks had already left the ring phase and
+  are parked in the fine scan: the fine queue posts come only from
+  `deferredFine.isTargetBatch` (`QueryEngine.java:854-857`, the fine scan of a built
+  shell). `carry` 60–93 in exactly those windows = batches cut mid-batch and
+  re-queued (`runBatch` returns false when the deadline passed, line 245, 311-318;
+  re-added at the tail and `break`s). `columns_read=0` in those windows is expected:
+  the route's `fineFor`→`matchedFine` reads `level.getBlockState` directly and does
+  NOT increment `liveColumnsRead` (only `stepperFor`, the non-route path, does).
 - **`walk_ms` ≈ 3.4 s per 5 s window with ~8 expired walks** = ~425 ms per walk (400 ms
   bound + the wait until `cancel` is observed; the worker's cooperative cancel check
   runs at the next `CoarseQuery` check or after the current `waitForChange` slice).
@@ -121,17 +143,19 @@ Reading each column:
   (`QueryEngine.java:445`) — the two fields are independent by design (run 11 task
   10.6). `walk_ms` ≈ bound per walk is exactly "the walk spent its whole bound
   waiting and was expired", not "the walk answered".
-- **`walk-requested=9` then 8, 8, 8, … per window** = the `handBackWalks` loop ran
-  every tick and applied the walks' cube requests to the store (so request
-  application is NOT what is missing) — but `cubes_built=0` says none of those
-  queued cubes was built in that window. In 04:23:37 `unknown-landed=65` and
-  `cubes_built=129` when the fine queue happened to be empty: the build path works
-  when the drain does not eat the budget.
+- **`walk-requested` only in the leading burst windows** (04:22:32–04:22:42: 9, 6, 1);
+  the 36 zero-build windows show `cubes_requeued={}` (and most others show only
+  `dirty=N` from block events). So `handBackWalks` applied the ring requests at the
+  start of the burst and those cubes were built in 04:22:27–04:22:37 (`cubes_built`
+  70, 9, 6, 1), after which the walks were in the fine scan. In 04:23:37
+  `unknown-landed=65` and `cubes_built=129` when the fine queue briefly drained: the
+  build path works when the drain does not eat the budget.
 - **`fine_batch_carry` "never drains to 0 while queries run"**: it is reset at every
   window flush (line 408-410) and re-raised; its 0 windows are the 8 windows with
-  no walks. The carry does not drain because the server thread gets ~1.5 ticks/s
-  and each tick's 2 ms budget is spent before the head batch finishes. It is the
-  fine-read backlog of the same walks, not a second bug.
+  no walks. The carry does not drain because every tick's 2 ms budget is spent before
+  the head batch finishes and the walk bound (400 ms) keeps cancelling walks whose
+  batch is still in the queue. It is not a second bug: it is the fine-scan backlog of
+  the same walks.
 
 ## 4. Why "no hits" and `built=False` at every R
 
@@ -174,21 +198,27 @@ Reading each column:
 ghost column store, a test ticker that runs `svc.tickUnguarded` every 50 ms — 20 tps).
 Differences from the live server:
 
-1. **Tick rate.** The test ticks 20/s; the live server ran at ~1.5 tps in the
-   windows above. A 400 ms walk bound = 8 ticks in the test, ~0.6 ticks live. In the
-   test the tick `tickBuildNanos` runs between the walk's request and its expiry; live
-   there is usually NO tick inside the bound, and the first tick after `handBackWalks`
-   has `remainingBuild ≤ 0` because the fine drain took the budget.
-2. **Fine queue size.** The test issues one query: the fine queue holds at most one
-   cut batch (test asserts `carry` with 1024-cell batches on its own). Live, 3 cold
-   probes + 9 timed calls per radius across 2 origins overlap: 8–12 walks alive at
-   once, 60–93 carried batches per 5 s; the head batch eats the 2 ms tick budget and
-   `tickBuildNanos` never runs (section 3).
+1. **The live server ticks 20/s too — the difference is what else is in the 2 ms
+   budget.** The test ticks 20/s on a virtual/real 50 ms period, but its fine queue
+   is empty at the start and its walks post their batches one at a time; the test
+   does not have a backlog. Live, 3 cold probes + 9 timed calls per radius across 2
+   origins overlap: 8–12 walks alive at once, 60–93 carried batches per 5 s. The tick
+   hook's 2 ms budget is one shared budget (`TICK_BUDGET_MS=2.0`,
+   `WorldQueryService.java:65`), fine drain first (`:1262`), build after (`:1303`);
+   the test's walk never meets a fine queue that is already full, so its
+   `tickBuildNanos` always gets budget.
+2. **Fine batch size.** A batch is up to 1024 cells × up to 512 in-ring positions
+   (`CoarseQuery.nearestLiveGroup`, `CoarseQuery.java:909-933`) — up to 524,288
+   position reads, each `level.getBlockState` on the live path — answered only by
+   the tick's drain. The test's batches are tiny (one or two cells, one shell); live
+   the first shell's all-hit batch is hundreds of cells. At 2 ms/tick the drain does
+   ~2 ms of reads per tick; the walk's 400 ms bound is 8 ticks ≈ 16 ms of drain work
+   for ALL walks, far less than one batch.
 3. **Nothing else on the server thread.** In the test `tickUnguarded` is the only
-   work on the thread; live the server thread is saturated by the modpack
-   (`sigma_region_engine` ~444 mutations/tick, plus boot). The tick hook's own
-   measurement is small (`avg_ms` 0.03 in quiet windows), so the hook is not the
-   lag — it is simply STARVED of ticks and of budget.
+   work on the thread; live the server thread also runs the modpack
+   (`sigma_region_engine` ~444 mutations/tick) and boot. The hook's own measurement
+   is small (`avg_ms` 0.03 in quiet windows) — it is not the lag; the hook is
+   running every tick and its budget is spent.
 4. **The test's ghost column store answers `state()` synchronously from a map**;
    live the column store reads saved sections asynchronously (first window `cols=787`,
    `unreadable=0`). In the test, cold cubes are settled on the worker
@@ -204,33 +234,32 @@ Differences from the live server:
 
 ## 6. Proposed fix (lead picks; spec unchanged until then)
 
-Two independent changes, in order of importance:
+The mechanism is: a walk's fine scan is one `FineTask` of up to 1024 cells × up to
+512 positions (≤ 524,288 live `getBlockState` reads), drained on the tick at 2 ms/tick
+shared with everything else, while the walk's bound is 400 ms. Two changes address it:
 
-1. **Build before fine-drain, or give the build a reserved slice.** In
-   `WorldQueryService.tickUnguarded` (`:1257-1307`) the order is fine-drain (line
-   1262) → build (line 1303) under one 2 ms budget. Swap for a small order change:
-   run the per-store `tickBuildNanos` for walks that have queued cubes FIRST (e.g.
-   reserve half the budget: 1 ms for builds, 1 ms for the fine drain) and only then the
-   fine drain with the rest. Rationale: a walk that has a cube queued is one
-   `tickBuildNanos` away from scanning a shell; a fine batch is an already-started
-   scan of a built cube and can wait a tick. The fine drain's carry then drains
-   next tick.
-2. **Do not let a cut batch hold the head of the queue.** In
-   `QueryEngine.FineReadQueue.drain` (`:300-325`) a task cut by the deadline is
-   re-added at the TAIL and `break`s — every tick starts with the same unfinished
-   task. Re-add at the tail and CONTINUE to the next queued task if the budget is
-   not exhausted is not possible (budget is exhausted by definition when cut), so
-   the real fix is the budget split (1) plus fairness: rotate the cut task to the
-   tail and drain at least the next task for a minimum slice next tick (e.g. 250 µs
-   each) so no single task can occupy every tick.
+1. **Bound the fine batch by work, not just by cells, and let the walk's bound cover
+   its own batch.** `FineTask.MAX_BATCH_CELLS=1024` bounds cells, not positions
+   (`QueryEngine.java:144`); `nearestLiveGroup` expands each to up to 512 positions
+   (`CoarseQuery.java:909-933`). Propose a position cap per task (e.g. `MAX_BATCH_READS`
+   ~4096–8192 positions per task, still ≥ 8 cells) so one task completes in a few
+   ticks instead of tens. Also consider the route's `fineFor`→`matchedFine` read path:
+   `level.getBlockState` per position with no chunk-column cache; a 524k-read batch at
+   ~1 µs/read is ~0.5 s of server-thread time, which cannot fit in any single walk's
+   400 ms bound.
+2. **Reserve a build slice before the fine drain (budget order).** In
+   `WorldQueryService.tickUnguarded` (`:1257-1307`) the fine drain runs first
+   (`:1262`) and can spend the whole 2 ms (`Math.min(remaining, budgetNs)` is the same
+   budget), so `tickBuildNanos` (`:1303`) gets 0 ms whenever a batch is queued. Reserve
+   e.g. the first 0.5–1 ms of the budget for `tickBuildNanos`, then drain the fine
+   queue with the rest. This is what makes the 200-with-`built=False` shell actually
+   build when rings are queued; it does not by itself fix (1) for the fine scan.
 3. **Start latency of a route walk vs. its bound.** Consider stamping the walk's
-   bound at `QueryEngine.start` on the worker (or at least after the store snapshot
-   is taken in `walkSync`) instead of at `fStartedNs` on the pool thread, or widen
-   the handler deadline margin (`WALK_OUTCOME_GRACE_MS` 50 → 100 ms). With ~1.5 tps
-   the server-thread hop (`server.execute`) alone can exceed the 50 ms margin; the
-   200s with `server ms=400` show the issue hop's 400 ms wait was fully used. This
-   does not fix the root cause (1); it removes the knife-edge between a pending
-   Answer and a 503.
+   bound at `QueryEngine.start` on the worker (or after the store snapshot is taken in
+   `walkSync`) instead of at `fStartedNs` on the pool thread, or widen the handler
+   deadline margin (`WALK_OUTCOME_GRACE_MS` 50 → 100 ms). The 200s with `server ms=400`
+   show the issue hop's 400 ms wait was fully used; the knife-edge between a partial
+   200 and a 503 cut_off is the 50 ms margin. This does not fix the root cause.
 4. **Startup warm-up.** The first `tickBuildNanos` on a cold store took 430 ms in
    earlier runs (cold JIT; see memory "Cold JIT swallows a bounded wait"). Warm the
    store with one throwaway build on a server start tick, and log a warning when a
@@ -239,25 +268,25 @@ Two independent changes, in order of importance:
 
 ## 7. Failing-first test that reproduces THIS live failure
 
-`WorldQueryRun11Test.a_route_walk_on_a_loaded_tick_hook_answers_its_own_bounded_partial`
+`WorldQueryRun11Test.a_route_walk_fine_batch_survives_a_shared_tick_budget`
 (new test; should FAIL at `faccf00`, pass after fix 1):
 
 - Same harness as `a_route_walk_on_a_50ms_tick_hook_answers_its_own_bounded_partial`
-  but with the tick hook driven the way the live server behaved, not at 20 tps:
-  - Drive `svc.tickUnguarded(hasLevel)` from a thread at **1.5 tps** (every 667 ms
-    sim — a virtual clock `CoarseQuery.Ticker` shared by service and walk,
-    advanced by the test, or real time with `ROUTE_BOUND_MS` via the existing
-    `putWalkClockForTest` seam).
-  - Pre-load the fine queue with **60 carried batches** (e.g. 3 parallel walks'
-    worth of 1024-cell batches, or seed the queue through the `FineTask` seam) so
-    the first tick's 2 ms budget is consumed by `fineQueue.drain` exactly as live
-    (assert `carry > 0` and `build_ms == 0.0` in the precondition).
-  - Issue an R=64 all-hit route call through `WorldQueryRouteDriver.post`.
-- Assertions (the live symptoms): `status == 200`; `nearest != null` for at least
-  one target within its shell; the shell tuple is `built == True`; `walks_expired`
-  never increments for this walk. At `faccf00` the first tick's `remainingBuild ≤ 0`
-  and at 1.5 tps the walk expires at its 450 ms handler deadline → 503 `cut_off`:
-  red.
+  (real `HttpApiServer` + `WorldQueryService` + `WorldQueryStore` + `FineReadQueue`,
+  the 50 ms tick hook), with two changes that make it the live shape:
+  - A fine queue that is already busy: drive **several concurrent route walks**
+    (one per origin in the test's loaded area, or seed several `FineTask`s through
+    the `FineTask` seam) over a shell that yields hundreds of hit cells (a common
+    target like `minecraft:stone`/`oak_log` across a loaded area), so the first
+    tick's `fineQueue.drain` is cut at 2 ms and `fine_batch_carry` is > 0.
+  - Assert the live precondition in the first window: `carry > 0` and
+    `build_ms == 0.0` while a walk is parked, i.e. the build starves exactly as live.
+- Assertions (the live symptoms): the target's nearest is found (`nearest != null`)
+  or, at minimum, the shell tuple is `built == True` and `walks_expired` does not
+  increment while the fine batch is pending; a walk whose batch is cut keeps its
+  Outcome before the 450 ms handler deadline. At `faccf00` the first tick's
+  `remainingBuild ≤ 0` and the walk parks in `task.awaitBatch()` through its 400 ms
+  bound → 503 `cut_off`: red.
 - Also assert the per-window starvation signature at the fix: after the fix, a
   window with `carry > 0` still has `cubes_built > 0`.
 
