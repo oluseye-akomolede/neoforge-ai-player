@@ -853,16 +853,16 @@ class WorldQueryRun11Test {
 
     /**
      * REVIEW-code-29ae66d B1 / REVIEW-code-5361a0e: a route call from an
-     * off-cube origin (205,205), R=64. Its ring cells are partial (n < 512
+     * off-cube origin (3005,3005), R=64. Its ring cells are partial (n < 512
      * ring positions in the 512-slot buffer): the zero tail of such a cell is
      * world (0,0,0) in chunk column (0,0), which is not in the ring. The
-     * saved-only world holds one oak at world (203,0,203) in chunk (12,12);
+     * saved-only world holds one oak at world (2941,0,2941) in chunk (183,183);
      * every other chunk is air. The reader records every column it is asked
      * for.
      * - At 29ae66d the walk read/requested chunk (0,0) for the tail of every
      *   partial cell (and could wait on it up to the walk bound).
      * - At 5361a0e the scan is bounded by the ring positions: chunk (0,0) is
-     *   never read, the walk answers 200 and the saved oak at (203,0,203)
+     *   never read, the walk answers 200 and the saved oak at (2941,0,2941)
      *   comes back marked saved.
      */
     @Test
