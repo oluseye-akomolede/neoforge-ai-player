@@ -852,6 +852,67 @@ class WorldQueryRun11Test {
     }
 
     /**
+     * REVIEW-code-29ae66d B1 / REVIEW-code-5361a0e: a route call from an
+     * off-cube origin (205,205), R=64. Its ring cells are partial (n < 512
+     * ring positions in the 512-slot buffer): the zero tail of such a cell is
+     * world (0,0,0) in chunk column (0,0), which is not in the ring. The
+     * saved-only world holds one oak at world (203,0,203) in chunk (12,12);
+     * every other chunk is air. The reader records every column it is asked
+     * for.
+     * - At 29ae66d the walk read/requested chunk (0,0) for the tail of every
+     *   partial cell (and could wait on it up to the walk bound).
+     * - At 5361a0e the scan is bounded by the ring positions: chunk (0,0) is
+     *   never read, the walk answers 200 and the saved oak at (203,0,203)
+     *   comes back marked saved.
+     */
+    @Test
+    void a_route_call_from_an_off_cube_origin_never_reads_saved_column_0_0() throws Exception {
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        String oak = WorldQueryCoreTest.OAK;
+        // Ring at origin (3005,3005), s=64 spans 2941..3069. Its corner cell
+        // (2936..2943, 2936..2943) is partial: the ring holds 2941..2943 on
+        // both axes -> 3*3*8 = 72 positions (n < 512). Its chunk column is
+        // (183,183); the oak sits at world (2941,0,2941) = local (13,0,13).
+        // The later shells (128..512) reach only columns 152..219 around the
+        // origin, so chunk (0,0) is not part of any ring on this call.
+        int[] oakVals = WorldQueryGhostLoadTest.allOf(0);
+        oakVals[WorldQueryGhostLoadTest.pos(13, 0, 13)] = 1;
+        java.util.Set<String> readCols = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore(
+                (cx, cz) -> {
+                    readCols.add(cx + "," + cz);
+                    if (cx == 183 && cz == 183)
+                        return CompletableFuture.completedFuture(Optional.of(
+                                WorldQueryGhostLoadTest.savedChunk(183, 183, List.of(
+                                        WorldQueryGhostLoadTest.section(0,
+                                                new String[]{"minecraft:air", "minecraft:oak_log"}, oakVals)))));
+                    return CompletableFuture.completedFuture(Optional.of(
+                            WorldQueryGhostLoadTest.savedChunk(cx, cz, List.of(
+                                    WorldQueryGhostLoadTest.section(4, new String[]{"minecraft:air"},
+                                            WorldQueryGhostLoadTest.allOf(0))))));
+                },
+                SavedSections::parse);
+        WorldQueryStore store = svc.newStore(SW, NONE_LOADED, cs, System::nanoTime);
+        svc.putStoreForTest(SW, store);
+        svc.putColumnStoreForTest(SW, cs);
+        startDriver(svc);
+        CoarseQuery.FineMatch fine = svc.fineFor((cx, cz) -> false, (x, y, z, t) -> false, SW, new String[]{oak});
+        WorldQueryRouteDriver.Result r = WorldQueryRouteDriver.post(serverThread, store, fine,
+                "{\"targets\":[\"" + oak + "\"],\"origin\":{\"x\":3005,\"z\":3005},\"radius\":64}");
+        assertEquals(200, r.status, "off-cube-origin R64 call answers 200: " + r.body);
+        JsonObject nearest = json(r).getAsJsonObject("targets").getAsJsonObject(oak)
+                .getAsJsonObject("nearest");
+        assertNotNull(nearest, "the saved oak at (2941,0,2941) is found: " + r.body);
+        assertEquals(2941, nearest.get("x").getAsInt(), "nearest x: " + r.body);
+        assertEquals(0, nearest.get("y").getAsInt(), "nearest y: " + r.body);
+        assertEquals(2941, nearest.get("z").getAsInt(), "nearest z: " + r.body);
+        assertEquals("saved", nearest.get("source").getAsString(), "marked source saved: " + r.body);
+        assertFalse(readCols.contains("0,0"),
+                "partial ring cells around (3005,3005) must not read saved column (0,0): " + readCols);
+    }
+
+    /**
      * The production tick order for a ghost-built store (WorldQueryService
      * tickUnguarded): drain landed columns (requeue the cubes that hold
      * them), then build. A cube first built while its columns were PENDING
