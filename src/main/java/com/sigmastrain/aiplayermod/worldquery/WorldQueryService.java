@@ -64,6 +64,14 @@ public final class WorldQueryService {
     /** Run 9 §12e.2 (task 9.3): the ONE shared per-tick budget every phase draws from. */
     public static final double TICK_BUDGET_MS = 2.0;
 
+    /**
+     * Run 12 (design §12g.3, task 11.5): when cubes are queued to build, the
+     * fine drain SHALL get at most {@code TICK_BUDGET_MS - BUILD_RESERVE_MS}
+     * so the build slice has at least this much of the ONE 2 ms budget; the
+     * unused part of the slice returns to the fine drain after the build.
+     */
+    public static final double BUILD_RESERVE_MS = 0.75;
+
     /** The shared fine-read task queue across all stores and all queries (drained by the tick hook). */
     private final QueryEngine.FineReadQueue fineQueue = new QueryEngine.FineReadQueue();
 
@@ -225,6 +233,9 @@ public final class WorldQueryService {
     /** Test seam: set the accounting window start (a tick at/after start + interval emits a line). */
     void accWindowStartForTest(long ns) { accWindowStart = ns; }
 
+    /** Test seam: read the accounting window start. */
+    long accWindowStartForTest() { return accWindowStart; }
+
     /**
      * Record one server tick's worldquery work; elapsedNs is the wall time of
      * the tick's build (and requeue). A tick is active only when it built a
@@ -262,6 +273,7 @@ public final class WorldQueryService {
         long fine = Math.max(0L, fineNs);
         if (cubesBuiltDelta > 0 || columnsReadDelta > 0 || fine > 0) {
             accumulateAccounting(elapsedNs, cubesBuiltDelta, columnsReadDelta);
+            accFineBatchCarry = (int) fineQueue.carryCount();
             long d = Math.max(0L, drainNs);
             long b = Math.max(0L, buildNs);
             long live = Math.max(0L, Math.min(liveNs, b));
@@ -296,6 +308,7 @@ public final class WorldQueryService {
     public void recordSearchAccounting(long elapsedNs, long walkNs, int pending, long nowNs) {
         synchronized (accLock) {
             accumulateAccounting(elapsedNs, 0, 0);
+            accFineBatchCarry = (int) fineQueue.carryCount();
             if (elapsedNs > 0) accQueryNs += elapsedNs;
             if (walkNs > 0) accWalkNs += walkNs;
             lastPending = pending;
@@ -341,9 +354,15 @@ public final class WorldQueryService {
         if (nowNs - accWindowStart >= ACCOUNTING_INTERVAL_NS) flushAccounting(lastPending, nowNs);
     }
 
-    /** Run 11 B2 (task 10.5): the fine-read queue's carry counter for the current window. */
+    /**
+     * Run 11 B2 (task 10.5): the fine-read queue's carry counter for the
+     * current window. The counter is cumulative across windows; each tick /
+     * accounting event snapshots it into {@code accFineBatchCarry} and the
+     * window flush drains it from the queue, so the window reports every cut
+     * on its own accounting line.
+     */
     private int fineBatchCarryTotal() {
-        return (int) fineQueue.carryCount();
+        return accFineBatchCarry;
     }
 
     private void accumulateAccounting(long elapsedNs, int cubesBuiltDelta, int columnsReadDelta) {
@@ -390,6 +409,13 @@ public final class WorldQueryService {
                         a.cubesBuilt, a.columnsRead, a.pending, a.pendingUnknown, a.ghostInFlight,
                         a.cubesRequeued, a.cubesFirstBuilt, a.priorityBuilds, a.columnReadErrors, a.unreadable,
                         a.walksExpired, a.fineBatchCarry);
+                // Run 12 §12g.4 (task 11.6): the starvation tripwire — one
+                // warning line per 5 s window when the build got no time
+                // while cubes were queued and the fine drain was cut.
+                if (a.buildNs == 0L && a.pending > 0 && a.fineBatchCarry > 0) {
+                    LOGGER.warn("world_query tick accounting: BUILD STARVED — build_ms=0.0 with {} pending cube(s) and fine_batch_carry={} query_ms={}",
+                            a.pending, a.fineBatchCarry, a.queryNs / 1_000_000.0);
+                }
                 if (accountingLog.size() > 64) accountingLog.remove(0);
             }
             accWindowStart = nowNs;
@@ -408,6 +434,7 @@ public final class WorldQueryService {
             // fine_batch_carry drains the queue's cumulative counter once per
             // window flush so each cut is counted in exactly one line.
             fineQueue.drainCarry();
+            accFineBatchCarry = 0;
         }
     }
 
@@ -1226,8 +1253,61 @@ public final class WorldQueryService {
     }
 
     private void tickUnguarded(MinecraftServer server) {
+        warmupIfNeeded(server);
         tickUnguarded(key -> server.getLevel(key) != null);
     }
+
+    /**
+     * Run 12 §12g.5 (task 11.7): one throwaway cube build on the first tick
+     * with a level, so the first real build does not pay the cold-JIT stall
+     * (run 11 measured ~430 ms on the first {@code tickBuildNanos}). Runs once
+     * per server start; its time is logged as {@code warmup_ms} and counted in
+     * no query's {@code walk_ms}/{@code query_ms}. The store is scratch — it
+     * is never registered and never served by the route.
+     */
+    private void warmupIfNeeded(MinecraftServer server) {
+        if (warmupDone) return;
+        ServerLevel level = server.overworld();
+        if (level == null) return;
+        warmupIfNeeded(ColumnSource.of(level), () -> server.getTickCount());
+    }
+
+    /** The once-guard of the warm-up (run 12 §12g.5); package-private seam for the tests. */
+    void warmupIfNeeded(ColumnSource view, java.util.function.LongSupplier tickClock) {
+        if (warmupDone) return;
+        warmupDone = true;
+        warmupOnce(view, tickClock);
+    }
+
+    /**
+     * The one throwaway warm-up build (run 12 §12g.5): builds one scratch cube
+     * through the production {@code tickBuildNanos} path, logs its measured
+     * time as {@code warmup_ms}, and returns that time in nanoseconds. Its
+     * scratch store is never registered with the service, so its time lands in
+     * no query's {@code walk_ms}/{@code query_ms}. Package-private seam so the
+     * tests drive it without a {@code ServerLevel}.
+     */
+    long warmupOnce(ColumnSource view, java.util.function.LongSupplier tickClock) {
+        long w0 = System.nanoTime();
+        try {
+            GhostSource.ColumnStore scratchCols = new GhostSource.ColumnStore(
+                    (cx, cz) -> java.util.concurrent.CompletableFuture.completedFuture(java.util.Optional.empty()),
+                    (tag, targets) -> new SavedSections.ParsedSection[0]);
+            WorldQueryStore scratch = newStore("warmup", view, scratchCols, () -> tickClock.getAsLong());
+            Map<WorldQueryStore.Key, String[]> req = new java.util.LinkedHashMap<>();
+            req.put(new WorldQueryStore.Key("warmup", 0, 0, 0), new String[]{"minecraft:stone"});
+            scratch.applyQueueRequests(req);
+            scratch.tickBuildNanos((long) (TICK_BUDGET_MS * 1_000_000.0));
+        } catch (RuntimeException ex) {
+            LOGGER.warn("world query warm-up failed (ignored)", ex);
+        }
+        long ns = System.nanoTime() - w0;
+        LOGGER.info("world query warmup_ms={}", ns / 1_000_000.0);
+        return ns;
+    }
+
+    /** Set true once the one throwaway warm-up build ran (run 12 §12g.5). */
+    private volatile boolean warmupDone;
 
     /**
      * The body of the tick hook: every store drained under the per-tick budget
@@ -1254,13 +1334,26 @@ public final class WorldQueryService {
         drainStoreEvents();
         // Fine-read drain: run 9 §12e.2 gives every phase ONE shared budget;
         // a phase with no budget left does not run.
+        // Run 12 §12g.3: when cubes are queued, the first fine-drain slice is
+        // capped so the build gets its reserved slice; the unused part of
+        // that slice returns to a second fine-drain slice after the build.
         int fineDrained = 0;
         long fineNs = 0L;
+        boolean cubesQueued = false;
+        for (WorldQueryStore st : stores.values()) {
+            if (st.queueDepth() > 0 || st.hasInProgress() || st.drainInProgress()) {
+                cubesQueued = true;
+                break;
+            }
+        }
+        long fineSliceNs = cubesQueued
+                ? Math.max(0L, budgetNs - (long) (BUILD_RESERVE_MS * 1_000_000.0))
+                : budgetNs;
         long remaining = budgetDeadline - System.nanoTime();
-        if (remaining > 0L) {
+        if (remaining > 0L && fineSliceNs > 0L) {
             long f0 = System.nanoTime();
-            fineDrained = fineQueue.drain(Math.min(remaining, budgetNs));
-            fineNs = fineDrained > 0 ? System.nanoTime() - f0 : 0L;
+            fineDrained = fineQueue.drain(Math.min(remaining, fineSliceNs));
+            if (fineDrained > 0) fineNs += System.nanoTime() - f0;
         }
         if (stores.isEmpty()) {
             handBackWalks();
@@ -1306,6 +1399,15 @@ public final class WorldQueryService {
                 cubesBuiltThisTick += built;
             }
             pending += store.queueDepth();
+        }
+        // Run 12 §12g.3: what the build slice did not use returns to the fine
+        // drain (second slice), so the tick is still ONE 2 ms budget.
+        long leftover = budgetDeadline - System.nanoTime();
+        if (leftover > 0L && fineSliceNs < budgetNs) {
+            long f1 = System.nanoTime();
+            int n = fineQueue.drain(leftover);
+            fineDrained += n;
+            if (n > 0) fineNs += System.nanoTime() - f1;
         }
         // Run 9 §12e.2: the walk hand-back loop closes the tick after the
         // budgeted phases, unbudgeted (cost lands in other_ms).
@@ -1408,9 +1510,11 @@ public final class WorldQueryService {
         accOtherNs = 0;
         accWalksExpired = 0;
         fineQueue.drainCarry();
+        accFineBatchCarry = 0;
         liveColumnsRead.set(0);
         liveColumnsReadNs.set(0);
         accountingLog.clear();
+        warmupDone = false;
     }
 
     // ---------------------------------------------------------------- dirty
@@ -1823,6 +1927,15 @@ public final class WorldQueryService {
                 // answered from saved data (spec R-12f.4).
                 return chunkLoaded.test(chunkX, chunkZ);
             }
+
+            /**
+             * Run 12 (design §12g.2, task 11.4): the route's walk match
+             * reports the production read cap (4096 positions per fine task)
+             * so a CoarseQuery scan driven through this match groups its
+             * candidate cells by the cap.
+             */
+            @Override
+            public int maxBatchPositions() { return QueryEngine.FineTask.MAX_BATCH_POSITIONS; }
         };
     }
 

@@ -143,6 +143,18 @@ public final class QueryEngine {
          */
         public static final int MAX_BATCH_CELLS = 1024;
 
+        /**
+         * Run 12 (design §12g.2, task 11.3): the most in-ring positions one
+         * batched fine task may carry. A cell is up to 512 positions, so a
+         * cell-only cap of 1024 cells is up to 524,288 position reads in one
+         * task — orders of magnitude past a 2 ms tick budget. Measured live in
+         * run 11: 1.7–2.7 ns per position read on the drain path, so this cap
+         * is ~4–11 µs of getBlockState work per task (a few ticks at the 2 ms
+         * budget when queued behind other work, and one early-exit check per
+         * task so the nearest hit stops the scan).
+         */
+        public static final int MAX_BATCH_POSITIONS = 4096;
+
         final CoarseQuery.FineMatch fine;
         final int[] xs, ys, zs;
         final int target;
@@ -275,8 +287,29 @@ public final class QueryEngine {
          * {@code fine_batch_carry}.
          */
         private final AtomicLong carry = new AtomicLong();
+        /**
+         * Run 12 §12g.2: the largest batch (in positions) posted since the
+         * last reset, and how many batches were posted — the read cap's test
+         * seam (a route walk never posts a batch bigger than
+         * {@link FineTask#MAX_BATCH_POSITIONS}).
+         */
+        private final AtomicLong maxPostedPositions = new AtomicLong();
+        private final AtomicLong posted = new AtomicLong();
 
-        void post(FineTask t) { tasks.add(t); }
+        void post(FineTask t) {
+            posted.incrementAndGet();
+            maxPostedPositions.accumulateAndGet(t.xs.length, Math::max);
+            tasks.add(t);
+        }
+
+        /** The largest batch (positions) posted since the last reset (test seam). */
+        public int maxPostedPositions() { return (int) maxPostedPositions.get(); }
+
+        /** Number of batches posted since the last reset (test seam). */
+        public long postedCount() { return posted.get(); }
+
+        /** Reset the posted-batch counters (test seam). */
+        public void resetPostedStatsForTest() { maxPostedPositions.set(0); posted.set(0); }
 
         /** Number of tasks drained so far (test seam). */
         public long drainedCount() { return drained.get(); }
@@ -840,6 +873,13 @@ public final class QueryEngine {
              */
             @Override
             public int maxBatchCells() { return FineTask.MAX_BATCH_CELLS; }
+
+            /**
+             * Run 12 (design §12g.2, task 11.3): the walk's fine round-trips
+             * are capped by the positions they carry, not only by cells.
+             */
+            @Override
+            public int maxBatchPositions() { return FineTask.MAX_BATCH_POSITIONS; }
 
             @Override
             public boolean knowsLoadedChunks() { return fine.knowsLoadedChunks(); }

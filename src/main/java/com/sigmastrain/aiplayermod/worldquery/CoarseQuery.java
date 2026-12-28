@@ -154,6 +154,21 @@ public final class CoarseQuery {
         }
 
         /**
+         * Run 12 (design §12g.2, task 11.3/11.4): the in-ring positions ONE
+         * fine round-trip may carry for this match — the read cap. A cell
+         * carries up to 512 positions (8 y-levels × up to 64 in-ring (x, z)),
+         * so the cell-count cap alone could carry 1024 × 512 = 524,288
+         * position reads in one task (measured live: 1.7–2.7 ns per position
+         * read, so ~1 s of a 2 ms tick budget). A positive value caps the
+         * group by the positions it will actually carry; {@code 0} or less
+         * means no position cap (the cell cap alone; every pre-run-12 match
+         * and the unit-test lambdas).
+         */
+        default int maxBatchPositions() {
+            return 0;
+        }
+
+        /**
          * Run 11 B1 (design §12f.2): whether this match knows which chunks
          * are loaded (the production {@code fineFor} does; a bare test lambda
          * does not). Only a match that knows may take the worker-side
@@ -734,6 +749,7 @@ public final class CoarseQuery {
                     });
                     int limit = tc.size();
                     int cap = Math.max(1, fine.maxBatchCells());
+                    int posCap = fine.maxBatchPositions();
                     int i = 0;
                     while (i < limit && !cutOff) {
                         if ((boundNs > 0 && clock.nanoTime() >= boundAt)
@@ -742,10 +758,26 @@ public final class CoarseQuery {
                             break;
                         }
                         // Run 11 B2: up to {@code cap} candidate cells in one
-                        // fine round-trip (the shipped deferred match: 1024
-                        // cells, 512 positions each); a live-read match has
-                        // cap 1 and keeps one round-trip per cell.
+                        // fine round-trip; a live-read match has cap 1 and
+                        // keeps one round-trip per cell.
+                        // Run 12 (12g.1, 12g.2): the group is also capped by the
+                        // in-ring positions it carries — the nearest candidates
+                        // go first and the scan stops as soon as the best hit's
+                        // reach has been decided, so the next batch is only
+                        // read when no already-read or nearer cell can still
+                        // beat it. Always at least one cell per round-trip.
                         int groupEnd = Math.min(limit, i + cap);
+                        if (posCap > 0) {
+                            int pos = 0;
+                            int e = i;
+                            while (e < limit && e - i < cap) {
+                                int cellPos = inRingPositions(tc.get(e).ox, tc.get(e).oz, originX, originZ, s, prev);
+                                if (e > i && pos + cellPos > posCap) break;
+                                pos += cellPos;
+                                e++;
+                            }
+                            groupEnd = e > i ? e : Math.min(limit, i + 1);
+                        }
                         List<Cand> group = tc.subList(i, groupEnd);
                         Hit[] gh = nearestInCellsMatched(group, t, originX, originZ, s, prev,
                                 fine, saved, stats);
@@ -813,6 +845,21 @@ public final class CoarseQuery {
             }
         }
         return ans;
+    }
+
+    /**
+     * Run 12 (design §12g.2): the number of in-ring positions a candidate cell
+     * at {@code (ox, oz)} carries — 8 y-levels × the 8×8 (x, z) columns of the
+     * cell that lie in the block ring for shell {@code s}/{@code prev}.
+     */
+    static int inRingPositions(int ox, int oz, int originX, int originZ, int s, int prev) {
+        int cols = 0;
+        for (int dz = 0; dz < 8; dz++) {
+            for (int dx = 0; dx < 8; dx++) {
+                if (ShellGeometry.inBlockRing(ox + dx, oz + dz, originX, originZ, s, prev)) cols++;
+            }
+        }
+        return cols * 8;
     }
 
     /**
