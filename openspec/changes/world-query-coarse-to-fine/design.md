@@ -730,7 +730,7 @@ append-only request map every tick
 
 ### 12d.2 Root cause B — the fine-read pace: reads per tick bounded by time, not by count 1
 
-> (superseded by §12f.2: one batched fine task per shell of up to 1024 fine cells, not one task per cell)
+> (superseded by §12f.2 and, for the batch size, by §12g.2: small read-capped fine tasks, nearest-first, at most 4096 positions each — not one task per cell and no longer one 1024-cell task per shell)
 
 `FineReadQueue.drain(budgetNs)` (`QueryEngine.java:159-171`) already
 drains until the 2 ms budget or an empty queue; the one-per-tick pace is
@@ -1268,7 +1268,11 @@ the column store, so the index build may reuse them, but the walk's answer
 does not depend on the index build.
 
 Loaded chunks are still read live on the server thread under the shared 2 ms
-per-tick budget. For each shell the walk posts at most ONE batched fine task
+per-tick budget. (Run 12 supersedes the batch size here: §12g.1–12g.2 —
+small batches nearest-first, each fine task capped at
+`MAX_BATCH_POSITIONS = 4096` positions, early exit after each answered
+batch. The run-11 text that follows is kept for the record.) For each shell
+the walk posts at most ONE batched fine task
 carrying the shell's live candidate cells (one fine cell has up to 512
 candidate positions; a batch is capped at 1024 fine cells, reserving up to
 512 Chunk reads per fine cell). If the shell has more live fine cells than
@@ -1314,10 +1318,12 @@ a healthy run), so every walk is counted once in `walk_ms` and once in
   answered on the worker (coarse + fine block check on the worker, no
   fine-read task for those cells, hit `"source": "saved"`); never-generated
   is finished-empty; the walk's answer does not depend on cube builds.
-- **R-12f.4** (bot-behaviors): loaded chunks are read live on the server
-  thread under the shared per-tick budget; a shell posts at most one
-  batched fine task (up to 1024 fine cells across its candidate cells, one
-  fine cell up to 512 positions); the tick drains the batch until the
+- **R-12f.4** (bot-behaviors; run 12 §12g.2 supersedes the 1024-cell batch
+  size): loaded chunks are read live on the server thread under the shared
+  per-tick budget; a shell posts its candidate cells nearest-first in small
+  batches, each fine task capped at `MAX_BATCH_POSITIONS = 4096` positions
+  (one fine cell up to 512 positions); the walk stops once its best hit is
+  closer than every unread cell; the tick drains a batch until the
   per-tick budget is spent; a budget cut-off mid-batch carries the
   remainder to the next tick; `fine_batch_carry` counts the batches that
   were cut by the budget and carried (one per batch per cut, not cells).

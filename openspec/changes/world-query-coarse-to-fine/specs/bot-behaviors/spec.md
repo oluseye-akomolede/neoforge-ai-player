@@ -217,18 +217,21 @@ finished-and-empty (settled, reported as a count), never created.
   cube builds to answer from saved data. A saved data hit is marked
   `"source": "saved"`. A column with no saved data (never generated) counts as
   finished-empty.
-- **Loaded chunks are read live, one batched fine task per shell**: a loaded
+- **Loaded chunks are read live, small read-capped fine tasks, nearest first** (run 12, §12g; supersedes run 11's one 1024-cell task per shell): a loaded
   chunk is read live on the server thread under the shared 2 ms per-tick
-  budget. For each shell the walk posts at most ONE batched fine task that
-  carries the shell's live candidate cells (fine cells) — one fine cell has
-  up to 512 candidate positions (Chunk reads of that position), so a batch
-  is capped at 1024 fine cells, reserving up to 512 Chunk reads per fine
-  cell. If the shell has more live fine cells than the cap, the remaining
-  cells are posted as the next batch when this one is answered. The tick
-  drains a batch until the per-tick budget is spent; when the budget runs
-  out mid-batch, the remainder carries to the next tick and the batch is
-  counted once in `fine_batch_carry` (a carry unit = one batch cut by the
-  budget, not one cell).
+  budget. The shell's live candidate cells are sorted nearest-first (by the
+  cell's minimum possible distance to the origin) and posted in small
+  batches, not one 1024-cell task per shell. One fine task carries at most
+  `FineTask.MAX_BATCH_POSITIONS = 4096` candidate positions (the read cap,
+  `FineMatch.maxBatchPositions()`); the cell count per task follows from the
+  position cap (at most 8 full 512-position fine cells; more when the cells
+  are partial). After each answered batch the walk updates the best
+  confirmed hit and the reach limit and posts no further batch once the best
+  hit is closer than the minimum distance of every cell not yet read
+  (strict reach; tie-break unchanged). The tick drains batches under the per-tick
+  budget; when the budget runs out mid-batch, the remainder carries to the
+  next tick and the batch is counted once in `fine_batch_carry` (a carry
+  unit = one batch cut by the budget, not one cell).
 - **Saved data may be stale**: an unloaded chunk's disk copy can be older than
   its last live state. A hit in a chunk that is not loaded is reported from the
   chunk's saved data without loading it, and the answer marks that hit as from
@@ -284,16 +287,17 @@ finished-and-empty (settled, reported as a count), never created.
   the unloaded cells; no chunk is loaded; a never-generated column counts as
   finished-empty, not pending
 
-#### Scenario: One batched fine task per shell for loaded chunks
+#### Scenario: Small read-capped fine batches, nearest first, for loaded chunks (run 12)
 
-- **WHEN** a shell has several live fine cells in loaded chunks, up to 1024
-  fine cells (each up to 512 candidate positions)
-- **THEN** the shell posts ONE batched fine task, not one per cell; the tick
-  drains it until the per-tick budget is spent; when the budget runs out
-  mid-batch the remainder carries to the next tick from the position
-  reached and the batch is counted once in `fine_batch_carry` per cut; a
-  shell with more than 1024 live fine cells posts the rest as the next
-  batch after this one is answered
+- **WHEN** a shell has several live fine cells in loaded chunks
+- **THEN** the walk posts the shell's candidate cells nearest-first in small
+  batches, each fine task carrying at most `MAX_BATCH_POSITIONS = 4096`
+  candidate positions (at most 8 full 512-position fine cells), not one
+  1024-cell task per shell; the tick drains a batch until the per-tick budget
+  is spent and a budget cut carries the remainder to the next tick from the
+  position reached, counted once in `fine_batch_carry` per cut; after each
+  answered batch the walk stops and answers once the best hit is closer than
+  the minimum distance of every unread cell and posts no further batch
 
 #### Scenario: A hit in a loaded chunk is read live and not marked saved
 
@@ -589,13 +593,16 @@ the skipped keys so `applyRequests` drops them from the walk's request map
 for (absent, dirty, unknown, not covering the targets) and the per-tick
 hand-back only those. The store's own stale read (`cube()` past
 `REVERIFY_TICKS`) still re-queues the cube for `re-verify` in the
-background; a walk hand-back never counts it. A shell's live candidate cells' fine reads SHALL be posted as
-one batch per shell to the server thread (up to 1024 fine cells, each fine
-cell up to 512 candidate positions) and the tick SHALL drain as many reads
-as fit in the per-tick budget (`FINE_READ_MS_PER_TICK = 2` ms) — reads per
+background; a walk hand-back never counts it. A shell's live candidate cells' fine reads SHALL be posted
+nearest-first in small batches to the server thread, each fine task capped
+at `MAX_BATCH_POSITIONS = 4096` candidate positions (run 12, §12g; the cell
+count per task follows from the position cap) and the tick SHALL drain as many
+reads as fit in the per-tick budget (`FINE_READ_MS_PER_TICK = 2` ms) — reads per
 tick are bounded by the budget, never by a count of 1 — resuming a batch
 that hits the budget from the position reached, counted once in
-`fine_batch_carry` per cut. A walk started off the server thread
+`fine_batch_carry` per cut. The walk SHALL stop posting batches for a
+target once its best confirmed hit is closer than the minimum distance of
+every unread cell. A walk started off the server thread
 SHALL carry its caller's bound (the route's `ROUTE_BOUND_MS = 400`, the
 value the api-http handler awaits as `WORLD_QUERY_CAP_MS`; the direct
 path's `DIRECT_BOUND_MS = 50`) and SHALL end (answer or cut-off) when the
@@ -617,7 +624,8 @@ and `pending` SHALL fall to 0 with no block changes.
 #### Scenario: A cell's fine reads drain at the 2 ms budget, not one per tick
 
 - **WHEN** a candidate 8³ cell has 512 candidate positions and the shell's
-  batch (one task for the shell, up to 1024 fine cells) carries it
+  batch (a small read-capped task, at most `MAX_BATCH_POSITIONS = 4096`
+  positions) carries it
 - **THEN** the tick's drain runs the batch's reads until the 2 ms budget is
   spent (all 512 in one tick when they fit) and returns the answers in one
   reply to the worker; reads per tick are bounded by
@@ -755,8 +763,13 @@ phases and is not budgeted either (its cost is in `other_ms`; the walk,
 not the hand-back, waits for the settle and drops its own `posted` keys
 whose `maskGen` moved, 12e.1). No phase SHALL carry its own separate budget. Each
 phase SHALL receive what the previous phases left of the shared budget; a
-phase that starts with no budget left SHALL NOT run; the build slice SHALL
-be given the remaining nanoseconds and stop at them.
+phase that starts with no budget left SHALL NOT run. When cubes are queued
+to build (a store with a non-empty queue or a build in progress), the fine
+drain SHALL be limited to `TICK_BUDGET_MS − BUILD_RESERVE_MS` (run 12, §12g.3:
+`BUILD_RESERVE_MS = 0.75` ms) so the build slice is always given its
+reserved slice of the shared budget — the build slice stops at the end of
+its slice and the unused part of the slice returns to the fine drain for the
+rest of the tick; when no cube is queued the drain keeps the whole budget.
 `query_ms` remains the drained fine-read work only, inside the per-tick
 identity; `walk_ms` remains the worker's walk wall time, outside it. The
 5 s accounting line's `avg_ms` per
@@ -772,8 +785,10 @@ the configured value plus the cycle's fixed overhead — the spec's
   build slice each get only what is left of the 2 ms shared budget (the
   walk hand-back runs after them, unbudgeted); the measured tick body is
   bounded by that budget, not by the sum of per-phase budgets; with the
-  phases cheap the build runs in the same tick after them, and with the
-  fine drain consuming the budget the build waits for the next tick
+  phases cheap the build runs in the same tick after them, and with the fine
+  drain consuming the budget it is limited to `TICK_BUDGET_MS −
+  BUILD_RESERVE_MS` so the build still gets its reserved 0.75 ms slice in
+  the same tick, the unused slice returning to the drain (run 12, §12g.3)
 
 ### Requirement: A Walk Does Not Re-Request a Queued or Built-Unknown Cube (run 9)
 
@@ -888,8 +903,10 @@ positions (the read cap; cells per task follow from it — an 8³ fine cell has
 up to 512 in-ring positions, so at most 8 full cells), so any one task
 completes in about one 2 ms tick's drain slice (or two with the build slice
 reserved) and a budget cut resumes it at its cursor on the next tick. The
-read cap is a single constant; the position count `xs.length` of a posted
-task SHALL NOT exceed it.
+read cap is a single constant; the position count of a posted task
+(`xs.length`, the actual positions carried — not `cells × 512`) SHALL NOT
+exceed it, so a task may carry more cells when the cells are partial (fewer
+than 512 positions each) and at most 8 full ones.
 
 #### Scenario: A task never carries more than the read cap
 
