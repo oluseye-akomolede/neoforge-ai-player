@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -494,13 +495,14 @@ class WorldQueryRun12Test {
             }
             @Override public int minSection() { return 4; }
         };
+        Object walkBefore = svc.lastStartedWalkForTest();
         svc.warmupIfNeeded(view, () -> 0L);
         assertTrue(views.get() > 0, "the warm-up built one scratch cube through the view");
         int afterFirst = views.get();
         svc.warmupIfNeeded(view, () -> 0L);
         assertEquals(afterFirst, views.get(), "the warm-up's once-guard: the second call does nothing");
         assertTrue(svc.accountingLines().isEmpty(), "the warm-up writes no accounting line: " + svc.accountingLines());
-        assertNull(svc.lastStartedWalkForTest(), "the warm-up runs no walk");
+        assertSame(walkBefore, svc.lastStartedWalkForTest(), "the warm-up runs no walk");
         svc.clearForTest();
         svc.warmupIfNeeded(view, () -> 0L);
         assertTrue(views.get() > afterFirst, "clearForTest re-arms the once-guard");
