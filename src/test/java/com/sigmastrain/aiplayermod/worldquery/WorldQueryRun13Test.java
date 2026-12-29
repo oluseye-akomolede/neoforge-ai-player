@@ -402,11 +402,11 @@ class WorldQueryRun13Test {
         // the three hits.
         boolean[] hit = new boolean[3];
         String[] targets = {STONE2, DIRT, DEEPSLATE, GRASS};
-        hit[1] = WorldQueryService.savedTarget(st, 70, 4, 7, targets, 1);
-        hit[2] = WorldQueryService.savedTarget(st, 70, 5, 7, targets, 2);
-        hit[0] = WorldQueryService.savedTarget(st, 70, 3, 7, targets, 3);
-        assertTrue(hit[0], "deepslate (3,70,7) in the saved column is found for the later query");
-        assertTrue(hit[1], "dirt (4,70,7) in the saved column is found for the later query");
+        hit[0] = WorldQueryService.savedTarget(st, 70, 4, 7, targets, 1); // dirt (4,70,7)
+        hit[1] = WorldQueryService.savedTarget(st, 70, 3, 7, targets, 2); // deepslate (3,70,7)
+        hit[2] = WorldQueryService.savedTarget(st, 70, 5, 7, targets, 3); // grass (5,70,7)
+        assertTrue(hit[0], "dirt (4,70,7) in the saved column is found for the later query");
+        assertTrue(hit[1], "deepslate (3,70,7) in the saved column is found for the later query");
         assertTrue(hit[2], "grass (5,70,7) in the saved column is found for the later query");
     }
 

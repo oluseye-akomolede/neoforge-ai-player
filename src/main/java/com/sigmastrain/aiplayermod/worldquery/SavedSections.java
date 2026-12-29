@@ -22,10 +22,13 @@ import java.util.Arrays;
  * significant bits first, no entry spanning two longs
  * ({@code SimpleBitStorage.unpack}); entry order is {@code (y<<8)|(z<<4)|x}.
  *
- * <p>Only the target block ids are kept: a palette entry that is a target gets
- * a label ({@code SectionData.labels}), every other entry gets {@code ""} (air
- * in the coarse sense), so the parsed section is a {@code SectionData} the
- * cube can be fed directly.
+ * <p>Every palette entry is kept as a label ({@code SectionData.labels}); a
+ * position whose palette entry is {@code ""} or an air block is air in the
+ * coarse sense. The parsed section is target-agnostic — the column store reads
+ * and parses a saved column once and never re-reads a READY column, so the
+ * parse must never be narrowed to the first request's target set (run 13c
+ * decision 1). The cube's {@code targetIndex} lookup resolves the labels it
+ * asks for and ignores the rest.
  */
 final class SavedSections {
 
@@ -35,8 +38,12 @@ final class SavedSections {
     record ParsedSection(int y, String[] labels, int[] codes) {}
 
     /**
-     * Parse the sections of a saved chunk compound for the given target block
-     * ids. Sections that are all air or hold no target are left out.
+     * Parse the sections of a saved chunk compound. Every section that holds
+     * any non-air block is kept; an all-air section is left out. The parse is
+     * target-agnostic (run 13c decision 1): the column store never re-reads a
+     * READY column, so the labels must answer any later query's targets too.
+     * {@code targets} is kept in the signature for the {@code SavedParser}
+     * seam and is not used to narrow the parse.
      */
     static ParsedSection[] parse(CompoundTag chunk, String[] targets) {
         ListTag list = chunk.getList("sections", Tag.TAG_COMPOUND);
@@ -52,41 +59,37 @@ final class SavedSections {
     }
 
     /**
-     * Parse one section's {@code block_states} into labels (target block ids,
-     * others {@code ""}) and a code per position ({@code 0} air, {@code k}
-     * target slot k — starting at 1). Returns null when no position holds a
-     * target block.
+     * Parse one section's {@code block_states} into labels (every palette
+     * block id, slot 0 = air) and a code per position (the label slot, 0 =
+     * air). Returns null when every position is air.
      */
     static ParsedSection parseBlockStates(CompoundTag states, int y, String[] targets) {
         ListTag palette = states.getList("palette", Tag.TAG_COMPOUND);
         int paletteSize = palette.size();
         if (paletteSize == 0) return null;
         // Labels follow the live section feed's convention: slot 0 = air (""),
-        // slot k+1 = the k-th palette entry that is a target. A code is the
-        // palette index into this label array, so the cube's targetIndex lookup
-        // resolves it directly.
-        // The code is the label slot (1..k), NOT the palette index: a palette
-        // entry that is not a target has no label slot (its positions stay air).
-        int[] slot = new int[paletteSize]; // 0 = not a target, else the compact label slot 1..k
+        // slot k+1 = palette entry k. A code is the palette index into this
+        // label array, so the cube's targetIndex lookup resolves it directly.
+        // Run 13c decision 1: every palette entry gets a label — a palette
+        // entry that is not a target of the request that read the column is
+        // still kept, because a READY column is never re-read and a later
+        // query's targets must be found in the same parsed data.
         String[] labels = new String[paletteSize + 1];
         labels[0] = "";
-        int slots = 0;
+        boolean anyBlock = false;
         for (int p = 0; p < paletteSize; p++) {
             String name = paletteName(palette.get(p));
-            int ti = targetIndex(name, targets);
-            if (ti >= 0) {
-                slots++;
-                slot[p] = slots;
-                labels[slots] = targets[ti];
-            }
+            if (isAir(name)) continue; // air in the coarse sense: stays slot 0
+            labels[p + 1] = name;
+            anyBlock = true;
         }
-        if (slots == 0) return null;
-        String[] compactLabels = Arrays.copyOf(labels, slots + 1);
+        if (!anyBlock) return null;
         int bits = bitsFor(paletteSize);
         int[] codes = new int[4096];
         if (bits == 0) {
             // Single-entry palette: no data; all 4096 positions are palette[0].
-            if (slot[0] != 0) Arrays.fill(codes, slot[0]);
+            int slot = labels.length > 1 ? 1 : 0;
+            if (slot != 0) Arrays.fill(codes, slot);
         } else {
             if (!states.contains("data", Tag.TAG_LONG_ARRAY)) return null; // malformed
             long[] data = states.getLongArray("data");
@@ -94,10 +97,17 @@ final class SavedSections {
             long mask = (1L << bits) - 1L;
             for (int i = 0; i < 4096 && (i / perLong) < data.length; i++) {
                 int pi = (int) ((data[i / perLong] >>> ((i % perLong) * bits)) & mask);
-                if (pi < paletteSize && slot[pi] != 0) codes[i] = slot[pi];
+                if (pi < paletteSize) codes[i] = pi + 1;
             }
         }
-        return new ParsedSection(y, compactLabels, codes);
+        return new ParsedSection(y, labels, codes);
+    }
+
+    /** Air in the coarse sense: the empty name or a vanilla air block variant. */
+    static boolean isAir(String name) {
+        return name == null || name.isEmpty()
+                || "minecraft:air".equals(name) || "minecraft:cave_air".equals(name)
+                || "minecraft:void_air".equals(name);
     }
 
     /** Bits per palette entry as stored: 0 for a one-entry palette, else max(4, ceillog2(n)). */
@@ -111,11 +121,5 @@ final class SavedSections {
         if (entry instanceof CompoundTag c) return c.getString("Name");
         if (entry instanceof net.minecraft.nbt.StringTag s) return s.getAsString();
         return "";
-    }
-
-    private static int targetIndex(String blockId, String[] targets) {
-        if (blockId == null || blockId.isEmpty()) return -1;
-        for (int t = 0; t < targets.length; t++) if (targets[t].equals(blockId)) return t;
-        return -1;
     }
 }
