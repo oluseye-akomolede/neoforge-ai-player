@@ -284,6 +284,14 @@ public final class WorldQueryService {
      * {@code tickBuild} call and {@code liveNs} the loaded-chunk section feeds
      * inside it (build excludes live in the line); {@code otherNs} is the rest
      * of the tick body ({@code elapsedNs} minus drain and build).
+     *
+     * <p>Run 13 §12h.2: {@code otherNs} is no longer accepted. The whole tick
+     * body is under the one 2 ms budget, so {@code elapsedNs} carries the
+     * clock read at the end of the body (after build/fine/hand-back/publish)
+     * taken from the same start as the phases; the remainder {@code elapsed -
+     * fine - drain - build} is only clock-read noise between the timed
+     * segments and stays near zero. A caller that cannot attribute its own
+     * body time must not push it into {@code otherNs}.
      */
     void recordTickAccounting(long elapsedNs, int cubesBuiltDelta, int columnsReadDelta, int pending,
                               long drainNs, long buildNs, long liveNs, long nowNs) {
@@ -1448,12 +1456,14 @@ public final class WorldQueryService {
             fineDrained += n;
             if (n > 0) fineNs += System.nanoTime() - f1;
         }
-        // Run 13 §12h.2: the walk hand-back loop and the publish slice are
-        // time-boxed slices inside the same deadline (a walk not reached is
-        // retried next tick; its Requests are durable).
+        // Run 13 §12h.2: the walk hand-back loop is a time-boxed slice inside
+        // the same deadline (a walk not reached is retried next tick; its
+        // Requests are durable). A store whose publish was deferred at the
+        // build slice stays deferred until the NEXT tick's top-of-body
+        // publishDeferredSlice (republishing it now would pay the publish
+        // cost in this tick, past the deadline the deferral was for).
         long h0 = System.nanoTime();
         handBackWalks(budgetDeadline);
-        publishDeferredSlice(budgetDeadline);
         drainNs += System.nanoTime() - h0;
         long elapsed = System.nanoTime() - budgetStart;
         lastTickBodyMs = elapsed / 1_000_000.0;
@@ -1474,7 +1484,8 @@ public final class WorldQueryService {
     /**
      * Hand every running walk's recorded cube requests back to its store on
      * the server thread (task 6.4): a walk that queues a cube while it runs
-     * gets it built on a later tick. Unbudgeted; cost lands in {@code other_ms}.
+     * gets it built on a later tick. Run 13 §12h.2: time-boxed inside the
+     * tick's one 2 ms deadline; its time is attributed to {@code drain_ms}.
      */
     private void handBackWalks(long deadline) {
         for (var it = activeWalks.entrySet().iterator(); it.hasNext(); ) {
@@ -1569,6 +1580,10 @@ public final class WorldQueryService {
         liveColumnsRead.set(0);
         liveColumnsReadNs.set(0);
         accountingLog.clear();
+        // A test that advanced the window to a synthetic future time (run 12
+        // T3 flushes at accWindowStart + interval) must not leave the next
+        // test's window start in the future.
+        accWindowStart = System.nanoTime();
         warmupDone = false;
     }
 

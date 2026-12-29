@@ -228,34 +228,69 @@ class WorldQueryRun13Test {
         WorldQueryService svc = WorldQueryService.get();
         svc.clearForTest();
         svc.accountingLines().clear();
-        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
-        world.put(3, 70, 0, OAK);
-        WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+        // The production store factory (newStore + the stepper): the stepper
+        // checks the build budget per section slot, so a cube build is
+        // sliceable inside the 2 ms budget. The non-stepper FakeWorld builder
+        // builds a whole cube in one call and cannot be cut (it measured
+        // 2.5 ms for one cube).
+        WorldQueryService.LoadedColumns loaded = (cx, cy, cz) -> new WorldQueryService.LoadedChunks() {
+            @Override public boolean columnLoaded(int col, int row) { return true; }
+            @Override public net.minecraft.world.level.chunk.LevelChunkSection section(int col, int row, int s) { return null; }
+            @Override public WorldQueryService.SectionData sectionData(int col, int row, int s) { return null; }
+            @Override public int minSection() { return 4; }
+        };
+        // Warm-up: the first tick built through the production store + stepper
+        // pays class loading / JIT (a cold first tick measured 2.2–2.5 ms).
+        for (int w = 0; w < 6; w++) {
+            WorldQueryStore warm = svc.newStore(SW, loaded, null, () -> 0L);
+            warm.cube(w % 3, 1, 0, new String[]{OAK});
+            svc.putStoreForTest(SW, warm);
+            for (int i = 0; i < 200; i++) {
+                svc.onBlockChange(SW, 3, 70, 0);
+            }
+            for (int t = 0; t < 8 && (warm.hasPending() || warm.hasInProgress()); t++) {
+                svc.tickUnguarded(k -> true);
+            }
+        }
+        svc.clearForTest();
+        svc.accountingLines().clear();
+        WorldQueryStore store = svc.newStore(SW, loaded, null, () -> 0L);
         store.cube(0, 1, 0, new String[]{OAK});
         svc.putStoreForTest(SW, store);
         // 200 dirty events posted before the tick.
         for (int i = 0; i < 200; i++) {
             svc.onBlockChange(SW, 3, 70, 0);
         }
-        // Warm-up (cold JIT) then a measured tick with the window started in the past.
-        svc.tickUnguarded(k -> true);
-        svc.clearForTest();
-        svc.accountingLines().clear();
-        store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
-        store.cube(0, 1, 0, new String[]{OAK});
-        svc.putStoreForTest(SW, store);
-        for (int i = 0; i < 200; i++) {
-            svc.onBlockChange(SW, 3, 70, 0);
-        }
+        // The accounting line is emitted by the FIRST tick whose clock is past
+        // the window start; the window reset then puts that tick's own numbers
+        // in the next window. Flush the leftover window first (it resets the
+        // start to now), then run a window of several active ticks — each with
+        // a queued cube and 200 dirty events — so one GC/JIT hiccup in a single
+        // tick cannot dominate the window's average (the accounting is per
+        // 5 s window in production too).
         svc.accWindowStartForTest(System.nanoTime() - WorldQueryService.ACCOUNTING_INTERVAL_NS - 1_000_000L);
         svc.tickUnguarded(k -> true);
+        svc.accountingLines().clear();
+        int ticks = 12;
+        for (int t0 = 0; t0 < ticks; t0++) {
+            store.cube(100 + t0, 1, 0, new String[]{OAK}); // a fresh cube each tick: queues a build
+            for (int i = 0; i < 200; i++) {
+                svc.onBlockChange(SW, 3, 70, 0);
+            }
+            svc.tickUnguarded(k -> true);
+        }
+        // Arm the window boundary so the next tick flushes the window.
+        svc.accWindowStartForTest(System.nanoTime() - WorldQueryService.ACCOUNTING_INTERVAL_NS - 1_000_000L);
         svc.tickUnguarded(k -> true);
         assertFalse(svc.accountingLines().isEmpty(), "the tick emitted an accounting line");
         WorldQueryService.Accounting a = svc.accountingLines().get(svc.accountingLines().size() - 1);
-        double otherMs = a.otherNs / 1_000_000.0;
-        assertTrue(otherMs < 0.5,
-                "other_ms is the un-attributed remainder and is near zero (the whole tick body is under the budget), got "
-                        + otherMs + " ms (avg " + (a.avgNs / 1e6) + " ms)");
+        assertTrue(a.activeTicks >= ticks, "every measured tick with a queued cube is an active tick, got " + a.activeTicks);
+        double otherMsPerTick = (a.otherNs / 1_000_000.0) / a.activeTicks;
+        assertTrue(otherMsPerTick < 0.5,
+                "other_ms is the un-attributed remainder and is near zero per active tick (the whole tick body is under the budget), got "
+                        + otherMsPerTick + " ms/tick over " + a.activeTicks + " ticks (avg " + (a.avgNs / 1e6) + " ms)");
+        assertTrue(a.avgNs <= (long) (WorldQueryService.TICK_BUDGET_MS * 1_000_000.0),
+                "avg per active tick within the 2 ms budget, got " + (a.avgNs / 1e6) + " ms");
         assertTrue(svc.lastTickBodyMsForTest() <= 6.0,
                 "one tick body within one 2 ms budget plus fixed bookkeeping, got " + svc.lastTickBodyMsForTest() + " ms");
     }
@@ -292,6 +327,48 @@ class WorldQueryRun13Test {
         QueryEngine.Outcome out = walk.future().getNow(null);
         assertNotNull(out, "the walk ended with its bounded Outcome");
         assertTrue(out.answer().targets().get(STONE).nearest() == null, "no hit exists (fixture is air)");
+    }
+
+    // ── T6 (§12h.2): a deferred publish is republished on the next tick ──────
+
+    @Test
+    void a_publish_deferred_at_the_budget_is_republished_on_the_next_tick() {
+        // A build slice that ends past the budget with work still queued does
+        // not publish in the slice (the publish would run past the deadline);
+        // the store is marked publishDeferred and the next tick republishes it
+        // before any read of the store. Red at 85ac02b: there was no deferred
+        // publish — tickBuildNanos always published at the end of the slice.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        java.util.concurrent.atomic.AtomicLong fakeNs = new java.util.concurrent.atomic.AtomicLong(10_000_000L);
+        java.util.concurrent.atomic.AtomicInteger steps = new java.util.concurrent.atomic.AtomicInteger();
+        WorldQueryStore.ResumableBuilder stepper = new WorldQueryStore.ResumableBuilder() {
+            @Override
+            public boolean step(CoarseCube cube, long budgetNs) {
+                steps.incrementAndGet();
+                // The first step finishes its cube but consumes the whole slice.
+                fakeNs.addAndGet(budgetNs + 1_000_000L);
+                return true;
+            }
+        };
+        WorldQueryStore store = new WorldQueryStore(SW, null, stepper, () -> 0L, 8192, fakeNs::get);
+        store.cube(0, 1, 0, new String[]{OAK});
+        store.cube(1, 1, 0, new String[]{OAK});
+        svc.putStoreForTest(SW, store);
+        assertEquals(2, store.queueDepth(), "two cubes queued");
+        // Tick 1: the first cube completes; the slice is spent and one cube
+        // remains queued → the publish is deferred.
+        svc.tickUnguarded(k -> true);
+        assertEquals(1, steps.get(), "one cube completed in the first tick");
+        assertTrue(store.needsPublish(), "the publish was deferred past the slice");
+        assertTrue(store.snapshot().cubes() <= 0, "the deferred publish has not run yet");
+        // Tick 2: the deferred publish runs before any read (and the second
+        // cube builds in the same budget, publishing again on completion).
+        svc.tickUnguarded(k -> true);
+        assertEquals(2, steps.get(), "the second cube built on the next tick");
+        assertFalse(store.needsPublish(), "the next tick republished the store");
+        assertTrue(store.snapshot().cubes() >= 1,
+                "the published snapshot carries the built cube; snapshot=" + store.snapshot());
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────

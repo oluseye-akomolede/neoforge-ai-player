@@ -910,7 +910,14 @@ class WorldQueryCostTest {
                 "the production live-read sink carries the stepper's live-feed ns into Accounting.liveNs (mutant M7b: 0)");
         assertEquals(16, columnsRead, "the 16 loaded columns are counted as columns_read");
         assertEquals(1, cubesBuilt, "the loaded cube built in this tick");
-        assertEquals(0L, drainNs, "no column store: no drain time");
+        // Run 13 §12h.2: the drain bucket now holds the tick body's own drain
+        // work (store events, the bounded retry slice, the deferred publish
+        // and the walk hand-back), inside the one 2 ms budget. With no column
+        // store there is no column-store drain, and what is counted stays
+        // inside the budget per tick (it was 20.6 µs here).
+        assertTrue(drainNs <= (long) (WorldQueryService.TICK_BUDGET_MS * 1_000_000.0)
+                        * Math.max(1, svc.accountingLines().size()),
+                "no column store: no column-store drain; drain_ms holds only the tick body's own bookkeeping, inside the 2 ms budget");
         assertTrue(buildNs >= 0L, "build_ms is tickBuild time minus live, never negative");
         assertEquals(maxNs, drainNs + buildNs + liveNs + otherNs + aQueryNs(svc.accountingLines()),
                 "the phases add up: drain + build + live + query + other == the ticks' elapsed");
