@@ -1482,3 +1482,140 @@ rule. The 2 ms budget stays ONE budget.
   `build_ms == 0` with cubes queued and `fine_batch_carry > 0`.
 - **R-12g.5** (cold warm-up): one throwaway build at server start, off every
   query's clock, logged once.
+
+## 12h. Run 13 fixes — the innermost hit shell answers; the whole tick body under one 2 ms budget; partial answer at expiry (lead 13:10Z design note, row qitem-20261228-run12-fix-a7k3)
+
+Run 12 live evidence on ce1e08a (`~/minecraft/docs/world-query-run12-ce1e08a-*.txt`,
+`*.log`): spawn R64 all-hit answers at the 400 ms bound (server med 400, wall
+med 404) with shells 64→128→256→512 scanned after the 16-hit shell 64;
+avg_ms 3.0–3.5 (max 5–6.8) against one 2 ms budget; spawn R128 all-hit 3/10
+503 (wall 434–453 ms = the 400 + 50 ms handler deadline); off-spawn
+(-48, -300) R64/R128/R256 all-hit `nearest: null`, shells 64/128/256
+`built: false, pending: true` (still_pending after 61 s), while R512 gives
+the ground truth: a common block hit 25.5 blocks from the origin (shell 32,
+`nearest 25.5`), well inside shell 64.
+
+### 12h.1 The shell walk stops at the innermost hit shell (lead call 1)
+
+Root cause (F1): `CoarseQuery.run` walks the shell ladder 64 → 128 → 256 →
+512 and only breaks on `cutOff`; after every target has a hit in shell 64,
+the loop still reads the later rings' cubes (`provider.cube` on cold cubes
+→ `savedCubeOnWorker`), so the answer lands at the 400 ms bound. Off-spawn,
+the R64 shell-64 ring is pending when the walk reaches it (cold columns),
+the walk waits on it inside its bound (`pending.ringPending`; it settles
+saved-only after one save read), but the later shells are walked/waited
+after that, and the answer comes out with later shells pending and a null
+nearest for the targets.
+
+Fix: once every target has a confirmed hit (`overall[t] != null` for all t)
+at the end of a shell, the walk breaks out of the shell loop after adding
+that shell's result — the server shell time is tiny and the walk ends; no
+later shell is walked, its cubes are not read or queued, it is not reported
+pending. The hit shell's hit is the answer; `pending` reflects only the
+shells walked before the hit shell (and a pending ring the walk waited on
+that did not settle before the bound, which keeps the ring's pending shell
+as it is today). This is a change to the spec's "Settled" bullet and it
+supersedes the old "later shells are reported for their counts" contract of
+run 8/9 tests (adapted: those tests now expect the walk to end at the hit
+shell; the counts of later shells are not reported by a walk that ended).
+The off-spawn R64 (-48, -300) case (25.5-block hit) is added as a
+failing-first test (`WorldQueryRun13Test`): at run 12 it answers shells
+64/128/256 pending with `nearest: null`; after the fix it answers from
+shell 64 with the 25.5-block hit, no later shell, `pending: false`.
+
+### 12h.2 The whole tick body under one 2 ms budget (lead call 2)
+
+Root cause (F2): `tickUnguarded` wraps only the fine drain, the per-store
+column slices and the build in the 2 ms deadline. Outside it: the top
+`drainStoreEvents()`, the per-store `colStore.tickRetry` (retryErrored
+iterates the whole `columns` map every tick), the per-store `hasLevel`
+(`ResourceKey.create` + `ResourceLocation.tryParse`), the end-of-tick
+`handBackWalks()` → `applyRequests` → `applyQueueRequests` → `publish()`
+(rebuilds the masks map over all built keys and copies every column
+status), and the `publish()` at the end of `tickBuildNanos` (inside the
+measured buildNs). Busy windows measured 2.5–3.9 ms/tick and `other_ms`
+0.96–1.02 ms/tick at query time — the run-12 average 3.0–3.5 and max 5–6.8.
+
+Fix: every one of those items is inside the ONE 2 ms budget or spread
+across ticks:
+
+- `drainStoreEvents()` runs first inside the deadline (it is the first
+  slice of the tick body; the deadline is computed before it).
+- `columnStores` retry sweep: `retryErrored` keeps a cursor into a
+  snapshot list of column keys and examines at most `RETRY_SWEEP_BATCH`
+  (a fixed count, 64) columns per tick, wrapping round; columns examined
+  are the only ones the slice touches, so an all-errored map is never
+  walked in one tick. Every errored column is still revisited within
+  ceil(n / 128) ticks (n = columns ever requested), far inside the retry
+  interval.
+- `hasLevel` is evaluated only for a store with queued work (already the
+  case: the `continue` is before it for stores with no work — keep it), and
+  the `ResourceKey`/`ResourceLocation` objects are cached per store key
+  (built once on first pending work, not re-parsed every tick).
+- The end-of-tick hand-back and the after-build/explicit publish: the
+  hand-back loop is a time-boxed slice after the budgeted phases (it checks
+  the deadline before each walk; a walk not reached is retried next tick —
+  its `Requests` are durable and the walk re-posts as it waits); the
+  publish is time-boxed the same way (a store whose publish was cut off is
+  marked dirty and republished in the next tick's slice before any read of
+  the store — a deferred publish is never lost, and the walk's wait on
+  `changeGen` is unaffected because the publish happens on the next
+  tick). `publish()` at the end of `tickBuildNanos` stays inside the build
+  slice's measured buildNs (it is already inside the budget; what is added
+  is that a publish that would exceed its slice is deferred as above).
+- The accounting identity `drain + build + live + query + other == elapsed`
+  stays; `other_ms` is the un-attributed remainder (fixed per-tick
+  bookkeeping) and is near zero; `avg_ms <= 2.0` per active tick (the
+  spec's `<= ~3 ms` allowance is withdrawn), measured live in run 13.
+
+### 12h.3 The 400 + 50 ms deadline stays; a late walk answers its partial answer (lead call 3, FLAGGED)
+
+Root cause (F3): the walk bound is 400 ms (`ROUTE_BOUND_MS` = the route's
+configured `WORLD_QUERY_CAP_MS`) and the handler waits `startedNs + 400 +
+WALK_OUTCOME_GRACE_MS (50)` = 450 ms before returning 503
+(`BoundedWait.Timeout`). Rare/absent R64/R128 runs land at wall 434–453 ms,
+so the deadline fires first and the handler returns 503. (1) and (2) remove
+most of these: the walk now ends at the hit shell (well under 400 ms for a
+near hit) and the tick no longer overruns its budget so the walk is not
+pushed past its bound by unbudgeted tick work. Lead: keep the 400 + 50 ms
+deadline; "A rare or absent block may still time out, but it must return its
+best partial answer, not a 503, if the spec allows that. If the spec doesn't,
+put it in the delta and flag it to me."
+
+The spec (api-http "A 503 happens only when the walk produced no answer by
+the handler deadline", bot-behaviors "The configured handler await is
+enforced … never a 200 with a partial answer") does NOT allow it today;
+this delta changes that rule and is FLAGGED to the lead for a decision:
+when the handler deadline passes and the walk has no Outcome but has a
+best partial answer (the innermost hit shell's answer, or the shells
+walked so far), the handler answers 200 with that partial answer body and
+stops the walk; a 503 is returned only when nothing was walked yet (no
+partial answer). The walk publishes its partial answer as it runs (the
+innermost hit shell's answer, or the shells walked so far) so the handler
+can read it at the deadline without waiting. No timeout is widened; the
+handler grace (50 ms) and the route bound (400 ms) are unchanged. If the
+lead prefers no partial-answer rule, the 503 stays for a walk with no
+Outcome at the deadline and this clause is dropped.
+
+### 12h.4 Not in scope (unchanged from 12g.6)
+
+No widening of `WALK_OUTCOME_GRACE_MS` (50 ms) or `ROUTE_BOUND_MS` /
+`WORLD_QUERY_CAP_MS` (400 ms). No change to "never-generated =
+finished-empty", the `"source": "saved"` marker, or the
+server-thread-never-waits rule. The 2 ms budget stays ONE budget.
+
+### 12h.5 Requirements (added to the bot-behaviors / api-http specs)
+
+- **R-12h.1** (innermost hit shell): the walk stops at the end of the
+  shell in which every target has a confirmed hit; later shells are not
+  walked, queued or reported pending; the off-spawn R64 (-48, -300) case
+  answers 25.5 blocks from the origin, `pending: false`; a near hit
+  answers well under 400 ms.
+- **R-12h.2** (whole tick body under one 2 ms budget): `drainStoreEvents`,
+  the retry sweep (bounded batch per tick, cursor), the per-store
+  `hasLevel` (only for stores with queued work, cached key), the hand-back
+  loop and the publish slice run inside the one budget or carry over to the
+  next tick; `avg_ms <= 2.0` per active tick; `other_ms` near zero.
+- **R-12h.3** (flagged): a walk with no Outcome at the 400 + 50 ms handler
+  deadline but with a partial answer returns 200 with it (never 503); 503
+  only when nothing was walked yet. Pending the lead's decision.

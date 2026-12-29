@@ -137,9 +137,18 @@ extent past a hit while serving a call. The bounds are:
   and the fine-read count, not as a separate guarantee. The configured api-http handler
   await is enforced on the HTTP handler thread; an over-await call is
   answered with the documented 503, never a partial 200.
-- **Settled**: the shell walk stops at the first shell that holds a hit; a
-  shell after a hit is not scanned for hits (the answer reports the first
-  hit shell and no later hit), so a near hit does not pay for the far shells.
+- **Settled**: the shell walk stops as soon as the innermost shell that holds
+  a hit has produced it; a shell after a hit is not scanned for hits (the
+  answer reports that hit shell and no later hit), so a near hit does not pay
+  for the far shells or for the later shells' cubes (run 13, §12h.1: once
+  every target has a hit, the walk answers from it — no further shell is
+  walked, queued or marked pending; a shell after a hit never turns the
+  answer into `pending` or hides the hit). A shell that was walked before the
+  hit and reported pending with nothing to wait on (the walk did not wait on
+  it) does not keep the answer pending once every target is settled, and a
+  target held in a pending ring that the walk waited on inside its bound is
+  answered from the first shell that holds its hit when that ring settles —
+  never `nearest: null` while a built inner shell already holds a hit.
 - **No block reads for an empty shell**: in a built shell that holds no
   target bit, no candidate cell exists and the fine layer is not called; the
   work is iterating the shell's built masks, never a scan of the blocks.
@@ -756,11 +765,20 @@ The world_query tick SHALL spend ONE shared budget per tick across its
 work phases: `TICK_BUDGET_MS = 2.0` ms (the single configured value) for
 the fine-read drain, the per-store column slices (landed-column drain then
 settled-column drain) and the cube build slice together, in that order —
-the order `tickUnguarded` runs them. `drainStoreEvents()` stays before the
-work phases, runs every tick and is not budgeted (its cost is in
-`other_ms`); the walk hand-back loop closes the tick after the budgeted
-phases and is not budgeted either (its cost is in `other_ms`; the walk,
-not the hand-back, waits for the settle and drops its own `posted` keys
+the order `tickUnguarded` runs them. `drainStoreEvents()` runs first in
+the tick body — inside the same 2 ms budget (run 13, §12h.2: every
+server-thread item of the tick body runs under the one budget or is
+bounded/spread across ticks; `other_ms` is near zero). The walk hand-back
+loop (and the per-tick bookkeeping beside it: the errored-column retry
+sweep, the per-store dimension lookup, the after-build snapshot publish)
+runs after the budgeted phases and is bounded to two ticks: the walk
+hand-back and the snapshot publish are time-boxed slices inside the same
+2 ms budget and a slice that runs out carries its remaining items to the
+next tick (a walk's `Requests` and a store's dirty publish flag are
+durable, so a carried item is applied on the next tick and nothing is
+lost); the retry-sweep scan advances a bounded number of columns per
+tick; the hand-back does not wait on the server thread (the walk, not
+the hand-back, waits for the settle and drops its own `posted` keys
 whose `maskGen` moved, 12e.1). No phase SHALL carry its own separate budget. Each
 phase SHALL receive what the previous phases left of the shared budget —
 except the build slice, which when cubes are queued receives its reserved
@@ -775,9 +793,12 @@ rest of the tick; when no cube is queued the drain keeps the whole budget.
 `query_ms` remains the drained fine-read work only, inside the per-tick
 identity; `walk_ms` remains the worker's walk wall time, outside it. The
 5 s accounting line's `avg_ms` per
-active tick (the whole tick body, including `other_ms`) SHALL stay within
-the configured value plus the cycle's fixed overhead — the spec's
-`<= ~3 ms` — when the phases are doing work.
+active tick (the whole tick body, including `other_ms`) SHALL NOT exceed
+the one configured budget — `avg_ms <= 2.0` ms per active tick when the
+phases are doing work (run 13, §12h.2; the earlier `<= ~3 ms` allowance is
+withdrawn) — and `other_ms` (the part of the tick body not in the work
+phases and the live reads) SHALL be near zero (see "The Tick Body Spends
+Its Whole Budget Under One 2 ms Cap (run 13)").
 
 #### Scenario: Phases share one 2 ms budget in a tick
 
@@ -785,7 +806,8 @@ the configured value plus the cycle's fixed overhead — the spec's
   and cubes to build all at once
 - **THEN** the fine drain, the landed and settled drain slices and the
   build slice each get only what is left of the 2 ms shared budget (the
-  walk hand-back runs after them, unbudgeted); the measured tick body is
+  walk hand-back runs after them as a time-boxed slice inside the same
+  budget; its remainder carries to the next tick — run 13, §12h.2); the measured tick body is
   bounded by that budget, not by the sum of per-phase budgets; with the
   phases cheap the build runs in the same tick after them, and with the fine
   drain consuming the budget it is limited to `TICK_BUDGET_MS −
@@ -968,3 +990,79 @@ contributes to no query's `walk_ms` or `query_ms`), and is logged once as
 - **THEN** the throwaway warm-up build has already run, the first query's
   shell build runs in the normal tick budget (not 430 ms), and the warm-up
   appears in no walk's or query's timing
+
+### Requirement: The Shell Walk Stops at the Innermost Hit Shell (run 13)
+
+The walk SHALL stop walking shells as soon as the innermost shell that holds
+a hit has produced it: when every target has a confirmed hit in the shells
+walked so far, the walk SHALL end at the end of that shell and SHALL NOT
+walk, read, queue or report any later shell. A shell after a hit SHALL NOT be
+reported as pending (so the answer is never `pending: true` because of a
+later shell, and the shells list ends at the hit shell), a target's `nearest`
+SHALL NOT be `null` for a target whose hit is in the hit shell, and the walk
+SHALL NOT answer `pending` or `null` when a built inner shell already holds
+a hit. A target still open after the innermost shells are walked (a hit in a
+later shell) is found in that shell as before, and a ring the walk waited on
+inside its bound is answered from the first shell that holds the hit once it
+settles.
+
+#### Scenario: An off-spawn query answers from the innermost shell that holds the hit
+
+- **GIVEN** the off-spawn location (-48, -300) (a cold column whose saved
+  data the run-12 live server read, the ground truth: a common block hit
+  25.5 blocks from the origin, within shell 64) and an R64 query whose
+  shells are not all built when the walk starts
+- **WHEN** the shell-64 ring settles (the walk waits on it inside its bound)
+- **THEN** the walk answers from the innermost built shell with that
+  25.5-block hit (`nearest` non-null, distance 25.5), no later shell (128,
+  256) is walked or reported pending, `pending: true` is false and the
+  `cutOff` is false; the run-12 answer (shells 64/128/256 pending,
+  `nearest: null`, `still_pending: true`) is red
+
+#### Scenario: A near hit answers before the walk's bound
+
+- **WHEN** a route query runs over built cubes with an all-hit shell whose
+  hit is a few blocks from the origin
+- **THEN** the walk ends at the end of that shell, the answer is 200 with a
+  non-null `nearest`, the server time is clearly under the 400 ms bound (the
+  walk does not pay for the later shells' cubes), and no shell after the hit
+  shell appears in the answer
+
+### Requirement: The Tick Body Spends Its Whole Budget Under One 2 ms Cap (run 13)
+
+Every server-thread item of the world_query tick body SHALL run under the ONE
+shared 2 ms budget (`TICK_BUDGET_MS = 2.0`) or be bounded/spread across
+ticks, so `other_ms` (the tick body not attributable to the work phases and
+the live reads) is near zero: the per-tick `drainStoreEvents()`, the
+errored-column retry sweep (`GhostSource.ColumnStore.tickRetry` — a bounded
+number of columns examined per tick, the rest on the next tick, so an
+all-errored column map is never walked in one tick), the per-store dimension
+lookup (`hasLevel`) only for stores with queued work, the walk hand-back loop
+(`applyQueueRequests`) and the snapshot `publish()` (including the publish
+the build does, and an explicit/pending publish after the budgeted phases,
+one time-boxed publish slice with a dirty flag so a deferred publish is never
+lost) SHALL be time-boxed slices inside the same budget or carry over to the
+next tick. The 5 s accounting line's `avg_ms` per active tick SHALL be `<=
+2.0` ms (the configured budget itself, not a multiple of it), and `other_ms`
+SHALL be small (near zero; the only remaining other-cost is the fixed
+per-tick bookkeeping that cannot be bounded away). No timeout is widened
+(`ROUTE_BOUND_MS` / `WORLD_QUERY_CAP_MS` 400 ms and the 50 ms grace stay).
+
+#### Scenario: Every work item of the tick is inside the budget
+
+- **WHEN** a tick has fine work, landed columns, queued cubes and a live
+  walk with queued requests, and the retry sweep has columns to examine
+- **THEN** the tick body's elapsed time is the 2 ms budget plus the fixed
+  per-tick bookkeeping only; `other_ms` is near zero; `avg_ms` over the
+  window is `<= 2.0`; the walk hand-back and the publish are applied within
+  their slice or carried to the next tick; the retry sweep examines at most
+  its bounded batch of columns per tick and the remaining columns are
+  examined on later ticks (nothing errored is skipped forever)
+
+#### Scenario: A deferred publish is not lost
+
+- **WHEN** the after-build publish runs out of its slice with cubes built
+  since the last publish
+- **THEN** the store's snapshot is republished on the next tick within the
+  same budget before any query reads the store, and no query observes a
+  built cube as `pending`

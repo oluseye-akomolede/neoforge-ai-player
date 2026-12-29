@@ -118,6 +118,19 @@ walk produced no answer by that deadline.
 - **Expiry stops the walk**: when the handler deadline passes, expiry stops
   the walk: the walk checks cancellation at its bound checks as well as its
   clock bound, so a cancelled walk ends without waiting for the bound.
+- **Partial answer at expiry before 503 (run 13, §12h.3; FLAGGED to the
+  lead — this changes the 503 rule)**: when the handler deadline passes and
+  the walk has produced no Outcome, but the walk has a best partial answer
+  so far (its innermost hit shell with a confirmed hit, or the shells walked
+  before the deadline), the handler SHALL answer 200 with that partial
+  answer body (the shells walked, the hit shell's hit, the remaining shells
+  pending) and stop the walk; a 503 (`"reason": "cut_off" | "in_progress"`)
+  is returned only when the walk has no partial answer at the deadline (no
+  shell walked yet — its worker has not started or nothing reached the
+  walk). This keeps the 400 ms route bound and the fixed 50 ms grace
+  unchanged (no widened timeout); the walk publishes its partial answer
+  while it runs (the innermost hit shell's answer or the shells walked so
+  far), never after the deadline.
 - **Accounting counts every walk once**: the search accounting SHALL count
   each walk once in `walk_ms`, at the worker's completion, whether the
   handler read the Outcome or not. Expiry is evaluated once, at the handler
@@ -147,11 +160,24 @@ walk produced no answer by that deadline.
 
 - **GIVEN** a walk that produces no Outcome before the handler's deadline
   (start + bound + 50 ms) — its worker has not finished and has not reached
-  its own bound
+  its own bound — and has no partial answer yet (no shell walked)
 - **WHEN** the deadline passes
 - **THEN** the handler returns the documented 503 (`"reason": "cut_off" |
   "in_progress"`) and expiry cancels the walk, which stops at its next bound
   check without running further reads
+
+#### Scenario: A walk that ran past its deadline answers its best partial answer, not 503 (run 13)
+
+- **GIVEN** a route walk whose worker is still running at the handler
+  deadline (start + bound + 50 ms) and has already walked at least one
+  shell, with or without a confirmed hit
+- **WHEN** the handler deadline passes
+- **THEN** the handler answers 200 with the walk's best partial answer
+  (the shells walked before the deadline, the innermost hit shell's hit
+  when one was confirmed, the rest pending), the walk is stopped (no
+  further shell walked, no further requests posted), and no 503 is sent;
+  the walk is counted once in `walk_ms` and once in `walks_expired`
+  (it had no Outcome at the deadline)
 
 #### Scenario: Every walk is accounted once
 
