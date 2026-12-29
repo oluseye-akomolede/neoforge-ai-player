@@ -1531,6 +1531,11 @@ public final class WorldQueryService {
     /** Test seam: the active off-thread walk map size. */
     int activeWalksForTest() { return activeWalks.size(); }
 
+    /** Test seam (run 13): register a walk in the active set (hand-back budget test). */
+    void putActiveWalkForTest(QueryEngine.Walk walk, WorldQueryStore store) {
+        activeWalks.put(walk, store);
+    }
+
     /** Test seam (run 11): the walk most recently started off-thread (null before any). */
     QueryEngine.Walk lastStartedWalkForTest() { return lastStartedWalk; }
 
@@ -1576,6 +1581,9 @@ public final class WorldQueryService {
         accOtherNs = 0;
         accWalksExpired = 0;
         fineQueue.drainCarry();
+        // Run 13: a prior test's undrained fine reads must not eat the next
+        // test's 2 ms tick budget.
+        fineQueue.clearForTest();
         accFineBatchCarry = 0;
         liveColumnsRead.set(0);
         liveColumnsReadNs.set(0);

@@ -371,6 +371,48 @@ class WorldQueryRun13Test {
                 "the published snapshot carries the built cube; snapshot=" + store.snapshot());
     }
 
+    // ── T7 (§12h.2): the walk hand-back loop is time-boxed inside the deadline ─
+
+    @Test
+    void the_walk_hand_back_is_time_boxed_inside_the_tick_deadline() {
+        // A walk that recorded a queue request keeps it until the tick's
+        // hand-back loop reaches it (its Requests are durable). When the tick's
+        // 2 ms deadline is already spent by the build slice (a build step that
+        // overruns), the hand-back must NOT run past the deadline this tick:
+        // the request stays on the walk and is applied on the next tick.
+        // Mutant (hand-back unbudgeted): the request is applied in the
+        // overrunning tick.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        java.util.concurrent.atomic.AtomicBoolean overrun = new java.util.concurrent.atomic.AtomicBoolean(true);
+        WorldQueryStore.ResumableBuilder stepper = new WorldQueryStore.ResumableBuilder() {
+            @Override
+            public boolean step(CoarseCube cube, long budgetNs) {
+                if (overrun.get()) {
+                    try { Thread.sleep(5); } catch (InterruptedException ignored) { }
+                }
+                return false; // still in progress: the slice ends
+            }
+        };
+        WorldQueryStore store = new WorldQueryStore(SW, null, stepper, () -> 0L, 8192, System::nanoTime);
+        store.cube(0, 1, 0, new String[]{OAK});
+        svc.putStoreForTest(SW, store);
+        QueryEngine.Walk walk = new QueryEngine.Walk(svc.fineQueueForTest(), store);
+        WorldQueryStore.Key reqKey = WorldQueryStore.Key.of(SW, 2, 1, 0);
+        walk.reqs.queue(reqKey, new String[]{OAK});
+        svc.putActiveWalkForTest(walk, store);
+        // Tick 1: the build slice overruns past the deadline → the hand-back
+        // loop is past its deadline and leaves the request on the walk.
+        svc.tickUnguarded(k -> true);
+        assertEquals(1, walk.reqsSizeForTest(), "the overrunning tick did not hand the request back (time-boxed)");
+        assertEquals(0, store.queueDepth(), "the request was not applied past the deadline");
+        // Tick 2: the build slice is fast; the hand-back reaches the walk
+        // inside the deadline and applies its request to the store.
+        overrun.set(false);
+        svc.tickUnguarded(k -> true);
+        assertTrue(store.queueDepth() >= 1, "the next tick applied the walk's request to the store");
+    }
+
     // ── helpers ───────────────────────────────────────────────────────────────
 
     private static String readFile(String p) {

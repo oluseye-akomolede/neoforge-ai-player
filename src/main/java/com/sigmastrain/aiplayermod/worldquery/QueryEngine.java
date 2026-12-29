@@ -324,6 +324,16 @@ public final class QueryEngine {
         public int depth() { return tasks.size(); }
 
         /**
+         * Run 13 test seam: drop queued fine-read tasks. {@link WorldQueryService#clearForTest}
+         * calls this so a prior test's undrained fine reads do not consume the
+         * next test's 2 ms tick budget (a leftover task could drain past the
+         * deadline and starve that test's build slice).
+         */
+        public void clearForTest() {
+            tasks.clear();
+        }
+
+        /**
          * Drain queued fine-read tasks on the calling (server) thread until
          * the shared per-tick budget {@code budgetNs} is spent or the queue is
          * empty. Each task runs its live read and resumes its worker. Returns
