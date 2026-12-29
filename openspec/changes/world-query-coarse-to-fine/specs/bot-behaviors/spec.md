@@ -48,7 +48,7 @@ under the existing `api-http` Thread Safety and Timeouts requirements: the
 route's `server.execute()` task only issues the query and returns at once;
 the HTTP handler thread awaits the walk's result future under the api-http
 single configured timeout value, and an expired await returns the documented HTTP 503 error body — never a 200 with a
-partial body. The
+partial body unless the walk has published a partial answer (run 13, §12h.3; the api-http clause "Partial answer at expiry before 503" is the single source for this case: 200 with that partial answer when one exists, 503 only when no shell was walked). The
 measured reference is one 64³ cube: coarse 37 B + fine 368 B = 384 B (pooled
 median of 9 hits), worst single hit 1,587 B; a full 64³ RLE cube is 10,066 B
 median (worst 37,947 B).
@@ -126,17 +126,26 @@ extent past a hit while serving a call. The bounds are:
   fit-with-zero-fine-reads member of that rule, not a separate case; the
   ordinary absent case does produce candidate cells and does its fine reads
   like any walk. A route walk whose fine reads exceed what fits cannot
-  answer 200: the await expires first, the route answers 503 `"reason":
-  "in_progress"` (it is still waiting on queued fine-read tasks, including
-  one the per-tick budget has not reached yet), and the caller falls back to
-  its scan. A walk still waiting on queued fine-read tasks at the await
-  expiry is `in_progress`; a returned 200 may carry `pending: true` for a
-  shell whose cubes are not all built (the walk completed inside the await).
+  answer a complete Outcome inside the await: the await expires first, and
+  the route answers 503 `"reason": "in_progress"` (it is still waiting on
+  queued fine-read tasks, including one the per-tick budget has not reached
+  yet) — except when the walk has published a partial answer by then
+  (run 13, §12h.3: a built inner shell with a hit, or the shells walked so
+  far), in which case the route answers 200 with that partial answer body
+  and the caller falls back to its scan only when the 503 is returned.
+  A walk still waiting on queued fine-read tasks at the await expiry with
+  no partial answer is `in_progress`; a returned 200 may carry
+  `pending: true` for a shell whose cubes are not all built (the walk
+  completed inside the await, or the partial answer carries the remaining
+  shells pending).
   The extent size (4 targets over the full 512 extent, 1,734 cubes; 768 or
   1024 start: ≤ 3,750 and 6,534 cubes) enters through the cube ledger read
   and the fine-read count, not as a separate guarantee. The configured api-http handler
   await is enforced on the HTTP handler thread; an over-await call is
-  answered with the documented 503, never a partial 200.
+  answered with the documented 503 when the walk has no partial answer,
+  never with a bare partial 200 — and with the partial-answer 200 of run 13,
+  §12h.3, when the walk has published one (api-http "Partial answer at
+  expiry before 503" is the single source for the deadline answer).
 - **Settled**: the shell walk stops as soon as the innermost shell that holds
   a hit has produced it; a shell after a hit is not scanned for hits (the
   answer reports that hit shell and no later hit), so a near hit does not pay
@@ -181,8 +190,11 @@ extent past a hit while serving a call. The bounds are:
 #### Scenario: The configured handler await is enforced
 
 - **WHEN** a call does not complete within the route's configured api-http handler await
-- **THEN** the route answers the documented HTTP 503 error body (never a 200
-  with a partial answer), and the caller runs its scan fallback; the 503 is
+- **THEN** the route answers the documented HTTP 503 error body when the walk
+  has published no partial answer (never a bare 200 with a partial answer),
+  and the caller runs its scan fallback; when the walk has published a
+  partial answer by the deadline (run 13, §12h.3), the route answers 200
+  with that partial answer body instead, and stops the walk; the 503 is
   sent only after the route has actually waited the configured await — a call that
   ends sooner with no answer is not reported as a timeout
 

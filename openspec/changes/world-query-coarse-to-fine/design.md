@@ -1546,7 +1546,7 @@ across ticks:
   (a fixed count, 64) columns per tick, wrapping round; columns examined
   are the only ones the slice touches, so an all-errored map is never
   walked in one tick. Every errored column is still revisited within
-  ceil(n / 128) ticks (n = columns ever requested), far inside the retry
+  ceil(n / 64) ticks (n = columns ever requested), far inside the retry
   interval.
 - `hasLevel` is evaluated only for a store with queued work (already the
   case: the `continue` is before it for stores with no work — keep it), and
