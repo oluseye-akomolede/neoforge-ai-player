@@ -425,6 +425,11 @@ public class MineBehavior implements Behavior {
             if (best == null || CoarseQuery.better(hit, best)) best = hit;
         }
         if (best != null) return new QueryDecision(best, false);
+        // Run 13 §12h.3 (lead condition 10:23Z): a partial answer with no
+        // confirmed hit is "not found yet", never "none in range" — it never
+        // proves the extent empty (the caller keeps its scan fallback and
+        // never records queryCompleteRadius).
+        if (answer.partial()) return new QueryDecision(null, false);
         CoarseQuery.TargetResult first = answer.targets().get(targets.get(0));
         boolean complete = first != null && first.built();
         if (first != null) {

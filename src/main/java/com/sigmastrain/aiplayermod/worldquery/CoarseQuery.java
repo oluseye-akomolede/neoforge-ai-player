@@ -65,12 +65,22 @@ public final class CoarseQuery {
      * partial answer: the caller discards it and falls back to its scan).
      */
     public record Answer(Map<String, TargetResult> targets, long plainBytes, int ms,
-                         boolean radiusClamped, boolean pendingAny, boolean cutOff) {
+                         boolean radiusClamped, boolean pendingAny, boolean cutOff,
+                         boolean partial) {
         public Answer(Map<String, TargetResult> targets, long plainBytes, int ms,
                       boolean radiusClamped) {
-            this(targets, plainBytes, ms, radiusClamped, false, false);
+            this(targets, plainBytes, ms, radiusClamped, false, false, false);
+        }
+
+        /** Back-compat constructor without the partial flag (run 13 §12h.3). */
+        public Answer(Map<String, TargetResult> targets, long plainBytes, int ms,
+                      boolean radiusClamped, boolean pendingAny, boolean cutOff) {
+            this(targets, plainBytes, ms, radiusClamped, pendingAny, cutOff, false);
         }
     }
+
+    /** A walk's best answer so far, published after every shell (run 13 §12h.3). */
+    public record Partial(Answer answer) {}
 
     /** Provider of the coarse cube at a coordinate for {@code targets}, or null when not built. */
     @FunctionalInterface
@@ -211,21 +221,34 @@ public final class CoarseQuery {
         /** True when {@code startedNs} is the origin even if its value is 0 (a
          *  zero-based test clock: the origin itself read 0). */
         public final boolean hasStart;
+        /** Run 13 §12h.3: receives the walk's best partial answer after every
+         *  shell it completes (null = no sink). Never called from the walk's
+         *  own final assembly. */
+        public final java.util.function.Consumer<Answer> partialSink;
 
         public Options(long startedNs, java.util.function.BooleanSupplier cancel) {
-            this(startedNs, cancel, startedNs != 0L);
+            this(startedNs, cancel, startedNs != 0L, null);
         }
 
-        private Options(long startedNs, java.util.function.BooleanSupplier cancel, boolean hasStart) {
+        private Options(long startedNs, java.util.function.BooleanSupplier cancel, boolean hasStart,
+                        java.util.function.Consumer<Answer> partialSink) {
             this.startedNs = startedNs;
             this.cancel = cancel;
             this.hasStart = hasStart;
+            this.partialSink = partialSink;
         }
 
         /** Options anchored at {@code startedNs} on the caller's clock, even
          *  when that value is 0. */
         public static Options at(long startedNs, java.util.function.BooleanSupplier cancel) {
-            return new Options(startedNs, cancel, true);
+            return new Options(startedNs, cancel, true, null);
+        }
+
+        /** Options as {@link #at}, with a sink that receives the walk's best
+         *  partial answer after every completed shell (run 13 §12h.3). */
+        public static Options at(long startedNs, java.util.function.BooleanSupplier cancel,
+                                 java.util.function.Consumer<Answer> partialSink) {
+            return new Options(startedNs, cancel, true, partialSink);
         }
 
         public static final Options NONE = new Options(0L, null);
@@ -815,14 +838,21 @@ public final class CoarseQuery {
             }
             prev = s;
             if (cutOff) break;
-            // Run 13 (12h.1): once every target has a confirmed hit, the
-            // walk ends at the end of the innermost shell that holds it.
-            // A later shell is neither walked nor reported as pending.
+            // Run 13 (12h.3): publish the walk's best answer so far after every
+            // completed shell, so the route handler can answer it at its
+            // deadline without waiting for the walk to finish. Then, once
+            // every target has a confirmed hit (12h.1), the walk ends at the
+            // end of the innermost shell that holds it: a later shell is
+            // neither walked nor reported as pending.
             boolean allHit = true;
             for (int t = 0; t < n; t++) {
                 if (overall[t] == null) { allHit = false; break; }
             }
             if (allHit) break;
+            if (opts.partialSink != null) {
+                opts.partialSink.accept(partialSnapshot(targets, overall, firstShell, totalHits, shellList,
+                        shells, si + 1, plain, (int) Math.max(1, (clock.nanoTime() - t0) / 1_000_000L), clamped));
+            }
         }
 
         int totalMs = (int) Math.max(1, (clock.nanoTime() - t0) / 1_000_000L);
@@ -833,6 +863,30 @@ public final class CoarseQuery {
         }
         if (stats != null && cutOff) stats.cut();
         return new Answer(results, plain, totalMs, clamped, anyPending, cutOff);
+    }
+
+    /**
+     * Run 13 §12h.3: the walk's best partial answer after {@code walked} shells
+     * (the first {@code walked} entries of {@code shells} are complete; every
+     * remaining shell of the ladder is listed pending, {@code built:false},
+     * {@code nearest:null}). A partial answer is flagged {@code partial=true}
+     * so a caller never reads {@code nearest:null} as "absent"; {@code cutOff}
+     * stays false (the walk was not cut off by its own bound) and
+     * {@code pendingAny} is true (unfinished shells remain).
+     */
+    public static Answer partialSnapshot(String[] targets, Hit[] overall, int[] firstShell, int[] totalHits,
+                                  List<ShellHit>[] shellList, int[] shells, int walked,
+                                  long plain, int ms, boolean clamped) {
+        Map<String, TargetResult> results = new LinkedHashMap<>();
+        for (int t = 0; t < targets.length; t++) {
+            List<ShellHit> list = new ArrayList<>(shellList[t]);
+            for (int i = walked; i < shells.length; i++) {
+                list.add(new ShellHit(shells[i], null, 0, 0, 0, 0, 0, false, true, 0, 0));
+            }
+            results.put(targets[t], new TargetResult(targets[t], overall[t], firstShell[t],
+                    totalHits[t], list, false));
+        }
+        return new Answer(results, plain, ms, clamped, true, false, true);
     }
 
     /**

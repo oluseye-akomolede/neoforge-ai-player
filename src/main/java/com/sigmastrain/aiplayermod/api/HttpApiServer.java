@@ -2456,12 +2456,22 @@ public class HttpApiServer {
         // even if its worker completes afterwards.
         if (expired || answer == null) {
             // The walk produced no Outcome by the handler deadline (start +
-            // bound + grace) and is counted once in walks_expired here. The
-            // documented 503 reasons stay "in_progress" (a fine read was
-            // queued for the tick when the handler gave up) and "cut_off"
-            // (the worker was still walking with nothing queued).
+            // bound + grace) and is counted once in walks_expired here.
             if (noOutcome) svc.recordWalkExpired(System.nanoTime());
+            // Run 13 §12h.3 (task 12.5, lead approved 2026-12-29 10:23Z): a
+            // walk that has published a partial answer by the deadline
+            // answers 200 with it (marked "partial": true, unfinished shells
+            // pending), and expiry stops the walk. The documented 503 is
+            // returned only when nothing was walked yet (no partial answer);
+            // its reasons stay "in_progress" (a fine read was queued for the
+            // tick when the handler gave up) and "cut_off" (the worker was
+            // still walking with nothing queued).
+            com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer partial = walk.partialAnswer();
             boolean inProgress = walk.expire();
+            if (partial != null) {
+                writeWorldQueryAnswer(exchange, partial);
+                return;
+            }
             throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS
                     + com.sigmastrain.aiplayermod.worldquery.WorldQueryService.WALK_OUTCOME_GRACE_MS,
                     inProgress ? "in_progress" : "cut_off");

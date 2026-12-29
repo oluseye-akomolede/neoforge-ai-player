@@ -39,6 +39,9 @@ public final class WorldQueryJson {
         root.add("bytes", bytes);
         root.addProperty("ms", ans.ms());
         root.addProperty("radius_clamped", ans.radiusClamped());
+        // Run 13 §12h.3: a partial answer says so explicitly, so a caller
+        // never reads nearest:null in it as "absent".
+        if (ans.partial()) root.addProperty("partial", true);
         return root;
     }
 

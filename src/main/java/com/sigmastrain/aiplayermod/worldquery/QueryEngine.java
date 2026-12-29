@@ -432,6 +432,19 @@ public final class QueryEngine {
 
         volatile boolean finished;
         volatile FineTask currentFine;
+        /** Run 13 §12h.3: the walk's best partial answer so far (published
+         *  after every completed shell), or null when no shell finished yet. */
+        volatile CoarseQuery.Answer partialAnswer;
+
+        /** The walk's best partial answer so far, or null when no shell has
+         *  completed (run 13 §12h.3). Never blocks. */
+        public CoarseQuery.Answer partialAnswer() { return partialAnswer; }
+
+        /** Publish the walk's best partial answer after a completed shell
+         *  (run 13 §12h.3); a cancelled walk publishes nothing further. */
+        void publishPartial(CoarseQuery.Answer a) {
+            if (!cancelled) partialAnswer = a;
+        }
     }
 
     /** Thrown to the route when its await expired on a walk. */
@@ -591,7 +604,8 @@ public final class QueryEngine {
         // its issue (one read, shared with CoarseQuery and the saved reader
         // so all three use the same t0).
         long t0 = startedNs != 0L ? startedNs : clock.nanoTime();
-        CoarseQuery.Options options = CoarseQuery.Options.at(t0, cancel);
+        CoarseQuery.Options options = CoarseQuery.Options.at(t0, cancel,
+                walk::publishPartial);
         // Run 11 B1: the worker-side saved reader shares the walk's bound
         // (t0 + boundMs) and its cancel flag.
         long deadlineNs = boundMs > 0 ? t0 + boundMs * 1_000_000L : Long.MAX_VALUE;

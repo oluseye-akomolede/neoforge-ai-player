@@ -280,6 +280,70 @@ public class WorldQueryCallerTest {
         assertTrue(MineBehavior.queryTargetsFor("logs").isEmpty());
     }
 
+    // ── run 13 §12h.3: a partial answer with null nearest is "not found yet" ─
+
+    /**
+     * A partial answer (lead condition 2026-12-29 10:23Z): the R32 shell was
+     * walked and held no hit; the R64 shell and the rest of the ladder are
+     * pending ({@code built:false, pending:true}), the target's nearest is
+     * null and the answer is flagged {@code partial=true}.
+     */
+    private static CoarseQuery.Answer partialNoHitAtR64() {
+        String[] targets = {OAK};
+        int[] shells = ShellGeometry.shellSequence(32);
+        assertEquals(32, shells[0]);
+        assertEquals(64, shells[1]);
+        @SuppressWarnings("unchecked")
+        List<CoarseQuery.ShellHit>[] shellList = new List[]{new ArrayList<>()};
+        shellList[0].add(new CoarseQuery.ShellHit(32, null, 0, 0, 0, 0, 0, true, false, 0, 0));
+        CoarseQuery.Answer a = CoarseQuery.partialSnapshot(targets, new CoarseQuery.Hit[1], new int[]{-1},
+                new int[1], shellList, new int[]{32, 64}, 1, 0, 5, false);
+        assertTrue(a.partial(), "the snapshot is marked partial");
+        return a;
+    }
+
+    @Test
+    void mine_query_reads_partial_plus_null_nearest_as_not_found_yet_never_complete() {
+        CoarseQuery.Answer ans = partialNoHitAtR64();
+        MineBehavior.QueryDecision d = MineBehavior.decideQuery(ans, MineBehavior.queryTargetsFor("oak_log"),
+                "oak_log", pos -> "minecraft:air");
+        assertNull(d.hit(), "no confirmed hit in the partial answer");
+        assertFalse(d.complete(),
+                "partial + nearest null is 'not found yet', never 'none in range': the scan must run");
+    }
+
+    @Test
+    void mine_query_with_a_confirmed_hit_in_a_partial_answer_still_returns_the_hit() {
+        String[] targets = {OAK};
+        int[] shells = ShellGeometry.shellSequence(32);
+        CoarseQuery.Hit h = new CoarseQuery.Hit(5, 70, 0, 5.0, 32);
+        @SuppressWarnings("unchecked")
+        List<CoarseQuery.ShellHit>[] shellList = new List[]{new ArrayList<>()};
+        shellList[0].add(new CoarseQuery.ShellHit(32, h, 1, 0, 0, 0, 0, true, false, 0, 0));
+        CoarseQuery.Answer ans = CoarseQuery.partialSnapshot(targets, new CoarseQuery.Hit[]{h}, new int[]{0},
+                new int[]{1}, shellList, new int[]{32, 64}, 1, 0, 5, false);
+        MineBehavior.QueryDecision d = MineBehavior.decideQuery(ans, List.of(OAK), "oak_log",
+                pos -> OAK);
+        assertNotNull(d.hit(), "a hit confirmed in a walked shell is still a hit");
+        assertEquals(new BlockPos(5, 70, 0), new BlockPos(d.hit().x(), d.hit().y(), d.hit().z()));
+        assertFalse(d.complete());
+    }
+
+    @Test
+    void wide_search_reads_a_walked_clean_shell_of_a_partial_answer_as_none_and_a_pending_one_as_fallback() {
+        CoarseQuery.Answer ans = partialNoHitAtR64();
+        String[] targets = {OAK};
+        int[] shells = WideSearchBehavior.shellSequence(32);
+        WideSearchBehavior.ShellOutcome s32 = WideSearchBehavior.decideShell(ans, targets, shells, 0, "oak_log",
+                (x, y, z) -> "minecraft:air");
+        WideSearchBehavior.ShellOutcome s64 = WideSearchBehavior.decideShell(ans, targets, shells, 1, "oak_log",
+                (x, y, z) -> "minecraft:air");
+        assertEquals(WideSearchBehavior.ShellOutcome.Kind.NONE_CLEAN, s32.kind,
+                "R32 was walked and is clean: no hit in its ring");
+        assertEquals(WideSearchBehavior.ShellOutcome.Kind.FALLBACK, s64.kind,
+                "R64 is pending in the partial answer: the cell scan runs, never a 'none'");
+    }
+
     // ── the query answer == the budgeted scan's answer on the fixture ────
 
     @Test

@@ -1826,7 +1826,7 @@ public final class WorldQueryService {
         // direct path keeps its contract ("a cut-off answer is never 'none'"):
         // a cut-off walk returns null so the caller falls back to its scan.
         CoarseQuery.Answer answer = out.answer();
-        return answer == null || answer.cutOff() ? null : answer;
+        return answer == null || answer.cutOff() || answer.partial() ? null : answer;
     }
 
     /**
@@ -1926,7 +1926,7 @@ public final class WorldQueryService {
                     CoarseQuery.Answer a = out == null ? null : out.answer();
                     // Run 11 A: a cut-off walk is null here (the caller keeps
                     // its scan fallback; a cut-off answer is never "none").
-                    answer = a == null || a.cutOff() ? null : a;
+                    answer = a == null || a.cutOff() || a.partial() ? null : a;
                     // Run 11 §12f.3: walk_ms is recorded once by the worker at
                     // completion (QueryEngine.start), so it is not repeated here.
                     WorldQueryService.get().recordSearchAccounting(0L, 0L,
@@ -2105,7 +2105,7 @@ public final class WorldQueryService {
         CoarseQuery.CubeProvider provider = (cx, cy, cz, t) -> store.cube(cx, cy, cz, t);
         CoarseQuery.Answer answer = CoarseQuery.run(originX, originZ, radius, targets,
                 provider, fine, store::pending, directBoundMs(boundMs), ticker, null);
-        return answer.cutOff() ? null : answer;
+        return answer.cutOff() || answer.partial() ? null : answer;
     }
 
     /**
