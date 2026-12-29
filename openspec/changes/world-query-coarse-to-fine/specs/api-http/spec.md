@@ -118,19 +118,29 @@ walk produced no answer by that deadline.
 - **Expiry stops the walk**: when the handler deadline passes, expiry stops
   the walk: the walk checks cancellation at its bound checks as well as its
   clock bound, so a cancelled walk ends without waiting for the bound.
-- **Partial answer at expiry before 503 (run 13, §12h.3; FLAGGED to the
-  lead — this changes the 503 rule)**: when the handler deadline passes and
-  the walk has produced no Outcome, but the walk has a best partial answer
-  so far (its innermost hit shell with a confirmed hit, or the shells walked
-  before the deadline), the handler SHALL answer 200 with that partial
-  answer body (the shells walked, the hit shell's hit, the remaining shells
-  pending) and stop the walk; a 503 (`"reason": "cut_off" | "in_progress"`)
-  is returned only when the walk has no partial answer at the deadline (no
-  shell walked yet — its worker has not started or nothing reached the
-  walk). This keeps the 400 ms route bound and the fixed 50 ms grace
-  unchanged (no widened timeout); the walk publishes its partial answer
-  while it runs (the innermost hit shell's answer or the shells walked so
-  far), never after the deadline.
+- **Partial answer at expiry before 503 (run 13, §12h.3; lead approved
+  2026-12-29 10:23Z — this changes the 503 rule)**: when the handler
+  deadline passes and the walk has produced no Outcome, but the walk has a
+  best partial answer so far (its innermost hit shell with a confirmed hit,
+  or the shells walked before the deadline), the handler SHALL answer 200
+  with that partial answer body and stop the walk; a 503 (`"reason":
+  "cut_off" | "in_progress"`) is returned only when the walk has no partial
+  answer at the deadline (no shell walked yet — its worker has not started
+  or nothing reached the walk). A partial answer body SHALL mark itself as
+  partial and list its pending shells: the top-level `"partial": true`
+  member, with the shells walked so far as `shells` entries and every shell
+  the walk did not finish listed as `"pending": true` (`"built": false`,
+  `nearest: null`); a target with no confirmed hit in the partial answer
+  carries `nearest: null` with `"partial": true` — so a caller never reads
+  `nearest: null` in a partial answer as "absent". Bot callers (the direct
+  behaviour path — `MineBehavior`, `WideSearchBehavior` and the other direct
+  callers — read a partial answer as an in-progress result: `"partial":
+  true` with `nearest: null` means "not found yet", never "none in range",
+  so the caller keeps its scan fallback and never records the extent as
+  proved empty or settled. This keeps the 400 ms route bound and the fixed
+  50 ms grace unchanged (no widened timeout); the walk publishes its
+  partial answer while it runs (the innermost hit shell's answer or the
+  shells walked so far), never after the deadline.
 - **Accounting counts every walk once**: the search accounting SHALL count
   each walk once in `walk_ms`, at the worker's completion, whether the
   handler read the Outcome or not. Expiry is evaluated once, at the handler
@@ -178,6 +188,24 @@ walk produced no answer by that deadline.
   further shell walked, no further requests posted), and no 503 is sent;
   the walk is counted once in `walk_ms` and once in `walks_expired`
   (it had no Outcome at the deadline)
+- **AND** the body carries `"partial": true` and lists every shell the walk
+  did not finish with `"pending": true`; a target whose hit is not
+  confirmed yet reads `nearest: null` under `"partial": true` — never a
+  bare `nearest: null` a caller could read as absent
+
+#### Scenario: A partial answer marks itself partial so null is not read as absent (run 13)
+
+- **GIVEN** a route walk at the handler deadline with shells walked but no
+  confirmed hit for a target (or a confirmed hit for an inner shell and the
+  rest pending)
+- **WHEN** the handler answers 200 with the partial answer
+- **THEN** the body has `"partial": true` at the top level, the walked
+  shells are listed with their hits, and every shell not finished is listed
+  `"built": false, "pending": true`; the target's `nearest` is `null` only
+  alongside `"partial": true`, so the caller treats `partial` + `nearest:
+  null` as "not found yet" (not "none in range")
+- **AND** a complete answer (no partial cutoff) carries no `"partial"` true
+  marker and intact `"built"`/`"pending"` flags, as before
 
 #### Scenario: Every walk is accounted once
 

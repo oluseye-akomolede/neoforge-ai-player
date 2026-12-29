@@ -474,7 +474,14 @@ route search.
   counted per shell as `never_generated`, and contributes no hit. There is
   no separate index answering "no candidate cube": the answer comes from the
   walk over the published mask snapshot (built cubes' coarse occupancy) and
-  the per-cube never-generated flags it carries.
+  the per-cube never-generated flags it carries. A **partial** answer
+  (`"partial": true`, run 13 §12h.3; lead condition 2026-12-29 10:23Z) is
+  never read as `none`: a bot caller (`MineBehavior`, `WideSearchBehavior`
+  and the other direct callers) treats `partial` + `nearest: null` as "not
+  found yet" — it keeps its scan fallback, does not record the extent as
+  proved empty (`queryCompleteRadius` / `queryTried`), and never settles
+  the search on it; only a complete answer (not partial) with every shell
+  built, loaded and hitless settles as `none`.
 - **Build and drain/rebuild paths are budgeted and resumable**: the
   drain/rebuild path (`WorldQueryStore.requeueUnknownCubes`, called from
   `WorldQueryService.tickUnguarded` before the build slice; measured 1010
@@ -549,6 +556,19 @@ route search.
 - **THEN** the answer is `nearest: null` (none), never a cut-off, pending or
   an unloaded column; the shell's `never_generated` count carries the
   never-generated columns and holds nothing pending
+
+#### Scenario: A partial answer with null nearest is "not found yet" for a bot caller (run 13)
+
+- **GIVEN** a direct-path caller (`MineBehavior` or `WideSearchBehavior`)
+  reads a partial answer body (`"partial": true`, some shells walked, the
+  rest `"pending": true`) whose `nearest` is `null` for the target
+- **WHEN** the caller decides what the answer means (its complete/decide
+  step)
+- **THEN** it treats the result as "not found yet", not "none in range":
+  it does not mark the extent complete or proved empty, it keeps its scan
+  fallback, and it never records the target as settled absent; a complete
+  (non-partial) answer with every shell built, loaded and hitless is still
+  the only `none`
 
 ### Requirement: Errored Column Reads Are Retried Bounded, Then Settle Unreadable
 

@@ -1568,7 +1568,7 @@ across ticks:
   bookkeeping) and is near zero; `avg_ms <= 2.0` per active tick (the
   spec's `<= ~3 ms` allowance is withdrawn), measured live in run 13.
 
-### 12h.3 The 400 + 50 ms deadline stays; a late walk answers its partial answer (lead call 3, FLAGGED)
+### 12h.3 The 400 + 50 ms deadline stays; a late walk answers its partial answer (lead call 3, APPROVED 2026-12-29 10:23Z)
 
 Root cause (F3): the walk bound is 400 ms (`ROUTE_BOUND_MS` = the route's
 configured `WORLD_QUERY_CAP_MS`) and the handler waits `startedNs + 400 +
@@ -1596,6 +1596,15 @@ can read it at the deadline without waiting. No timeout is widened; the
 handler grace (50 ms) and the route bound (400 ms) are unchanged. If the
 lead prefers no partial-answer rule, the 503 stays for a walk with no
 Outcome at the deadline and this clause is dropped.
+
+Lead decision (2026-12-29 10:23Z): APPROVED, as run-13 design point 3.
+Condition: a partial body must say so explicitly (`"partial": true` with the
+pending shells listed) so a caller never reads `nearest: null` in a partial
+answer as "absent"; and bot callers (`MineBehavior` etc., the direct behaviour
+path) must treat `partial` + `null` as "not found yet", not "none in range"
+(they keep their scan fallback and never mark the extent complete or proved
+empty). The 400 ms bound and 50 ms grace are unchanged. 12.5 implements this
+together with the api-http and bot-behaviors deltas.
 
 ### 12h.4 Not in scope (unchanged from 12g.6)
 
