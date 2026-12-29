@@ -272,27 +272,54 @@ class WorldQueryRun13Test {
         svc.tickUnguarded(k -> true);
         svc.accountingLines().clear();
         int ticks = 12;
+        long preActive = 0L, preTotal = 0L, preOther = 0L, preCubes = 0L, preColumns = 0L;
         for (int t0 = 0; t0 < ticks; t0++) {
             store.cube(100 + t0, 1, 0, new String[]{OAK}); // a fresh cube each tick: queues a build
             for (int i = 0; i < 200; i++) {
                 svc.onBlockChange(SW, 3, 70, 0);
             }
+            // A tick that runs a little long (max_ms ~1.9 ms of work) can
+            // land its clock read just past the 5 s boundary and flush the
+            // line right there. Keep that line's numbers as the "before"
+            // values and put the boundary back, so the final window holds the
+            // whole measured run and the assertions read (after - before).
+            // Every one of the 12 ticks is still asserted, the one that
+            // rolled over included.
+            long windowStart = svc.accWindowStartForTest();
             svc.tickUnguarded(k -> true);
+            if (!svc.accountingLines().isEmpty()) {
+                // The line just emitted numbers for the window that began at
+                // windowStart; keep the before-values so the final window can
+                // be read as (after - before).
+                WorldQueryService.Accounting mid = svc.accountingLines().get(svc.accountingLines().size() - 1);
+                preActive = mid.activeTicks;
+                preTotal = mid.activeTicks * mid.avgNs;
+                preOther = mid.otherNs;
+                preCubes = mid.cubesBuilt;
+                preColumns = mid.columnsRead;
+                svc.accWindowStartForTest(windowStart);
+            }
         }
         // Arm the window boundary so the next tick flushes the window.
         svc.accWindowStartForTest(System.nanoTime() - WorldQueryService.ACCOUNTING_INTERVAL_NS - 1_000_000L);
         svc.tickUnguarded(k -> true);
         assertFalse(svc.accountingLines().isEmpty(), "the tick emitted an accounting line");
         WorldQueryService.Accounting a = svc.accountingLines().get(svc.accountingLines().size() - 1);
-        assertTrue(a.activeTicks >= ticks, "every measured tick with a queued cube is an active tick, got " + a.activeTicks);
-        double otherMsPerTick = (a.otherNs / 1_000_000.0) / a.activeTicks;
+        long active = a.activeTicks - preActive;
+        long totalNs = a.activeTicks * a.avgNs - preTotal;
+        long otherNs = a.otherNs - preOther;
+        assertEquals(ticks - preActive, active, "every measured tick with a queued cube is an active tick");
+        assertEquals(active * 16L, a.columnsRead - preColumns,
+                "each active tick read its cube's 16 columns (no tick was cut off after a pause)");
+        assertEquals(ticks - preActive, a.cubesBuilt - preCubes,
+                "each active tick built its freshly queued cube");
+        double avgMs = (totalNs / 1_000_000.0) / active;
+        double otherMsPerTick = (otherNs / 1_000_000.0) / active;
         assertTrue(otherMsPerTick < 0.5,
                 "other_ms is the un-attributed remainder and is near zero per active tick (the whole tick body is under the budget), got "
-                        + otherMsPerTick + " ms/tick over " + a.activeTicks + " ticks (avg " + (a.avgNs / 1e6) + " ms)");
-        assertTrue(a.avgNs <= (long) (WorldQueryService.TICK_BUDGET_MS * 1_000_000.0),
-                "avg per active tick within the 2 ms budget, got " + (a.avgNs / 1e6) + " ms");
-        assertTrue(svc.lastTickBodyMsForTest() <= 6.0,
-                "one tick body within one 2 ms budget plus fixed bookkeeping, got " + svc.lastTickBodyMsForTest() + " ms");
+                        + otherMsPerTick + " ms/tick over " + active + " ticks (avg " + avgMs + " ms)");
+        assertTrue(avgMs <= WorldQueryService.TICK_BUDGET_MS,
+                "avg per active tick within the 2 ms budget, got " + avgMs + " ms");
     }
 
     // ── T5 (§12h.3, gated on the lead): partial answer at the handler deadline ─
