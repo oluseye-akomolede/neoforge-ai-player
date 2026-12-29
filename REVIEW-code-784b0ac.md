@@ -121,8 +121,13 @@ and the JSON carries `"pending":true` and no shell `nearest` other than null.
   `WorldQueryRun13Test` 12/12, `WorldQueryCoreTest` 37/37, `WorldQueryRun8Test` 12/12,
   `WorldQueryRun9Test` 10/10, `WorldQueryRun6Test` 5/5, `WorldQueryRun7Test` 5/5,
   `WorldQueryCallerTest` 14/14, `WorldQueryIndexConcurrencyTest` 3/3 — all 0 failures, 0
-  errors, 0 skipped. My tally for this rev is therefore **not** a clean rc=0 suite: the six
-  classes' results are visible only in the binary results, not in XML.
+  errors, 0 skipped. I reran those six classes alone (`--rerun-tasks`): `BUILD SUCCESSFUL`
+  rc=0 in 2m 40s, and their XMLs read `HttpApiServerWorldQueryRouteTest` 15/15,
+  `WorldQueryCostTest` 27/27, `WorldQueryGhostLoadTest` 25/25, `WorldQueryOffThreadTest`
+  6/6, `WorldQueryRun11Test` 13/13, `WorldQueryRun12Test` 7/7 — all 0 failures, 0 errors,
+  0 skipped. Together: 191 tests in 14 classes, 0 failures. The first run's XML write
+  failure was an artefact of the first `:test` invocation (cause not established), not a
+  test result; no test failed in either run.
 - I did not re-run the builder's mutants or the red-at-base check; the B2 probe is my own
   evidence that the cut-mid-scan shape exists at `784b0ac`.
 
