@@ -34,7 +34,9 @@ decision on the flagged clause is still the gating policy question (see N1).
 FLAGGED to the lead — this changes the 503 rule)" (`:121-133`) and the new
 scenario "A walk that ran past its deadline answers its best partial answer,
 not 503 (run 13)" (`:169-180`). The bot-behaviors side of the same rule is
-**not** amended, and four passages still state the opposite:
+**not** amended, and four passages still state the opposite (at least the
+first two and the scenario are unambiguous conflicts; `:127-131` describes the
+`in_progress` case the clause now answers 200 for):
 
 - `bot-behaviors/spec.md:49-51` (the route description): "an expired await
   returns the documented HTTP 503 error body — never a 200 with a partial
