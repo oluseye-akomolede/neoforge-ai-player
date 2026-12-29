@@ -1098,3 +1098,60 @@ per-tick bookkeeping that cannot be bounded away). No timeout is widened
 - **THEN** the store's snapshot is republished on the next tick within the
   same budget before any query reads the store, and no query observes a
   built cube as `pending`
+
+### Requirement: A Saved Column Answers Every Target, and an Incomplete Answer Says So (run 13c)
+
+Lead decisions 2026-12-29 12:33Z (run-13c trace, `docs/world-query-run13c-trace-3a80dc9.md`).
+
+- **Saved columns are target-agnostic**: the column store SHALL keep every
+  non-air palette block of a saved section when it parses the column, never
+  only the target ids of the query that first requested the column. A
+  column that settled READY for one query's targets SHALL still answer a
+  later query for other targets (the stored label is compared to the later
+  query's target names), so an off-spawn column first read for one target
+  set never hides the blocks of another target set. The parse never
+  re-reads the region file for a new target set.
+- **One completeness rule for every 200**: an answer is complete only when
+  every target has a confirmed hit, or every shell of the ladder to the
+  radius is built and not pending. Any other answer — the walk's own
+  bounded Outcome (bound reached, pending shell, or cut off) as well as the
+  handler-deadline snapshot — SHALL carry `"partial": true` and list every
+  shell it did not finish as pending (`built: false`, `nearest: null`),
+  with the target's `"built": false`. A cut-off shell recorded with
+  `built: false` SHALL serialize `"built": false`, never `true`.
+- **503 only when nothing is answerable**: the walk SHALL publish its best
+  answer after every completed shell, including the all-hit shell that
+  ends it, and the handler-deadline snapshot SHALL return whatever hits and
+  built shell records exist (marked partial only when incomplete). A walk
+  that found hits therefore never ends as 503.
+
+#### Scenario: A saved column parsed for one target set still answers other targets
+
+- **GIVEN** an unloaded chunk column whose saved section palette holds dirt,
+  grass and deepslate, first read for a query whose only target is stone
+  (the column settles READY with no stone)
+- **WHEN** a later query asks for stone, dirt, deepslate and grass at the
+  same column
+- **THEN** the later query finds the dirt, deepslate and grass in the READY
+  column (the saved data answers every target), and the region file is not
+  read again
+
+#### Scenario: A walk's own bounded answer with an unbuilt shell is marked partial
+
+- **GIVEN** a walk that ends at its own 400 ms bound (or is cut off) with a
+  shell to the radius not built (`pending`) and no hit for the target
+- **WHEN** the answer is serialized
+- **THEN** the body has `"partial": true`, the target has `"built": false`
+  and `nearest: null`, and every unfinished shell of the ladder is listed
+  `"built": false, "pending": true`; a complete answer (every target hit,
+  or every shell to the radius built) has no `"partial"` marker
+
+#### Scenario: An all-hit walk never ends as 503
+
+- **GIVEN** a route walk whose shells up to the hit shell are built and the
+  hit shell holds a confirmed hit for every target, and whose handler
+  deadline passes before the walk's Outcome is read
+- **WHEN** the handler deadline passes
+- **THEN** the handler answers 200 with the walk's published answer (the
+  hit, the built shells before it), never 503; 503 is returned only when no
+  shell is built and no hit is confirmed

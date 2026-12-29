@@ -106,7 +106,11 @@ walk produced no answer by that deadline.
   route bound plus a fixed grace of 50 ms for the walk's Outcome. The grace
   is `WALK_OUTCOME_GRACE_MS = 50`, added on top of the single configured
   api-http timeout `WORLD_QUERY_CAP_MS`; it is a fixed value, not a second
-  configurable timeout.
+  configurable timeout. (At and after that deadline the handler answers
+  with the walk's published best answer when one exists and the documented
+  503 only when none does — see the partial-answer clauses below, which
+  supersede "expiry is the documented 503" for a walk that has published an
+  answer.)
 - **Bounded walk answers are 200**: a walk that produces an Outcome
   before the handler deadline is answered 200 with that Outcome's answer
   body, never 503. That includes the walk's own bounded answer, whether its
@@ -147,6 +151,31 @@ walk produced no answer by that deadline.
   deadline: a walk that had no Outcome at that instant is counted once in
   `walks_expired`, even if its worker completes afterwards (that walk is
   then counted once in each field).
+- **A 200 is complete or marked partial (run 13c, lead decision
+  2026-12-29 12:33Z — supersedes the "expiry only" reading of the clause
+  above)**: an answer is COMPLETE only when every target has a confirmed
+  hit, or every shell of the ladder up to the query radius is built and
+  not pending. Any 200 answer that is not complete SHALL carry the
+  top-level `"partial": true` member and SHALL list every shell it did not
+  finish (every shell of the ladder inside the radius without a built
+  shell record) as a `"pending": true` (`"built": false`, `nearest: null`)
+  entry, with the target's `"built": false` — whether the answer came from
+  the walk's own bound (the walk ended at its 400 ms bound or was cut off)
+  or from the handler's deadline. A pending or unbuilt shell inside the
+  radius with a `nearest: null` target therefore never appears in a 200
+  without `"partial": true`. Only a complete answer carries no `"partial"`
+  marker (and no pending shell for an all-hit answer: the walk ends at the
+  hit shell). The walk's own bound still answers 200 (never 503) and its
+  partial body now says so.
+- **503 only when nothing at all is answerable (run 13c, lead decision
+  2026-12-29 12:33Z)**: the handler deadline answers 200 with the walk's
+  best answer so far — every hit and every built shell record it has,
+  marked partial when incomplete, or unmarked when complete — and 503
+  (`"reason": "cut_off" | "in_progress"`) only when no shell is built and
+  no hit is confirmed. The walk publishes its best answer after EVERY
+  completed shell, including the all-hit shell that ends it, so a walk
+  that found hits and ended at its innermost hit shell is never answered
+  503 even when its Outcome has not reached the handler by the deadline.
 
 #### Scenario: A walk's bounded answer is a 200, not a 503
 
@@ -206,6 +235,32 @@ walk produced no answer by that deadline.
   null` as "not found yet" (not "none in range")
 - **AND** a complete answer (no partial cutoff) carries no `"partial"` true
   marker and intact `"built"`/`"pending"` flags, as before
+
+#### Scenario: A walk's own bounded answer with pending shells carries the partial marker (run 13c)
+
+- **GIVEN** a route walk that ends at its own 400 ms bound (or is cut off
+  mid-shell by it) with a shell inside the radius not built (pending) and a
+  target whose `nearest` is `null`
+- **WHEN** the handler reads the walk's Outcome before its deadline and
+  answers 200
+- **THEN** the body carries `"partial": true` at the top level, the target
+  has `"built": false`, and every shell of the ladder inside the radius the
+  walk did not finish is listed `"built": false, "pending": true,
+  "nearest": null`
+- **AND** a walk whose answer is complete (every target has a confirmed
+  hit, or every shell to the radius is built) carries no `"partial"` marker
+
+#### Scenario: A walk that found hits never ends as 503 (run 13c)
+
+- **GIVEN** a route walk that completed a shell holding a confirmed hit for
+  every target (the all-hit shell that ends the walk) and has not delivered
+  its Outcome to the handler by the handler deadline
+- **WHEN** the handler deadline passes
+- **THEN** the handler answers 200 with the walk's published answer — the
+  hit and every built shell record the walk had — marked partial only if a
+  target is still without a confirmed hit or a shell to the radius is
+  unbuilt; a 503 is returned only when no shell is built and no hit is
+  confirmed
 
 #### Scenario: Every walk is accounted once
 
