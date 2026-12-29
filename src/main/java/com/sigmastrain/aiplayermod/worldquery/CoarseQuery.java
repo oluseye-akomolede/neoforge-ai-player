@@ -595,11 +595,20 @@ public final class CoarseQuery {
         int prev = 0;
         boolean anyPending = false;
         boolean cutOff = spentAtStart;
+        // Run 13c: shells the ladder left unbuilt (started past the bound at
+        // the top of this loop, or left pending mid-ring) are pending in the
+        // answer; the ladder inside the radius is always listed. Cut-off (the
+        // walk's bound spent) stays the walk's own signal: a cut-off Outcome
+        // is not marked partial.
+        boolean ladderPending = spentAtStart;
 
         for (int si = 0; si < (spentAtStart ? 0 : shells.length); si++) {
             if ((boundNs > 0 && si > 0 && clock.nanoTime() >= boundAt)
                     || (cancel != null && cancel.getAsBoolean())) {
                 cutOff = true;
+                boolean byCancel = cancel != null && cancel.getAsBoolean()
+                        && !(boundNs > 0 && clock.nanoTime() >= boundAt);
+                if (!byCancel) ladderPending = true;
                 break;
             }
             int s = shells[si];
@@ -725,6 +734,7 @@ public final class CoarseQuery {
                             0, 0, false, true, neverGenerated, unreadableCubes));
                 }
                 prev = s;
+                if (endedPending) ladderPending = true;
                 if (cutOff || endedPending) break;
                 continue;
             }
@@ -837,56 +847,140 @@ public final class CoarseQuery {
                 }
             }
             prev = s;
-            if (cutOff) break;
-            // Run 13 (12h.3): publish the walk's best answer so far after every
-            // completed shell, so the route handler can answer it at its
-            // deadline without waiting for the walk to finish. Then, once
-            // every target has a confirmed hit (12h.1), the walk ends at the
-            // end of the innermost shell that holds it: a later shell is
-            // neither walked nor reported as pending.
+            // Run 13 (12h.1): once every target has a confirmed hit, the walk
+            // ends at the end of the innermost shell that holds it: a later
+            // shell is neither walked nor reported as pending.
             boolean allHit = true;
             for (int t = 0; t < n; t++) {
                 if (overall[t] == null) { allHit = false; break; }
             }
-            if (allHit) break;
+            // Run 13 (12h.3) + run 13c (lead 12:33Z): publish the walk's best
+            // answer so far after EVERY completed shell - including the
+            // all-hit shell that ends the walk - so the route handler can
+            // answer it at its deadline without waiting for the walk to
+            // finish, and a walk that found hits never ends as 503.
             if (opts.partialSink != null) {
-                opts.partialSink.accept(partialSnapshot(targets, overall, firstShell, totalHits, shellList,
-                        shells, si + 1, plain, (int) Math.max(1, (clock.nanoTime() - t0) / 1_000_000L), clamped));
+                opts.partialSink.accept(snapshot(targets, overall, firstShell, totalHits, shellList,
+                        shells, allHit, plain,
+                        (int) Math.max(1, (clock.nanoTime() - t0) / 1_000_000L), clamped));
             }
+            if (cutOff || allHit) break;
         }
 
         int totalMs = (int) Math.max(1, (clock.nanoTime() - t0) / 1_000_000L);
+        // Run 13c (lead 12:33Z): the completeness rule applies to the walk's
+        // own bounded Outcome too. Complete = every target has a confirmed
+        // hit, or every shell of the ladder was built and not pending. Any
+        // other Outcome is partial: flagged partial=true, with every shell
+        // the walk did not finish listed pending (built:false, nearest:null).
+        boolean allHit = true;
+        for (int t = 0; t < n; t++) {
+            if (overall[t] == null) { allHit = false; break; }
+        }
+        boolean allBuilt = !cutOff && !anyPending && !ladderPending;
+        for (int t = 0; t < n && allBuilt; t++) {
+            if (listHasUnfinished(shellList[t])) allBuilt = false;
+        }
+        boolean complete = allHit || allBuilt;
+        // A cut-off Outcome keeps the pre-13c shape (its own walked shells,
+        // cutOff=true); a non-cut-off incomplete Outcome lists the unsearched
+        // shells pending; a complete one keeps its records.
+        boolean holes = !complete && !cutOff;
         Map<String, TargetResult> results = new LinkedHashMap<>();
         for (int t = 0; t < n; t++) {
+            List<ShellHit> list = holes ? withPendingHoles(shellList[t], shells) : shellList[t];
             results.put(targets[t], new TargetResult(targets[t], overall[t], firstShell[t],
-                    totalHits[t], shellList[t], !anyPending && !cutOff));
+                    totalHits[t], list, complete));
         }
         if (stats != null && cutOff) stats.cut();
-        return new Answer(results, plain, totalMs, clamped, anyPending, cutOff);
+        // An incomplete Outcome is partial: pendingAny stays the walk's own
+        // pending-shell signal (an all-hit walk that ended at the hit shell
+        // reports none), cutOff as before.
+        return new Answer(results, plain, totalMs, clamped, (complete && !cutOff) ? (anyPending && !allHit) : true,
+                cutOff, !complete && !cutOff);
+    }
+
+    /** True when a shell record is unfinished: not built, or pending. */
+    static boolean listHasUnfinished(List<ShellHit> list) {
+        for (ShellHit sh : list) {
+            if (!sh.built() || sh.pending()) return true;
+        }
+        return false;
     }
 
     /**
-     * Run 13 §12h.3: the walk's best partial answer after {@code walked} shells
-     * (the first {@code walked} entries of {@code shells} are complete; every
-     * remaining shell of the ladder is listed pending, {@code built:false},
-     * {@code nearest:null}). A partial answer is flagged {@code partial=true}
-     * so a caller never reads {@code nearest:null} as "absent"; {@code cutOff}
-     * stays false (the walk was not cut off by its own bound) and
-     * {@code pendingAny} is true (unfinished shells remain).
+     * Run 13c: the shell record list with every shell of {@code shells} (the
+     * ladder inside the radius) that has no built record appended as pending
+     * (built:false, pending:true, nearest:null). A shell is unfinished when it
+     * is absent from the list, not built, or pending.
+     */
+    static List<ShellHit> withPendingHoles(List<ShellHit> list, int[] shells) {
+        // Rebuilt in ladder order: a shell the walk skipped or did not reach
+        // is pending; the built/pending records the walk made are kept.
+        List<ShellHit> out = new ArrayList<>(shells.length);
+        for (int radius : shells) {
+            ShellHit found = null;
+            for (ShellHit sh : list) {
+                if (sh.radius() == radius) { found = sh; break; }
+            }
+            if (found != null) out.add(found);
+            else out.add(new ShellHit(radius, null, 0, 0, 0, 0, 0, false, true, 0, 0));
+        }
+        return out;
+    }
+
+    /**
+     * Run 13 (12h.3) + run 13c: the walk's best answer after {@code walked}
+     * shells (kept for its callers; the completeness test reads the shell
+     * records). It is complete (no {@code partial} marker) when every target
+     * has a confirmed hit ({@code allHit}) or every shell to the radius was
+     * built and none is pending; otherwise it is flagged {@code partial=true}
+     * and every shell of the ladder without a built record is listed pending
+     * ({@code built:false}, {@code nearest:null}). {@code cutOff} stays false
+     * (the walk was not cut off by its own bound).
      */
     public static Answer partialSnapshot(String[] targets, Hit[] overall, int[] firstShell, int[] totalHits,
                                   List<ShellHit>[] shellList, int[] shells, int walked,
                                   long plain, int ms, boolean clamped) {
+        boolean allHit = true;
+        for (int t = 0; t < targets.length; t++) {
+            if (overall[t] == null) { allHit = false; break; }
+        }
+        return snapshot(targets, overall, firstShell, totalHits, shellList, shells, allHit, plain, ms,
+                clamped);
+    }
+
+    private static Answer snapshot(String[] targets, Hit[] overall, int[] firstShell, int[] totalHits,
+                                   List<ShellHit>[] shellList, int[] shells, boolean allHit,
+                                   long plain, int ms, boolean clamped) {
+        // Complete when every target has a confirmed hit, or when every shell
+        // of the ladder inside the radius was built: taken only from the
+        // records (the last ladder shell has a built, non-pending record and
+        // nothing is unfinished) - the walked counter alone is not trusted.
+        boolean complete = allHit;
+        if (!complete && shells.length > 0) {
+            complete = true;
+            for (int t = 0; t < targets.length && complete; t++) {
+                boolean hasLast = false;
+                for (ShellHit sh : shellList[t]) {
+                    if (sh.radius() == shells[shells.length - 1] && sh.built() && !sh.pending()) {
+                        hasLast = true;
+                        break;
+                    }
+                }
+                if (!hasLast || listHasUnfinished(shellList[t])) complete = false;
+            }
+        }
         Map<String, TargetResult> results = new LinkedHashMap<>();
         for (int t = 0; t < targets.length; t++) {
-            List<ShellHit> list = new ArrayList<>(shellList[t]);
-            for (int i = walked; i < shells.length; i++) {
-                list.add(new ShellHit(shells[i], null, 0, 0, 0, 0, 0, false, true, 0, 0));
-            }
+            List<ShellHit> list = complete ? shellList[t] : withPendingHoles(shellList[t], shells);
             results.put(targets[t], new TargetResult(targets[t], overall[t], firstShell[t],
-                    totalHits[t], list, false));
+                    totalHits[t], list, complete));
         }
-        return new Answer(results, plain, ms, clamped, true, false, true);
+        // The walk has not finished its shells here: remaining shells are
+        // pending when the answer is incomplete, and an all-hit answer names
+        // no pending shell (the walk ends at the hit shell).
+        return new Answer(results, plain, ms, clamped, !complete, false, !complete);
     }
 
     /**

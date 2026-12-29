@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -408,6 +409,122 @@ class WorldQueryRun13Test {
         assertTrue(hit[0], "dirt (4,70,7) in the saved column is found for the later query");
         assertTrue(hit[1], "deepslate (3,70,7) in the saved column is found for the later query");
         assertTrue(hit[2], "grass (5,70,7) in the saved column is found for the later query");
+    }
+
+    // ── T9 (run 13c lead decision 2): a walk's own bounded answer with a  ────
+    // ── pending/unbuilt shell is partial:true; a complete one has no marker ─
+
+    /** Build the queued cubes out of real time (the store's clock is System::nanoTime). */
+    private static void advanceBuild(WorldQueryStore store) {
+        long t0 = System.nanoTime();
+        while (store.hasPending() && System.nanoTime() - t0 < 60_000_000_000L) {
+            store.tickBuild(200_000);
+        }
+        assertFalse(store.hasPending(), "the queued cubes did not build");
+    }
+
+    private static String jsonOf(CoarseQuery.Answer a) {
+        return WorldQueryJson.toCompactJson(WorldQueryJson.answer(a));
+    }
+
+    @Test
+    void a_bounded_walk_with_an_unbuilt_shell_marks_its_200_partial_and_lists_the_shell_pending() {
+        // The walk starts at radius 64 (ladder [64, 128]). Only the R64 ring
+        // is built, holding nothing target-like; R128 is never built. R64 is
+        // built, R128 pending: not every target hit, not every shell built ->
+        // partial, R128 listed pending, nearest null.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+        Map<WorldQueryStore.Key, String[]> r64 = new LinkedHashMap<>();
+        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+            r64.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{OAK});
+        }
+        store.applyQueueRequests(r64);
+        advanceBuild(store);
+        // Starting radius 64: ladder [64, 128, 256, 512]. Only the R64 ring
+        // is built: R128, R256 and R512 are unbuilt (pending): incomplete.
+        CoarseQuery.Answer a = CoarseQuery.run(0, 0, 64, new String[]{OAK},
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> false,
+                store::pending, 0L, null, null);
+        assertNotNull(a, "the walk answers");
+        CoarseQuery.TargetResult tr = a.targets().get(OAK);
+        assertNull(tr.nearest(), "no oak in the built ring");
+        assertTrue(a.partial(), "R128 was not built: the bounded answer is partial");
+        assertFalse(tr.built(), "the target answer is not built (a shell inside the radius is pending)");
+        List<CoarseQuery.ShellHit> sh = tr.shells();
+        assertEquals(4, sh.size(), "R64 built + R128/R256/R512 pending: " + sh);
+        assertEquals(64, sh.get(0).radius());
+        assertTrue(sh.get(0).built() && !sh.get(0).pending(), "R64 is the built shell");
+        for (int i = 1; i < 4; i++) {
+            assertTrue(sh.get(i).pending() && !sh.get(i).built(), "shell " + sh.get(i).radius() + " is pending");
+            assertNull(sh.get(i).nearest(), "a pending shell has nearest null");
+        }
+        String json = jsonOf(a);
+        assertTrue(json.contains("\"partial\":true"), "the body carries partial:true: " + json);
+    }
+
+    @Test
+    void a_complete_bounded_walk_without_hits_carries_no_partial_marker() {
+        // Every shell to the radius built, no hit anywhere: the absent answer
+        // is complete and has no partial marker and built:true. Radius 16:
+        // ladder [16, 32, 64, 128, 256, 512]; all six rings built and empty
+        // (a radius-16 walk's ladder runs to the 512 ceiling).
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+        Map<WorldQueryStore.Key, String[]> rings = new LinkedHashMap<>();
+        for (int[] r : new int[][]{{16, 0}, {32, 16}, {64, 32}, {128, 64}, {256, 128}, {512, 256}}) {
+            for (int[] c : ShellGeometry.ringCubeCoords(0, 0, r[0], r[1])) {
+                rings.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{OAK});
+            }
+        }
+        store.applyQueueRequests(rings);
+        store.tickBuild(240_000);
+        advanceBuild(store);
+        CoarseQuery.Answer a = CoarseQuery.run(0, 0, 16, new String[]{OAK},
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> false,
+                store::pending, 0L, null, null);
+        assertNotNull(a, "the walk answers");
+        assertFalse(a.partial(), "every shell to the radius was built: complete, no partial marker");
+        assertTrue(a.targets().get(OAK).built(), "the target answer is built");
+        assertEquals(6, a.targets().get(OAK).shells().size(), "all six shells built: " + a.targets().get(OAK).shells());
+        String json = jsonOf(a);
+        assertFalse(json.contains("\"partial\":true"), "no partial marker on a complete answer: " + json);
+    }
+
+    // ── T10 (run 13c lead decision 3): the all-hit shell publishes too ───────
+
+    @Test
+    void the_all_hit_shell_publishes_a_complete_answer_so_the_walk_never_ends_503() {
+        // The R64 shell holds the hit for every target and ends the walk. The
+        // published snapshot must exist after it (a walk that found hits
+        // never ends as 503), and it is complete: the hit, no pending shells,
+        // no partial marker.
+        String beacon = "minecraft:beacon";
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(3, 70, 0, beacon);
+        WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+        Map<WorldQueryStore.Key, String[]> r64 = new LinkedHashMap<>();
+        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+            r64.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{beacon});
+        }
+        store.applyQueueRequests(r64);
+        store.tickBuild(240_000);
+        java.util.concurrent.atomic.AtomicReference<CoarseQuery.Answer> published =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        CoarseQuery.Answer a = CoarseQuery.run(0, 0, 64, new String[]{beacon},
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> beacon.equals(world.fineAt(x, y, z)),
+                store::pending, 0L, null, null, CoarseQuery.Options.at(System.nanoTime(), null, published::set), null);
+        assertNotNull(a, "the walk answers");
+        assertNotNull(a.targets().get(beacon).nearest(), "the hit is found in the R64 shell");
+        CoarseQuery.Answer p = published.get();
+        assertNotNull(p, "the all-hit shell published its answer (a walk that found hits never ends as 503)");
+        assertNotNull(p.targets().get(beacon).nearest(), "the published answer carries the hit");
+        assertFalse(p.partial(), "every target has a confirmed hit: the published answer is complete");
+        assertEquals(1, p.targets().get(beacon).shells().size(), "the published answer ends at the hit shell");
+        assertFalse(jsonOf(p).contains("\"partial\":true"), "a complete published answer has no partial marker");
     }
 
     // ── T6 (§12h.2): a deferred publish is republished on the next tick ──────

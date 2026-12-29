@@ -102,7 +102,9 @@ public final class WorldQueryJson {
             if (sh.unreadable() > 0) s.addProperty("unreadable", sh.unreadable());
             s.addProperty("bytes", sh.bytes());
             s.addProperty("ms", sh.ms());
-            s.addProperty("built", true);
+            // Run 13c: a shell the walk cut off mid-scan was recorded built=false
+            // (pending=false): serialize its real flag, never a hardcoded true.
+            s.addProperty("built", sh.built());
             if (sh.radius() == last) {
                 shellUnloaded += sh.unloaded();
                 shellUnloadedMixed += sh.unloadedMixed();

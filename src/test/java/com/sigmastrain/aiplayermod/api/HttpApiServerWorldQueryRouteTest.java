@@ -527,11 +527,97 @@ class HttpApiServerWorldQueryRouteTest {
     }
 
     /**
+     * Run 13c (lead 12:33Z decision 2 + 3): the walk's R64 shell completes
+     * (oak hit at (3, 70, 0), no dirt), publishes its snapshot, and the walk
+     * moves on to R128 where its dirt fine read parks on the tick. At the
+     * handler deadline the route answers the published snapshot 200 — never
+     * 503 — with oak nearest the confirmed hit, dirt not built with a pending
+     * shell, and partial:true (dirt is not settled within the radius).
+     */
+    @Test
+    void a_completed_shell_publishes_and_answers_200_partial_never_503() throws Exception {
+        // Run-13c decision 2+3 (lead 12:33Z): the R64 shell (the whole R64
+        // ring built with the oak at (3,70,0) and the dirt label) completes
+        // with the oak hit and no dirt; allHit is false (dirt open) so the
+        // walk moves to R128, where its dirt fine read parks on the tick
+        // queue (the driver stops ticking after the first publish) past the
+        // handler deadline (issue + 450 ms). At the deadline the handler
+        // reads the published snapshot: oak nearest = hit, dirt unbuilt with
+        // pending shells, partial:true - 200, never 503.
+        var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
+        svc.clearForTest();
+        var world = new com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.FakeWorld();
+        world.put(3, 70, 0, com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK);
+        var store = new com.sigmastrain.aiplayermod.worldquery.WorldQueryStore("minecraft:overworld",
+                world::fillCube, System::nanoTime, 8192);
+        java.util.Map<com.sigmastrain.aiplayermod.worldquery.WorldQueryStore.Key, String[]> cubes =
+                new java.util.LinkedHashMap<>();
+        for (int[] c : com.sigmastrain.aiplayermod.worldquery.ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+            cubes.put(com.sigmastrain.aiplayermod.worldquery.WorldQueryStore.Key.of("minecraft:overworld", c[0], c[1], c[2]),
+                    new String[]{com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK, "minecraft:dirt"});
+        }
+        store.applyQueueRequests(cubes);
+        for (int i = 0; i < 40_000 && store.hasPending(); i++) store.tickBuild(60_000);
+        assertFalse(store.hasPending(), "the R64 cubes built");
+        HttpApiServer srv = server();
+        com.sigmastrain.aiplayermod.worldquery.CoarseQuery.FineMatch fine =
+                (x, y, z, t) -> com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK.equals(world.fineAt(x, y, z));
+        // The walk's fine reads are deferred to the tick queue (deferredFine).
+        // Tick until the R64 shell completes and publishes, then stop: the
+        // R128 shell's fine read parks past the handler deadline.
+        java.util.concurrent.atomic.AtomicBoolean ticking = new java.util.concurrent.atomic.AtomicBoolean(true);
+        Thread driver = new Thread(() -> {
+            while (ticking.get()) {
+                svc.tickUnguarded(k -> true);
+                try { Thread.sleep(2); } catch (InterruptedException ie) { return; }
+            }
+        });
+        driver.start();
+        HttpApiServer.Issued issued = srv.issueWalkFor(svc, store, fine, 64, 0, 0,
+                new String[]{com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK,
+                        "minecraft:dirt"});
+        assertNotNull(issued.walk(), "the walk was issued");
+        for (int i = 0; i < 200 && issued.walk().lastPublishedForTest() == null; i++) {
+            Thread.sleep(5);
+        }
+        ticking.set(false);
+        driver.join(2000);
+        assertNotNull(issued.walk().lastPublishedForTest(), "the R64 shell published its snapshot");
+        FakeExchange ex = new FakeExchange("POST", "{}");
+        boolean timedOut = false;
+        try {
+            srv.awaitAndAnswerWorldQuery(ex, null, issued);
+        } catch (com.sigmastrain.aiplayermod.api.BoundedWait.Timeout te) {
+            timedOut = true;
+        }
+        assertFalse(timedOut, "a walk that found a hit for one target answers 200, never 503");
+        assertEquals(200, ex.status, "200 from the published answer: " + ex.bodyText());
+        JsonObject out = JsonParser.parseString(ex.bodyText()).getAsJsonObject();
+        JsonObject oak = out.getAsJsonObject("targets")
+                .getAsJsonObject(com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK);
+        assertNotNull(oak.get("nearest"), "the oak hit is in the answer: " + ex.bodyText());
+        assertFalse(oak.get("nearest").isJsonNull(), "nearest is the confirmed hit: " + ex.bodyText());
+        assertTrue(out.has("partial") && out.get("partial").getAsBoolean(),
+                "dirt has no hit and its shells are not all built: partial:true: " + ex.bodyText());
+        JsonObject dirt = out.getAsJsonObject("targets")
+                .getAsJsonObject("minecraft:dirt");
+        assertFalse(dirt.get("built").getAsBoolean(), "dirt is not built (shells inside the radius are pending): " + ex.bodyText());
+        com.google.gson.JsonArray dsh = dirt.getAsJsonArray("shells");
+        assertTrue(dsh.size() >= 1 && dsh.get(dsh.size() - 1).getAsJsonObject().get("pending").getAsBoolean(),
+                "dirt lists its pending shell: " + ex.bodyText());
+        svc.clearForTest();
+    }
+
+    /**
      * Run 13 §12h.3: a complete (non-partial) answer carries no partial marker.
      */
     @Test
     void a_complete_answer_carries_no_partial_marker() throws Exception {
-        var store = ringStore(new int[]{64}, new int[]{0}, Integer.MIN_VALUE);
+        // The radius-16 walk's whole ladder built: [16, 32, 64, 128, 256, 512],
+        // so the answer is complete (run 13c: an unbuilt shell would make it
+        // partial).
+        var store = ringStore(new int[]{16, 32, 64, 128, 256, 512}, new int[]{0, 16, 32, 64, 128, 256},
+                Integer.MIN_VALUE);
         HttpApiServer srv = server();
         com.sigmastrain.aiplayermod.worldquery.CoarseQuery.Answer ans =
                 com.sigmastrain.aiplayermod.worldquery.CoarseQuery.run(0, 0, 16,

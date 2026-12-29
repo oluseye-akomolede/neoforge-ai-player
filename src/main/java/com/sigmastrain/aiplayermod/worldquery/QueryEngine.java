@@ -445,6 +445,9 @@ public final class QueryEngine {
         void publishPartial(CoarseQuery.Answer a) {
             if (!cancelled) partialAnswer = a;
         }
+
+        /** Test seam (run 13c): the last published answer, whatever the cancel flag. */
+        public CoarseQuery.Answer lastPublishedForTest() { return partialAnswer; }
     }
 
     /** Thrown to the route when its await expired on a walk. */
