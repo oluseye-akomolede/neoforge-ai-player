@@ -929,8 +929,18 @@ public final class CoarseQuery {
             for (ShellHit sh : list) {
                 if (sh.radius() == radius) { found = sh; break; }
             }
-            if (found != null) out.add(found);
-            else out.add(new ShellHit(radius, null, 0, 0, 0, 0, 0, false, true, 0, 0));
+            if (found != null && found.built() && !found.pending()) {
+                out.add(found);
+            } else if (found != null) {
+                // Run 13c reviewer B2: a shell the walk cut off mid-scan has a
+                // record with built=false (it is unfinished like any other):
+                // list it as pending (pending:true, nearest:null, no hit or
+                // hit count), keeping its unloaded/never-generated counts.
+                out.add(new ShellHit(radius, null, 0, found.unloaded(), found.unloadedMixed(),
+                        0, 0, false, true, found.neverGenerated(), found.unreadable()));
+            } else {
+                out.add(new ShellHit(radius, null, 0, 0, 0, 0, 0, false, true, 0, 0));
+            }
         }
         return out;
     }

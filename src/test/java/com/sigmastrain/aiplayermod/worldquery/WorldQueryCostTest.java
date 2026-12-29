@@ -585,6 +585,46 @@ class WorldQueryCostTest {
     }
 
     @Test
+    void a_shell_cut_off_mid_scan_is_listed_pending_with_no_hit_in_the_partial_answer() {
+        // Run 13c reviewer B2: a shell the walk cuts off after its ring load
+        // (here in the candidate-build loop of the 16 shell) keeps no built
+        // record: the incomplete answer must list it built:false,
+        // pending:true, nearest:null (and the JSON "pending":true), exactly
+        // like every other shell the walk did not finish.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(14, 70, 0, OAK); // a candidate inside the 16 shell
+        WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
+                world::fillCube, () -> 1000L, 8192);
+        String[] targets = {OAK};
+        query(store, world, 0, 0, 16, targets, null);
+        buildAll(store, 5000);
+
+        AtomicLong calls = new AtomicLong();
+        // call 0 = t0, call 1 = ladder check, calls 2..25 = the 24 ring-cube
+        // checks, call 26 = the candidate-build check (spent, 60 ms past 50).
+        CoarseQuery.Ticker ticker = () -> calls.getAndIncrement() < 26 ? 0L : 60_000_000L;
+        CoarseQuery.Stats stats = new CoarseQuery.Stats();
+        CoarseQuery.Answer cut = CoarseQuery.run(0, 0, 16, targets,
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> targets[t].equals(world.fineAt(x, y, z)),
+                store::pending, 50L, ticker, stats);
+        assertTrue(cut.cutOff(), "the bound was spent mid-scan: cut off");
+        assertTrue(cut.partial(), "a cut-off answer is partial");
+        List<CoarseQuery.ShellHit> sh = cut.targets().get(OAK).shells();
+        assertEquals(6, sh.size(), "the whole ladder inside the radius is listed: " + sh);
+        for (CoarseQuery.ShellHit h : sh) {
+            assertFalse(h.built(), "shell " + h.radius() + " has no built record: " + h);
+            assertTrue(h.pending(), "shell " + h.radius() + " is listed pending: " + h);
+            assertNull(h.nearest(), "a pending shell claims no hit: " + h);
+        }
+        assertFalse(cut.targets().get(OAK).built(), "the target is not built");
+        assertNull(cut.targets().get(OAK).nearest(), "no confirmed hit before the cut");
+        String json = WorldQueryJson.answer(cut).toString();
+        assertTrue(json.contains("\"partial\":true"), "partial:true on the wire: " + json);
+        assertFalse(json.contains("\"pending\":false"), "no shell is pending:false: " + json);
+    }
+
+    @Test
     void tick_accounting_emits_one_line_per_5s_window_with_an_active_tick_and_none_when_idle() {
         // Lead 17:54Z (b): every 5 s while a build or search is active, one line
         // with avg/max tick ms, cubes built, columns read, pending. Idle windows
