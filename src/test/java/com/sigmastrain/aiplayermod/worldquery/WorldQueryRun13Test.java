@@ -527,6 +527,40 @@ class WorldQueryRun13Test {
         assertFalse(jsonOf(p).contains("\"partial\":true"), "a complete published answer has no partial marker");
     }
 
+    // ── T11 (run 13c reviewer B1): a cut-off Outcome is partial:true too ────
+
+    @Test
+    void a_cut_off_walk_outcome_is_marked_partial_and_lists_the_unsearched_ladder_shells_pending() {
+        // A walk whose own bound is spent at its start (cutOff=true): cut-off
+        // is incomplete like any other incomplete answer. The 200 body must
+        // carry partial:true, the target built:false, and every shell of the
+        // ladder inside the radius as built:false, pending:true, nearest:null
+        // (none was walked). The cutOff flag stays the walk's own signal.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+        CoarseQuery.Answer a = CoarseQuery.run(0, 0, 64, new String[]{OAK},
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+                (x, y, z, t) -> false,
+                store::pending, 400L, () -> 1_000_000_000L, null, CoarseQuery.Options.at(0L, null), null);
+        assertNotNull(a, "the walk answers");
+        assertTrue(a.cutOff(), "the bound was spent: the walk is cut off");
+        assertTrue(a.partial(), "a cut-off answer is not complete: partial");
+        assertFalse(a.targets().get(OAK).built(), "the target is not built (pending shells)");
+        List<CoarseQuery.ShellHit> sh = a.targets().get(OAK).shells();
+        assertEquals(4, sh.size(), "the whole ladder inside the radius is listed: " + sh);
+        int[] ladder = ShellGeometry.shellSequence(64);
+        for (int i = 0; i < ladder.length; i++) {
+            assertEquals(ladder[i], sh.get(i).radius(), "ladder order");
+            assertFalse(sh.get(i).built(), "shell " + sh.get(i).radius() + " was not built");
+            assertTrue(sh.get(i).pending(), "shell " + sh.get(i).radius() + " is pending");
+            assertNull(sh.get(i).nearest(), "a pending shell has nearest null");
+        }
+        assertNull(a.targets().get(OAK).nearest(), "no hit");
+        String json = jsonOf(a);
+        assertTrue(json.contains("\"partial\":true"), "the body carries partial:true: " + json);
+        assertTrue(json.contains("\"pending\":true"), "the unsearched shells are listed pending: " + json);
+    }
+
     // ── T6 (§12h.2): a deferred publish is republished on the next tick ──────
 
     @Test

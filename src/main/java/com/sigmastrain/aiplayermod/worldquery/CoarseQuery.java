@@ -72,10 +72,14 @@ public final class CoarseQuery {
             this(targets, plainBytes, ms, radiusClamped, false, false, false);
         }
 
-        /** Back-compat constructor without the partial flag (run 13 §12h.3). */
+        /**
+         * Back-compat constructor without the partial flag (run 13 §12h.3).
+         * Run 13c: a cut-off answer is partial (the completeness rule), so
+         * cutOff implies partial; a non-cut-off caller states it explicitly.
+         */
         public Answer(Map<String, TargetResult> targets, long plainBytes, int ms,
                       boolean radiusClamped, boolean pendingAny, boolean cutOff) {
-            this(targets, plainBytes, ms, radiusClamped, pendingAny, cutOff, false);
+            this(targets, plainBytes, ms, radiusClamped, pendingAny, cutOff, cutOff);
         }
     }
 
@@ -598,8 +602,9 @@ public final class CoarseQuery {
         // Run 13c: shells the ladder left unbuilt (started past the bound at
         // the top of this loop, or left pending mid-ring) are pending in the
         // answer; the ladder inside the radius is always listed. Cut-off (the
-        // walk's bound spent) stays the walk's own signal: a cut-off Outcome
-        // is not marked partial.
+        // walk's bound spent) stays the walk's own signal, cutOff=true, and
+        // is also an incomplete answer: a cut-off Outcome is marked partial
+        // and lists its unsearched ladder shells pending (lead 12:33Z).
         boolean ladderPending = spentAtStart;
 
         for (int si = 0; si < (spentAtStart ? 0 : shells.length); si++) {
@@ -882,10 +887,11 @@ public final class CoarseQuery {
             if (listHasUnfinished(shellList[t])) allBuilt = false;
         }
         boolean complete = allHit || allBuilt;
-        // A cut-off Outcome keeps the pre-13c shape (its own walked shells,
-        // cutOff=true); a non-cut-off incomplete Outcome lists the unsearched
-        // shells pending; a complete one keeps its records.
-        boolean holes = !complete && !cutOff;
+        // Run 13c: an incomplete Outcome - whether the walk's own bound was
+        // spent (cut-off) or it ended early - is partial:true and lists every
+        // shell of the ladder without a built record as pending. A complete
+        // one keeps its records (an all-hit walk ends at its hit shell).
+        boolean holes = !complete;
         Map<String, TargetResult> results = new LinkedHashMap<>();
         for (int t = 0; t < n; t++) {
             List<ShellHit> list = holes ? withPendingHoles(shellList[t], shells) : shellList[t];
@@ -897,7 +903,7 @@ public final class CoarseQuery {
         // pending-shell signal (an all-hit walk that ended at the hit shell
         // reports none), cutOff as before.
         return new Answer(results, plain, totalMs, clamped, (complete && !cutOff) ? (anyPending && !allHit) : true,
-                cutOff, !complete && !cutOff);
+                cutOff, !complete);
     }
 
     /** True when a shell record is unfinished: not built, or pending. */

@@ -442,9 +442,10 @@ class WorldQueryCostTest {
                 (x, y, z, t) -> targets[t].equals(world.fineAt(x, y, z)),
                 store::pending, 50L, ticker, stats);
         assertTrue(cut.cutOff(), "a bound-expired answer is flagged cut-off");
+        assertTrue(cut.partial(), "a cut-off answer is an incomplete answer (run 13c)");
         assertEquals(1, stats.shellsScanned(), "the walk stops before paying for the remaining shells");
-        assertTrue(cut.targets().get(OAK).shells().size() < 6,
-                "the remaining shells are not walked");
+        assertEquals(6, cut.targets().get(OAK).shells().size(),
+                "every ladder shell is listed; the unwalked ones are pending");
         assertNull(cut.targets().get(OAK).nearest(), "a cut-off answer claims no hit");
 
         // With no bound the same fixture finds the target in the 512 shell.
