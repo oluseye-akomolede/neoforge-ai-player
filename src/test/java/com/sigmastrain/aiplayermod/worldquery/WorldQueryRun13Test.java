@@ -356,6 +356,60 @@ class WorldQueryRun13Test {
         assertTrue(out.answer().targets().get(STONE).nearest() == null, "no hit exists (fixture is air)");
     }
 
+    // ── T8 (lead 11:35Z item (1)): a saved column read for one target set ────
+    // must not hide other targets on a later query ───────────────────────────
+
+    /**
+     * Lead 11:35Z item (1) / (D): off-spawn the unloaded columns of the rings
+     * are read from saved data once, parsed against the target set of the FIRST
+     * request that read them (ColumnStore.request never re-requests a READY
+     * column; land() parses against the request's targets). A later query for
+     * other targets (run 13's all-hit set: stone, deepslate, dirt, grass) must
+     * still find those targets in the READY column's saved data. Red at
+     * 3a80dc9: the column was parsed for {@code [stone]} only, so dirt,
+     * deepslate and grass can never match (SavedSections.parse drops every
+     * palette entry that is not a target of the request that parsed it).
+     */
+    @Test
+    void a_saved_column_parsed_for_one_target_set_still_answers_other_targets() {
+        String STONE2 = "minecraft:stone";
+        String DIRT = "minecraft:dirt";
+        String DEEPSLATE = "minecraft:deepslate";
+        String GRASS = "minecraft:grass_block";
+        // Saved chunk (0, 0) section Y=4: one deepslate at (3, 70, 7), one dirt
+        // at (4, 70, 7), one grass at (5, 70, 7) — palette has all three plus air.
+        int pDeep = WorldQueryGhostLoadTest.pos(3, 70, 7);
+        int pDirt = WorldQueryGhostLoadTest.pos(4, 70, 7);
+        int pGrass = WorldQueryGhostLoadTest.pos(5, 70, 7);
+        int[] values = WorldQueryGhostLoadTest.allOf(0);
+        values[pDeep] = 3;
+        values[pDirt] = 1;
+        values[pGrass] = 2;
+        var chunk = WorldQueryGhostLoadTest.savedChunk(0, 0, List.of(
+                WorldQueryGhostLoadTest.section(4,
+                        new String[]{"minecraft:air", DIRT, GRASS, DEEPSLATE}, values)));
+        // The column is first read for a query whose only target is stone:
+        // the parse keeps only stone's palette slot (none here), so the READY
+        // state carries no section for these targets.
+        var src = new WorldQueryGhostLoadTest.TestSource();
+        GhostSource.ColumnStore cs = src.store();
+        cs.request(0, 0, new String[]{STONE2});
+        src.land(0, chunk);
+        GhostSource.State st = cs.state(0, 0);
+        assertEquals(GhostSource.Status.READY, st.status(), "the saved column settled READY");
+        // Second query: the all-hit target set. The column is already READY:
+        // request() must not re-read it, and the saved data must still answer
+        // the three hits.
+        boolean[] hit = new boolean[3];
+        String[] targets = {STONE2, DIRT, DEEPSLATE, GRASS};
+        hit[1] = WorldQueryService.savedTarget(st, 70, 4, 7, targets, 1);
+        hit[2] = WorldQueryService.savedTarget(st, 70, 5, 7, targets, 2);
+        hit[0] = WorldQueryService.savedTarget(st, 70, 3, 7, targets, 3);
+        assertTrue(hit[0], "deepslate (3,70,7) in the saved column is found for the later query");
+        assertTrue(hit[1], "dirt (4,70,7) in the saved column is found for the later query");
+        assertTrue(hit[2], "grass (5,70,7) in the saved column is found for the later query");
+    }
+
     // ── T6 (§12h.2): a deferred publish is republished on the next tick ──────
 
     @Test
