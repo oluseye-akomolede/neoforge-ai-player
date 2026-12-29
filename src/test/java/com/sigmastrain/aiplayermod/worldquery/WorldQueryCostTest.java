@@ -63,9 +63,11 @@ class WorldQueryCostTest {
         assertNotNull(r.nearest(), "a target at 47 inside the 512 box is found, not nearest: null");
         assertEquals(47, r.nearest().x());
         assertEquals(64, r.nearest().shell(), "the hit is reported in the 64 shell, its own shell");
-        assertEquals(5, r.shells().size(), "the 512 ladder is 32, 64, 128, 256, 512");
+        // Run 13 §12h.1: the walk ends at the hit shell — the shell list is
+        // 32, 64 only; 128/256/512 are neither walked nor reported.
+        assertEquals(2, r.shells().size(), "the walk ends at the hit shell: 32, 64");
         assertEquals(32, r.shells().get(0).radius());
-        assertEquals(512, r.shells().get(4).radius());
+        assertEquals(64, r.shells().get(1).radius());
     }
 
     // ── 15:03Z blockers: nested-shell agreement and incomplete-vs-empty ─────
@@ -292,13 +294,10 @@ class WorldQueryCostTest {
         // shell. Far shells are not scanned.
         assertTrue(stats.blockReads() <= 512,
                 "settled at the first hit: one 8³ cell of reads at most, got " + stats.blockReads());
-        // start 64 → 64, 128, 256, 512: the shell objects are still reported
-        // (ring counts per shell) but the later shells pay no fine reads.
-        assertEquals(4, stats.shellsScanned(), "start 64 walks 64, 128, 256, 512");
-        for (int i = 1; i < tr.shells().size(); i++) {
-            assertNull(tr.shells().get(i).nearest(), "shell after the settled hit is not scanned");
-            assertEquals(0, tr.shells().get(i).hits());
-        }
+        // Run 13 §12h.1: the walk ends at the hit shell — the shell list is
+        // [64] only; 128/256/512 are neither walked nor reported pending.
+        assertEquals(1, stats.shellsScanned(), "start 64 with a hit in 64 walks only the 64 shell");
+        assertEquals(1, tr.shells().size(), "no later shell objects after the settled hit");
         assertFalse(stats.cutOff());
     }
 
@@ -330,11 +329,9 @@ class WorldQueryCostTest {
         // are read; the 32/64/128/256/512 shells pay no fine reads.
         assertTrue(stats.blockReads() <= 512,
                 "a near hit must not pay for the far shells: reads=" + stats.blockReads());
-        for (int i = 1; i < tr.shells().size(); i++) {
-            CoarseQuery.ShellHit sh = tr.shells().get(i);
-            assertNull(sh.nearest(), "shell after the settled hit is not scanned");
-            assertEquals(0, sh.hits());
-        }
+        // Run 13 §12h.1: the walk ends at the hit shell — the 32/64/128/256/512
+        // shells are neither walked nor reported.
+        assertEquals(1, tr.shells().size(), "the walk ends at the hit shell (16 only)");
     }
 
     @Test

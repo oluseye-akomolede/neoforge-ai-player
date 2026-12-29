@@ -266,35 +266,90 @@ final class GhostSource {
             long now = tickClock.getAsLong();
             int retried = 0;
             for (Map.Entry<Long, AtomicColumn> en : columns.entrySet()) {
-                AtomicColumn col = en.getValue();
-                if (col.state != State.PENDING) continue;
-                long errTick = col.lastErrorTick;
-                if (errTick < 0) continue;                     // never failed: in flight or never requested
-                // A cap-reached column whose last read is still in flight is NOT
-                // settled here: land()'s failure path settles it once, when the
-                // attempt actually fails (reviewer B1 — settling while the 3rd
-                // read is in flight would settle twice and mark the column
-                // UNREADABLE before its last attempt failed).
-                if (col.requested.get()) continue;             // a read is already in flight/queued
-                // Run 9 §12e.4: a column at the read cap with NO read in flight
-                // is settled UNREADABLE here (single settle point): never
-                // re-requested, counted unreadable, its holding cube queued in
-                // `settled` so the drain re-queues it once and pending_unknown
-                // reaches 0 at idle. An in-flight cap-reached read is left to
-                // land()'s failure path (its single settle).
-                if (col.attempts.get() >= MAX_COLUMN_READ_ATTEMPTS) {
-                    col.state = State.UNREADABLE;
-                    unreadableCount.incrementAndGet();
-                    settled.add(en.getKey());
-                    continue;
-                }
-                if (now - errTick < COLUMN_RETRY_TICKS) continue;
-                if (!col.requested.compareAndSet(false, true)) continue;
-                long k = en.getKey();
-                issueRead((int) (k >> 32), (int) (long) k, k, col, col.lastTargets);
-                retried++;
+                if (examineRetryEntry(en, now)) retried++;
             }
             return retried;
+        }
+
+        /**
+         * Run 13 §12h.2: the retry sweep examines at most this many columns
+         * per tick, with a cursor that wraps round, so an all-errored map is
+         * never walked in one tick. Every errored column is still revisited
+         * within ceil(n / 64) ticks, far inside the retry interval.
+         */
+        static final int RETRY_SWEEP_BATCH = 64;
+
+        /** Cursor into the last snapshot taken by {@link #tickRetrySlice}; wraps round. */
+        private int retryCursor = 0;
+        /** Columns examined by the last {@link #tickRetrySlice} call (test seam). */
+        private int lastRetryExamined = 0;
+
+        /** Columns examined by the last {@link #tickRetrySlice} call (test seam). */
+        int lastRetryExamined() { return lastRetryExamined; }
+
+        /** Total columns in the column map (test seam). */
+        int columnCount() { return columns.size(); }
+
+        /**
+         * Run 13 §12h.2: one bounded slice of the retry sweep — examines at
+         * most {@link #RETRY_SWEEP_BATCH} columns from a snapshot of the
+         * column keys, starting at the cursor, wrapping round; the remaining
+         * columns are examined on later ticks. Returns the number of reads
+         * re-issued (and the number examined is {@link #lastRetryExamined}).
+         */
+        int tickRetrySlice(long nowTick) {
+            tickClock = () -> nowTick;
+            long now = nowTick;
+            List<Long> keys = new ArrayList<>(columns.keySet());
+            int n = keys.size();
+            int retried = 0;
+            if (n == 0) { lastRetryExamined = 0; retryCursor = 0; return 0; }
+            if (retryCursor < 0 || retryCursor >= n) retryCursor = 0;
+            int examined = Math.min(RETRY_SWEEP_BATCH, n);
+            int i = retryCursor;
+            for (int j = 0; j < examined; j++) {
+                long k = keys.get(i);
+                AtomicColumn col = columns.get(k);
+                if (col != null && examineRetryColumn(k, col, now)) retried++;
+                i++;
+                if (i >= n) i = 0;
+            }
+            retryCursor = i;
+            lastRetryExamined = examined;
+            return retried;
+        }
+
+        /** One column of the retry sweep; returns true when a read re-issued. */
+        private boolean examineRetryEntry(Map.Entry<Long, AtomicColumn> en, long now) {
+            return examineRetryColumn(en.getKey(), en.getValue(), now);
+        }
+
+        private boolean examineRetryColumn(long k, AtomicColumn col, long now) {
+            if (col.state != State.PENDING) return false;
+            long errTick = col.lastErrorTick;
+            if (errTick < 0) return false;                     // never failed: in flight or never requested
+            // A cap-reached column whose last read is still in flight is NOT
+            // settled here: land()'s failure path settles it once, when the
+            // attempt actually fails (reviewer B1 — settling while the 3rd
+            // read is in flight would settle twice and mark the column
+            // UNREADABLE before its last attempt failed).
+            if (col.requested.get()) return false;             // a read is already in flight/queued
+            // Run 9 §12e.4: a column at the read cap with NO read in flight
+            // is settled UNREADABLE here (single settle point): never
+            // re-requested, counted unreadable, its holding cube queued in
+            // `settled` so the drain re-queues it once and pending_unknown
+            // reaches 0 at idle. An in-flight cap-reached read is left to
+            // land()'s failure path (its single settle).
+            if (col.attempts.get() >= MAX_COLUMN_READ_ATTEMPTS) {
+                col.state = State.UNREADABLE;
+                unreadableCount.incrementAndGet();
+                settled.add(k);
+                return false;
+            }
+            if (now - errTick < COLUMN_RETRY_TICKS) return false;
+            if (!col.requested.compareAndSet(false, true)) return false;
+            issueRead((int) (k >> 32), (int) (long) k, k, col, col.lastTargets);
+            return true;
         }
 
         /** Columns newly settled UNREADABLE, awaiting the drain to re-queue their holding cube (server thread polls). */

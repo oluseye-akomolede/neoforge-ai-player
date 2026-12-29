@@ -86,6 +86,25 @@ public final class WorldQueryService {
     /** Current tick-clock value for the column retry sweep (test seam). */
     long tickClockNow() { return tickCount; }
 
+    /**
+     * Run 13 §12h.2: the per-store {@code ResourceKey} built once per store
+     * key (the tick body used to re-parse the dimension key with
+     * {@code ResourceLocation.tryParse} every tick for every store).
+     */
+    private final Map<String, net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>> dimKeys =
+            new java.util.HashMap<>();
+
+    /** The cached dimension key for a store key (built on first use). */
+    private net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimKey(String key) {
+        return dimKeys.computeIfAbsent(key, k -> net.minecraft.resources.ResourceKey.create(
+                net.minecraft.core.registries.Registries.DIMENSION,
+                net.minecraft.resources.ResourceLocation.tryParse(k)));
+    }
+
+    /** The last tick measured the whole tick body under the one 2 ms budget (test seam, ms). */
+    double lastTickBodyMsForTest() { return lastTickBodyMs; }
+    private volatile double lastTickBodyMs;
+
     /** Advance the test tick clock without a full tick (test seam for the retry sweep). */
     void advanceTickClockForTest(long ticks) { tickCount += ticks; }
 
@@ -1338,11 +1357,12 @@ public final class WorldQueryService {
         long budgetStart = System.nanoTime();
         long budgetNs = (long) (TICK_BUDGET_MS * 1_000_000.0);
         long budgetDeadline = budgetStart + budgetNs;
-        // Task 7.2: dirty/unload events from any thread are applied here, on
-        // the server thread, before the drain/rebuild and build slices. The
-        // event handlers never touch a store (the live maps have one owner).
-        // Run 9 §12e.2 order: this runs first and is unbudgeted.
+        // Run 13 §12h.2: the whole tick body is under the ONE 2 ms budget.
+        // Task 7.2 dirty/unload events are the first slice of the tick body
+        // (the deadline is computed before it) and are timed as drain.
+        long events0 = System.nanoTime();
         drainStoreEvents();
+        long eventsNs = System.nanoTime() - events0;
         // Fine-read drain: run 9 §12e.2 gives every phase ONE shared budget;
         // a phase with no budget left does not run.
         // Run 12 §12g.3: when cubes are queued, the first fine-drain slice is
@@ -1366,17 +1386,25 @@ public final class WorldQueryService {
             fineDrained = fineQueue.drain(Math.min(remaining, fineSliceNs));
             if (fineDrained > 0) fineNs += System.nanoTime() - f0;
         }
+        long drainNs = eventsNs;
+        // A deferred publish from an earlier tick runs before any read of the
+        // store (still inside the same budget; a store with time left).
         if (stores.isEmpty()) {
-            handBackWalks();
+            handBackWalks(budgetDeadline);
             if (fineDrained > 0) {
                 recordSearchAccounting(fineNs, 0L, 0, System.nanoTime());
             }
             return;
         }
+        // §12h.2: republish stores whose publish was deferred last tick before
+        // any query reads them this tick.
+        long p0 = System.nanoTime();
+        publishDeferredSlice(budgetDeadline);
+        drainNs += System.nanoTime() - p0;
         int cubesBuiltThisTick = 0;
         int columnsReadThisTick = 0;
         int pending = 0;
-        long drainNs = 0, buildNs = 0;
+        long buildNs = 0;
         for (Map.Entry<String, WorldQueryStore> e : stores.entrySet()) {
             WorldQueryStore store = e.getValue();
             GhostSource.ColumnStore colStore = columnStores.get(e.getKey());
@@ -1384,20 +1412,20 @@ public final class WorldQueryService {
                 // Task 8.2 / design §12d.3: the errored-column retry is
                 // tick-driven — re-issue due reads with or without a walk
                 // alive, and settle columns at the read cap UNREADABLE.
-                colStore.tickRetry(tickClockNow());
+                // Run 13 §12h.2: bounded slice (at most RETRY_SWEEP_BATCH
+                // columns a tick, cursor wraps), inside the budget.
+                long r0 = System.nanoTime();
+                colStore.tickRetrySlice(tickClockNow());
                 long remainingDrain = Math.min(budgetDeadline - System.nanoTime(), budgetNs);
                 if (remainingDrain > 0L) {
-                    long d0 = System.nanoTime();
                     store.requeueUnknownSliced(colStore, remainingDrain);
                     store.requeueSettledSliced(colStore.drainSettled(),
                             Math.min(budgetDeadline - System.nanoTime(), budgetNs));
-                    drainNs += System.nanoTime() - d0;
                 }
+                drainNs += System.nanoTime() - r0;
             }
             if (store.queueDepth() == 0 && !store.hasInProgress() && !store.drainInProgress()) continue;
-            if (!hasLevel.test(net.minecraft.resources.ResourceKey.create(
-                    net.minecraft.core.registries.Registries.DIMENSION,
-                    net.minecraft.resources.ResourceLocation.tryParse(e.getKey())))) {
+            if (!hasLevel.test(dimKey(e.getKey()))) {
                 continue;
             }
             long remainingBuild = Math.min(budgetDeadline - System.nanoTime(), budgetNs);
@@ -1420,14 +1448,27 @@ public final class WorldQueryService {
             fineDrained += n;
             if (n > 0) fineNs += System.nanoTime() - f1;
         }
-        // Run 9 §12e.2: the walk hand-back loop closes the tick after the
-        // budgeted phases, unbudgeted (cost lands in other_ms).
-        handBackWalks();
+        // Run 13 §12h.2: the walk hand-back loop and the publish slice are
+        // time-boxed slices inside the same deadline (a walk not reached is
+        // retried next tick; its Requests are durable).
+        long h0 = System.nanoTime();
+        handBackWalks(budgetDeadline);
+        publishDeferredSlice(budgetDeadline);
+        drainNs += System.nanoTime() - h0;
         long elapsed = System.nanoTime() - budgetStart;
+        lastTickBodyMs = elapsed / 1_000_000.0;
         columnsReadThisTick = liveColumnsRead.getAndSet(0);
         long liveNs = liveColumnsReadNs.getAndSet(0);
         recordTickAccounting(elapsed, cubesBuiltThisTick, columnsReadThisTick, pending,
                 fineNs, drainNs, buildNs, liveNs, System.nanoTime());
+    }
+
+    /** Run 13 §12h.2: publish any store whose last publish was deferred (inside the deadline). */
+    private void publishDeferredSlice(long deadline) {
+        for (WorldQueryStore st : stores.values()) {
+            if (System.nanoTime() >= deadline) return;
+            if (st.needsPublish()) st.publish();
+        }
     }
 
     /**
@@ -1435,11 +1476,14 @@ public final class WorldQueryService {
      * the server thread (task 6.4): a walk that queues a cube while it runs
      * gets it built on a later tick. Unbudgeted; cost lands in {@code other_ms}.
      */
-    private void handBackWalks() {
+    private void handBackWalks(long deadline) {
         for (var it = activeWalks.entrySet().iterator(); it.hasNext(); ) {
             var e = it.next();
             QueryEngine.Walk walk = e.getKey();
             if (walk.future().isDone()) { it.remove(); continue; }
+            // Run 13 §12h.2: time-boxed — a walk not reached this tick is
+            // retried next tick (its Requests are durable).
+            if (System.nanoTime() >= deadline) return;
             try {
                 QueryEngine.applyRequests(e.getValue(), walk);
             } catch (RuntimeException ignored) {

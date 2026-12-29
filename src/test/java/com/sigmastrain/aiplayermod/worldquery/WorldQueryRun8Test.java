@@ -220,21 +220,26 @@ class WorldQueryRun8Test {
                 "a walk whose bound is spent at start is cut off (no answer, nothing built)");
         assertEquals(0, svc.activeWalksForTest(), "a walk that never joined is not in the active set");
         assertFalse(cut.isRunning(), "no walk stays alive after its bound");
-        // 2) A live walk: the ring 32 is fully built (empty cubes except the
-        //    hot cube (0,1,0) full of OAK), so the walk records no requests
-        //    for absent cubes; its fine read of the hot cell is slow (~10 us
-        //    per position: 512 positions is ~5 ms > the 2 ms/tick drain
-        //    budget), so the walk parks in awaitBatch across ticks while the
-        //    drain slices the batch. The ticker reads 0 (inside the bound)
-        //    until we spend it at 800 ms; then the resumed walk sees its
-        //    bound spent, ends cut-off and leaves the active set on the next
-        //    tick. A bound-0 walk (mutant boundMs 0) never ends: the loop
-        //    below would spin to its deadline.
+        // 2) A live walk: run 13 §12h.1 ends a walk as soon as every target
+        //    has a confirmed hit (the innermost hit shell answers), so a hit
+        //    in the start ring no longer lets the walk run into the next
+        //    shell to be cut off. The cut-off path is kept by a STALE coarse
+        //    mask: the oak sits in a built cube (1,1,0) of ring 64 (mask has
+        //    the OAK bit, the candidate cell is scanned) but the slow fine
+        //    read (~10 us per position: 512 positions is ~5 ms > the 2 ms/tick
+        //    drain budget) confirms nothing. The walk parks in awaitBatch
+        //    across ticks while the drain slices the batch. The ticker reads
+        //    0 (inside the bound) until we spend it at 800 ms; the resumed
+        //    walk then sees its bound spent at the next shell, ends cut-off
+        //    and leaves the active set on the next tick. A bound-0 walk
+        //    (mutant boundMs 0) never ends: the loop below would spin to its
+        //    deadline.
         WorldQueryCoreTest.FakeWorld world2 = new WorldQueryCoreTest.FakeWorld();
-        world2.put(3, 70, 0, WorldQueryCoreTest.OAK);
+        world2.put(70, 70, 70, WorldQueryCoreTest.OAK);
         AtomicLong clock2 = new AtomicLong();
+        int hotCx = 1, hotCz = 1;
         WorldQueryStore store2 = new WorldQueryStore("minecraft:overworld", c -> {
-            if (c.cx() == 0 && c.cy() == 1 && c.cz() == 0) {
+            if (c.cx() == hotCx && c.cy() == 1 && c.cz() == hotCz) {
                 world2.fillCube(c);
             } else {
                 int wx0 = c.cx() * 64, wy0 = c.cy() * 64, wz0 = c.cz() * 64;
@@ -252,12 +257,25 @@ class WorldQueryRun8Test {
                 (x, y, z, t) -> false, store2::pending);
         for (int i = 0; i < 400 && store2.hasPending(); i++) store2.tickBuild(60_000);
         assertFalse(store2.hasPending(), "the ring 32 is built before the live walk starts");
+        // The ring 64 is built too (empty except the stale hot cube (1,1,0)),
+        // so the walk reaches the hot cube's candidate cell without a pending
+        // ring wait.
+        for (int[] c : com.sigmastrain.aiplayermod.worldquery.ShellGeometry
+                .ringCubeCoords(0, 0, 64, 32)) {
+            for (int cy = 0; cy < 4; cy++) {
+                store2.cube(c[0], cy, c[2], new String[]{WorldQueryCoreTest.OAK});
+            }
+        }
+        for (int i = 0; i < 400 && store2.hasPending(); i++) store2.tickBuild(60_000);
+        assertFalse(store2.hasPending(), "the ring 64 is built before the live walk starts");
         AtomicLong live = new AtomicLong();
         CoarseQuery.Ticker liveTicker = live::get;
+        // The stale mask: the coarse mask of (1,1,0) has the OAK bit and its
+        // candidate cell is scanned, but the fine read confirms nothing.
         CoarseQuery.FineMatch slowFine = (x, y, z, t) -> {
             long until = System.nanoTime() + 10_000L;
             while (System.nanoTime() < until) { /* read cost */ }
-            return WorldQueryCoreTest.OAK.equals(world2.fineAt(x, y, z));
+            return false;
         };
         QueryEngine.Walk walk = svc.startStoreOffThread(store2, slowFine, 0, 0, 32,
                 new String[]{WorldQueryCoreTest.OAK}, 0L, liveTicker);
@@ -270,9 +288,9 @@ class WorldQueryRun8Test {
         }
         assertTrue(sawParked, "the walk posted its fine-read batch and parked on it");
         assertTrue(walk.isRunning(), "the walk is still alive inside its bound");
-        // Tick until the walk's fine batch is drained but do not advance the
-        // ticker: the walk then sees its bound unspent and completes with the
-        // answer.
+        // Spend the bound while the walk is parked on its batch, then drain
+        // the batch: the resumed walk sees its bound spent at the next shell
+        // and ends cut-off.
         live.set(WorldQueryService.ROUTE_BOUND_MS * 2_000_000L); // ticker now 800 ms: bound spent
         deadline = System.nanoTime() + 5_000_000_000L;
         while (walk.isRunning() && System.nanoTime() < deadline) {

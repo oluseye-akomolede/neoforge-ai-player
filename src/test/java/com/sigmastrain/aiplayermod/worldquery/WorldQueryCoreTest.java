@@ -426,10 +426,10 @@ public class WorldQueryCoreTest {
         assertArrayEquals(new int[]{16, 32, 64, 128, 256, 512},
                 ShellGeometry.shellSequence(16));
         assertNotNull(tr.nearest());
-        // The nearest overall is the 16-shell hit. The walk is settled for this
-        // target at the 16 shell (spec "Settled"): the later shells are reported
-        // with their own counts but are not scanned for hits — the ~40 hit in
-        // the 64 shell is never confirmed once a nearer hit has settled.
+        // The nearest overall is the 16-shell hit. Run 13 §12h.1: the walk
+        // ends at the end of the innermost shell that holds a hit — the later
+        // shells are neither walked nor reported (the ~40 hit in the 64 shell
+        // is never reached).
         assertEquals(10, tr.nearest().x());
         assertEquals(16, tr.nearest().shell());
         assertEquals(0, tr.firstShell());
@@ -439,15 +439,7 @@ public class WorldQueryCoreTest {
         // hits counts hit cells whose fine probe finds the target in the ring: the 40-block hit
         // is outside ring 16 and must not count there
         assertEquals(1, s16.hits(), "the 40-block hit is outside ring 16 and must not count there");
-        CoarseQuery.ShellHit s32 = tr.shells().get(1);
-        assertEquals(32, s32.radius());
-        assertNull(s32.nearest(), "the 16 shell's border cube is not re-reported by the 32 shell");
-        assertEquals(0, s32.hits());
-        CoarseQuery.ShellHit s64 = tr.shells().get(2);
-        assertEquals(64, s64.radius());
-        assertNull(s64.nearest(), "settled at the 16 shell: the 64 shell is not scanned for hits");
-        assertEquals(0, s64.hits());
-        assertEquals(0, tr.shells().get(1).hits(), "nothing in the (16, 32] ring");
+        assertEquals(1, tr.shells().size(), "the walk ends at the hit shell: no later shell is reported");
         // only one fixture: a single target at ~40 (Chebyshev 40) lands in the 64 shell
         FakeWorld w2 = new FakeWorld();
         w2.put(40, 70, 0, OAK);

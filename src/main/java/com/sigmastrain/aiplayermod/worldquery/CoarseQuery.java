@@ -815,6 +815,14 @@ public final class CoarseQuery {
             }
             prev = s;
             if (cutOff) break;
+            // Run 13 (12h.1): once every target has a confirmed hit, the
+            // walk ends at the end of the innermost shell that holds it.
+            // A later shell is neither walked nor reported as pending.
+            boolean allHit = true;
+            for (int t = 0; t < n; t++) {
+                if (overall[t] == null) { allHit = false; break; }
+            }
+            if (allHit) break;
         }
 
         int totalMs = (int) Math.max(1, (clock.nanoTime() - t0) / 1_000_000L);

@@ -173,6 +173,93 @@ class WorldQueryRun13Test {
         assertFalse(a.cutOff(), "the walk was not cut off");
     }
 
+    // ── T3 (§12h.2): the errored-column retry sweep is a bounded slice ───────
+
+    @Test
+    void the_errored_column_retry_sweep_examines_at_most_a_batch_per_tick_and_wraps_round() {
+        // 200 errored columns (read failed at tick 0, backoff passed): one
+        // tick must examine at most RETRY_SWEEP_BATCH (64) of them, not the
+        // whole map; over ceil(200/64) = 4 ticks every column is revisited.
+        int n = 200;
+        List<CompletableFuture<Optional<net.minecraft.nbt.CompoundTag>>> pending = new ArrayList<>();
+        GhostSource.ColumnStore cs = new GhostSource.ColumnStore((cx, cz) -> {
+            CompletableFuture<Optional<net.minecraft.nbt.CompoundTag>> f = new CompletableFuture<>();
+            synchronized (pending) { pending.add(f); }
+            return f;
+        }, SavedSections::parse);
+        for (int i = 0; i < n; i++) cs.request(i, 0, new String[0]);
+        List<CompletableFuture<Optional<net.minecraft.nbt.CompoundTag>>> first =
+                new ArrayList<>();
+        synchronized (pending) { first.addAll(pending); }
+        for (var f : first) f.completeExceptionally(new IllegalStateException("attempt 1 failed"));
+        long tick = GhostSource.ColumnStore.COLUMN_RETRY_TICKS; // retry due
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+        svc.putStoreForTest(SW, store);
+        svc.putColumnStoreForTest(SW, cs);
+        svc.advanceTickClockForTest(tick);
+        for (int t = 0; t < 4; t++) {
+            svc.tickUnguarded(k -> true);
+            int examined = cs.lastRetryExamined();
+            assertTrue(examined <= GhostSource.ColumnStore.RETRY_SWEEP_BATCH,
+                    "one tick examines at most the retry batch (64), got " + examined + " (tick " + t + ")");
+            assertTrue(cs.inFlightTotal() >= 0, "sanity");
+        }
+        // The cursor wraps round: 4 ticks of 64 give each of the 200 columns
+        // its re-issued read (pending futures: 200 first failures + 200 retries).
+        int retriesIssued;
+        synchronized (pending) { retriesIssued = pending.size() - n; }
+        assertEquals(n, retriesIssued,
+                "4 ticks of 64 cover all " + n + " columns (ceil(200/64)), each re-issued once");
+        svc.clearForTest();
+    }
+
+    // ── T4 (§12h.2): the whole tick body is under the one 2 ms budget ─────────
+
+    @Test
+    void the_tick_body_is_under_one_budget_and_other_ms_is_near_zero() {
+        // A tick with store events queued (the top-of-tick drain), a column
+        // store with an errored column (the retry slice), a queued cube (the
+        // build slice) and a fine read: every item is timed into drain/build/
+        // query, the un-attributed other_ms is near zero, and the tick body's
+        // wall time stays within one 2 ms budget plus fixed bookkeeping.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        svc.accountingLines().clear();
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(3, 70, 0, OAK);
+        WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+        store.cube(0, 1, 0, new String[]{OAK});
+        svc.putStoreForTest(SW, store);
+        // 200 dirty events posted before the tick.
+        for (int i = 0; i < 200; i++) {
+            svc.onBlockChange(SW, 3, 70, 0);
+        }
+        // Warm-up (cold JIT) then a measured tick with the window started in the past.
+        svc.tickUnguarded(k -> true);
+        svc.clearForTest();
+        svc.accountingLines().clear();
+        store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+        store.cube(0, 1, 0, new String[]{OAK});
+        svc.putStoreForTest(SW, store);
+        for (int i = 0; i < 200; i++) {
+            svc.onBlockChange(SW, 3, 70, 0);
+        }
+        svc.accWindowStartForTest(System.nanoTime() - WorldQueryService.ACCOUNTING_INTERVAL_NS - 1_000_000L);
+        svc.tickUnguarded(k -> true);
+        svc.tickUnguarded(k -> true);
+        assertFalse(svc.accountingLines().isEmpty(), "the tick emitted an accounting line");
+        WorldQueryService.Accounting a = svc.accountingLines().get(svc.accountingLines().size() - 1);
+        double otherMs = a.otherNs / 1_000_000.0;
+        assertTrue(otherMs < 0.5,
+                "other_ms is the un-attributed remainder and is near zero (the whole tick body is under the budget), got "
+                        + otherMs + " ms (avg " + (a.avgNs / 1e6) + " ms)");
+        assertTrue(svc.lastTickBodyMsForTest() <= 6.0,
+                "one tick body within one 2 ms budget plus fixed bookkeeping, got " + svc.lastTickBodyMsForTest() + " ms");
+    }
+
     // ── T5 (§12h.3, gated on the lead): partial answer at the handler deadline ─
 
     @Test

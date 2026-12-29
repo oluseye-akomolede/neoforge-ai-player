@@ -126,9 +126,12 @@ class WorldQueryRun9Test {
         assertTrue(h.built(), "the ring that settled inside the bound answers built (not pending)");
         assertFalse(h.pending(), "the shell that holds the block is not pending");
         assertNotNull(out.answer().targets().get(oak).nearest(), "the settled ring answers the planted oak");
-        // Shells 128/256/512 are still pending (never built), so the whole
-        // answer carries a pending shell too — that is not this ring's state.
-        assertTrue(out.answer().pendingAny(), "larger unbuilt shells stay pending in the answer");
+        // Run 13 §12h.1: the walk ends at the end of the innermost shell that
+        // holds a hit — shells 128/256/512 are neither walked nor reported
+        // pending.
+        assertFalse(out.answer().pendingAny(), "no later shell is reported pending after the hit shell");
+        assertEquals(1, out.answer().targets().get(oak).shells().size(),
+                "the answer's shell list ends at the hit shell (64 only)");
     }
 
     @Test

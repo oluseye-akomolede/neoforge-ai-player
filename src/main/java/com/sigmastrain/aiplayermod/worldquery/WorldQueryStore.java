@@ -718,6 +718,7 @@ public final class WorldQueryStore {
      * deflates and never iterates a map on the HTTP thread's behalf.
      */
     public void publish() {
+        publishDeferred = false;
         snapshot = new Snapshot(built.size(), queued.size(), builtBytes);
         // Rebuild the immutable coarse-mask snapshot off the same publish: the
         // map is fresh each time and immutable once built (immutable CoarseCube
@@ -913,6 +914,21 @@ public final class WorldQueryStore {
      * {@link ResumableBuilder} the cube is fed in slices; otherwise a cube
      * starts only when the whole budget is still ahead.
      */
+    /**
+     * Run 13 §12h.2: true when the last publish was deferred because the build
+     * slice's budget was spent (the service republishes it in its next tick's
+     * publish slice before any read of the store). {@link #publish()} clears it.
+     */
+    private volatile boolean publishDeferred;
+
+    /** Run 13 §12h.2: true when a publish was deferred and is owed (test seam). */
+    public boolean needsPublish() { return publishDeferred; }
+
+    /**
+     * Run 13 §12h.2: the end-of-build publish stays inside the build slice's
+     * measured buildNs; when the slice's budget is already spent the publish
+     * is deferred (marked dirty) instead of running past the deadline.
+     */
     public int tickBuildNanos(long budgetNs) {
         if (queued.isEmpty() && inProgressKey == null) return 0;
         long start = ticker.nanoTime();
@@ -922,7 +938,10 @@ public final class WorldQueryStore {
             long remaining = budgetNs - (ticker.nanoTime() - start);
             boolean done = buildAllowed() && continueInProgress(Math.max(0, remaining));
             if (done) builtNow++;
-            else { publish(); return builtNow; }
+            else {
+                if (ticker.nanoTime() - start >= budgetNs) publishDeferred = true; else publish();
+                return builtNow;
+            }
         }
         // 2. Priority keys first (run 8 §12d.1, task 8.4): a pending query's
         //    shell builds before the background queue. Snapshot the priority
@@ -990,7 +1009,16 @@ public final class WorldQueryStore {
                 }
             }
         }
-        publish();
+        boolean spent = ticker.nanoTime() - start >= budgetNs;
+        // §12h.2: a publish that would exceed the slice is deferred (the
+        // service republishes it in its next slice before any read of the
+        // store). A cube completed with nothing left to build publishes now so
+        // its answer is visible this tick.
+        if (spent && (builtNow == 0 || !queued.isEmpty() || inProgressKey != null)) {
+            publishDeferred = true;
+        } else {
+            publish();
+        }
         return builtNow;
     }
 
