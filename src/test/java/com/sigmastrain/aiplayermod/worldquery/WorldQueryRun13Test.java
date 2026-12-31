@@ -11,6 +11,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -643,6 +644,183 @@ class WorldQueryRun13Test {
         overrun.set(false);
         svc.tickUnguarded(k -> true);
         assertTrue(store.queueDepth() >= 1, "the next tick applied the walk's request to the store");
+    }
+
+    // ── Run 13d (lead send-back 12-31 04:26Z): finding A — a small radius ──
+    // walks the ladder from the innermost shell, so a near hit answers at the
+    // 32 shell instead of stalling on its own big first shell ───────────────
+
+    @Test
+    void a_radius_below_512_walks_the_ladder_from_the_innermost_shell() {
+        // Send-back A: a supplied radius below 512 started its walk on the
+        // radius itself (64 -> 64, 128, ...), so an off-spawn R64/R128/R256
+        // walk spent its whole 400 ms bound on a ring of 24/72/66 cubes that
+        // never built, while R512 (starting at 32, 6 cubes) answered. Every
+        // radius below 512 walks the ladder from 32, as 512+ already does.
+        assertArrayEquals(new int[]{32, 64}, ShellGeometry.shellSequence(64));
+        assertArrayEquals(new int[]{32, 64, 128}, ShellGeometry.shellSequence(128));
+        assertArrayEquals(new int[]{32, 64, 128, 256}, ShellGeometry.shellSequence(256));
+        // Below the ladder's first value the supplied radius stays first.
+        assertArrayEquals(new int[]{16, 32, 64, 128, 256, 512}, ShellGeometry.shellSequence(16));
+        // A radius off the ladder walks the ladder up to it, then its own value.
+        assertArrayEquals(new int[]{32, 64, 100}, ShellGeometry.shellSequence(100));
+    }
+
+    /** The lead's run-13c pair: R512 finds dirt at the origin, so R64 must too. */
+    @Test
+    void a_radius_64_walk_answers_a_near_dirt_hit_the_way_the_512_walk_does() {
+        String DIRT = "minecraft:dirt";
+        for (int radius : new int[]{64, 128, 256}) {
+            WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+            world.put(0, 70, 0, DIRT);
+            WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+            // At the start of the walk only the 32 shell's cubes are queued and
+            // built (the ladder walks the store one shell at a time); any larger
+            // shell is never built inside the bound.
+            Map<WorldQueryStore.Key, String[]> r32 = new LinkedHashMap<>();
+            for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 32, 0)) {
+                r32.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{DIRT});
+            }
+            store.applyQueueRequests(r32);
+            advanceBuild(store);
+            com.sigmastrain.aiplayermod.worldquery.CoarseQuery.FineMatch fine =
+                    (x, y, z, t) -> DIRT.equals(world.fineAt(x, y, z));
+            CoarseQuery.Answer a = CoarseQuery.run(0, 0, radius, new String[]{DIRT},
+                    (cx, cy, cz, t) -> store.cube(cx, cy, cz, t), fine, store::pending, 0L, null, null);
+            CoarseQuery.TargetResult tr = a.targets().get(DIRT);
+            assertNotNull(tr, "radius " + radius + ": the target is in the answer");
+            assertNotNull(tr.nearest(), "radius " + radius + ": dirt at the origin is found from the 32 shell (the"
+                    + " R512 walk finds it); shells=" + tr.shells());
+            assertEquals(0.0, tr.nearest().dist(), 0.01, "radius " + radius + ": the hit distance is 0.0");
+            assertEquals(32, tr.shells().get(0).radius(), "radius " + radius + ": the first shell walked is 32");
+            assertEquals(1, tr.shells().size(), "radius " + radius + ": the walk ends at its innermost hit shell");
+            assertFalse(a.partial(), "radius " + radius + ": every target has a hit - complete, no partial");
+        }
+    }
+
+    @Test
+    void a_radius_64_walk_finds_dirt_stalled_on_a_pending_ring_only_through_its_published_partial() throws Exception {
+        // Spawn R256 at 04737ba: the 256 shell (78 cubes) stayed pending for the
+        // whole bound, yet nearest was [0, 0, None, None] — two targets found,
+        // two missed. The spawn R64 all-hit (built ring) answered 0.0 for every
+        // target; the per-position case is the same walk through a pending ring.
+        // Fixture: stone and dirt at the origin, inside the 32 shell; the 32
+        // ring is built, the 64 ring is pending forever (never built). Radius
+        // 64 -> the ladder is 32, 64: the 32 shell answers both targets at 0.0
+        // and the walk ends there without waiting on the 64 ring.
+        String DIRT = "minecraft:dirt";
+        for (int[] pair : new int[][]{{0, 0}, {-48, -300}}) {
+            WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+            world.put(pair[0], 70, pair[1], STONE);
+            world.put(pair[0] + 1, 70, pair[1], DIRT);
+            WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+            Map<WorldQueryStore.Key, String[]> r32 = new LinkedHashMap<>();
+            for (int[] c : ShellGeometry.ringCubeCoords(pair[0], pair[1], 32, 0)) {
+                r32.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{STONE, DIRT});
+            }
+            store.applyQueueRequests(r32);
+            advanceBuild(store);
+            String[] walkTargets = {STONE, DIRT};
+            CoarseQuery.FineMatch fine = (x, y, z, t) -> walkTargets[t].equals(world.fineAt(x, y, z));
+            CoarseQuery.Answer a = CoarseQuery.run(pair[0], pair[1], 64, walkTargets,
+                    (cx, cy, cz, t) -> store.cube(cx, cy, cz, t), fine, store::pending, 0L, null, null);
+            for (String t : new String[]{STONE, DIRT}) {
+                CoarseQuery.TargetResult tr = a.targets().get(t);
+                assertNotNull(tr.nearest(), "at " + pair[0] + "," + pair[1] + " target " + t
+                        + " at the origin is found; shells=" + tr.shells());
+                assertTrue(tr.nearest().dist() <= 1.5, t + " is at most ~1 block away, got " + tr.nearest().dist());
+            }
+            assertEquals(32, a.targets().get(STONE).shells().get(0).radius(),
+                    "the first shell of a radius-64 walk is 32");
+        }
+    }
+
+    // ── Run 13d: finding B — a stalled walk publishes its partial by its ────
+    // bound instead of leaving the handler deadline to answer 503 ───────────
+
+    @Test
+    void a_walk_that_stalls_on_a_pending_ring_publishes_its_partial_by_its_bound() throws Exception {
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(0, 70, 0, STONE);
+        WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+        // Only the 32 ring is built (stone at the origin; the diamond target
+        // is absent there). The walk answers the 32 shell, escalates to 64
+        // and stalls inside the 64 ring, which is never built (no tick
+        // drives it: the walk's own requests stay queued until its bound).
+        // At 04737ba only a completed shell published, so when the walk
+        // stalled in a pending ring the handler deadline found no partial
+        // answer and answered 503. The walk now publishes its best answer
+        // (the stone hit in the built 32 shell, partial, 64 pending) before
+        // it ends at its bound.
+        String DIAMOND = "minecraft:diamond_block";
+        String[] targets = {STONE, DIAMOND};
+        Map<WorldQueryStore.Key, String[]> r32 = new LinkedHashMap<>();
+        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 32, 0)) {
+            r32.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), targets);
+        }
+        store.applyQueueRequests(r32);
+        advanceBuild(store);
+        svc.putStoreForTest(SW, store);
+        CoarseQuery.FineMatch fine = (x, y, z, t) -> targets[t].equals(world.fineAt(x, y, z));
+        long boundMs = 300L;
+        long startedNs = System.nanoTime();
+        QueryEngine.Walk walk = svc.startStoreOffThread(store, fine, 0, 0, 64, targets, boundMs, null, startedNs);
+        long boundAt = startedNs + boundMs * 1_000_000L;
+        // The bound arrives: the walk publishes its best answer BEFORE it ends.
+        CoarseQuery.Answer atBound = null;
+        while (System.nanoTime() < boundAt + 80_000_000L) {
+            CoarseQuery.Answer p = walk.partialAnswer();
+            if (p != null) {
+                CoarseQuery.TargetResult tr = p.targets().get(STONE);
+                if (tr != null && tr.nearest() != null && !tr.shells().isEmpty()
+                        && tr.shells().get(0).built()) {
+                    atBound = p;
+                    break;
+                }
+            }
+            Thread.sleep(2);
+        }
+        QueryEngine.Outcome out = walk.future().get(5, java.util.concurrent.TimeUnit.SECONDS);
+        assertNotNull(out, "the walk ended at its bound");
+        assertNotNull(atBound, "the walk published its partial answer (the stone hit in the built 32 shell) by its"
+                + " bound; last published=" + walk.lastPublishedForTest());
+        CoarseQuery.TargetResult stone = atBound.targets().get(STONE);
+        assertNotNull(stone.nearest(), "the published partial carries the confirmed stone hit");
+        assertTrue(atBound.partial(), "the published partial is marked partial: a shell to the radius is unfinished");
+        assertNotNull(atBound.targets().get(DIAMOND), "the published partial lists every target");
+        boolean pending64 = false;
+        for (CoarseQuery.ShellHit h : atBound.targets().get(DIAMOND).shells()) {
+            if (h.radius() == 64 && h.pending() && !h.built()) pending64 = true;
+        }
+        assertTrue(pending64, "the unfinished 64 shell is listed pending: "
+                + atBound.targets().get(DIAMOND).shells());
+        String json = jsonOf(atBound);
+        assertTrue(json.contains("\"partial\":true"), "the published partial body carries partial:true: " + json);
+        // and the Outcome itself is the walk's own bounded partial answer.
+        assertTrue(out.answer().partial(), "the bound Outcome is partial too");
+        CoarseQuery.TargetResult finalStone = out.answer().targets().get(STONE);
+        assertNotNull(finalStone.nearest(), "the Outcome keeps the stone hit");
+    }
+
+    @Test
+    void a_walk_that_never_completes_a_shell_publishes_nothing_and_503_stays() {
+        // The handler-deadline case: the 64 ring is pending (never built) and
+        // that is the first shell of the ladder (R512-style: the walk's first
+        // shell is 32, so a pending ring is the 32 ring). No shell record
+        // exists -> the walk has made no progress -> it publishes nothing and
+        // the handler deadline still answers 503 (the existing T5 case).
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+        java.util.concurrent.atomic.AtomicReference<CoarseQuery.Answer> published =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        CoarseQuery.Answer a = CoarseQuery.run(0, 0, 64, new String[]{STONE},
+                (cx, cy, cz, t) -> store.cube(cx, cy, cz, t), (x, y, z, t) -> false, store::pending,
+                400L, () -> 1_000_000_000L, null, CoarseQuery.Options.at(0L, null, published::set), null);
+        assertNotNull(a, "the walk answers");
+        assertNull(published.get(), "nothing walked (no built shell, no hit): nothing to publish, 503 stays");
+        assertTrue(a.partial(), "the cut-off Outcome is partial");
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────
