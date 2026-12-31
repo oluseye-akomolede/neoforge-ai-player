@@ -644,9 +644,14 @@ it no area to scope.
 The world-state summary given to the planner MUST therefore carry a summary of
 the terrain immediately around the bot — not the bot's position alone — so that a
 reading of "the area around me" has something to refer to. The summary MUST be
-drawn from a BOUNDED read already available to the agent, taken at a small fixed
-radius and under a bounded wait, and MUST be a summary (what kinds of block, in
-what quantity) rather than a dump of individual positions.
+drawn from a BOUNDED read already available to the agent, taken under a bounded
+wait, and MUST be a summary (what kinds of block, in what quantity) rather than a
+dump of individual positions. For bot sight (the `Bot Sight` requirement,
+bot-behaviors; the `The planner's world state carries bot sight` requirement
+below) the read is the structured `POST /api/sight` answer: the usual radius is
+64 or 128 blocks (accepted range 1..128), and the summary carries, per kind, its
+rough count and its one nearest position (distance and coordinates) — never a
+list of block positions.
 
 This summary MUST be present in every planning call, whether or not the order
 names a place, so that its presence does not depend on the order's wording. The
@@ -659,8 +664,10 @@ the summary was unavailable.
 #### Scenario: The plan call is given a local terrain summary
 - GIVEN a planning call for any order
 - WHEN the world-state summary is assembled
-- THEN it includes a summary of the blocks around the bot at a small fixed radius
-- AND the summary reports kinds and quantities, not individual block positions
+- THEN it includes a summary of the blocks around the bot drawn from the bot
+  sight read
+- AND the summary reports kinds and quantities, and one nearest position per
+  kind (the bot sight line), not a dump of individual block positions
 
 #### Scenario: A place-bounded order no longer rests on position alone
 - GIVEN an order whose subject is determinate, bounded by a place the bot cannot
@@ -984,7 +991,9 @@ summary reached the planner.
 
 The line MUST report the summary as given to the planner (or that it was
 unavailable), MUST be at information level, MUST NOT include individual block
-positions from the read, and MUST NOT change the summary's content. It is a record,
+positions from the read other than the bot sight line's one nearest position per
+kind (`The planner's world state carries bot sight` requirement below), and MUST
+NOT change the summary's content. It is a record,
 not a second consumer: it MUST NOT alter the plan, and its failure MUST NOT fail the
 plan.
 

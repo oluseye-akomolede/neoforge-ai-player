@@ -102,8 +102,9 @@ the structured `POST /api/sight` answer: up to **8 kinds**, each
 `kind xcount @ (x, y, z) d=Nm` (nearest position and distance, rough
 count), capped at **600 bytes**. The read is unconditional (not keyed on the
 order text), degrades to an `unavailable` line on failure as today, and
-never blocks or fails a plan. The 64/128 radius is the route's default
-(64).
+never blocks or fails a plan. The route's radius is 64 or 128 by usual
+value; the accepted range is 1..128 (clamped above 128), stated in the
+`api-http` Bot Sight Route requirement.
 
 ### 4. Spec deltas
 
@@ -118,11 +119,14 @@ never blocks or fails a plan. The 64/128 radius is the route's default
   state now carries the sight view (per-kind nearest position and distance,
   rough count) instead of the small sampled `near_blocks` line, and the
   "summary rather than a dump of individual positions" clause is amended to
-  "per-kind nearest position, not a per-block dump". It is an ADDED
-  requirement rather than a MODIFIED one because the enclosing requirement
-  (`Clarify or Refuse Instead of Inventing`) is ~500 lines and a MODIFIED
-  delta must restate it whole; the new requirement names the exact clause it
-  supersedes.
+  "per-kind nearest position, not a per-block dump". **MODIFIED** (restated
+  whole) `Clarify or Refuse Instead of Inventing`, whose terrain-summary
+  clause and "plan call is given a local terrain summary" scenario are the
+  clauses amended, and `Plan-Aware Planning Entry Points`, whose "terrain
+  summary is logged once per plan call" clause excluded individual
+  positions; both restatements change only the wordings the sight line
+  requires, so the live spec does not keep a contradicting "not individual
+  block positions" scenario.
 
 ## Out of scope
 

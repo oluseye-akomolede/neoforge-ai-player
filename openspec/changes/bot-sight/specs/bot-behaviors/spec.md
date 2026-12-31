@@ -21,8 +21,10 @@ the cube's targets include those kinds; the per-target masks and the existing
 `world_query` answer are unchanged.
 
 **The sight walk.** A sight call names an origin, a dimension, and a radius
-(the usual values are **64** and **128**; a radius above 128 is clamped to
-128 with `radius_clamped: true`; below 1 or a missing radius is rejected). It
+(the accepted range is **1..128**, stated once in the `api-http` Bot Sight
+Route requirement; 64 and 128 are the usual values; a radius above 128 is
+clamped to 128 with `radius_clamped: true`; below 1 or a missing radius is
+rejected). It
 walks **shells outward** from the origin up to the radius over
 the presence masks — the same nested-ring ladder that `world_query` uses,
 starting at 32 — in **nearest-first** (lower-bound distance) order. For each
@@ -95,11 +97,19 @@ the sampled `near_blocks(r=8)` line in the planner's world state.
 - THEN the answer is a 200 with `partial: true` and each `count` is a lower
   bound; a walk that made no progress answers 503
 
-#### Scenario: Radius bounds and bad input
-- WHEN a sight call names radius 128, or 100, or 512, or 0, or a malformed
+#### Scenario: A valid radius is walked to its value
+- WHEN a sight call names radius 128, or 100
+- THEN 128 is walked in full (shells 32, 64, 128), and 100 is walked to 100
+  (shells 32, 64, 100) with `radius_clamped` not set
+
+#### Scenario: A radius above 128 is clamped
+- WHEN a sight call names radius 512
+- THEN it is clamped to 128 (`radius_clamped: true`) and walked to 128
+
+#### Scenario: A bad radius or origin is rejected
+- WHEN a sight call names radius 0, or a missing radius, or a malformed
   origin
-- THEN 128 is walked in full, 100 is walked to 100, 512 is clamped to 128 with
-  `radius_clamped: true`, and 0 or a malformed origin is rejected with 400
+- THEN the request is rejected with 400 and no walk is issued
 
 #### Scenario: The planner sees the sight each turn
 - GIVEN a planning call for any order

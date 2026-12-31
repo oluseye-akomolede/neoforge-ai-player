@@ -14,13 +14,14 @@ view instead.
 
 The world-state summary given to the planner SHALL therefore carry **bot
 sight** — the structured sight answer described by the `Bot Sight`
-requirement (bot-behaviors): per block kind around the bot out to 64/128
-blocks, its **nearest position and distance** and a **rough count**, up to
-**8 kinds**, each shown as `kind xcount @ (x, y, z) d=Nm`, capped at **600
-bytes**. This sight line replaces the sampled `near_blocks(r=8)=...` line in
-the planner's world state (built from `api.blocks`); the sight line is built
-from the structured `POST /api/sight` answer and MUST NOT be derived from
-`api.blocks`.
+requirement (bot-behaviors): per block kind around the bot out to the sight
+radius (64/128 blocks; the accepted range is 1..128, stated in the
+`api-http` Bot Sight Route requirement), its **nearest position and
+distance** and a **rough count**, up to **8 kinds**, each shown as
+`kind xcount @ (x, y, z) d=Nm`, capped at **600 bytes**. This sight line
+replaces the sampled `near_blocks(r=8)=...` line in the planner's world
+state (built from `api.blocks`); the sight line is built from the structured
+`POST /api/sight` answer and MUST NOT be derived from `api.blocks`.
 
 The sight summary is a structured per-kind digest, not a per-block dump: one
 nearest position per kind is given, never a list of block positions. For
@@ -29,6 +30,15 @@ rather than a dump of individual positions" and the terrain-summary log
 rule's "MUST NOT include individual block positions" are amended so that the
 per-kind nearest position **is** included (one position per kind), as the
 owner's sight asks.
+
+The amended clauses are restated in place in this change as `MODIFIED`
+requirements of the two base requirements they live in — `Clarify or Refuse
+Instead of Inventing` (its "world state carries a local terrain summary"
+clause and the "plan call is given a local terrain summary" scenario) and
+`Plan-Aware Planning Entry Points` (its "terrain summary is logged once per
+plan call" clause) — so the live spec no longer states "not individual block
+positions" beside this requirement. The rest of those requirements is
+unchanged.
 
 Everything else in the terrain-summary clause is unchanged: the sight line is
 present in every planning call, whether or not the order names a place; the

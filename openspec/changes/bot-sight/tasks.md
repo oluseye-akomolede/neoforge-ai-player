@@ -18,7 +18,7 @@ fix". No code in this change until the lead's code GO.
 
 - [ ] 2.1 Mod: `CoarseCube` — add the `presence` 512-bit mask and the `kindCount` map in the existing `feedSection` palette loop; existing per-target masks unchanged; tests for presence + tally
 - [ ] 2.2 Mod: `SightQuery` — nearest-first shell walk (32 → 64 → 128, radius as a ceiling; ≤ 128 clamped) on presence masks; bounded fine read per occupied cell to confirm kinds; first confirmed position per kind is `nearest`; rough count = sum of `kindCount` over fully-read walked cubes; top N nearest-first; same partial-publish and handler-await rules as world query
-- [ ] 2.3 Mod: `POST /api/sight` handler + `SightJson` compact answer (≤ 16,384 B); 400 bad input; 200 partial before walk expiry; 503 only the world-query rule
+- [ ] 2.3 Mod: `POST /api/sight` handler + `SightJson` compact answer (≤ 8,192 B); 400 bad input; 200 partial before walk expiry; 503 only the world-query rule
 - [ ] 2.4 Agent: `api.sight` client; world-state `sight r=…` line in place of `near_blocks(r=8)`; kind budget (8 kinds, short entries); fallback to the `near_blocks` line when sight is unavailable
 - [ ] 2.5 Tests: failing-first — presence/tally build; sight finds grass/dirt/log nearest + count at 64/128; radius 64 → [32, 64] ceiling; `top` truncation; `partial` is explicit and a partial count is a lower bound; unloaded column never "absent"; no occupied cell confirmed → kind not listed; 400s; fallback line
 - [ ] 2.6 Measure on test: sight latency and answer bytes at radius 64/128; per-tick build/tick cost stays under the shared 2 ms budget; the island question answerable in the line

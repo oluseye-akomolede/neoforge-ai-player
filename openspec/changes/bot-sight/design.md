@@ -76,10 +76,11 @@ off the server thread, inside the shared 2 ms/tick budget).
 same partial-answer rule):
 
 1. **Shells**: the sight radius is a **ceiling**, same rule as world query
-   (run 13d): shells 32 → 64 → 128, ending at its radius (64 → [32, 64],
-   128 → [32, 64, 128]; a sight radius below 32 for tests only). A new shell
-   is only entered while the kinds found so far are fewer than its target
-   count, so a small radius stops early.
+   (run 13d): the shells are the ladder from 32 up to the radius (64 → [32,
+   64], 128 → [32, 64, 128], 100 → [32, 64, 100]; a sight radius below 32
+   for tests only). Every shell up to the radius is walked; there is no
+   early stop on the number of kinds found (the answer's `count` is over the
+   walked cubes).
 2. **Candidates**: for each shell, cubes of that shell are walked
    nearest-first by the **presence** mask (lower-bound cell distance first,
    the same ordering rule as `CoarseQuery`). A cube that is pending (a column
@@ -135,7 +136,7 @@ Response 200 (compact):
  "partial": false,
  "radius_clamped": false,
  "ring.unloaded": 0,
- "ms": 4, "bytes": 312}
+ "ms": 4, "bytes": {"plain": 312, "mask": 0}}
 ```
 
 - `kinds` is at most 12 entries (and at most `top`), nearest first. A listed
@@ -213,10 +214,13 @@ dirt x980 @(1,69,-3) 3.6m; ... (+4 kinds, partial)
    (a 256 radius still walks 32/64/128). The lead row names 64/128; no 256.
 5. **The l3 "summary rather than a dump of positions" clause**: the sight
    line names one nearest position per kind, not a dump per block. The l3
-   spec delta (ADDED requirement) states it supersedes the old line for the
-   per-kind nearest only. If the reviewer wants a MODIFIED restatement of
-   the whole "Clarify or Refuse Instead of Inventing" requirement (≈500
-   lines), that is the alternative.
+   spec delta carries an ADDED requirement for the bot-sight line and a
+   MODIFIED restatement (whole) of `Clarify or Refuse Instead of Inventing`
+   and of `Plan-Aware Planning Entry Points` (the log clause), so the live
+   spec no longer states "not individual block positions" beside the sight
+   requirement. The restatements change only the terrain-summary clause,
+   its scenario, and the log clause's position wording; everything else is
+   the base text verbatim.
 
 ## 6. Out of scope
 

@@ -116,8 +116,9 @@ this origin out to a radius, with nearest position/distance and a rough count"
 `POST /api/world_query`.
 
 **Request.** JSON body: `origin` (`{x, y, z}` or `[x, y, z]`, required),
-`radius` (integer, **64 or 128**; a value above 128 is clamped to 128 with
-`radius_clamped: true`; below 1 or missing is rejected 400), optional
+`radius` (integer; the accepted range is **1..128** — 64 and 128 are the usual
+values; an integer above 128 is clamped to 128 with `radius_clamped: true`; a
+value below 1, a non-integer, or a missing radius is rejected 400), optional
 `dimension` (defaults to the origin's dimension; an unknown dimension is 400)
 and optional `top` (1..12; the answer never reports more than 12 kinds).
 A malformed JSON body or a missing/malformed origin is rejected with HTTP 400.
