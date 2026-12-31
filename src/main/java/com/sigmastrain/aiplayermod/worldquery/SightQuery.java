@@ -312,8 +312,11 @@ public final class SightQuery {
     }
 
     private static int cmpCell(int ax, int ay, int az, int bx, int by, int bz, int ox, int oy, int oz) {
-        long da = dist2(ax, ay, az, ox, oy, oz);
-        long db = dist2(bx, by, bz, ox, oy, oz);
+        // Lower-bound distance of the 8³ cell (origin clipped to the box),
+        // matching CoarseQuery.minCellD2: a min-corner distance orders the
+        // cell holding a farther block before the one holding the nearer.
+        long da = CoarseQuery.minCellD2(ax, az, ox, oz);
+        long db = CoarseQuery.minCellD2(bx, bz, ox, oz);
         if (da != db) return Long.compare(da, db);
         if (ay != by) return Integer.compare(ay, by);
         if (ax != bx) return Integer.compare(ax, bx);

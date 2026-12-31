@@ -111,6 +111,41 @@ class BotSightTest {
     }
 
     @Test
+    void sight_at_a_non_aligned_origin_orders_cells_by_lower_bound_distance() {
+        // Reviewer probe: origin (5, 65, 5); oak_log at (4,65,5) d=1 (dist2 1)
+        // and (9,65,5) d=4 (dist2 16). The two blocks sit in different 8³
+        // cells: (0,64,0) with its min corner 5 blocks from the origin, and
+        // (8,64,0) whose min corner is 3 away but whose lower bound (origin
+        // clipped to the box) is 4 vs 5. A min-corner order reads the farther
+        // cell first and reports (9,65,5) d=4; the lower-bound order reports
+        // (4,65,5) d=1.
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(4, 65, 5, OAK);
+        world.put(9, 65, 5, OAK);
+        WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+        Map<WorldQueryStore.Key, String[]> q = new LinkedHashMap<>();
+        for (int s : SightQuery.shells(64)) {
+            for (int[] c : ShellGeometry.ringCubeCoords(0, 0, s, 0)) {
+                q.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{STONE});
+            }
+        }
+        for (int[] c : ShellGeometry.ringCubeCoords(5, 5, 32, 0)) {
+            q.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{STONE});
+        }
+        store.applyQueueRequests(q);
+        buildAll(store);
+
+        SightQuery.Answer a = SightQuery.run(store, world::fineAt, 5, 65, 5, 64, 8);
+        SightQuery.Kind oak = byKind(a).get(OAK);
+        assertNotNull(oak, "oak_log is listed");
+        assertEquals(1.0, oak.nearestDist(), 0.01, "nearest is (4,65,5) at d=1 (not (9,65,5) d=4)");
+        assertEquals(4, oak.x());
+        assertEquals(65, oak.y());
+        assertEquals(5, oak.z());
+        assertEquals(2, oak.count(), "both oak logs counted");
+    }
+
+    @Test
     void sight_walks_the_ladder_from_32_to_the_radius() {
         // Radius 64 walks shells 32 then 64; radius 128 walks 32, 64, 128.
         assertArrayEquals(new int[]{32, 64}, SightQuery.shells(64), "radius 64 -> [32, 64]");
