@@ -136,7 +136,7 @@ Response 200 (compact):
  "partial": false,
  "radius_clamped": false,
  "ring.unloaded": 0,
- "ms": 4, "bytes": {"plain": 312, "mask": 0}}
+ "ms": 4, "bytes": {"plain": 312}}
 ```
 
 - `kinds` is at most 12 entries (and at most `top`), nearest first. A listed
@@ -147,7 +147,9 @@ Response 200 (compact):
   is then a lower bound); omitted/false for a complete answer.
 - `ring.unloaded`: the count of walked-extent cubes in unloaded chunks.
 - `ms` and `bytes`: the walk's own timing/bytes accounting, in the same
-  shape as the `world_query` answer.
+  shape as the `world_query` answer — `WORLD_QUERY` writes `bytes` as an
+  object, `{"plain": plainBytes}` (no other member today), so the example
+  above shows that object shape.
 - Body cap **8,192 B** (a `top`-bounded list is far under it).
 - 400 for malformed input (malformed JSON, missing or non-numeric origin,
   radius < 1, unknown dimension, `top` < 1).
@@ -216,11 +218,12 @@ dirt x980 @(1,69,-3) 3.6m; ... (+4 kinds, partial)
    line names one nearest position per kind, not a dump per block. The l3
    spec delta carries an ADDED requirement for the bot-sight line and a
    MODIFIED restatement (whole) of `Clarify or Refuse Instead of Inventing`
-   and of `Plan-Aware Planning Entry Points` (the log clause), so the live
+   (the requirement that owns the terrain-summary clause, its scenario, and
+   the "terrain summary is logged once per plan call" clause), so the live
    spec no longer states "not individual block positions" beside the sight
-   requirement. The restatements change only the terrain-summary clause,
-   its scenario, and the log clause's position wording; everything else is
-   the base text verbatim.
+   requirement. The restatement changes only the terrain-summary clause, its
+   scenario, and the log clause's position wording; everything else is the
+   base text verbatim.
 
 ## 6. Out of scope
 

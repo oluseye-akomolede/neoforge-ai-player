@@ -120,12 +120,11 @@ value; the accepted range is 1..128 (clamped above 128), stated in the
   rough count) instead of the small sampled `near_blocks` line, and the
   "summary rather than a dump of individual positions" clause is amended to
   "per-kind nearest position, not a per-block dump". **MODIFIED** (restated
-  whole) `Clarify or Refuse Instead of Inventing`, whose terrain-summary
-  clause and "plan call is given a local terrain summary" scenario are the
-  clauses amended, and `Plan-Aware Planning Entry Points`, whose "terrain
-  summary is logged once per plan call" clause excluded individual
-  positions; both restatements change only the wordings the sight line
-  requires, so the live spec does not keep a contradicting "not individual
+  whole, in the delta) `Clarify or Refuse Instead of Inventing`, the owner
+  of the terrain-summary clause, its "plan call is given a local terrain
+  summary" scenario and the "terrain summary is logged once per plan call"
+  clause; only those three wordings change, the rest is the base text
+  verbatim, so the live spec does not keep a contradicting "not individual
   block positions" scenario.
 
 ## Out of scope
