@@ -227,6 +227,7 @@ public class HttpApiServer {
         registerBounded(server, "/skills/resolve", this::handleSkillResolve);
         registerBounded(server, "/api/world_query", this::handleWorldQuery);
         registerBounded(server, "/api/world_query/index", this::handleWorldQueryIndex);
+        registerBounded(server, "/api/sight", this::handleSight);
 
         for (ApiExtensions.Route r : ApiExtensions.routes()) {
             registerBounded(server, r.path(), r.handler());
@@ -2654,6 +2655,233 @@ public class HttpApiServer {
         }
         sendJson(exchange, 200, com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get()
                 .index(server));
+    }
+
+    // ── Bot sight: POST /api/sight (openspec/changes/bot-sight, api-http) ──
+
+    /**
+     * Bot sight route (openspec/changes/bot-sight, api-http "Bot Sight Route"):
+     * "what block kinds are around this origin out to a radius, with nearest
+     * position/distance and a rough count" from the world-query coarse map,
+     * under the same handler contract as {@code POST /api/world_query} (the
+     * same 400 ms walk bound, the 50 ms grace, fine reads in the shared
+     * per-tick budget, the walk off the server thread; no timeout is widened).
+     */
+    void handleSight(HttpExchange exchange) throws IOException {
+        if (!checkAuth(exchange)) return;
+        if (!"POST".equals(exchange.getRequestMethod())) {
+            sendJson(exchange, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        JsonObject body = readBodyStrict(exchange);
+        if (body == null) {
+            sendJson(exchange, 400, Map.of("error", "malformed JSON body"));
+            return;
+        }
+        // origin: {x,y,z} or [x,y,z], required.
+        int ox, oy, oz;
+        try {
+            int[] origin = sightOrigin(body);
+            if (origin == null) {
+                sendJson(exchange, 400, Map.of("error", "origin {x,y,z} or [x,y,z] is required"));
+                return;
+            }
+            ox = origin[0]; oy = origin[1]; oz = origin[2];
+        } catch (Exception e) {
+            sendJson(exchange, 400, Map.of("error", "origin coordinates must be three integers"));
+            return;
+        }
+        // radius: required integer >= 1; above 128 is clamped (reported).
+        if (!body.has("radius") || !body.get("radius").isJsonPrimitive()
+                || !body.getAsJsonPrimitive("radius").isNumber()) {
+            sendJson(exchange, 400, Map.of("error", "radius is required (an integer >= 1)"));
+            return;
+        }
+        int requestedRadius;
+        try {
+            double rv = body.get("radius").getAsDouble();
+            if (rv != Math.rint(rv)) {
+                sendJson(exchange, 400, Map.of("error", "radius must be an integer"));
+                return;
+            }
+            requestedRadius = (int) rv;
+        } catch (Exception e) {
+            sendJson(exchange, 400, Map.of("error", "radius must be an integer"));
+            return;
+        }
+        if (requestedRadius < 1) {
+            sendJson(exchange, 400, Map.of("error", "radius must be at least 1"));
+            return;
+        }
+        int top = com.sigmastrain.aiplayermod.worldquery.SightQuery.DEFAULT_TOP;
+        if (body.has("top")) {
+            try {
+                top = body.get("top").getAsInt();
+            } catch (Exception e) {
+                sendJson(exchange, 400, Map.of("error", "top must be an integer"));
+                return;
+            }
+            top = Math.max(1, Math.min(com.sigmastrain.aiplayermod.worldquery.SightQuery.MAX_TOP, top));
+        }
+        String dimension = worldQueryDimension(body);
+        dispatchSight(exchange, dimension, requestedRadius, top, ox, oy, oz);
+    }
+
+    /** Parse a sight origin from the body: {x,y,z} or [x,y,z]; null when absent/malformed. */
+    static int[] sightOrigin(JsonObject body) {
+        if (body == null || !body.has("origin")) return null;
+        var o = body.get("origin");
+        if (o.isJsonArray()) {
+            var a = o.getAsJsonArray();
+            if (a.size() != 3) return null;
+            for (var e : a) if (!e.isJsonPrimitive() || !e.getAsJsonPrimitive().isNumber()) return null;
+            return new int[]{a.get(0).getAsInt(), a.get(1).getAsInt(), a.get(2).getAsInt()};
+        }
+        if (o.isJsonObject()) {
+            var j = o.getAsJsonObject();
+            if (!j.has("x") || !j.has("y") || !j.has("z")) return null;
+            for (String k : new String[]{"x", "y", "z"}) {
+                var v = j.get(k);
+                if (!v.isJsonPrimitive() || !v.getAsJsonPrimitive().isNumber()) return null;
+            }
+            return new int[]{j.get("x").getAsInt(), j.get("y").getAsInt(), j.get("z").getAsInt()};
+        }
+        return null;
+    }
+
+    /** Strict body read: null on a malformed/empty body (the sight route 400s). */
+    private JsonObject readBodyStrict(HttpExchange exchange) {
+        try (InputStream is = exchange.getRequestBody()) {
+            String body = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            if (body.isBlank()) return null;
+            return JsonParser.parseString(body).getAsJsonObject();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    void dispatchSight(HttpExchange exchange, String dimension, int requestedRadius, int top,
+                       int ox, int oy, int oz) throws IOException {
+        var server = worldQueryServer();
+        if (server == null) {
+            sendJson(exchange, 503, Map.of("error", "Server not ready"));
+            return;
+        }
+        var location = net.minecraft.resources.ResourceLocation.tryParse(dimension);
+        if (location == null) {
+            sendJson(exchange, 400, Map.of("error", "Unknown dimension: " + dimension));
+            return;
+        }
+        var level = worldQueryLevel(server, location);
+        if (level == null) {
+            sendJson(exchange, 400, Map.of("error", "Unknown dimension: " + dimension));
+            return;
+        }
+        var issued = issueSight(server, level, requestedRadius, top, ox, oy, oz);
+        var walk = issued.walk();
+        if (walk == null) {
+            throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS, issued.inProgress() ? "in_progress" : "cut_off");
+        }
+        awaitAndAnswerSight(exchange, server, issued);
+    }
+
+    /** The issued sight walk (null walk = issue failed; inProgress carries the 503 reason). */
+    record IssuedSight(com.sigmastrain.aiplayermod.worldquery.SightQuery.SightWalk walk,
+                       com.sigmastrain.aiplayermod.worldquery.WorldQueryStore store,
+                       boolean inProgress) {}
+
+    /** Seam: the level-dependent store/kind-probe lookup of a sight walk. */
+    com.sigmastrain.aiplayermod.worldquery.SightQuery.KindProbe sightProbe(
+            net.minecraft.server.level.ServerLevel level) {
+        return com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get().sightProbeFor(level);
+    }
+
+    /** Seam: the store a sight walk reads for a level. */
+    com.sigmastrain.aiplayermod.worldquery.WorldQueryStore sightStore(
+            net.minecraft.server.level.ServerLevel level) {
+        return com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get().storeFor(level);
+    }
+
+    /** Issue the sight walk off the server thread (same hop as world_query). */
+    IssuedSight issueSight(net.minecraft.server.MinecraftServer server,
+                           net.minecraft.server.level.ServerLevel level,
+                           int requestedRadius, int top, int ox, int oy, int oz) {
+        final long startedNs = System.nanoTime();
+        var issued = new java.util.concurrent.CompletableFuture<IssuedSight>();
+        var hop = worldQueryServerExecutor(server);
+        if (hop == null) return new IssuedSight(null, null, false);
+        hop.execute(() -> {
+            try {
+                var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
+                var store = sightStore(level);
+                var probe = sightProbe(level);
+                var walk = svc.startSightOffThread(store, probe, ox, oy, oz, requestedRadius, top,
+                        WORLD_QUERY_CAP_MS, null, startedNs);
+                issued.complete(new IssuedSight(walk, store, false));
+            } catch (Exception e) {
+                issued.complete(new IssuedSight(null, null, false));
+            }
+        });
+        try {
+            long leftNs = startedNs + WORLD_QUERY_CAP_MS * 1_000_000L - System.nanoTime();
+            if (leftNs <= 0L) return new IssuedSight(null, null, false);
+            return issued.get(leftNs, java.util.concurrent.TimeUnit.NANOSECONDS);
+        } catch (Exception e) {
+            return new IssuedSight(null, null, false);
+        }
+    }
+
+    /** Await the issued sight walk under the cap + grace, publish partial, or 503. */
+    void awaitAndAnswerSight(HttpExchange exchange, net.minecraft.server.MinecraftServer server,
+                             IssuedSight issued) throws IOException {
+        var walk = issued.walk();
+        long deadlineNs = walk.startedNs()
+                + (WORLD_QUERY_CAP_MS + com.sigmastrain.aiplayermod.worldquery.WorldQueryService.WALK_OUTCOME_GRACE_MS)
+                * 1_000_000L;
+        long remainingNs = deadlineNs - System.nanoTime();
+        com.sigmastrain.aiplayermod.worldquery.SightQuery.Answer answer = null;
+        boolean noOutcome = false;
+        try {
+            var outcome = remainingNs > 0L
+                    ? walk.future().get(remainingNs, java.util.concurrent.TimeUnit.NANOSECONDS)
+                    : walk.future().getNow(null);
+            answer = outcome;
+            noOutcome = answer == null;
+        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException te) {
+            noOutcome = true;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            noOutcome = !walk.future().isDone();
+        }
+        if (answer == null) {
+            var partial = walk.partialAnswer();
+            boolean inProgress = walk.expire();
+            if (partial != null) {
+                writeSightAnswer(exchange, partial);
+                return;
+            }
+            throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS
+                    + com.sigmastrain.aiplayermod.worldquery.WorldQueryService.WALK_OUTCOME_GRACE_MS,
+                    inProgress ? "in_progress" : "cut_off");
+        }
+        writeSightAnswer(exchange, answer);
+    }
+
+    /** Write a sight answer as the 200 JSON body (at most 8,192 bytes). */
+    void writeSightAnswer(HttpExchange exchange,
+                          com.sigmastrain.aiplayermod.worldquery.SightQuery.Answer answer) throws IOException {
+        JsonObject out = com.sigmastrain.aiplayermod.worldquery.SightJson.answer(answer);
+        String compact = com.sigmastrain.aiplayermod.worldquery.WorldQueryJson.toCompactJson(out);
+        byte[] bytes = compact.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > com.sigmastrain.aiplayermod.worldquery.SightJson.MAX_BODY) {
+            sendJson(exchange, 413, Map.of("error", "sight answer exceeds the 8,192-byte response cap"));
+            return;
+        }
+        exchange.getResponseHeaders().set("Content-Type", "application/json");
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+        }
     }
 
     // ── Helpers ──

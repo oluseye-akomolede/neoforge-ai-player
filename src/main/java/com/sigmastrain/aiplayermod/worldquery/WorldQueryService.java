@@ -1887,6 +1887,35 @@ public final class WorldQueryService {
     }
 
     /**
+     * Bot sight: start a sight walk off the server thread on the shared
+     * fine-read queue (the same drain budget as the world-query walks).
+     * The caller awaits {@link SightQuery.SightWalk#future()} under its own
+     * timeout; the walk's bound is {@code boundMs} on the walk clock.
+     */
+    public SightQuery.SightWalk startSightOffThread(WorldQueryStore store, SightQuery.KindProbe probe,
+                                                    int originX, int originY, int originZ,
+                                                    int radius, int top, long boundMs,
+                                                    CoarseQuery.Ticker ticker, long startedNs) {
+        CoarseQuery.Ticker t = ticker != null ? ticker : walkClockForTest;
+        return SightQuery.start(store, fineQueue, probe, originX, originY, originZ,
+                radius, top, (int) (boundMs > 0 ? boundMs : ROUTE_BOUND_MS), t, startedNs);
+    }
+
+    /**
+     * The live kind probe for a level: the block's registry id at a position,
+     * null when the chunk is not loaded or the block is air (air/unloaded is
+     * never a kind).
+     */
+    public SightQuery.KindProbe sightProbeFor(ServerLevel level) {
+        return (x, y, z) -> {
+            if (!level.hasChunk(x >> 4, z >> 4)) return null;
+            BlockState st = level.getBlockState(new BlockPos(x, y, z));
+            if (st.isAir()) return null;
+            return BuiltInRegistries.BLOCK.getKey(st.getBlock()).toString();
+        };
+    }
+
+    /**
      * The direct behaviour path (task 6.2/6.3, design §12b): issue the query
      * and return immediately with a handle ({@link DirectQuery}); the caller
      * reads the answer on a later tick and uses its existing scan fallback
