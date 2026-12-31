@@ -262,6 +262,31 @@ walk produced no answer by that deadline.
   unbuilt; a 503 is returned only when no shell is built and no hit is
   confirmed
 
+#### Scenario: A walk that found hits answers 200 partial when the deadline passes with no Outcome (run 13d)
+
+- **GIVEN** a route walk that found a confirmed hit for a target (a completed
+  fine-checked hit, a saved-column hit, or a fine-check confirmed at the
+  walk's bound) and whose Outcome has not reached the handler by the
+  handler deadline (its worker is still inside a pending shell)
+- **WHEN** the handler deadline passes with no Outcome
+- **THEN** the handler answers 200 with the walk's best answer so far (its
+  hits, its built shell records, every shell it did not finish listed
+  pending), marked `"partial": true` — never 503
+- **AND** the same holds when the walk has built a shell (a built shell
+  record the store published) but has not yet confirmed a hit
+
+#### Scenario: A partial answer is published through the bound, not only at shell boundaries (run 13d)
+
+- **GIVEN** a bounded walk whose last progress (a fine-checked hit or a
+  built shell record) was made at least 100 ms before its bound, and which
+  is then waiting inside a pending ring until the bound
+- **WHEN** the walk's bound arrives and the walk ends
+- **THEN** the walk has published a partial answer before it ends: one that
+  carries its hits and built shell records, lists every shell it did not
+  finish pending, and carries `"partial": true`
+- **AND** a walk that has made no progress at all (no shell built, no hit
+  confirmed) publishes nothing, so the handler deadline still answers 503
+
 #### Scenario: Every walk is accounted once
 
 - **GIVEN** a walk whose worker completes with an Outcome, whether the

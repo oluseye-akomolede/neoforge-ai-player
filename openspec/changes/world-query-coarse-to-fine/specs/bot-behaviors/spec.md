@@ -1155,3 +1155,50 @@ Lead decisions 2026-12-29 12:33Z (run-13c trace, `docs/world-query-run13c-trace-
 - **THEN** the handler answers 200 with the walk's published answer (the
   hit, the built shells before it), never 503; 503 is returned only when no
   shell is built and no hit is confirmed
+
+### Requirement: A Small Radius Walks the Ladder From the Innermost Shell (run 13d)
+
+Lead send-back 2026-12-31 04:26Z (run-13c measurement, finding A).
+
+- **Every radius below the top of the ladder starts at the innermost shell**:
+  the shell sequence of a supplied radius below 512 SHALL be the ladder from
+  32 up to and including the supplied radius — 64 → 32, 64; 128 → 32, 64,
+  128; 256 → 32, 64, 128, 256 — exactly as a radius of 512 or more already
+  walks 32, 64, … up to its radius. Only a radius below the ladder's first
+  value keeps its own value as the first shell (16 → 16, 32, 64, …; 1 → 1,
+  32, …), and a radius off the ladder (100) walks the ladder up to it and
+  then its own value. The walk never starts on its biggest shell.
+- **The walk's best answer is published through its bound**: the walk
+  SHALL publish its best answer when it makes progress (a confirmed fine
+  hit, a saved-column hit, a built shell record) and again when its bound
+  arrives, before the walk ends. A walk through the ladder (an
+  innermost shell without a hit) that has confirmed a hit or read a built
+  shell record SHALL therefore have published a partial answer by its bound
+  even when it has spent the bound inside a pending ring, so the route
+  handler answers 200 partial at its deadline instead of 503. Only a walk
+  that has made no progress at all (no shell built, no hit confirmed)
+  leaves the handler deadline to answer 503.
+
+#### Scenario: A small radius walks the innermost shell first and finds a near hit there
+
+- **GIVEN** a world where a radius of 512 finds dirt at the query origin,
+  and the 32 shell (6 columns of cubes) is built while a larger shell (64,
+  128 or 256) cannot be built inside the walk's bound
+- **WHEN** a world_query asks for that target at radius 64, 128 or 256 from
+  the same origin
+- **THEN** the walk's first shell is 32, the dirt is found at distance 0.0
+  inside the walk's 400 ms bound (not at the bound), and the walk ends at
+  its innermost hit shell with `"partial"` absent
+- **AND** when dirt is only outside 32 (at 40 blocks) and the 64 shell is
+  built inside the bound, the 32 shell reports no hit and the 64 shell
+  finds it — the ladder escalated as before
+
+#### Scenario: A partial answer is published at the bound when the walk stalls inside a pending ring
+
+- **GIVEN** a bounded walk that confirmed a hit (or has a built shell
+  record) and is waiting inside a pending shell when its bound is reached
+- **WHEN** the walk ends at its bound with its Outcome not yet read by the
+  handler
+- **THEN** the walk has published a partial answer before ending (its hits,
+  its built shell records, every shell it did not finish pending, `"partial":
+  true`), and the handler deadline answers 200 from it, not 503
