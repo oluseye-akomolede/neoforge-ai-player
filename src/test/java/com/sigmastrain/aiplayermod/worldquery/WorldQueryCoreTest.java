@@ -60,7 +60,10 @@ public class WorldQueryCoreTest {
                     int chX = cube.cx() * 4 + colX, chZ = cube.cz() * 4 + colZ;
                     boolean loaded = !unloadedColumns.contains(columnKey(chX, chZ));
                     for (int sec = 0; sec < 4; sec++) {
-                        String[] palette = loaded ? targets : new String[0];
+                        // Production polls the whole section palette (every
+                        // non-air kind), not only the targets: bot sight's
+                        // presence mask and per-kind tally read that palette.
+                        String[] palette = loaded ? sectionPalette(blocks, wx0 + colX * 16, wy0 + sec * 16, wz0 + colZ * 16) : new String[0];
                         int[] index = loaded ? new int[4096] : null;
                         if (loaded) {
                             Arrays.fill(index, -1);
@@ -80,6 +83,18 @@ public class WorldQueryCoreTest {
                     }
                 }
             }
+        }
+
+        /** Every distinct non-air block kind in a 16³ section (production's section palette). */
+        private static String[] sectionPalette(Map<Long, String> blocks, int sx, int sy, int sz) {
+            java.util.LinkedHashSet<String> ps = new java.util.LinkedHashSet<>();
+            for (int lx = 0; lx < 16; lx++)
+                for (int lz = 0; lz < 16; lz++)
+                    for (int ly = 0; ly < 16; ly++) {
+                        String b = blocks.get(key(sx + lx, sy + ly, sz + lz));
+                        if (b != null) ps.add(b);
+                    }
+            return ps.toArray(new String[0]);
         }
 
         private static int sx0(CoarseCube c, int colX) { return c.cx() * 64 + colX * 16; }

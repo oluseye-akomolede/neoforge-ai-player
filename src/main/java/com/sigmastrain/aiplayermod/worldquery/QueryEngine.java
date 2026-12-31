@@ -325,6 +325,13 @@ public final class QueryEngine {
      */
     public static final class FineReadQueue {
         private final Queue<FineTask> tasks = new ConcurrentLinkedQueue<>();
+        /**
+         * Bot sight (openspec/changes/bot-sight): the kind fine reads share
+         * this queue's drain budget (one budget across every query and
+         * sight); each returns the block kind at its positions rather than
+         * per-target booleans.
+         */
+        private final Queue<SightQuery.KindFineTask> kindTasks = new ConcurrentLinkedQueue<>();
         private final AtomicLong drained = new AtomicLong();
         /**
          * Run 11 B2 (design §12f.2 / task 10.5): the batches cut by the
@@ -346,6 +353,18 @@ public final class QueryEngine {
             posted.incrementAndGet();
             maxPostedPositions.accumulateAndGet(t.xs.length, Math::max);
             tasks.add(t);
+        }
+
+        /** Bot sight: post a kind fine read on the same queue and budget. */
+        void post(SightQuery.KindFineTask t) {
+            posted.incrementAndGet();
+            maxPostedPositions.accumulateAndGet(t.positions(), Math::max);
+            kindTasks.add(t);
+        }
+
+        /** Bot sight: drop a kind task the sight walk gave up on at its bound (no-op once drained). */
+        void withdraw(SightQuery.KindFineTask t) {
+            kindTasks.remove(t);
         }
 
         /** Run 13d (send-back B): drop a task the walk gave up on at its bound (no-op once drained). */
@@ -372,7 +391,7 @@ public final class QueryEngine {
         public long drainCarry() { return carry.getAndSet(0L); }
 
         /** Number of tasks still queued (test seam). */
-        public int depth() { return tasks.size(); }
+        public int depth() { return tasks.size() + kindTasks.size(); }
 
         /**
          * Run 13 test seam: drop queued fine-read tasks. {@link WorldQueryService#clearForTest}
@@ -382,6 +401,7 @@ public final class QueryEngine {
          */
         public void clearForTest() {
             tasks.clear();
+            kindTasks.clear();
         }
 
         /**
@@ -395,25 +415,42 @@ public final class QueryEngine {
             long start = System.nanoTime();
             long deadline = budgetNs == Long.MAX_VALUE ? Long.MAX_VALUE : start + budgetNs;
             int n = 0;
-            FineTask t;
-            while ((t = tasks.poll()) != null) {
-                t.drained = true;
-                // Run the task's batch until the per-tick deadline. A task cut
-                // off mid-batch (run 8 §12d.2) is re-queued at the tail, so the
-                // next tick resumes it at its cursor after any queued tasks and
-                // no walk starves: reads per tick are bounded by time, not a count.
-                boolean done = t.runBatch(deadline);
-                if (!done) {
-                    // Run 11 B2 (task 10.5): the budget cut this batch off
-                    // mid-batch — the remainder carries to the next tick from
-                    // the position reached, counted once per cut (not per cell).
-                    carry.incrementAndGet();
-                    tasks.add(t);
-                    break;
+            // Bot sight: kind fine reads share this same drain loop and
+            // deadline; alternate with the world-query tasks so neither kind
+            // starves the other under one budget.
+            while (true) {
+                FineTask t = tasks.poll();
+                if (t != null) {
+                    t.drained = true;
+                    // Run the task's batch until the per-tick deadline. A task cut
+                    // off mid-batch (run 8 §12d.2) is re-queued at the tail, so the
+                    // next tick resumes it at its cursor after any queued tasks and
+                    // no walk starves: reads per tick are bounded by time, not a count.
+                    boolean done = t.runBatch(deadline);
+                    if (!done) {
+                        // Run 11 B2 (task 10.5): the budget cut this batch off
+                        // mid-batch — the remainder carries to the next tick from
+                        // the position reached, counted once per cut (not per cell).
+                        carry.incrementAndGet();
+                        tasks.add(t);
+                        break;
+                    }
+                    drained.incrementAndGet();
+                    n++;
+                    if (budgetNs != Long.MAX_VALUE && System.nanoTime() >= deadline) break;
                 }
-                drained.incrementAndGet();
-                n++;
-                if (budgetNs != Long.MAX_VALUE && System.nanoTime() >= deadline) break;
+                SightQuery.KindFineTask k = kindTasks.poll();
+                if (k != null) {
+                    boolean done = k.runBatch(deadline);
+                    if (!done) {
+                        carry.incrementAndGet();
+                        kindTasks.add(k);
+                        break;
+                    }
+                    n++;
+                    if (budgetNs != Long.MAX_VALUE && System.nanoTime() >= deadline) break;
+                }
+                if (t == null && k == null) break;
             }
             return n;
         }

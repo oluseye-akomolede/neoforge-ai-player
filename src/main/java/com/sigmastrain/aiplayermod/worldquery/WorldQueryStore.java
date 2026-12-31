@@ -504,6 +504,23 @@ public final class WorldQueryStore {
             return m != null ? m.targets() : null;
         }
 
+        /** The snapshot's dimension key. */
+        public String dimension() { return dimension; }
+
+        /**
+         * Bot sight (openspec/changes/bot-sight): the cube at {@code (cx, cy,
+         * cz)} when the snapshot has a built, non-pending cube there — any
+         * targets — because the presence layer and per-kind tally are filled
+         * for every cube's palette walk regardless of its targets. Null when
+         * the cube is not built, is pending, or its columns are unknown: the
+         * sight walk then treats the cube as unknown, never as absence.
+         */
+        public CoarseCube anyCube(int cx, int cy, int cz) {
+            Mask m = masks.get(Key.of(dimension, cx, cy, cz));
+            if (m == null || m.pending() || m.cube() == null) return null;
+            return m.cube();
+        }
+
         /**
          * The cube at {@code (cx, cy, cz)} when the snapshot has one answerable
          * for {@code targets}; null otherwise (not built, dirty, unknown

@@ -33,6 +33,21 @@ public final class CoarseCube {
     private final long[] masks; // per target id, ordered, 8 longs each
     private final int cx, cy, cz;
 
+    /**
+     * Bot sight (openspec/changes/bot-sight): the 512-bit {@code any} layer —
+     * a bit set for every 8³ cell that holds at least one non-air block,
+     * filled from the same palette walk as the per-target masks
+     * ({@link #applyBits}), whether or not those kinds are targets.
+     */
+    private final long[] presence = new long[WORDS];
+    /**
+     * Bot sight: per-block-kind block count over the cube, tallied in the
+     * same palette walk ({@link #applyBits}) from the section palette's block
+     * labels — a {@code kind → count}, not a second index. A kind never seen
+     * is absent from the map.
+     */
+    private final java.util.Map<String, Integer> tally = new java.util.HashMap<>();
+
     private int loadedColumns;
     private int unloadedColumns;
     /** Which of the 16 chunk columns (4×4) have been fed at least one section. */
@@ -202,17 +217,36 @@ public final class CoarseCube {
         int[] palTarget = new int[palette.length];
         Arrays.fill(palTarget, -1);
         for (int p = 0; p < palette.length; p++) palTarget[p] = targetIndex(palette[p]);
+        // Bot sight: the palette's non-air kinds once per section (slot 0 is
+        // air, "" — see SectionData / SavedSections). A palette entry whose
+        // label is the empty string or a vanilla air id is not a block kind:
+        // it sets no presence bit and is not tallied.
+        boolean[] palNonAir = new boolean[palette.length];
+        String[] palKind = new String[palette.length];
+        for (int p = 0; p < palette.length; p++) {
+            String label = palette[p];
+            boolean air = label == null || label.isEmpty()
+                    || "minecraft:air".equals(label) || "minecraft:cave_air".equals(label)
+                    || "minecraft:void_air".equals(label);
+            if (!air) { palNonAir[p] = true; palKind[p] = label; }
+        }
         int cx0 = cx * ShellGeometry.CUBE, cy0 = cy * ShellGeometry.CUBE, cz0 = cz * ShellGeometry.CUBE;
         for (int i = 0; i < index.length; i++) {
             int p = index[i];
             if (p < 0 || p >= palTarget.length) continue;
-            int t = palTarget[p];
-            if (t < 0) continue;
             int lx = (sx0 + (i & 15)) - cx0;
             int ly = (sy0 + ((i >> 8) & 15)) - cy0;
             int lz = (sz0 + ((i >> 4) & 15)) - cz0;
             if (lx < 0 || lx >= 64 || ly < 0 || ly >= 64 || lz < 0 || lz >= 64) continue;
             int cell = ((lx >> CELL_SHIFT) << 6) | ((lz >> CELL_SHIFT) << 3) | (ly >> CELL_SHIFT);
+            if (palNonAir[p]) {
+                // Bot sight: every non-air block sets its cell's presence bit
+                // and adds one to its kind's tally, target or not.
+                presence[cell >>> 6] |= 1L << (cell & 63);
+                tally.merge(palKind[p], 1, Integer::sum);
+            }
+            int t = palTarget[p];
+            if (t < 0) continue;
             masks[t * WORDS + (cell >>> 6)] |= 1L << (cell & 63);
         }
     }
@@ -350,6 +384,65 @@ public final class CoarseCube {
             }
         }
         return out;
+    }
+
+    /**
+     * Bot sight: whether the 512-bit {@code any} layer has {@code cell} set
+     * (the cell holds at least one non-air block). Filled in the same
+     * palette walk as the target masks; independent of this cube's targets.
+     */
+    public boolean presenceBit(int cell) {
+        if (cell < 0 || cell >= CELLS) return false;
+        return (presence[cell >>> 6] & (1L << (cell & 63))) != 0L;
+    }
+
+    /** Bot sight: number of 8³ cells in the cube whose presence bit is set. */
+    public int presenceCount() {
+        int n = 0;
+        for (int i = 0; i < WORDS; i++) n += Long.bitCount(presence[i]);
+        return n;
+    }
+
+    /** Bot sight: the 8 presence words (a copy). */
+    public long[] presenceWords() {
+        long[] out = new long[WORDS];
+        System.arraycopy(presence, 0, out, 0, WORDS);
+        return out;
+    }
+
+    /**
+     * Bot sight: the coarse cell indices whose presence bit is set, ascending
+     * (the sight walk's occupancy enumeration; the walk orders them by
+     * lower-bound distance itself).
+     */
+    public int[] presenceCellIndices() {
+        int n = presenceCount();
+        int[] out = new int[n];
+        int k = 0;
+        for (int w = 0; w < WORDS; w++) {
+            long bits = presence[w];
+            while (bits != 0L) {
+                int b = Long.numberOfTrailingZeros(bits);
+                out[k++] = (w << 6) | b;
+                bits &= bits - 1;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Bot sight: the per-block-kind block count tallied over this cube's
+     * blocks from the section palette ({@code kind → count}); a read-only
+     * view. A kind never seen is absent from the map.
+     */
+    public java.util.Map<String, Integer> tally() {
+        return java.util.Collections.unmodifiableMap(tally);
+    }
+
+    /** Bot sight: the tally count for one kind, or 0 when the kind was never seen in the cube. */
+    public int tallyCount(String kind) {
+        Integer n = tally.get(kind);
+        return n == null ? 0 : n;
     }
 
     /** Coarse cell index to its world-space 8³ origin {@code {x, y, z}}. */

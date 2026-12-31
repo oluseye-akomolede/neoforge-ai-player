@@ -132,6 +132,11 @@ public final class WorldQueryJson {
     }
 
     /** Serialize compact JSON. */
+    /** Bot sight: the same compact serializer for the {@code /api/sight} body. */
+    public static String sightToCompactJson(JsonObject o) {
+        return toCompactJson(o);
+    }
+
     public static String toCompactJson(JsonObject o) {
         return GSON.toJson(o);
     }
