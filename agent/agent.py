@@ -1918,15 +1918,28 @@ class BotRunner:
     # counts), never a per-block dump, so the prompt grows by a line and not by
     # a volume.
     LOCAL_TERRAIN_RADIUS = 8
+    # Bot sight (owner chose 1, 12-31 16:36Z; openspec/changes/bot-sight,
+    # l3-spec-driven-planning): the planner's per-turn "what's around me" is a
+    # structured sight read out to 64 blocks, at most 8 kinds, the whole line
+    # capped at 600 bytes. It REPLACES the sampled near_blocks(r=8) line.
+    SIGHT_RADIUS = 64
+    SIGHT_TOP = 8
+    SIGHT_LINE_MAX_BYTES = 600
+    SIGHT_LINE_KINDS = 8
+
+    @staticmethod
+    def _short_kind(kind) -> str:
+        return str(kind).split(":", 1)[1] if ":" in str(kind) else str(kind)
 
     def _local_terrain_summary(self) -> str:
-        """What kinds of block are immediately around the bot, in what quantity.
+        """The planner's one-line "what's around me": bot sight.
 
-        The planner is told to read a place it cannot delineate as a bounded
-        area around its own position, but position alone gave it no area to
-        refer to: r8o1 planned from `pos`, holdings and inventory and declined
-        asking "how big is the island" (/tmp/eval-trial-logs/r8o1-o1/agent.log:66).
-        This is the missing referent — the terrain the bot can actually see.
+        Built from the structured POST /api/sight answer (per-kind nearest
+        position + distance + rough count) and never from the sampled
+        api.blocks scan (openspec/changes/bot-sight, l3 delta: "MUST NOT be
+        derived from api.blocks"). Each kind is shown as
+        `kind xcount @ (x, y, z) d=Nm`, up to 8 kinds, the whole line capped
+        at 600 bytes.
 
         Deliberately unconditional: it does not look at the order text, so its
         presence cannot depend on how a task was worded. It is also unable to
@@ -1935,31 +1948,52 @@ class BotRunner:
         must never be lost to a diagnostic.
         """
         try:
-            raw = api.blocks(self.name, self.LOCAL_TERRAIN_RADIUS)
+            st = api.status(self.name) or {}
+            pos = st.get("position") or {}
+            origin = {"x": int(pos.get("x", 0)), "y": int(pos.get("y", 0)),
+                      "z": int(pos.get("z", 0))}
+            dim = st.get("dimension")
         except Exception as e:  # noqa: BLE001
-            return f"near_blocks=unavailable ({type(e).__name__})"
-        # The mod answers with a one-key envelope, or a bare list on some
-        # readers; accept both, and treat anything else as unavailable rather
-        # than as "an empty world".
-        blocks = raw
-        if isinstance(raw, dict):
-            blocks = raw.get("blocks")
-        if not isinstance(blocks, list):
-            return "near_blocks=unavailable (unreadable shape)"
-        counts: dict[str, int] = {}
-        for b in blocks:
-            if not isinstance(b, dict):
+            return f"sight=unavailable ({type(e).__name__})"
+        try:
+            raw = api.sight(origin, radius=self.SIGHT_RADIUS,
+                            top=self.SIGHT_TOP, dimension=dim)
+        except Exception as e:  # noqa: BLE001
+            return f"sight=unavailable ({type(e).__name__})"
+        answer = raw if isinstance(raw, dict) and isinstance(raw.get("kinds"), list) else None
+        if answer is None:
+            return "sight=unavailable (unreadable shape)"
+        kinds = answer.get("kinds") or []
+        rows = []
+        for k in kinds:
+            if not isinstance(k, dict):
                 continue
-            name = b.get("block") or b.get("id")
-            if not name:
+            kind = k.get("kind")
+            near = k.get("nearest") or {}
+            if not kind or not isinstance(near, dict):
                 continue
-            counts[str(name)] = counts.get(str(name), 0) + 1
-        if not counts:
-            return f"near_blocks=none within {self.LOCAL_TERRAIN_RADIUS}"
-        ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
-        shown = ", ".join(f"{n}x{c}" for n, c in ordered)
-        return (f"near_blocks(r={self.LOCAL_TERRAIN_RADIUS})={shown}"
-                f" (of {len(blocks)} sampled)")
+            try:
+                x, y, z = int(near.get("x")), int(near.get("y")), int(near.get("z"))
+                dist = int(round(float(near.get("dist", 0))))
+            except Exception:  # noqa: BLE001
+                continue
+            count = int(k.get("count", 0))
+            # A kind row never names the namespace prefix; the prompt is compact.
+            rows.append(f"{self._short_kind(kind)} x{count} @ ({x}, {y}, {z}) d={dist}m")
+        if not rows:
+            return f"sight=none within {self.SIGHT_RADIUS}"
+        partial = bool(answer.get("partial"))
+        head = f"sight(r={self.SIGHT_RADIUS}{',partial' if partial else ''})="
+        # Up to 8 kinds, then fit the whole line into 600 bytes by dropping
+        # trailing kind rows (never truncating a row mid-word).
+        rows = rows[:self.SIGHT_LINE_KINDS]
+        line = head
+        for i, row in enumerate(rows):
+            sep = "" if i == 0 else ", "
+            if len((line + sep + row).encode("utf-8")) > self.SIGHT_LINE_MAX_BYTES:
+                break
+            line += sep + row
+        return line
 
     def _squad_context(self) -> str:
         """The officer's situational awareness of its squad: which drones serve

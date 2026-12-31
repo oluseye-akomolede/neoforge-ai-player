@@ -156,6 +156,45 @@ def world_query(targets, origin, radius=512, dimension="minecraft:overworld", ti
     return _post("/api/world_query", body, timeout=timeout)
 
 
+def sight(origin, radius=64, top=8, dimension=None, timeout=5):
+    """Bot sight read (POST /api/sight, openspec/changes/bot-sight).
+
+    `origin` an {x, y, z} dict (the bot's own position); `radius` 64 or 128
+    (1..128 accepted, above 128 clamped and reported as radius_clamped);
+    `top` 1..12 kinds. Answers the structured per-kind list
+    {kinds: [{kind, nearest{x,y,z,dist}, count}], partial, radius_clamped,
+    ring:{unloaded}, ms}. Raises on a transport error/timeout; returns the
+    parsed JSON body (an error body comes back as a dict without `kinds`).
+    """
+    body = {
+        "origin": {"x": int(origin["x"]), "y": int(origin["y"]),
+                   "z": int(origin["z"])},
+        "radius": int(radius),
+        "top": int(top),
+    }
+    if dimension:
+        body["dimension"] = dimension
+    return _post("/api/sight", body, timeout=timeout)
+
+
+def usable_sight_answer(body):
+    """The answer when ``body`` is a sight answer, else None."""
+    if not isinstance(body, dict) or not isinstance(body.get("kinds"), list):
+        return None
+    return body
+
+
+def sight_or_null(origin, radius=64, top=8, dimension=None, timeout=5):
+    """api.sight with the fallback contract: the answer, or None when the
+    route is unavailable (transport error, timeout, 400, 503)."""
+    try:
+        return usable_sight_answer(
+            sight(origin, radius=radius, top=top, dimension=dimension,
+                  timeout=timeout))
+    except Exception:
+        return None
+
+
 def usable_answer(body):
     """The answer when ``body`` is a world_query answer, else None.
 
