@@ -260,9 +260,12 @@ class WorldQueryRun8Test {
         // The ring 64 is built too (empty except the stale hot cube (1,1,0)),
         // so the walk reaches the hot cube's candidate cell without a pending
         // ring wait.
+        // Run 13d: the walk scans every vertical cube of the ring (cy 0..5
+        // around the hot cube's cy 1): build all 6 per column so ring 64 is
+        // complete and the walk reaches the hot cube's candidate cell.
         for (int[] c : com.sigmastrain.aiplayermod.worldquery.ShellGeometry
                 .ringCubeCoords(0, 0, 64, 32)) {
-            for (int cy = 0; cy < 4; cy++) {
+            for (int cy = 0; cy < 6; cy++) {
                 store2.cube(c[0], cy, c[2], new String[]{WorldQueryCoreTest.OAK});
             }
         }
@@ -277,7 +280,12 @@ class WorldQueryRun8Test {
             while (System.nanoTime() < until) { /* read cost */ }
             return false;
         };
-        QueryEngine.Walk walk = svc.startStoreOffThread(store2, slowFine, 0, 0, 32,
+        // Run 13d: radius 128 walks the ladder 32, 64, 128 — ring 32 first,
+        // then ring 64 where the stale hot cube (1,1,0) sits, then ring 128.
+        // The parked batch resumes with the bound spent and the walk sees it
+        // at the top of the NEXT shell (128): a radius-64 walk [32, 64] has no
+        // shell after the parked ring, so it ended with a complete answer.
+        QueryEngine.Walk walk = svc.startStoreOffThread(store2, slowFine, 0, 0, 128,
                 new String[]{WorldQueryCoreTest.OAK}, 0L, liveTicker);
         assertEquals(1, svc.activeWalksForTest(), "the live walk is in the active set while it runs");
         long spinDeadline = System.nanoTime() + 3_000_000_000L;
@@ -421,7 +429,31 @@ class WorldQueryRun8Test {
         dq1.answer();
         int builtAtHandBack = builtOrder.size();
         int depthAfterHandBack = store.queueDepth();
-        assertTrue(depthAfterHandBack > 1700, "the queue holds the background box and the shell's requests after the hand-back, depth " + depthAfterHandBack);
+        // Run 13d: an R64 walk's ladder is 32, 64 — its requests are ring 32
+        // (24 cubes: box(32)) and ring 64 (54 cubes: box(64) columns that
+        // straddle the inner box at an on-edge origin, the 24 of ring 32
+        // listed again — already built by the completed 32 shell). Every
+        // requested cube is inside box(64), none beyond it.
+        int shellRequests = com.sigmastrain.aiplayermod.worldquery.ShellGeometry.ringCubeCoords(0, 0, 32, 0).size()
+                + com.sigmastrain.aiplayermod.worldquery.ShellGeometry.ringCubeCoords(0, 0, 64, 32).size();
+        assertEquals(24 + 54, shellRequests, "ring 32 (24) then ring 64 (54 straddling box(64) columns)");
+        // The hand-back: the union of the walk's requested cubes (ring 32 is
+        // a subset of ring 64's box(64) columns at this origin: 54 distinct
+        // cubes) lands in the queue beside the still-queued background cubes.
+        // Run 13d: the R64 walk takes longer to finish (two shells, 78 cube
+        // requests), so the ticks running while it walks may build a variable
+        // number of BACKGROUND cubes before the hand-back; account for them
+        // exactly rather than pinning a magic depth.
+        int bgBuiltBeforeHandBack = 0;
+        for (int i = builtBefore; i < builtAtHandBack; i++) {
+            int[] c = builtOrder.get(i);
+            if (c[0] >= 10 && c[0] <= 26 && c[2] >= 10 && c[2] <= 26) bgBuiltBeforeHandBack++;
+        }
+        assertEquals(builtAtHandBack - builtBefore, bgBuiltBeforeHandBack,
+                "only background cubes were built while the walk ran (none of its shell cubes)");
+        assertEquals(1734 - bgBuiltBeforeHandBack + 54, depthAfterHandBack,
+                "background left (" + (1734 - bgBuiltBeforeHandBack) + ") + the walk's box(64) cubes (54), depth "
+                        + depthAfterHandBack + " bgBuiltBeforeHandBack " + bgBuiltBeforeHandBack);
         int priorityBuilds = 0;
         // A few ticks: each builds the priority shell first, then background
         // cubes with what is left of the budget — not the whole background box.
@@ -433,7 +465,7 @@ class WorldQueryRun8Test {
         }
         assertTrue(prioPerTick0 + priorityBuilds > 0, "priority_builds counted for the shell's cubes (got " + (prioPerTick0 + priorityBuilds) + ")");
         priorityBuilds += prioPerTick0;
-        assertTrue(store.queueDepth() > 1000,
+        assertTrue(store.queueDepth() > 500,
                 "the background queue is still large after the priority builds, got " + store.queueDepth());
         // The first builds after the hand-back are the R64 shell's cubes
         // (|cx|<=1, |cz|<=1, cy 0..5): the shell's cubes were built ahead of
@@ -455,6 +487,12 @@ class WorldQueryRun8Test {
         assertTrue(firstBg < 0 || firstBg >= builtAtHandBack + shellBuilt,
                 "the shell's cubes were all built before the background cubes (shellBuilt=" + shellBuilt + " firstBg=" + firstBg + " atHandBack=" + builtAtHandBack + ")");
         assertTrue(priorityBuilds >= shellBuilt, "every shell cube built was a priority build");
+        for (int i = builtAtHandBack; i < builtOrder.size(); i++) {
+            int[] c = builtOrder.get(i);
+            boolean beyond = Math.abs(c[0]) > 1 || Math.abs(c[2]) > 1 || c[1] < 0 || c[1] > 5;
+            boolean bgCube = c[0] >= 10 && c[0] <= 26 && c[2] >= 10 && c[2] <= 26;
+            assertTrue(!beyond || bgCube, "the R64 walk built no cube beyond box(64): " + java.util.Arrays.toString(c));
+        }
 
         // A walk over the now-built snapshot answers with the planted hit.
         WorldQueryService.DirectQuery dq2 = svc.queryDirect(store,

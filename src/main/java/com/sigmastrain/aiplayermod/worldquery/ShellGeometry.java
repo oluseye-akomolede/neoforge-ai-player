@@ -36,48 +36,47 @@ public final class ShellGeometry {
      * {@code WideSearchBehavior.shellSequence} exactly: a start above 0:
      * <ul>
      *   <li>start 16  → 16, 32, 64, 128, 256, 512</li>
-     *   <li>start 64  → 64, 128, 256, 512</li>
+     *   <li>start 64  → 32, 64</li>
+     *   <li>start 128 → 32, 64, 128</li>
      *   <li>start 512 → 32, 64, 128, 256, 512</li>
      *   <li>start 768 → 32, 64, 128, 256, 512, 768</li>
      *   <li>start 1024 → 32, 64, 128, 256, 512, 1024</li>
      * </ul>
-     * A supplied radius below 512 escalates at most to 512. Lead ruling
-     * (&gt;2.8-1fe0285): a supplied radius at or above 512 walks the ladder up
-     * from 32 to the supplied radius (clamped to 1024), so a large radius
-     * never misses a target a smaller radius would find (box(32) gives a hit
-     * only within 32; the walk is the same ladder, started at its first
-     * value). The sequence strictly increases so the escalation terminates.
+     * The supplied radius is the outer extent: every radius at or above 32
+     * walks the ladder up from 32 to the supplied radius (clamped to 1024),
+     * so no radius misses a near target the 512 walk finds from its 32 shell
+     * (run 13d, lead send-back A; lead ruling &gt;2.8-1fe0285). A supplied
+     * radius below 32 is the first shell and then the whole ladder. The
+     * sequence strictly increases so the escalation terminates.
      */
     public static int[] shellSequence(int startRadius) {
         int start = clampRadius(startRadius);
-        int ceiling = Math.min(Math.max(start, LADDER[LADDER.length - 1]), MAX_RADIUS);
         int[] buf = new int[LADDER.length + 2];
         int n = 0;
         if (start < LADDER[0]) {
-            // Below the ladder's first value (R<64 semantics unchanged): the
-            // supplied radius itself, then the whole ladder to the 512 ceiling.
+            // Below the ladder's first value: the supplied radius itself, then
+            // the whole ladder to the 512 ceiling.
             buf[n++] = start;
             for (int ladder : LADDER) {
-                if (ladder <= ceiling) buf[n++] = ladder;
+                buf[n++] = ladder;
             }
-        } else if (start >= LADDER[LADDER.length - 1]) {
-            // At or above the top ladder value: walk the ladder up from 32 to
-            // the supplied radius (clamped to 1024), so a large radius never
-            // misses a target a smaller radius would find (lead ruling
-            // >2.8-1fe0285).
+        } else {
+            // Any radius at or above the ladder's first value walks the ladder
+            // up from 32 to the supplied radius (run 13d, lead send-back A:
+            // 64 -> 32, 64; 128 -> 32, 64, 128; 256 -> 32, 64, 128, 256), so a
+            // small radius never misses a near target the R512 walk finds
+            // from its 32 shell. An off-ladder radius (100) walks the ladder up
+            // to it and then its own value; above 512 the ladder then the
+            // radius (clamped to 1024).
+            int ceiling = Math.min(start, MAX_RADIUS);
             for (int ladder : LADDER) {
                 if (ladder <= ceiling) buf[n++] = ladder;
             }
-            if (start > LADDER[LADDER.length - 1]) buf[n++] = start;
-        } else {
             boolean onLadder = false;
             for (int ladder : LADDER) {
                 if (ladder == start) onLadder = true;
             }
             if (!onLadder) buf[n++] = start;
-            for (int ladder : LADDER) {
-                if (ladder >= start && ladder <= ceiling) buf[n++] = ladder;
-            }
         }
         return Arrays.copyOf(buf, n);
     }

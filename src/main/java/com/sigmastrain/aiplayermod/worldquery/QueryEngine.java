@@ -195,6 +195,39 @@ public final class QueryEngine {
             return r != null && r.length > 0 && r[0];
         }
 
+        /**
+         * Run 13d (lead send-back B): worker side: park until the whole batch
+         * is answered, the walk is cancelled, or the walk's own bound
+         * arrives ({@code boundCheck.nanoTime()} returns 1 once the bound is
+         * spent, else the next slice end). Null when cancelled or when the
+         * bound arrived first — the task is then marked cancelled (the
+         * caller withdraws it from the queue) and the walk ends cut-off by
+         * its own bound.
+         */
+        boolean[] awaitBatchUntil(CoarseQuery.Ticker boundCheck) {
+            synchronized (lock) {
+                while (!answered && !cancelled) {
+                    long next = boundCheck.nanoTime();
+                    long slice = next == 1L ? 25_000_000L
+                            : Math.max(1_000_000L, Math.min(25_000_000L, next - System.nanoTime()));
+                    if (next == 1L) {
+                        cancelled = true;
+                        lock.notifyAll();
+                        return null;
+                    }
+                    try {
+                        lock.wait(slice / 1_000_000L, (int) (slice % 1_000_000L));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        cancelled = true;
+                        return null;
+                    }
+                }
+                if (cancelled) return null;
+                return hits.clone();
+            }
+        }
+
         /** Worker side: park until the whole batch is answered; null when cancelled. */
         boolean[] awaitBatch() {
             synchronized (lock) {
@@ -216,6 +249,19 @@ public final class QueryEngine {
         boolean isPending() {
             synchronized (lock) {
                 return !answered && !cancelled;
+            }
+        }
+
+        /**
+         * Server side (Run 13d, send-back B): withdraw a task the walking
+         * worker gave up on at its bound, so the tick's drain never runs a
+         * batch no one is waiting for. Safe at any point: a tick that already
+         * picked the task up sees the cancel and stops after its current cell.
+         */
+        void withdraw() {
+            synchronized (lock) {
+                cancelled = true;
+                lock.notifyAll();
             }
         }
 
@@ -300,6 +346,11 @@ public final class QueryEngine {
             posted.incrementAndGet();
             maxPostedPositions.accumulateAndGet(t.xs.length, Math::max);
             tasks.add(t);
+        }
+
+        /** Run 13d (send-back B): drop a task the walk gave up on at its bound (no-op once drained). */
+        void withdraw(FineTask t) {
+            tasks.remove(t);
         }
 
         /** The largest batch (positions) posted since the last reset (test seam). */
@@ -615,7 +666,12 @@ public final class QueryEngine {
         CoarseQuery.SavedReader saved = colStore == null ? null
                 : new CoarseQuery.SavedReader(colStore, targets, store, clock, deadlineNs, cancel);
         return CoarseQuery.run(originX, originZ, startRadius, targets, provider,
-                deferredFine(fine, fineQueue, walk),
+                deferredFine(fine, fineQueue, walk, () -> {
+                    // Wait slices expire at the walk's own bound (t0 + boundMs
+                    // on the walk's clock, never extended).
+                    long now = clock.nanoTime();
+                    return now >= deadlineNs ? 1L : now + 25_000_000L;
+                }),
                 pendingProbe(store, reqs, targets, snapRef, clock, walk, colStore, fine), boundMs,
                 clock, null, options, saved);
     }
@@ -885,7 +941,8 @@ public final class QueryEngine {
         }
     }
 
-    private static CoarseQuery.FineMatch deferredFine(CoarseQuery.FineMatch fine, FineReadQueue fineQueue, Walk walk) {
+    private static CoarseQuery.FineMatch deferredFine(CoarseQuery.FineMatch fine, FineReadQueue fineQueue, Walk walk,
+                                                     CoarseQuery.Ticker boundCheck) {
         return new CoarseQuery.FineMatch() {
             @Override
             public boolean isTarget(int x, int y, int z, int t) {
@@ -922,7 +979,22 @@ public final class QueryEngine {
                 walk.currentFine = task;
                 long f0 = System.nanoTime();
                 fineQueue.post(task);
-                boolean[] r = task.awaitBatch();
+                // Run 13d (lead send-back B): the park on the shared fine-read
+                // queue ends at the walk's bound too, not only on an answer or
+                // a cancel. A tick that has not reached this batch by the
+                // bound (e.g. a busy tick cycle) left the worker parked past
+                // its bound until the handler deadline expired the walk with
+                // no partial answer (503). The bound is the walk's own (from
+                // startedNs on the walk's clock, never extended here); on its
+                // expiry the worker un-posts the task (cancelled: the tick
+                // never runs it) and the walk ends cut-off by its own bound.
+                boolean[] r = task.awaitBatchUntil(boundCheck);
+                if (r == null) {
+                    // Run 13d (send-back B): the bound arrived while the batch
+                    // was parked un-run — withdraw it from the fine queue.
+                    task.withdraw();
+                    fineQueue.withdraw(task);
+                }
                 lastSaved = r != null ? task.awaitSaved() : null;
                 lastXs = xs;
                 lastYs = ys;

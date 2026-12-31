@@ -225,7 +225,7 @@ class WorldQueryRun11Test {
         // the walk starts (a cold ring cannot be built inside the 400 ms walk
         // budget on a 50 ms tick cadence).
         java.util.Map<WorldQueryStore.Key, String[]> ringQ = new java.util.LinkedHashMap<>();
-        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 32, 0)) {
             ringQ.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{oak});
         }
         ringQ.put(WorldQueryStore.Key.of(SW, 0, 1, 0), new String[]{oak});
@@ -292,7 +292,7 @@ class WorldQueryRun11Test {
         svc.putStoreForTest(SW, store);
         svc.putColumnStoreForTest(SW, cs);
         java.util.Map<WorldQueryStore.Key, String[]> ringQ = new java.util.LinkedHashMap<>();
-        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 32, 0)) {
             ringQ.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{oak});
         }
         ringQ.put(WorldQueryStore.Key.of(SW, 0, 1, 0), new String[]{oak});
@@ -471,7 +471,7 @@ class WorldQueryRun11Test {
         store.applyQueueRequests(java.util.Map.of(k00, new String[]{oak}));
         primeGhostStore(store, cs);
         java.util.Map<WorldQueryStore.Key, String[]> ringQ = new java.util.LinkedHashMap<>();
-        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 32, 0)) {
             ringQ.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{oak});
         }
         store.applyQueueRequests(ringQ);
@@ -493,9 +493,9 @@ class WorldQueryRun11Test {
         boolean shellSettled = false;
         for (com.google.gson.JsonElement el : outShells.getAsJsonArray("shells")) {
             JsonObject sh = el.getAsJsonObject();
-            if (sh.has("radius") && sh.get("radius").getAsInt() == 64) shellSettled = sh.has("built") && sh.get("built").getAsBoolean();
+            if (sh.has("radius") && sh.get("radius").getAsInt() == 32) shellSettled = sh.has("built") && sh.get("built").getAsBoolean();
         }
-        assertTrue(shellSettled, "never-generated columns settle the R=64 shell (built), not pending: " + r.body);
+        assertTrue(shellSettled, "never-generated columns settle the first shell (built), not pending: " + r.body);
         assertFalse(r.body.contains("\"pending\":true"), "never-generated columns settle the shell, not pending: " + r.body);
     }
 

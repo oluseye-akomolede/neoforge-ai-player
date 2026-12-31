@@ -614,6 +614,14 @@ public final class CoarseQuery {
                 boolean byCancel = cancel != null && cancel.getAsBoolean()
                         && !(boundNs > 0 && clock.nanoTime() >= boundAt);
                 if (!byCancel) ladderPending = true;
+                // Run 13d (lead send-back B): the bound arrived between two
+                // shells. Publish the best answer so far when the walk has
+                // made progress (a built shell record or a confirmed hit).
+                if (opts.partialSink != null && madeProgress(shellList, overall, n)) {
+                    opts.partialSink.accept(snapshot(targets, overall, firstShell, totalHits,
+                            shellList, shells, false, plain,
+                            (int) Math.max(1, (clock.nanoTime() - t0) / 1_000_000L), clamped));
+                }
                 break;
             }
             int s = shells[si];
@@ -739,6 +747,19 @@ public final class CoarseQuery {
                             0, 0, false, true, neverGenerated, unreadableCubes));
                 }
                 prev = s;
+                if (endedPending || cutOff) {
+                    // Run 13d (lead send-back B): the bound arrived while a
+                    // shell was pending (or the ring scan cut off). Publish the
+                    // best answer so far before the walk ends, when it has
+                    // made progress: a built shell record or a confirmed hit.
+                    // Without this the handler deadline found no partial
+                    // answer and answered 503 for a walk that had walked.
+                    if (opts.partialSink != null && madeProgress(shellList, overall, n)) {
+                        opts.partialSink.accept(snapshot(targets, overall, firstShell, totalHits,
+                                shellList, shells, false, plain,
+                                (int) Math.max(1, (clock.nanoTime() - t0) / 1_000_000L), clamped));
+                    }
+                }
                 if (endedPending) ladderPending = true;
                 if (cutOff || endedPending) break;
                 continue;
@@ -819,6 +840,18 @@ public final class CoarseQuery {
                         List<Cand> group = tc.subList(i, groupEnd);
                         Hit[] gh = nearestInCellsMatched(group, t, originX, originZ, s, prev,
                                 fine, saved, stats);
+                        // Run 13d: the fine read of a parked batch ends at the
+                        // walk's bound (the batch is withdrawn, so the matched
+                        // array comes back all-false). The bound arrived while
+                        // this shell was being scanned: the shell is cut off, not
+                        // "no hits" — without this check a shell whose only fine
+                        // batch withdrew at the bound was recorded built with no
+                        // hits and the walk answered complete.
+                        if ((boundNs > 0 && clock.nanoTime() >= boundAt)
+                                || (cancel != null && cancel.getAsBoolean())) {
+                            cutOff = true;
+                            break;
+                        }
                         boolean widened = false;
                         for (int j = 0; j < gh.length; j++) {
                             Hit h = gh[j];
@@ -841,6 +874,18 @@ public final class CoarseQuery {
             }
 
             long shellMs = (clock.nanoTime() - t0) / 1_000_000L;
+            if (cutOff && opts.partialSink != null && madeProgress(shellList, overall, n)) {
+                // Run 13d (lead send-back B): the bound arrived during this
+                // shell's fine scan (a parked fine read that ended at the
+                // bound, or a slow scan). Publish the best answer so far —
+                // the built shells before this one — with this shell listed
+                // unsearched (pending), so the handler answers the partial
+                // 200 at the walk's bound instead of 503 at its own deadline.
+                List<ShellHit>[] soFar = new List[n];
+                for (int t = 0; t < n; t++) soFar[t] = new ArrayList<>(shellList[t]);
+                opts.partialSink.accept(snapshot(targets, overall, firstShell, totalHits,
+                        soFar, shells, false, plain, (int) Math.max(1, shellMs), clamped));
+            }
             for (int t = 0; t < n; t++) {
                 Hit hit = shellNearest[t];
                 shellList[t].add(new ShellHit(s, hit, shellHits[t], unloaded, unloadedMixed,
@@ -904,6 +949,23 @@ public final class CoarseQuery {
         // reports none), cutOff as before.
         return new Answer(results, plain, totalMs, clamped, (complete && !cutOff) ? (anyPending && !allHit) : true,
                 cutOff, !complete);
+    }
+
+    /**
+     * Run 13d (lead send-back B): the walk has made progress — at least one
+     * built shell record exists in the lists, or a target has a confirmed
+     * hit. Only such a walk publishes a partial answer at its bound; a walk
+     * that never completed a shell and never confirmed a hit publishes
+     * nothing, and the handler deadline still answers 503.
+     */
+    static boolean madeProgress(List<ShellHit>[] shellList, Hit[] overall, int n) {
+        for (int t = 0; t < n; t++) {
+            if (overall[t] != null) return true;
+            for (ShellHit sh : shellList[t]) {
+                if (sh.built() && !sh.pending()) return true;
+            }
+        }
+        return false;
     }
 
     /** True when a shell record is unfinished: not built, or pending. */

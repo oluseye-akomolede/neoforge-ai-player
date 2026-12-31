@@ -53,12 +53,11 @@ class WorldQueryRun13Test {
         // Ground truth from run 12's R512 all-hit walk: a common block 25.5
         // blocks XZ from (-48, -300). Fixture: one stone block at (28, 70, -284)
         // = (-48+20, 70, -300+16), XZ distance sqrt(20^2+16^2) = 25.61, inside
-        // the R64 shell. Its chunk (1, -18) is unloaded (saved-only): the
-        // ColumnStore answers it from a saved chunk. All other columns are
-        // loaded and air. Expected behavior after run 13: the walk scans R64
-        // (the cube with the stone is built, the saved chunk settles READY),
-        // the cube's saved cells carry the hit, the walk answers from R64, and
-        // never builds / scans the 128 shell.
+        // the R64 and the R32 shells. Its chunk (1, -18) is unloaded
+        // (saved-only): the ColumnStore answers it from a saved chunk. All
+        // other columns are loaded and air. Run 13d: a radius-64 walk now
+        // walks the ladder from 32 (32, 64), so the hit is answered from the
+        // R32 shell and the walk never builds / scans the 64 or 128 shell.
         int ox = -48, oz = -300;
         int hx = ox + 20, hz = oz + 16;
         int hitCx = hx >> 4, hitCz = hz >> 4; // (1, -18)
@@ -140,7 +139,7 @@ class WorldQueryRun13Test {
                     + h.radius());
         }
         CoarseQuery.ShellHit hitShell = tr.shells().get(0);
-        assertEquals(64, hitShell.radius(), "the R64 shell is the hit shell");
+        assertEquals(32, hitShell.radius(), "the R32 shell is the hit shell (the ladder starts at 32)");
         assertTrue(hitShell.built(), "the hit shell is built in the answer");
         assertFalse(hitShell.pending(), "the hit shell is not pending");
         assertTrue(tr.built(), "the target answer is settled (a built inner shell holds the hit)");
@@ -169,8 +168,9 @@ class WorldQueryRun13Test {
         assertNotNull(tr.nearest(), "the near hit is found");
         assertEquals(1, tr.shells().size(), "the walk stops at the hit shell — no later shell walked; shells="
                 + tr.shells());
-        assertEquals(64, tr.shells().get(0).radius(), "the R64 hit shell is the only shell walked");
-        assertTrue(tr.shells().get(0).built(), "the R64 shell is built");
+        assertEquals(32, tr.shells().get(0).radius(), "the R32 hit shell is the only shell walked (run 13d: the"
+                + " ladder starts at 32)");
+        assertTrue(tr.shells().get(0).built(), "the R32 shell is built");
         assertFalse(a.pendingAny(), "no pending shell (no later shell was walked)");
         assertFalse(a.cutOff(), "the walk was not cut off");
     }
@@ -430,20 +430,20 @@ class WorldQueryRun13Test {
 
     @Test
     void a_bounded_walk_with_an_unbuilt_shell_marks_its_200_partial_and_lists_the_shell_pending() {
-        // The walk starts at radius 64 (ladder [64, 128]). Only the R64 ring
-        // is built, holding nothing target-like; R128 is never built. R64 is
-        // built, R128 pending: not every target hit, not every shell built ->
-        // partial, R128 listed pending, nearest null.
+        // Run 13d: a radius-64 walk is the ladder [32, 64]. Only the R32 ring
+        // is built, holding nothing target-like; R64 is never built. R32 is
+        // built, R64 pending: not every target hit, not every shell built ->
+        // partial, R64 listed pending, nearest null.
         WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
         WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
-        Map<WorldQueryStore.Key, String[]> r64 = new LinkedHashMap<>();
-        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
-            r64.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{OAK});
+        Map<WorldQueryStore.Key, String[]> r32 = new LinkedHashMap<>();
+        for (int[] c : ShellGeometry.ringCubeCoords(0, 0, 32, 0)) {
+            r32.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), new String[]{OAK});
         }
-        store.applyQueueRequests(r64);
+        store.applyQueueRequests(r32);
         advanceBuild(store);
-        // Starting radius 64: ladder [64, 128, 256, 512]. Only the R64 ring
-        // is built: R128, R256 and R512 are unbuilt (pending): incomplete.
+        // Starting radius 64: ladder [32, 64]. Only the R32 ring is built:
+        // R64 is unbuilt (pending): incomplete.
         CoarseQuery.Answer a = CoarseQuery.run(0, 0, 64, new String[]{OAK},
                 (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
                 (x, y, z, t) -> false,
@@ -451,16 +451,15 @@ class WorldQueryRun13Test {
         assertNotNull(a, "the walk answers");
         CoarseQuery.TargetResult tr = a.targets().get(OAK);
         assertNull(tr.nearest(), "no oak in the built ring");
-        assertTrue(a.partial(), "R128 was not built: the bounded answer is partial");
+        assertTrue(a.partial(), "R64 was not built: the bounded answer is partial");
         assertFalse(tr.built(), "the target answer is not built (a shell inside the radius is pending)");
         List<CoarseQuery.ShellHit> sh = tr.shells();
-        assertEquals(4, sh.size(), "R64 built + R128/R256/R512 pending: " + sh);
-        assertEquals(64, sh.get(0).radius());
-        assertTrue(sh.get(0).built() && !sh.get(0).pending(), "R64 is the built shell");
-        for (int i = 1; i < 4; i++) {
-            assertTrue(sh.get(i).pending() && !sh.get(i).built(), "shell " + sh.get(i).radius() + " is pending");
-            assertNull(sh.get(i).nearest(), "a pending shell has nearest null");
-        }
+        assertEquals(2, sh.size(), "R32 built + R64 pending: " + sh);
+        assertEquals(32, sh.get(0).radius());
+        assertTrue(sh.get(0).built() && !sh.get(0).pending(), "R32 is the built shell");
+        assertTrue(sh.get(1).pending() && !sh.get(1).built(), "shell 64 is pending");
+        assertEquals(64, sh.get(1).radius());
+        assertNull(sh.get(1).nearest(), "a pending shell has nearest null");
         String json = jsonOf(a);
         assertTrue(json.contains("\"partial\":true"), "the body carries partial:true: " + json);
     }
@@ -548,7 +547,7 @@ class WorldQueryRun13Test {
         assertTrue(a.partial(), "a cut-off answer is not complete: partial");
         assertFalse(a.targets().get(OAK).built(), "the target is not built (pending shells)");
         List<CoarseQuery.ShellHit> sh = a.targets().get(OAK).shells();
-        assertEquals(4, sh.size(), "the whole ladder inside the radius is listed: " + sh);
+        assertEquals(2, sh.size(), "the whole ladder inside the radius is listed (run 13d: 32, 64): " + sh);
         int[] ladder = ShellGeometry.shellSequence(64);
         for (int i = 0; i < ladder.length; i++) {
             assertEquals(ladder[i], sh.get(i).radius(), "ladder order");
@@ -767,6 +766,19 @@ class WorldQueryRun13Test {
         long boundMs = 300L;
         long startedNs = System.nanoTime();
         QueryEngine.Walk walk = svc.startStoreOffThread(store, fine, 0, 0, 64, targets, boundMs, null, startedNs);
+        // Drain the fine queue (the 32 shell's fine check needs it: the walk's
+        // fine reads are deferred to the tick). The store is NOT ticked, so
+        // the 64 ring the walk posts stays unbuilt and pending: the walk
+        // stalls inside the 64 ring until its bound.
+        Thread fineDriver = new Thread(() -> {
+            long end = System.nanoTime() + 3_000_000_000L;
+            while (!walk.future().isDone() && System.nanoTime() < end) {
+                svc.fineQueueForTest().drain(10_000_000L);
+                try { Thread.sleep(1); } catch (InterruptedException e) { return; }
+            }
+        }, "run13d-fine-driver");
+        fineDriver.setDaemon(true);
+        fineDriver.start();
         long boundAt = startedNs + boundMs * 1_000_000L;
         // The bound arrives: the walk publishes its best answer BEFORE it ends.
         CoarseQuery.Answer atBound = null;
@@ -821,6 +833,60 @@ class WorldQueryRun13Test {
         assertNotNull(a, "the walk answers");
         assertNull(published.get(), "nothing walked (no built shell, no hit): nothing to publish, 503 stays");
         assertTrue(a.partial(), "the cut-off Outcome is partial");
+    }
+
+    @Test
+    void a_fine_read_parked_past_the_walk_bound_is_not_a_503() throws Exception {
+        // Send-back B, the second stall path: the walk's fine read is posted
+        // to the shared fine queue and parks until a tick runs the batch.
+        // With no tick draining the fine queue at all, the worker used to park
+        // past the walk's bound until the handler deadline (450 ms) cancelled
+        // it with no published answer -> 503. The park must end at the walk's
+        // own bound and the walk must end with its bounded partial answer
+        // before the handler deadline.
+        WorldQueryService svc = WorldQueryService.get();
+        svc.clearForTest();
+        WorldQueryCoreTest.FakeWorld world = new WorldQueryCoreTest.FakeWorld();
+        world.put(0, 70, 0, STONE); // a candidate cell in the 32 ring -> one fine batch posted, never drained
+        WorldQueryStore store = new WorldQueryStore(SW, world::fillCube, System::nanoTime, 8192);
+        String[] targets = {STONE};
+        Map<WorldQueryStore.Key, String[]> rings = new LinkedHashMap<>();
+        for (int[] r : new int[][]{{32, 0}, {64, 32}}) {
+            for (int[] c : ShellGeometry.ringCubeCoords(0, 0, r[0], r[1])) {
+                rings.put(WorldQueryStore.Key.of(SW, c[0], c[1], c[2]), targets);
+            }
+        }
+        store.applyQueueRequests(rings);
+        advanceBuild(store);
+        svc.putStoreForTest(SW, store);
+        CoarseQuery.FineMatch fine = (x, y, z, t) -> targets[t].equals(world.fineAt(x, y, z));
+        long boundMs = 300L;
+        long drainedBefore = svc.fineQueueForTest().drainedCount();
+        long postedBefore = svc.fineQueueForTest().postedCount();
+        long startedNs = System.nanoTime();
+        // No ticker: the shared fine queue is never drained.
+        QueryEngine.Walk walk = svc.startStoreOffThread(store, fine, 0, 0, 64, targets, boundMs, null, startedNs);
+        QueryEngine.Outcome out = walk.future().get(3, java.util.concurrent.TimeUnit.SECONDS);
+        long elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L;
+        assertTrue(svc.fineQueueForTest().postedCount() > postedBefore, "the walk posted a fine batch to the fine queue");
+        assertEquals(drainedBefore, svc.fineQueueForTest().drainedCount(), "nothing drained the shared fine queue");
+        assertNotNull(out, "the walk ended (not left parked past its bound)");
+        assertNotNull(out.answer(), "the walk ended by its own bound, not cancelled: an answer is returned");
+        assertTrue(elapsedMs <= boundMs + 130, "the walk ended at its bound (" + elapsedMs + " ms), before the 450 ms"
+                + " handler deadline");
+        assertTrue(out.answer().cutOff(), "the bound was spent with the fine batch parked un-run: cut off");
+        assertTrue(out.answer().partial(), "the cut-off answer is partial: a shell is unfinished");
+        CoarseQuery.Answer p = walk.partialAnswer();
+        assertNotNull(p, "the walk published its partial by its bound");
+        assertTrue(p.partial(), "the published partial is marked partial");
+        List<CoarseQuery.ShellHit> sh = p.targets().get(STONE).shells();
+        assertEquals(32, sh.size() >= 1 ? sh.get(0).radius() : -1, "the 32 shell is listed first");
+        assertTrue(sh.get(0).pending() && !sh.get(0).built(), "the un-answered 32 shell is pending: " + sh.get(0));
+        CoarseQuery.ShellHit s64 = null;
+        for (CoarseQuery.ShellHit h : sh) if (h.radius() == 64) s64 = h;
+        assertNotNull(s64, "the 64 shell is listed: shells=" + sh);
+        assertTrue(s64.pending() && !s64.built(), "the un-walked 64 shell is listed pending: " + s64);
+        assertEquals(0, svc.fineQueueForTest().depth(), "the un-run fine task was withdrawn from the queue");
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────

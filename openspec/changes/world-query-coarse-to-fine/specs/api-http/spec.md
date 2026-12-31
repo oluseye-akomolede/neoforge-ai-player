@@ -285,7 +285,30 @@ walk produced no answer by that deadline.
   carries its hits and built shell records, lists every shell it did not
   finish pending, and carries `"partial": true`
 - **AND** a walk that has made no progress at all (no shell built, no hit
-  confirmed) publishes nothing, so the handler deadline still answers 503
+  confirmed) publishes nothing early: its own bound still ends it with its
+  bounded Outcome, which is an incomplete answer and therefore a 200 marked
+  `"partial": true` with every unbuilt shell pending; the 503 remains only
+  for a walk whose worker has produced no Outcome by the handler deadline
+  (a worker still running past its own bound)
+
+#### Scenario: A fine read parked on the shared fine queue ends at the walk's bound (run 13d)
+
+- **GIVEN** a bounded route walk whose fine read for a shell was posted to
+  the shared fine queue and has not been run by a tick before the walk's
+  bound arrives (a busy tick cycle)
+- **WHEN** the walk's bound arrives
+- **THEN** the worker stops waiting for that fine read at the walk's bound
+  (never later, never at a widened bound), the un-run fine batch is
+  withdrawn from the queue so the next tick does not run it, and the walk
+  ends cut-off by its own bound
+- **AND** the shell whose fine read was withdrawn is recorded cut off, not
+  built with no hits: a withdrawn read is never read as "no target here",
+  so the shell stays unbuilt (`"pending": true`) and the answer is
+  `"partial": true` even when that read was the last batch of the shell
+- **AND** the walk publishes the same partial answer as for any other
+  bound exit (built shells and hits it has, un-walked shells pending,
+  `"partial": true`) when it has made progress — the handler answers 200
+  before its deadline, not 503
 
 #### Scenario: Every walk is accounted once
 

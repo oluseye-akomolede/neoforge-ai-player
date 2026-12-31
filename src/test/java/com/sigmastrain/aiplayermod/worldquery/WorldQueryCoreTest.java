@@ -112,11 +112,15 @@ public class WorldQueryCoreTest {
 
     @Test
     void shell_ladder_and_single_shell_above_512() {
-        assertArrayEquals(new int[]{32, 64, 128, 256, 512}, ShellGeometry.shellSequence(32));
-        assertArrayEquals(new int[]{64, 128, 256, 512}, ShellGeometry.shellSequence(64));
-        // off-ladder supplied radius is its own first shell, then the ladder above
-        assertArrayEquals(new int[]{100, 128, 256, 512}, ShellGeometry.shellSequence(100));
-        // supplied >= 512 is a single shell; clamped at 1024
+        // Run 13d (lead send-back A): a radius at or above the ladder's first
+        // value 32 walks the ladder from 32 up to the radius, so a small
+        // radius never misses a near target the 512 walk finds from its 32 shell.
+        assertArrayEquals(new int[]{32}, ShellGeometry.shellSequence(32));
+        assertArrayEquals(new int[]{32, 64}, ShellGeometry.shellSequence(64));
+        assertArrayEquals(new int[]{32, 64, 128}, ShellGeometry.shellSequence(128));
+        assertArrayEquals(new int[]{32, 64, 128, 256}, ShellGeometry.shellSequence(256));
+        // off-ladder supplied radius walks the ladder up to it, then its own value
+        assertArrayEquals(new int[]{32, 64, 100}, ShellGeometry.shellSequence(100));
         // Lead ruling >2.8-1fe0285: a start at or above 512 walks the ladder
         // up from 32, so a large radius never misses a target a smaller one finds.
         assertArrayEquals(new int[]{32, 64, 128, 256, 512, 1024}, ShellGeometry.shellSequence(1024));
@@ -551,10 +555,10 @@ public class WorldQueryCoreTest {
         WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
                 world::fillCube, clock::get, 8192);
         List<String> targets = List.of(OAK);
-        run(store, world, 0, 0, 32, targets);
+        run(store, world, 0, 0, 512, targets);
         buildAll(store, 5000);
         clock.addAndGet(1000);
-        CoarseQuery.TargetResult tr = run(store, world, 0, 0, 32, targets).targets().get(OAK);
+        CoarseQuery.TargetResult tr = run(store, world, 0, 0, 512, targets).targets().get(OAK);
         assertNull(tr.shells().get(0).nearest());
         assertNull(tr.shells().get(1).nearest());
         assertNull(tr.shells().get(2).nearest());
@@ -917,10 +921,10 @@ public class WorldQueryCoreTest {
         AtomicLong clock = new AtomicLong();
         WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
                 world::fillCube, clock::get, 8192);
-        run(store, world, 0, 0, 32, List.of(OAK));
+        run(store, world, 0, 0, 512, List.of(OAK));
         buildAll(store, 5000);
         clock.addAndGet(50);
-        CoarseQuery.TargetResult tr = run(store, world, 0, 0, 32, List.of(OAK)).targets().get(OAK);
+        CoarseQuery.TargetResult tr = run(store, world, 0, 0, 512, List.of(OAK)).targets().get(OAK);
         assertEquals(5, tr.shells().size(), "32,64,128,256,512");
         assertEquals(512, tr.shells().get(4).radius());
         assertNotNull(tr.shells().get(4).nearest(), "the 512 shell is searched");

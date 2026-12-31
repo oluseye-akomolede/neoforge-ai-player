@@ -286,17 +286,17 @@ class WorldQueryCostTest {
         CoarseQuery.TargetResult tr = ans.targets().get(OAK);
         assertNotNull(tr.nearest());
         assertEquals(0, tr.nearest().x());
-        // The walk is settled at the first shell with a hit (0 here: the
-        // origin cell is in the 64 shell for start 0 → 64):
-        assertEquals(64, tr.nearest().shell());
+        // The walk is settled at the first shell with a hit: run 13d, radius 64
+        // walks [32, 64], and the origin cell is in the 32 shell.
+        assertEquals(32, tr.nearest().shell());
         // One cell of 8³ is the most a settled hit can cost: the candidate
         // cell read is the whole cell plus any equal-distance cell in the same
         // shell. Far shells are not scanned.
         assertTrue(stats.blockReads() <= 512,
                 "settled at the first hit: one 8³ cell of reads at most, got " + stats.blockReads());
         // Run 13 §12h.1: the walk ends at the hit shell — the shell list is
-        // [64] only; 128/256/512 are neither walked nor reported pending.
-        assertEquals(1, stats.shellsScanned(), "start 64 with a hit in 64 walks only the 64 shell");
+        // [32] only; 64 is neither walked nor reported pending.
+        assertEquals(1, stats.shellsScanned(), "radius 64 with a hit in its 32 shell walks only the 32 shell");
         assertEquals(1, tr.shells().size(), "no later shell objects after the settled hit");
         assertFalse(stats.cutOff());
     }

@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -53,9 +54,11 @@ public class WorldQueryCallerTest {
         AtomicLong clock = new AtomicLong();
         WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
                 world::fillCube, clock::get, WorldQueryStore.MAX_CUBES);
-        // Ask once to queue the cubes the first shell needs, then drain.
+        // Ask once to queue the whole ladder's cubes (32..512), then drain.
+        // Run 13d: a radius-64 walk's ladder is only [32, 64]; this fixture
+        // serves answers up to radius 512 (and 16, which adds shell 16).
         CoarseQuery.CubeProvider provider = (cx, cy, cz, t) -> store.cube(cx, cy, cz, t);
-        CoarseQuery.run(0, 0, 64, targets, provider, world::fineAt, store::pending);
+        CoarseQuery.run(0, 0, 512, targets, provider, world::fineAt, store::pending);
         WorldQueryCoreTest.buildAll(store, 5000);
         clock.addAndGet(1000);
         return store;
@@ -182,15 +185,17 @@ public class WorldQueryCallerTest {
         w.unloadedColumns.add(FakeWorld.columnKey((5 * 64) >> 4, 0));
         String[] targets = {OAK};
         WorldQueryStore store = builtStore(w, targets);
-        int[] shells = WideSearchBehavior.shellSequence(64);
-        CoarseQuery.Answer ans = answer(store, w, 0, 0, 64, List.of(OAK));
+        // Run 13d: a radius of 64 walks 32, 64; a radius of 512 walks
+        // 32, 64, 128, 256, 512 (index 4 is the 512 ring).
+        int[] shells = WideSearchBehavior.shellSequence(512);
+        CoarseQuery.Answer ans = answer(store, w, 0, 0, 512, List.of(OAK));
 
-        WideSearchBehavior.ShellOutcome s64 = WideSearchBehavior.decideShell(ans, targets, shells, 0, "oak_log", live(w));
-        WideSearchBehavior.ShellOutcome s512 = WideSearchBehavior.decideShell(ans, targets, shells, 3, "oak_log", live(w));
+        WideSearchBehavior.ShellOutcome s64 = WideSearchBehavior.decideShell(ans, targets, shells, 1, "oak_log", live(w));
+        WideSearchBehavior.ShellOutcome s512 = WideSearchBehavior.decideShell(ans, targets, shells, 4, "oak_log", live(w));
         assertEquals(WideSearchBehavior.ShellOutcome.Kind.NONE_CLEAN, s64.kind,
                 "shell 64's ring is loaded: NONE_CLEAN");
-        assertEquals(ShellGeometry.ringCubes(64, 0), s64.loadedCubes,
-                "shell 64 reports its own ring cube count");
+        assertEquals(ShellGeometry.ringCubes(64, 32), s64.loadedCubes,
+                "shell 64 reports its own ring cube count (the 64 ring minus the 32 ring)");
         assertEquals(WideSearchBehavior.ShellOutcome.Kind.NONE_UNLOADED, s512.kind,
                 "shell 512's ring holds unloaded cubes: reported unknown, not absent");
         assertTrue(s512.unloadedCubes > 0);
@@ -290,9 +295,10 @@ public class WorldQueryCallerTest {
      */
     private static CoarseQuery.Answer partialNoHitAtR64() {
         String[] targets = {OAK};
-        int[] shells = ShellGeometry.shellSequence(32);
-        assertEquals(32, shells[0]);
-        assertEquals(64, shells[1]);
+        // Run 13d: a radius-64 walk's ladder is 32, 64 (the 64 shell is the
+        // pending one here); ShellGeometry.shellSequence(64) is [32, 64].
+        int[] shells = ShellGeometry.shellSequence(64);
+        assertArrayEquals(new int[]{32, 64}, shells);
         @SuppressWarnings("unchecked")
         List<CoarseQuery.ShellHit>[] shellList = new List[]{new ArrayList<>()};
         shellList[0].add(new CoarseQuery.ShellHit(32, null, 0, 0, 0, 0, 0, true, false, 0, 0));
@@ -333,7 +339,9 @@ public class WorldQueryCallerTest {
     void wide_search_reads_a_walked_clean_shell_of_a_partial_answer_as_none_and_a_pending_one_as_fallback() {
         CoarseQuery.Answer ans = partialNoHitAtR64();
         String[] targets = {OAK};
-        int[] shells = WideSearchBehavior.shellSequence(32);
+        // Run 13d: the partial answer's ladder is [32, 64] (the 64 shell pending).
+        int[] shells = WideSearchBehavior.shellSequence(64);
+        assertArrayEquals(new int[]{32, 64}, shells);
         WideSearchBehavior.ShellOutcome s32 = WideSearchBehavior.decideShell(ans, targets, shells, 0, "oak_log",
                 (x, y, z) -> "minecraft:air");
         WideSearchBehavior.ShellOutcome s64 = WideSearchBehavior.decideShell(ans, targets, shells, 1, "oak_log",

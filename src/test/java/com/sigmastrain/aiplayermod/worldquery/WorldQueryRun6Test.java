@@ -27,7 +27,9 @@ class WorldQueryRun6Test {
         AtomicLong clock = new AtomicLong();
         WorldQueryStore store = new WorldQueryStore("minecraft:overworld",
                 world::fillCube, clock::get, 8192);
-        CoarseQuery.runMatched(0, 0, 32, new String[]{OAK},
+        // Run 13d: radius 32 now walks only the 32 shell (the origin column);
+        // a 512 walk builds the whole 3x3-column box the budget test ages.
+        CoarseQuery.runMatched(0, 0, 512, new String[]{OAK},
                 (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
                 (x, y, z, t) -> false, store::pending);
         for (int i = 0; i < 200 && store.hasPending(); i++) store.tickBuild(60_000);

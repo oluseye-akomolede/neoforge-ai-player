@@ -119,11 +119,11 @@ class WorldQueryIndexConcurrencyTest {
                 world::fillCube, clock::get, WorldQueryStore.MAX_CUBES);
         String[] targets = {OAK};
 
-        CoarseQuery.run(0, 0, 32, targets, (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+        CoarseQuery.run(0, 0, 512, targets, (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
                 world::fineAt, store::pending);
         WorldQueryStore.Snapshot queued = store.snapshot();
         assertEquals(0, queued.cubes());
-        // start 32 walks the ladder 32, 64, 128, 256, 512 → the whole 512 box
+        // radius 512 walks the ladder 32, 64, 128, 256, 512 → the whole 512 box
         // (24 + 30 + 96 + 336 + 1248 = 1,734 cubes) is queued, none built yet.
         assertEquals(ShellGeometry.boxCubes(512), queued.pending());
         assertEquals(0, queued.bytes());
@@ -139,7 +139,7 @@ class WorldQueryIndexConcurrencyTest {
         WorldQueryStore.Snapshot dirty = store.snapshot();
         assertEquals(built.bytes(), dirty.bytes(), "marking dirty does not change the masks' bytes");
         // The next call re-queues the dirty cube (pending) and reads it as not built.
-        CoarseQuery.run(0, 0, 32, targets, (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
+        CoarseQuery.run(0, 0, 512, targets, (cx, cy, cz, t) -> store.cube(cx, cy, cz, t),
                 world::fineAt, store::pending);
         WorldQueryStore.Snapshot requeued = store.snapshot();
         assertEquals(ShellGeometry.boxCubes(512), requeued.cubes(),

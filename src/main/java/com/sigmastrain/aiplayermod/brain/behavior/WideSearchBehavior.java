@@ -128,11 +128,11 @@ public class WideSearchBehavior implements Behavior {
         searchType = extra.getOrDefault("search_type", "block");
         botIndex = parseIntOr(extra.get("bot_index"), 0);
         botCount = parseIntOr(extra.get("bot_count"), 1);
-        // The caller-supplied radius is the STARTING shell, not a ceiling:
-        // the first shell is that radius, and escalation continues through
-        // the ladder values above it up to the default ceiling (or is a
-        // single shell when the supplied radius is at or above it). See
-        // shellSequence(). extra.radius wins over the top-level field because
+        // The caller-supplied radius is the extent (a ceiling), not the first
+        // shell (run 13d, lead send-back A): the ladder starts at 32 and runs
+        // up to and including the supplied radius (or is the single small
+        // shell when the supplied radius is below 32). See shellSequence().
+        // extra.radius wins over the top-level field because
         // the skill surface teaches extra for AREA_LOOT and the model reuses
         // that shape here; the top-level field stays supported for direct API
         // callers. Absent means the wide_search tool's default extra.radius
@@ -479,8 +479,9 @@ public class WideSearchBehavior implements Behavior {
      * <p>The whole extent is queried ONCE per search: at the first shell, with
      * the starting radius, through {@link WorldQueryService#query}; the
      * answer already covers every shell of {@code shellSequence(start)} (the
-     * ladder from the starting radius up to the ceiling, or the single
-     * supplied shell at or above 512). A later shell of the same search never
+     * ladder from 32 up to and including the supplied radius — the radius is
+     * the extent — or the single supplied shell when that is below 32). A
+     * later shell of the same search never
      * re-issues the query — it reads the one stored answer, so a no-hit
      * search makes one query call, not one per shell.
      *
@@ -528,7 +529,8 @@ public class WideSearchBehavior implements Behavior {
     /**
      * Pure decision for the shell at index {@code si} from the ONE whole-extent
      * answer (design §7). The query is never re-issued here: the answer
-     * already covers every shell of the ladder from the starting radius up.
+     * already covers every shell of the ladder from 32 up to the supplied
+     * radius (run 13d).
      *
      * <p>For the shell at index {@code si} the answer's shell record for
      * {@code shellRadii[si]} gives three outcomes:
@@ -779,14 +781,16 @@ public class WideSearchBehavior implements Behavior {
     /**
      * The shells a search starting at {@code startRadius} will sweep, in order.
      *
-     * <p>The supplied radius is the STARTING radius, not a ceiling. A start at
-     * or below the default ceiling (512) begins at itself and walks the ladder
-     * up to 512; a start above 512 walks the whole ladder from 32 and ends at
-     * the start (lead ruling &gt;2.8-1fe0285, so a large radius never misses a
-     * target a smaller radius finds):
+     * <p>The supplied radius is the outer extent (a ceiling). A start below
+     * the ladder's first value (32) begins at itself and walks the whole
+     * ladder; a start at or above 32 walks the ladder from 32 up to the start
+     * and stops there (run 13d, lead send-back A; lead ruling
+     * &gt;2.8-1fe0285, so a radius never misses a near target the 512 walk
+     * finds from its 32 shell):
      * <ul>
      *   <li>start 16  → 16, 32, 64, 128, 256, 512</li>
-     *   <li>start 64  → 64, 128, 256, 512</li>
+     *   <li>start 64  → 32, 64</li>
+     *   <li>start 128 → 32, 64, 128</li>
      *   <li>start 512 → 32, 64, 128, 256, 512</li>
      *   <li>start 1024 → 32, 64, 128, 256, 512, 1024</li>
      * </ul>
@@ -799,28 +803,28 @@ public class WideSearchBehavior implements Behavior {
         // the supplied radius (clamped to 1024).
         int start = Math.max(1, Math.min(startRadius, MAX_RADIUS));
         int[] ladder = {32, 64, 128, 256, 512};
-        int ceiling = Math.min(Math.max(start, ladder[ladder.length - 1]), MAX_RADIUS);
         int[] buf = new int[ladder.length + 2];
         int n = 0;
         if (start < ladder[0]) {
             buf[n++] = start;
             for (int r : ladder) {
-                if (r <= ceiling) buf[n++] = r;
+                buf[n++] = r;
             }
-        } else if (start >= ladder[ladder.length - 1]) {
+        } else {
+            // Run 13d (lead send-back A): every radius at or above the ladder's
+            // first value walks the ladder from 32 to the supplied radius
+            // (64 -> 32, 64; 128 -> 32, 64, 128; 256 -> 32, 64, 128, 256), so a
+            // small radius never misses a near target the 512 walk finds from
+            // its 32 shell.
+            int ceiling = Math.min(start, MAX_RADIUS);
             for (int r : ladder) {
                 if (r <= ceiling) buf[n++] = r;
             }
-            if (start > ladder[ladder.length - 1]) buf[n++] = start;
-        } else {
             boolean onLadder = false;
             for (int r : ladder) {
                 if (r == start) onLadder = true;
             }
             if (!onLadder) buf[n++] = start;
-            for (int r : ladder) {
-                if (r >= start && r <= ceiling) buf[n++] = r;
-            }
         }
         return Arrays.copyOf(buf, n);
     }

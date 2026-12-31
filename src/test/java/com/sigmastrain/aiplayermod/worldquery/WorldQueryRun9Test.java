@@ -59,10 +59,14 @@ class WorldQueryRun9Test {
         WorldQueryStore store = new WorldQueryStore("minecraft:overworld", world::fillCube, clock::get, 8192);
         // The whole R=64 ring (every cube of the ring) is pending: queued,
         // not built. The planted oak is in cube (0,1,0).
+        // Run 13d: an R64 query starts at the 32 shell (the ladder is
+        // 32, 64), so the pending ring is ring 32 (cubes box(32) \ box(0)).
         Map<WorldQueryStore.Key, String[]> q = new LinkedHashMap<>();
-        for (int[] c : com.sigmastrain.aiplayermod.worldquery.ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+        for (int[] c : com.sigmastrain.aiplayermod.worldquery.ShellGeometry.ringCubeCoords(0, 0, 32, 0)) {
             q.put(WorldQueryStore.Key.of("minecraft:overworld", c[0], c[1], c[2]), new String[]{oak});
         }
+        // Also queue the 64 ring (not built here): the walk waits on the 32
+        // ring and ends at its hit shell, so the 64 ring is never reported.
         store.applyQueueRequests(q);
 
         // Run 9 §12e.1: the walk waits for a pending ring inside its bound.
@@ -122,7 +126,7 @@ class WorldQueryRun9Test {
         // without the ring wait it answered pending at ~0 ms.
         assertTrue(out.waitNs() > 0L, "the walk waited for the ring to settle, waitNs=" + out.waitNs());
         CoarseQuery.ShellHit h = out.answer().targets().get(oak).shells().get(0);
-        assertEquals(64, h.radius(), "the R=64 ring is the settled shell");
+        assertEquals(32, h.radius(), "the R=32 ring (first shell of the R64 ladder) is the settled shell");
         assertTrue(h.built(), "the ring that settled inside the bound answers built (not pending)");
         assertFalse(h.pending(), "the shell that holds the block is not pending");
         assertNotNull(out.answer().targets().get(oak).nearest(), "the settled ring answers the planted oak");
@@ -131,7 +135,7 @@ class WorldQueryRun9Test {
         // pending.
         assertFalse(out.answer().pendingAny(), "no later shell is reported pending after the hit shell");
         assertEquals(1, out.answer().targets().get(oak).shells().size(),
-                "the answer's shell list ends at the hit shell (64 only)");
+                "the answer's shell list ends at the hit shell (32 only)");
     }
 
     @Test
@@ -236,7 +240,7 @@ class WorldQueryRun9Test {
         CoarseQuery.TargetResult tr = out.answer().targets().get(stone);
         assertNotNull(tr.nearest(), "the saved stone is found (non-null nearest)");
         CoarseQuery.ShellHit h = tr.shells().get(0);
-        assertEquals(64, h.radius(), "the R=64 shell is the answer");
+        assertEquals(32, h.radius(), "the R=32 shell (first shell of the R64 ladder) is the answer");
         assertTrue(h.built(), "the shell that holds the block answers built");
         assertFalse(h.pending(), "the shell that holds the block is not pending");
         assertTrue(elapsedMs <= WORLD_QUERY_CAP_MS, "answered within WORLD_QUERY_CAP_MS, took " + elapsedMs + " ms");

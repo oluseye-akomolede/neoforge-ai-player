@@ -133,7 +133,7 @@ Lead 12:33Z: (1) saved-column parse target-agnostic; (2) any 200 that is not com
 
 Lead 04:26Z: 04737ba failed the run-13c measurement and was rolled back (review-PASS is not measurement-PASS). Send-back A: off-spawn (-48,-300) R64/R128/R256 and spawn R256 return nearest [0.0, None, None, None] (only stone) while R512 finds stone/deepslate/dirt/grass at 0.0; the first shell of a small radius is never built inside the 400 ms bound. Send-back B: about 1 in 10 rare/absent searches still answer 503 at 452-453 ms instead of a partial 200. New sha on top of 04737ba; spec delta first, failing-first tests, no timeout widening.
 
-- [ ] 14.1 Spec delta: api-http scenarios "A walk that found hits answers 200 partial when the deadline passes with no Outcome (run 13d)" and "A partial answer is published through the bound, not only at shell boundaries (run 13d)"; bot-behaviors "Requirement: A Small Radius Walks the Ladder From the Innermost Shell (run 13d)" with its two scenarios.
-- [ ] 14.2 Failing-first tests for A and B.
-- [ ] 14.3 Code: `ShellGeometry.shellSequence` starts every radius below 512 at 32; `CoarseQuery` publishes its best answer on progress and at the bound.
-- [ ] 14.4 Tests + validation; reviewer PASS on the new sha; send the reviewed sha to the lead (not 04737ba).
+- [x] 14.1 Spec delta: api-http scenarios "A walk that found hits answers 200 partial when the deadline passes with no Outcome (run 13d)" and "A partial answer is published through the bound, not only at shell boundaries (run 13d)"; bot-behaviors "Requirement: A Small Radius Walks the Ladder From the Innermost Shell (run 13d)" with its two scenarios.
+- [x] 14.2 Failing-first tests for A and B (committed at d6ca09b; red at 52834ff+d6ca09b).
+- [x] 14.3 Code: `ShellGeometry.shellSequence` starts every radius below 512 at 32; `CoarseQuery` publishes its best answer on progress and at the bound.
+- [ ] 14.4 Tests + validation; reviewer PASS on the new sha; send the reviewed sha to the lead (not 04737ba). (Evidence so far: full worldquery+route+caller suite 209 tests, 0 failures at the 13d fix; openspec validate --strict valid. Reviewer PASS pending.)

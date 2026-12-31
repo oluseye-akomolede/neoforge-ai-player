@@ -426,15 +426,16 @@ class HttpApiServerWorldQueryRouteTest {
     }
 
     /**
-     * Run 13 §12h.3 (task 12.5, lead 10:23Z): a walk that is still running at
-     * the handler deadline (start + 400 + 50 ms, unchanged) but has walked its
-     * R64 shell (no hit there: no fine read, the shell completes at once and
-     * publishes the partial) answers 200 with its best partial answer, marked
-     * {@code "partial": true}, the unfinished shells listed pending — never a
-     * 503 and never a bare {@code nearest: null}. The next shell (R128) holds a
-     * candidate oak at (100, 70, 0), so its fine read is posted for the tick
-     * and never drained here: the walk parks in awaitBatch until the handler
-     * deadline expires it. The walk is stopped.
+     * Run 13 §12h.3 (task 12.5, lead 10:23Z), re-fixtured for the run-13d
+     * ladder (radius 256 walks 32, 64, 128, 256): the 256 walk finishes its
+     * 32, 64 and 128 shells and parks in its 256 shell's fine read, which is
+     * never drained here. Run 13d: the park now ends at the walk's OWN 400 ms
+     * bound (awaitBatchUntil), so the walk itself is the one that ends
+     * cut-off at its bound with a bounded Outcome — the handler answers that
+     * Outcome 200 with the best partial answer: {@code "partial": true}, the
+     * 32, 64 and 128 shells built, the unfinished 256 listed pending — never
+     * a 503 and never a bare {@code nearest: null}. The handler answers at
+     * the walk's own bound (no expiry, no 50 ms grace spent).
      *
      * <p>Red before 12.5 (6901cd7): the expiry path answered 503 in_progress.
      */
@@ -442,21 +443,24 @@ class HttpApiServerWorldQueryRouteTest {
     void a_walk_past_the_handler_deadline_answers_200_with_its_partial_answer_marked_partial() throws Exception {
         var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
         svc.clearForTest();
-        // R64 ring (no hit) and R128 ring (the oak at 100, 70, 0 is inside it).
-        var store = ringStore(new int[]{64, 128}, new int[]{0, 64}, 100);
+        // R32, R64, R128 rings (no hit); the R256 ring holds one candidate oak
+        // cell at (150, 70, 0) whose fine read is posted for the tick and
+        // never drained here: the walk parks in the fine queue until its bound.
+        var store = ringStore(new int[]{32, 64, 128, 256}, new int[]{0, 32, 64, 128}, 150);
         HttpApiServer srv = server();
         com.sigmastrain.aiplayermod.worldquery.CoarseQuery.FineMatch fine =
-                (x, y, z, t) -> x == 100 && y == 70 && z == 0;
-        HttpApiServer.Issued issued = srv.issueWalkFor(svc, store, fine, 64, 0, 0,
+                (x, y, z, t) -> x == 150 && y == 70 && z == 0;
+        HttpApiServer.Issued issued = srv.issueWalkFor(svc, store, fine, 256, 0, 0,
                 new String[]{com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK});
         assertNotNull(issued.walk(), "the walk was issued");
         long t0 = System.nanoTime();
         FakeExchange ex = new FakeExchange("POST", "{}");
         srv.awaitAndAnswerWorldQuery(ex, null, issued);
         long tookMs = (System.nanoTime() - t0) / 1_000_000L;
-        assertTrue(tookMs >= 420 && tookMs <= 900,
-                "the handler waited its unchanged 400 + 50 ms deadline, took " + tookMs + " ms");
-        assertTrue(issued.walk().future().isDone(), "expiry stopped the walk");
+        assertTrue(tookMs >= 350 && tookMs <= 900,
+                "the walk ended at its own unchanged 400 ms bound (the parked fine read ends at the bound), took "
+                        + tookMs + " ms");
+        assertTrue(issued.walk().future().isDone(), "the walk ended at its own bound");
         assertEquals(200, ex.status,
                 "a walk with a published partial answer answers 200, not 503: " + ex.bodyText());
         JsonObject out = JsonParser.parseString(ex.bodyText()).getAsJsonObject();
@@ -483,67 +487,77 @@ class HttpApiServerWorldQueryRouteTest {
                 built++;
             }
         }
-        assertEquals(1, built, "R64 completed (built), the rest not walked: " + ex.bodyText());
-        assertTrue(pending >= 3, "every shell the walk did not finish is listed pending (R128, R256, R512): " + ex.bodyText());
+        assertEquals(3, built, "R32, R64 and R128 completed (built), R256 not: " + ex.bodyText());
+        assertEquals(1, pending, "the one shell the walk did not finish is listed pending (R256): " + ex.bodyText());
         // The walk is stopped: the parked fine read never resumes.
         svc.clearForTest();
     }
 
     /**
      * Run 13 §12h.3: a walk with no partial answer at the handler deadline
-     * (nothing walked yet) still answers the documented 503.
+     * still answers the documented 503. Run 13d: a bounded walk that has made
+     * no progress reaches its own bound and ends with its bounded Outcome (a
+     * partial 200), so the 503 is now only reachable when the worker has not
+     * finished by the handler deadline — the walk clock lags its own bound
+     * (its 32 ring is built, a candidate fine read parks on the fine queue
+     * and is never drained), nothing published, no Outcome: the handler
+     * expiry answers the documented 503 in_progress.
      */
     @Test
     void a_walk_with_no_partial_answer_at_the_deadline_still_answers_503() throws Exception {
         var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
         svc.clearForTest();
-        // The R64 ring is built and holds a candidate at (5, 70, 0): the walk's
-        // first shell posts a fine read for the tick, which is never drained
-        // here, so shell 64 never completes and nothing is published before
-        // the handler deadline.
-        var store = ringStore(new int[]{64}, new int[]{0}, 5);
+        // The 32 ring is built and holds a candidate oak at (5, 70, 0): the
+        // walk's first shell posts its fine read for the tick, never drained
+        // here. A lagging walk clock keeps the walk's own 400 ms bound away,
+        // so at the handler deadline (real time, 400 + 50 ms) the worker is
+        // still parked and nothing was published.
+        var store = ringStore(new int[]{32, 64}, new int[]{0, 32}, 5);
         HttpApiServer srv = server();
         com.sigmastrain.aiplayermod.worldquery.CoarseQuery.FineMatch fine =
                 (x, y, z, t) -> x == 5 && y == 70 && z == 0;
-        HttpApiServer.Issued issued = srv.issueWalkFor(svc, store, fine, 64, 0, 0,
-                new String[]{com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK});
+        long startedNs = System.nanoTime();
+        var walk = svc.startStoreOffThread(store, fine, 0, 0, 64,
+                new String[]{com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK},
+                com.sigmastrain.aiplayermod.worldquery.WorldQueryService.ROUTE_BOUND_MS,
+                () -> System.nanoTime() - 86_400_000_000_000L, startedNs);
+        HttpApiServer.Issued issued = new HttpApiServer.Issued(walk, store, false);
         FakeExchange ex = new FakeExchange("POST", "{}");
-        // The route wrapper turns the handler's timeout into the documented 503
-        // (awaitAndAnswerWorldQuery throws BoundedWait.Timeout; the handler at
-        // dispatchWorldQuery writes 503). Here we assert the expiry path threw
-        // the in_progress timeout and published no partial answer.
         boolean timedOut = false;
         try {
             srv.awaitAndAnswerWorldQuery(ex, null, issued);
         } catch (com.sigmastrain.aiplayermod.api.BoundedWait.Timeout te) {
             timedOut = true;
             assertEquals(450, te.timeoutMs(), "the unchanged 400 + 50 ms bound");
-            assertEquals("in_progress", te.reason(), "no shell walked: the documented in_progress reason");
+            assertEquals("in_progress", te.reason(), "the fine read is parked on the tick: the documented in_progress reason");
         }
         assertTrue(timedOut, "a walk with no partial answer at the deadline still times out (503): "
                 + ex.status + " " + ex.bodyText());
         assertEquals(-1, ex.status, "no body was written when expiring with no partial answer: " + ex.bodyText());
+        assertTrue(walk.future().isDone(), "expiry stopped the walk");
         svc.clearForTest();
     }
 
     /**
-     * Run 13c (lead 12:33Z decision 2 + 3): the walk's R64 shell completes
-     * (oak hit at (3, 70, 0), no dirt), publishes its snapshot, and the walk
-     * moves on to R128 where its dirt fine read parks on the tick. At the
-     * handler deadline the route answers the published snapshot 200 — never
-     * 503 — with oak nearest the confirmed hit, dirt not built with a pending
-     * shell, and partial:true (dirt is not settled within the radius).
+     * Run 13c (lead 12:33Z decision 2 + 3), re-fixtured for the run-13d
+     * ladder: a radius-64 walk is 32, 64. The 32 shell completes (oak hit at
+     * (3, 70, 0), no dirt), publishes its snapshot, and the walk moves on to
+     * 64 where its dirt fine read parks on the tick. At the handler deadline
+     * the route answers the published snapshot 200 — never 503 — with oak
+     * nearest the confirmed hit, dirt not built with a pending shell, and
+     * partial:true (dirt is not settled within the radius).
      */
     @Test
     void a_completed_shell_publishes_and_answers_200_partial_never_503() throws Exception {
-        // Run-13c decision 2+3 (lead 12:33Z): the R64 shell (the whole R64
-        // ring built with the oak at (3,70,0) and the dirt label) completes
-        // with the oak hit and no dirt; allHit is false (dirt open) so the
-        // walk moves to R128, where its dirt fine read parks on the tick
-        // queue (the driver stops ticking after the first publish) past the
-        // handler deadline (issue + 450 ms). At the deadline the handler
-        // reads the published snapshot: oak nearest = hit, dirt unbuilt with
-        // pending shells, partial:true - 200, never 503.
+        // Run-13c decision 2+3 (lead 12:33Z), run-13d ladder (32, 64): the 32
+        // shell (the whole 32 ring built with the oak at (3,70,0) and the
+        // dirt label) completes with the oak hit and no dirt; allHit is false
+        // (dirt open) so the walk moves to 64, where its dirt fine read parks
+        // on the tick queue (the driver stops ticking after the first
+        // publish) past the handler deadline (issue + 450 ms). At the
+        // deadline the handler reads the published snapshot: oak nearest =
+        // hit, dirt unbuilt with pending shells, partial:true - 200, never
+        // 503.
         var svc = com.sigmastrain.aiplayermod.worldquery.WorldQueryService.get();
         svc.clearForTest();
         var world = new com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.FakeWorld();
@@ -552,13 +566,13 @@ class HttpApiServerWorldQueryRouteTest {
                 world::fillCube, System::nanoTime, 8192);
         java.util.Map<com.sigmastrain.aiplayermod.worldquery.WorldQueryStore.Key, String[]> cubes =
                 new java.util.LinkedHashMap<>();
-        for (int[] c : com.sigmastrain.aiplayermod.worldquery.ShellGeometry.ringCubeCoords(0, 0, 64, 0)) {
+        for (int[] c : com.sigmastrain.aiplayermod.worldquery.ShellGeometry.ringCubeCoords(0, 0, 32, 0)) {
             cubes.put(com.sigmastrain.aiplayermod.worldquery.WorldQueryStore.Key.of("minecraft:overworld", c[0], c[1], c[2]),
                     new String[]{com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK, "minecraft:dirt"});
         }
         store.applyQueueRequests(cubes);
         for (int i = 0; i < 40_000 && store.hasPending(); i++) store.tickBuild(60_000);
-        assertFalse(store.hasPending(), "the R64 cubes built");
+        assertFalse(store.hasPending(), "the R32 cubes built");
         HttpApiServer srv = server();
         com.sigmastrain.aiplayermod.worldquery.CoarseQuery.FineMatch fine =
                 (x, y, z, t) -> com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.OAK.equals(world.fineAt(x, y, z));
@@ -615,7 +629,8 @@ class HttpApiServerWorldQueryRouteTest {
     void a_complete_answer_carries_no_partial_marker() throws Exception {
         // The radius-16 walk's whole ladder built: [16, 32, 64, 128, 256, 512],
         // so the answer is complete (run 13c: an unbuilt shell would make it
-        // partial).
+        // partial). Run 13d: a radius-16 walk is still 16, 32, 64, 128, 256,
+        // 512 (the innermost-to-ceiling ladder, unchanged for radii below 32).
         var store = ringStore(new int[]{16, 32, 64, 128, 256, 512}, new int[]{0, 16, 32, 64, 128, 256},
                 Integer.MIN_VALUE);
         HttpApiServer srv = server();
