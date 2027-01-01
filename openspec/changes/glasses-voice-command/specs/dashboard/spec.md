@@ -324,7 +324,8 @@ event ring; it MUST NOT add a mod call and MUST NOT add a new runner field.
 A glasses screen on a phone link polls this endpoint, so the whole response
 MUST stay small: the serialised JSON body (compact, UTF-8) MUST be at most
 **24,576** bytes for 5 bots (it was 16,384 before the `plan` block was added;
-the crowded-snapshot worst case with the plan block measured over that, see
+the crowded-snapshot worst case with the plan block is measured against that
+bound in the tests, see
 the proposal), and every list or string field MUST have a fixed cap so no
 snapshot can grow the body without bound.
 
@@ -384,7 +385,7 @@ is unchanged. The same device therefore carries the command route at
 `http://aibot-glasses:5001/api/glasses/command` (prod) and
 `http://aibot-glasses-test:5001/api/glasses/command` (test); the command
 route is authenticated with the bearer key (see "Glasses Command Route") and
-the key is the same TLS-less channel as the feed, which is accepted because
+uses the same TLS-less channel as the feed; the bearer key is the guard, and
 the tailnet is the trust boundary the owner already uses for the feed.
 
 The tailnet hostnames MUST differ between prod and test
@@ -562,18 +563,21 @@ MUST carry a `plan` object:
   finished`, `text` at most 300 characters, `ts` the event's own timestamp.
 
 The `plan` block MUST be present only when the bot is `busy` (a plan is
-active by the existing rule) or the bot's latest plan event is not terminal
-and is younger than `PLAN_ACTIVE_S` (900 s). A bot with no active plan and no
-plan event younger than that MUST have no `plan` key.
+active by the existing rule) or the bot's latest plan event is younger than
+`PLAN_ACTIVE_S` (900 s), whether that event is terminal (`finished`,
+`failed`) or not. A terminal event therefore lingers for the same 900 s
+window as a non-terminal one. A bot with no active plan and no plan event
+younger than that MUST have no `plan` key.
 
 The events are read from the `shared_state` event ring (last 200 events,
-each carrying `bot`, `type`, `ts`) through a read-only helper; no new mod
-call and no new runner bookkeeping is added. The mapping from agent event to
-glasses event is:
+each a dict carrying `type` and `ts`; bot-tagged events carry `bot`, and
+readers MUST use `.get("bot")` because some ring entries are not bot-tagged)
+through a read-only helper; no new mod call and no new runner bookkeeping is
+added. The mapping from agent event to glasses event is:
 
 | agent event | `type` | `text` |
 |---|---|---|
-| `l3_plan_dispatched` | `started` | `Started: <instruction>` (listed unless the same plan's `l3_plan_created` is already present) |
+| `l3_plan_dispatched` | `started` | `Started: <instruction>` (listed when no `l3_plan_created` for this bot is in the ring) |
 | `l3_plan_created` | `started` | `Plan: <task> (<n> steps)` |
 | `plan_created` | `started` | `Plan: <instruction> (<n> steps)` |
 | `l3_subtask_done` ok true | `step_done` | `Step <id> done` |
@@ -581,14 +585,16 @@ glasses event is:
 | `step_done` | `step_done` | `Step <progress> done: <completed>` |
 | `l3_plan_declined` | `failed` | `Declined (<kind>): <reason>` |
 | `l3_plan_error` | `failed` | `Error: <error>` |
-| `l3_plan_finalized` | `finished` (status `complete` or `cancelled`) / `failed` (other) | `Finished: <status> (<done>/<total> steps done)` / `Failed: <status> (<done>/<total> steps done)` |
+| `l3_plan_finalized` | `finished` (status `complete` or `cancelled`) / `failed` (other) | `Finished: <status> (<done>/<total> steps done)` / `Failed: <status> (<done>/<total> steps done)` — `<done>` and `<total>` are the block's own `done` and `total` as defined above (the event carries only `status` and `subtask_count`) |
 | `plan_complete` | `finished` | `Finished: complete (<steps> steps done)` |
 | `goal_done_by_script` | `finished` | `Finished by script` |
 
 `l3_subtask_start` is not listed as an event of its own (the current step is
 `plan.step`). Texts longer than 300 characters MUST be cut on a word
-boundary and end with `…`. The same inputs MUST produce the same `plan`
-object on every call (deterministic order: `events` newest first).
+boundary and end with `…`; the ellipsis counts inside the 300, so the whole
+string is at most 300 characters including it. The same inputs MUST produce
+the same `plan` object on every call (deterministic order: `events` newest
+first).
 
 #### Scenario: A busy L3 bot shows its step, progress and recent events
 - **WHEN** a bot has pushed `l3_plan_created` (3 subtasks, ids 1..3),

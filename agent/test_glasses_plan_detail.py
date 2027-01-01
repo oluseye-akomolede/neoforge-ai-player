@@ -157,10 +157,15 @@ class PlanBlockTest(_Base):
         p = _bot(out)["plan"]
         self.assertLessEqual(len(p["step"]), 300)
         self.assertTrue(p["step"].endswith("…"))
+        # word boundary: the cut lands after a whole word, so the char before
+        # the ellipsis is the last letter of a word, never a mid-word letter
+        self.assertEqual(p["step"][-2], "d")
         for e in p["events"]:
             self.assertLessEqual(len(e["text"]), 300)
             if len(e["text"]) > 0:
                 self.assertTrue(e["text"].endswith("…") or len(e["text"]) < 300)
+        # ellipsis counts inside the 300: up to 299 chars of text + "…"
+        self.assertEqual(len(p["step"]), 300)
         again = _payload()
         self.assertEqual(glasses_plan_json(out), glasses_plan_json(again))
 
@@ -281,6 +286,44 @@ class PlanSizeBoundTest(_Base):
             self.assertLessEqual(len(p["events"]), 3)
             for e in p["events"]:
                 self.assertLessEqual(len(e["text"]), 300)
+
+
+class SamplesMatchContractTest(unittest.TestCase):
+    """The status samples in the change dir agree with the spec and the code
+    (review B2): no per-bot alerts, view_text is what _view_text yields, the
+    plan block has exactly the four spec'd keys."""
+
+    def _sample(self, name):
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(here, "..", "openspec", "changes",
+                            "glasses-voice-command", "samples", name)
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_idle_sample_has_no_per_bot_alerts_and_no_plan(self):
+        d = self._sample("status-idle.json")
+        b = d["bots"][0]
+        self.assertNotIn("alerts", b)
+        self.assertNotIn("plan", b)
+        self.assertIn("alerts", d)   # top-level alerts stays
+
+    def test_samples_view_text_equals_the_specified_derivation(self):
+        for name, players_line in (("status-idle.json", ""),
+                                   ("status-busy-plan.json", "players: Alice")):
+            d = self._sample(name)
+            b = d["bots"][0]
+            self.assertEqual(
+                b["view_text"],
+                glasses._view_text(b, d["status_line"], players_line))
+
+    def test_busy_plan_block_has_exactly_the_spec_keys(self):
+        b = self._sample("status-busy-plan.json")["bots"][0]
+        self.assertEqual(set(b["plan"]), {"step", "done", "total", "events"})
+        for e in b["plan"]["events"]:
+            self.assertEqual(set(e), {"type", "text", "ts"})
+            self.assertIn(e["type"], {"started", "step_done", "failed",
+                                      "finished"})
+            self.assertLessEqual(len(e["text"]), 300)
 
 
 class PlanNoModCallTest(_Base):

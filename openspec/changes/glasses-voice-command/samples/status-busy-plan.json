@@ -44,7 +44,7 @@
       ],
       "inventory_ok": true,
       "inventory_ts": 1767261601.0,
-      "view_text": "mine eight oak logs: 1/3 steps done, on chop the second tree.",
+      "view_text": "mine eight oak logs server up, 1 player(s), 1 bot(s) players: Alice carrying oak_log x3 sees oak_log x6",
       "plan": {
         "step": "chop the second tree",
         "done": 1,

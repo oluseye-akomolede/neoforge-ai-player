@@ -36,7 +36,7 @@ FastAPI app in `agent/dashboard/glasses.py` grows one more named route next to
 |---|---|
 | body not JSON / not an object | `body must be a JSON object` |
 | `bot` missing / not a string / empty | `bot required` |
-| `bot` not in snapshot bots | `unknown bot` |
+| `bot` not in snapshot bots | `unknown bot '<name>'` (sample: `unknown bot 'nobody'`) |
 | `text` missing / not a string / empty after trim | `text required` |
 | trimmed `text` longer than 300 chars | `text too long (max 300)` |
 
@@ -50,16 +50,16 @@ FastAPI app in `agent/dashboard/glasses.py` grows one more named route next to
 
 ## Plan block
 
-- `PLAN_ACTIVE_S = 900` (15 min): a non-terminal recent plan event keeps the
-  block visible a little after a plan ends; terminal `finished`/`failed` only
-  lingers while the snapshot still reports `busy` or the event is younger than
-  900 s.
-- Presence rule: `state == "busy"` OR a plan event for this bot in the ring
-  younger than `PLAN_ACTIVE_S`. Otherwise no `plan` key.
+- `PLAN_ACTIVE_S = 900` (15 min): any recent plan event keeps the block
+  visible for 900 s after it, terminal (`finished`/`failed`) or not — a
+  finished plan lingers briefly and is gone at age 901 s.
+- Presence rule: `state == "busy"` OR the bot's latest plan event (terminal
+  or not) is younger than `PLAN_ACTIVE_S`. Otherwise no `plan` key.
 - Event ring: `shared_state.events_since(0)` returns the ring (last 200
-  events, each with `bot`, `type`, `ts`). Reading it does not need a new
-  state API, but a small helper `recent_events(bot, after_ts)` in
-  `state.py` keeps the filter in one place.
+  events, each with `type`, `ts`; bot-tagged events also carry `bot`, so
+  read it with `.get("bot")`). Reading it does not need a new state API, but
+  a small helper `recent_events(bot, after_ts)` in `state.py` keeps the
+  filter in one place.
 - Event mapping (agent event → glasses `type`/`text`) is the table in the
   spec ("Plan Detail On The Glasses Status Body").
 - `plan.step`/`done`/`total`:

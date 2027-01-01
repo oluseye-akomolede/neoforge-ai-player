@@ -13,8 +13,8 @@ Spec-first change. Code sections are NOT started until the lead's code GO.
       Command Route, Plan Detail On The Glasses Status Body
 - [x] 1.3 `openspec validate glasses-voice-command --strict` clean
 - [x] 1.4 Failing-first tests written and shown failing against today's code:
-      `agent/test_glasses_command.py` (command route) and the plan-block
-      tests appended to `agent/test_glasses_status.py`
+      `agent/test_glasses_command.py` (command route) and
+      `agent/test_glasses_plan_detail.py` (plan block)
 
 ## 2. Command route (after code GO)
 
@@ -51,7 +51,7 @@ Spec-first change. Code sections are NOT started until the lead's code GO.
       from the L3 event set; deterministic
 - [ ] 3.5 Size bound: `Response Size Is Bounded` raised to 24,576 B; crowded
       snapshot with max-length plan texts stays under it
-- [ ] 3.6 Plan-block tests in `test_glasses_status.py` green; crowded
+- [ ] 3.6 Plan-block tests in `test_glasses_plan_detail.py` green; crowded
       snapshot ≤ 24,576 B
 
 ## 4. Ship (lead)

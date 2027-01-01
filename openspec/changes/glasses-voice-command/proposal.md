@@ -71,7 +71,7 @@ Plan detail on the status feed:
 
 - `GET /api/glasses/status` gains an optional per-bot `plan` object, present
   **only when there is a plan to report** (bot is `busy`, or its latest plan
-  event is not terminally older than `PLAN_ACTIVE_S = 900` s):
+  event — terminal or not — is younger than `PLAN_ACTIVE_S = 900` s):
   `{step, done, total, events}` with `events` = at most 3 recent plan events
   (newest first), each `{type, text, ts}`, `type` in
   `started | step_done | failed | finished`. Idle bots without a plan have no
@@ -98,7 +98,7 @@ short events and a 300-char step.
   gives margin for the newest-first event texts and keeps the bound a real
   cap. A test asserts the crowded snapshot with max-length plan texts stays
   under the new bound (task: new crowded-with-plan test in
-  `test_glasses_status.py`).
+  `test_glasses_plan_detail.py`).
 - **`sees.mobs` was already grouped `{type, count}`** in code (the live
   spec text still described per-entity rows). This delta's "Response Size Is
   Bounded" describes the grouped shape the code emits; no behaviour change.
@@ -117,8 +117,8 @@ short events and a 300-char step.
   `aibot-glasses-command`.
 - `agent/test_glasses_command.py` — new suite (route surface, auth order,
   status codes, samples, bound, never-raises).
-- `agent/test_glasses_status.py` — plan block tests, crowded-with-plan size
-  test.
+- `agent/test_glasses_plan_detail.py` — plan block tests, crowded-with-plan
+  size test (the existing `test_glasses_status.py` stays unchanged).
 - `openspec/changes/glasses-voice-command/` — this proposal, `tasks.md`,
   `design.md`, the dashboard spec delta, and `samples/`.
 
