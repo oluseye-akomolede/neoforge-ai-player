@@ -1083,7 +1083,10 @@ public class WorldQueryCoreTest {
         WorldQueryStore store = new WorldQueryStore("minecraft:overworld", c -> {},
                 restarting, () -> 0L, 64);
         assertNull(store.cube(0, 0, 0, new String[]{OAK}), "absent cube queues a build");
-        for (int i = 0; i < 8; i++) assertEquals(0, store.tickBuildNanos(1_000L));
+        // ticks are 50 ms (20 TPS): the first slice runs on an idle machine
+        // and takes well under one tick; 0.5 ms overstated the tick's start
+        // overhead and cut the first slice off before the stepper saw a call.
+        for (int i = 0; i < 8; i++) assertEquals(0, store.tickBuildNanos(50_000_000L));
         // The stepper is fed the cut-off cube every tick (call[0] counts the slices); it
         // never completes, so the cube is never stored and stays in progress.
         assertTrue(call[0] >= 2, "the cut-off cube is continued on the following ticks, slices=" + call[0]);

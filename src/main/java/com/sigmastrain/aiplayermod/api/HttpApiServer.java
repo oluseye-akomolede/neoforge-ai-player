@@ -2780,6 +2780,8 @@ public class HttpApiServer {
         var issued = issueSight(server, level, requestedRadius, top, ox, oy, oz);
         var walk = issued.walk();
         if (walk == null) {
+            AIPlayerMod.LOGGER.info("bot_sight trace=1 outcome=issue-failed origin=({},{},{}) radius={} in_progress={}",
+                    ox, oy, oz, requestedRadius, issued.inProgress());
             throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS, issued.inProgress() ? "in_progress" : "cut_off");
         }
         awaitAndAnswerSight(exchange, server, issued);
@@ -2840,31 +2842,76 @@ public class HttpApiServer {
                 * 1_000_000L;
         long remainingNs = deadlineNs - System.nanoTime();
         com.sigmastrain.aiplayermod.worldquery.SightQuery.Answer answer = null;
-        boolean noOutcome = false;
         try {
-            var outcome = remainingNs > 0L
+            answer = remainingNs > 0L
                     ? walk.future().get(remainingNs, java.util.concurrent.TimeUnit.NANOSECONDS)
                     : walk.future().getNow(null);
-            answer = outcome;
-            noOutcome = answer == null;
         } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException te) {
-            noOutcome = true;
+            answer = null;
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
-            noOutcome = !walk.future().isDone();
+            answer = walk.future().getNow(null);
         }
         if (answer == null) {
+            // The await found no answer: the walk either expired its own
+            // bound (published a partial — the partial-publish path) or was
+            // still parked when the grace ran out (expire() cancels it; a
+            // partial published before the cancel is still answerable).
             var partial = walk.partialAnswer();
             boolean inProgress = walk.expire();
+            var trace = walk.trace();
+            long waitedMs = (System.nanoTime() - walk.startedNs()) / 1_000_000L;
             if (partial != null) {
+                traceSight("expired-with-partial", issued, partial, trace, "in_progress=" + inProgress
+                        + " waited_ms=" + waitedMs + " partial=published");
                 writeSightAnswer(exchange, partial);
                 return;
             }
+            traceSight("timeout", issued, null, trace, "in_progress=" + inProgress
+                    + " waited_ms=" + waitedMs + " partial=null");
             throw new BoundedWait.Timeout(WORLD_QUERY_CAP_MS
                     + com.sigmastrain.aiplayermod.worldquery.WorldQueryService.WALK_OUTCOME_GRACE_MS,
                     inProgress ? "in_progress" : "cut_off");
         }
+        traceSight("answer", issued, answer, walk.trace(),
+                "waited_ms=" + (System.nanoTime() - walk.startedNs()) / 1_000_000L);
         writeSightAnswer(exchange, answer);
+    }
+
+    /**
+     * The sight handler's debug trace (one INFO line per answered or failed
+     * request): how the request ended, the walk's lifecycle (path, outcome,
+     * phase, wait, stop, end text), the request shape and how long it waited.
+     * Position and radius only — never headers or the API key.
+     */
+    void traceSight(String outcome, IssuedSight issued,
+                    com.sigmastrain.aiplayermod.worldquery.SightQuery.Answer answer,
+                    java.util.Map<String, Object> trace, String detail) {
+        var walk = issued.walk();
+        if (walk == null) return;
+        AIPlayerMod.LOGGER.info("{}", sightTraceLine(outcome, walk, answer, trace, detail));
+    }
+
+    /** The sight trace line: outcome, request, walk lifecycle, detail (no headers, no key). */
+    static String sightTraceLine(String outcome, com.sigmastrain.aiplayermod.worldquery.SightQuery.SightWalk walk,
+                                 com.sigmastrain.aiplayermod.worldquery.SightQuery.Answer answer,
+                                 java.util.Map<String, Object> trace, String detail) {
+        Object end = trace.get(com.sigmastrain.aiplayermod.worldquery.SightQuery.TRACE_END);
+        return String.format(
+                "bot_sight trace=1 outcome=%s origin=(%d,%d,%d) radius=%d path=%s walk=%s wait=%s end=[%s] kinds=%s counts=%s unloaded=%s partial=%s %s",
+                outcome, walk.originX(), walk.originY(), walk.originZ(), walk.requestedRadius(),
+                trace.getOrDefault(com.sigmastrain.aiplayermod.worldquery.SightQuery.TRACE_WALK_PATH, "?"),
+                trace.getOrDefault(com.sigmastrain.aiplayermod.worldquery.SightQuery.TRACE_WALK_OUTCOME, "?"),
+                trace.getOrDefault(com.sigmastrain.aiplayermod.worldquery.SightQuery.TRACE_BATCH_WAIT, "?"),
+                end != null ? end : "none",
+                answer != null ? answer.kinds().size()
+                        : com.sigmastrain.aiplayermod.worldquery.SightQuery.traceField(end, "kinds"),
+                com.sigmastrain.aiplayermod.worldquery.SightQuery.traceField(end, "counts"),
+                answer != null ? answer.ringUnloaded()
+                        : com.sigmastrain.aiplayermod.worldquery.SightQuery.traceField(end, "unloaded"),
+                answer != null ? answer.partial()
+                        : com.sigmastrain.aiplayermod.worldquery.SightQuery.traceField(end, "partial"),
+                detail);
     }
 
     /** Write a sight answer as the 200 JSON body (at most 8,192 bytes). */

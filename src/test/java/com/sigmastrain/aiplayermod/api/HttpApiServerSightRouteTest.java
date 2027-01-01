@@ -2,6 +2,7 @@ package com.sigmastrain.aiplayermod.api;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.sigmastrain.aiplayermod.worldquery.QueryEngine;
 import com.sigmastrain.aiplayermod.worldquery.SightJson;
 import com.sigmastrain.aiplayermod.worldquery.SightQuery;
 import com.sun.net.httpserver.Headers;
@@ -192,5 +193,59 @@ class HttpApiServerSightRouteTest {
     @Test
     void the_body_cap_is_8192_bytes() {
         assertEquals(8_192, SightJson.MAX_BODY);
+    }
+
+    // ── handler debug trace (run-1 measurement send-back A) ──────────────────
+
+    @Test
+    void the_sight_trace_line_names_the_outcome_path_wait_and_end() throws Exception {
+        QueryEngine.FineReadQueue q = new QueryEngine.FineReadQueue();
+        var fw = new com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.FakeWorld();
+        fw.put(0, 70, 0, "minecraft:stone");
+        var wstore = new com.sigmastrain.aiplayermod.worldquery.WorldQueryStore(
+                "minecraft:overworld", fw::fillCube, System::nanoTime, 8192);
+        // Build the 32 ring with stone under the origin.
+        var req = new java.util.LinkedHashMap<com.sigmastrain.aiplayermod.worldquery.WorldQueryStore.Key, String[]>();
+        for (int[] c : com.sigmastrain.aiplayermod.worldquery.ShellGeometry.ringCubeCoords(0, 0, 32, 0)) {
+            req.put(com.sigmastrain.aiplayermod.worldquery.WorldQueryStore.Key.of("minecraft:overworld", c[0], c[1], c[2]),
+                    new String[]{"minecraft:stone"});
+        }
+        wstore.applyQueueRequests(req);
+        while (wstore.hasPending()) wstore.tickBuild(200_000);
+        // A parked batch: the walk ends at its own 300 ms bound with a partial.
+        SightQuery.SightWalk walk = SightQuery.start(wstore, q, fw::fineAt, 0, 70, 0, 32, 8,
+                300, System::nanoTime, System.nanoTime());
+        SightQuery.Answer out = walk.future().get(3, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(0, q.depth(), "the parked batch was withdrawn");
+        String line = HttpApiServer.sightTraceLine("answer", walk, out, walk.trace(), "waited_ms=300");
+        assertTrue(line.startsWith("bot_sight trace=1 outcome=answer origin=(0,70,0) radius=32 "), line);
+        assertTrue(line.contains("path=partial-at-nearest "), line);
+        assertTrue(line.contains("walk=partial "), line);
+        assertTrue(line.contains("wait=bound "), line);
+        assertTrue(line.contains("end=[ms="), "the end text carries the walk's numbers: " + line);
+        assertTrue(line.contains("kinds=" + out.kinds().size() + " "), line);
+        assertTrue(line.contains("unloaded=0 partial=true "), line);
+        assertTrue(line.contains("waited_ms=300"), line);
+        assertFalse(line.contains("kinds=?"), "kinds comes from the answer: " + line);
+    }
+
+    @Test
+    void the_sight_trace_line_falls_back_to_the_end_text_when_no_answer_arrived() {
+        // The timeout path has no answer: kinds and ms come from the walk's
+        // last trace text, and a walk's request shape still shows.
+        QueryEngine.FineReadQueue q = new QueryEngine.FineReadQueue();
+        var fw = new com.sigmastrain.aiplayermod.worldquery.WorldQueryCoreTest.FakeWorld();
+        var wstore = new com.sigmastrain.aiplayermod.worldquery.WorldQueryStore(
+                "minecraft:overworld", fw::fillCube, System::nanoTime, 8192);
+        SightQuery.SightWalk walk = SightQuery.start(wstore, q, fw::fineAt, 5, 64, -3, 128, 8,
+                10, System::nanoTime, 0L);
+        try { walk.future().get(2, java.util.concurrent.TimeUnit.SECONDS); } catch (Exception ignored) {}
+        java.util.Map<String, Object> keys = java.util.Map.of(
+                SightQuery.TRACE_WALK_PATH, SightQuery.PATH_PARTIAL_AT_TALLY,
+                SightQuery.TRACE_END, "ms=10 radius=128 cells=0 done=0 batches=0 kinds=0 counts=0 unloaded=0 partial=true stop=none@-1 next=none");
+        String line = HttpApiServer.sightTraceLine("timeout", walk, null, keys, "partial=null");
+        assertTrue(line.contains("outcome=timeout origin=(5,64,-3) radius=128 path=partial-at-tally "), line);
+        assertTrue(line.contains("kinds=0 counts=0 unloaded=0 partial=true "), "end-text fallback: " + line);
+        assertTrue(line.contains("end=[ms=10 "), "end text echoed: " + line);
     }
 }

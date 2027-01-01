@@ -362,8 +362,9 @@ public final class QueryEngine {
             kindTasks.add(t);
         }
 
-        /** Bot sight: drop a kind task the sight walk gave up on at its bound (no-op once drained). */
+        /** Bot sight: drop a kind task the sight walk gave up on at its bound (no-op once drained; a task mid-drain is cancelled and skipped). */
         void withdraw(SightQuery.KindFineTask t) {
+            t.cancel();
             kindTasks.remove(t);
         }
 
@@ -441,6 +442,7 @@ public final class QueryEngine {
                 }
                 SightQuery.KindFineTask k = kindTasks.poll();
                 if (k != null) {
+                    if (!k.isPending()) continue; // cancelled at the walk's bound: never read
                     boolean done = k.runBatch(deadline);
                     if (!done) {
                         carry.incrementAndGet();

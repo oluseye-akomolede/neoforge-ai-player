@@ -112,6 +112,8 @@ public final class SightQuery {
         boolean answered;
         boolean cancelled;
         volatile boolean drained;
+        /** Set when the walk's bound check ended the await (the walk was not cancelled). */
+        volatile boolean boundExpired;
 
         KindFineTask(KindProbe probe, int[] xs, int[] ys, int[] zs) {
             this.probe = probe;
@@ -130,10 +132,12 @@ public final class SightQuery {
                     long next = boundCheck.nanoTime();
                     if (next == 1L) {
                         cancelled = true;
+                        boundExpired = true;
                         lock.notifyAll();
                         return null;
                     }
-                    long slice = Math.max(1_000_000L, Math.min(25_000_000L, next - System.nanoTime()));
+                    long now = System.nanoTime();
+                    long slice = Math.max(1_000_000L, Math.min(25_000_000L, next - now));
                     try {
                         lock.wait(slice / 1_000_000L, (int) (slice % 1_000_000L));
                     } catch (InterruptedException ie) {
@@ -183,6 +187,12 @@ public final class SightQuery {
             }
         }
 
+        String[] snapshotKinds() {
+            synchronized (lock) {
+                return kinds.clone();
+            }
+        }
+
         void cancel() {
             synchronized (lock) {
                 cancelled = true;
@@ -206,9 +216,33 @@ public final class SightQuery {
         volatile Thread worker;
         volatile long startedNs = System.nanoTime();
         volatile long boundAt = Long.MAX_VALUE;
-        volatile boolean cancelled;
+        /** The handler called expire() (as opposed to the worker's own bound exit). */
+        volatile boolean cancelling;
         volatile Answer partialAnswer;
         volatile KindFineTask currentFine;
+        /** Largest single kind fine batch posted (positions) — a test seam. */
+        volatile int maxPostedPositions;
+        /**
+         * The walk's lifecycle (read by the route handler's debug trace): the
+         * phase counter (0 started, 1 tally pass, 2 nearest pass, 3 finished),
+         * the exit path (one of the PATH_* values), the last fine-batch wait
+         * outcome, the end text and the trace keys a finished walk recorded.
+         */
+        volatile int phase;
+        volatile String path = "";
+        volatile String waitOutcome = "";
+        volatile int stopCell = -1;
+        volatile String endText = "";
+        /** Fine batches answered in the nearest pass (for the expire snapshot). */
+        volatile int batches;
+        /** The first unread cell's lower bound, formatted, or "" when none is left. */
+        volatile String nextLbValue = "";
+        /** The first cell's lower-bound distance (blocks) that the walk has not read in distance order; -1 = none left. */
+        volatile double nextLb = -1.0;
+        /** Cells the tally pass collected for the nearest pass (for the expire snapshot). */
+        volatile int cellCount;
+        /** The trace keys of the completed walk; empty until it finishes or expires. */
+        volatile java.util.Map<String, Object> trace = java.util.Map.of();
 
         SightWalk(QueryEngine.FineReadQueue fineQueue, WorldQueryStore store, KindProbe probe,
                   int originX, int originY, int originZ, int requestedRadius, int top, int boundMs,
@@ -232,9 +266,54 @@ public final class SightQuery {
         /** The best partial answer so far, or null when nothing has been walked yet. Never blocks. */
         public Answer partialAnswer() { return partialAnswer; }
 
-        /** The walk's best partial answer so far (a cancelled walk publishes nothing further). */
+        public boolean cancelling() { return cancelling; }
+
+        public int originX() { return originX; }
+
+        public int originY() { return originY; }
+
+        public int originZ() { return originZ; }
+
+        public int requestedRadius() { return requestedRadius; }
+
+        /** The walk's lifecycle keys (a snapshot when it expired before recording any). */
+        public java.util.Map<String, Object> trace() {
+            return trace;
+        }
+
+        /** The trace keys of a finished walk: its recorded keys plus the outcome, ready for the handler's log line. */
+        Answer finish(Answer answer, Map<String, Object> endTrace) {
+            trace = java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(endTrace));
+            return answer;
+        }
+
+        /** Why the walk ended: answered (its own logic), bound, or cancelled (the handler expired it). */
+        public String outcome() {
+            if (cancelling) return OUTCOME_CANCELLED;
+            return boundSpent() ? OUTCOME_PARTIAL : OUTCOME_COMPLETE;
+        }
+
+        /**
+         * The walk's best partial answer so far: what the handler reads when
+         * its await runs out (the run 13 §12h.3 pattern: a walk that published
+         * a partial by the deadline answers 200 with it; a cancelled walk
+         * publishes nothing further, so the first partial stays).
+         */
         void publishPartial(Answer a) {
-            if (!cancelled) partialAnswer = a;
+            synchronized (this) {
+                if (!cancelling) partialAnswer = a;
+            }
+        }
+
+        /** The handler's expire: after this no partial may be published (and expire returns what was published). */
+        private synchronized Answer cancelForExpire() {
+            cancelling = true;
+            return partialAnswer;
+        }
+
+        /** The walk's own bound exit: publish its final partial (refused after the handler's cancel). */
+        synchronized void publishAtBound(Answer a) {
+            if (!cancelling) partialAnswer = a;
         }
 
         /**
@@ -244,11 +323,36 @@ public final class SightQuery {
          * reason; false when the worker was still walking with nothing queued).
          */
         public boolean expire() {
+            Answer published = cancelForExpire();
             KindFineTask t0 = currentFine;
             boolean inProgress = t0 != null && !t0.drained && !t0.answered;
-            cancelled = true;
             KindFineTask t = currentFine;
             if (t != null) t.cancel();
+            // The walk never recorded its end keys: snapshot them now (the
+            // handler's timeout log line reads them). The path says whether
+            // the handler had a partial to answer with (the race where the
+            // walk published at its bound just as the handler's await ran
+            // out) or nothing (the 503).
+            String endedPath = published != null ? PATH_PARTIAL_AT_EXPIRE : PATH_CANCELLED;
+            if (trace.isEmpty()) {
+                // The walk had not recorded its end keys yet: the handler's
+                // timeout log line reads this snapshot. The walk itself stays
+                // on PATH_CANCELLED if it is still running (it was cancelled).
+                synchronized (this) {
+                    if (!trace.isEmpty()) return inProgress; // the walk finished meanwhile: keep its trace
+                    path = endedPath;
+                    Map<String, Object> snap = new java.util.LinkedHashMap<>();
+                    snap.put(TRACE_WALK_PATH, endedPath);
+                    snap.put(TRACE_WALK_OUTCOME, OUTCOME_CANCELLED);
+                    snap.put(TRACE_BATCH_WAIT, waitOutcome.isEmpty()
+                            ? WAIT_STALL : waitOutcome);
+                    String next = nextLbValue.isEmpty() ? (cellCount == 0 ? "none" : "?") : nextLbValue;
+                    snap.put(TRACE_END, "ms=" + (clock.nanoTime() - startedNs) / 1_000_000L
+                            + " phase=" + phase + " cells=" + cellCount + " done=" + stopCell
+                            + " batches=" + batches + " next=" + next);
+                    trace = java.util.Collections.unmodifiableMap(snap);
+                }
+            }
             future.completeExceptionally(new QueryEngine.Expired());
             return inProgress;
         }
@@ -256,6 +360,8 @@ public final class SightQuery {
         boolean boundSpent() {
             return boundMs > 0 && clock.nanoTime() >= boundAt;
         }
+
+        boolean isCancelling() { return cancelling; }
     }
 
     /**
@@ -302,6 +408,57 @@ public final class SightQuery {
         }
     }
 
+    // ── walk lifecycle trace (the route handler logs one line per request) ──
+
+    /** The walk's exit path, one of the PATH_* values. */
+    public static final String TRACE_WALK_PATH = "trace.walk.path";
+    /** Why the walk ended: OUTCOME_COMPLETE (finished its extent), OUTCOME_PARTIAL (its bound cut it short), OUTCOME_CANCELLED (the handler expired it). */
+    public static final String TRACE_WALK_OUTCOME = "trace.walk.outcome";
+    /** How the last fine-batch wait ended: WAIT_ANSWERED, WAIT_BOUND, WAIT_STALL or WAIT_CANCELLED. */
+    public static final String TRACE_BATCH_WAIT = "trace.batch.wait";
+    /** The walk's end text: ms= radius= cells= done= batches= kinds= counts= unloaded= partial= stop=@ next=. */
+    public static final String TRACE_END = "trace.end";
+
+    /** The walk completed its extent and its top-N nearest pass (or stopped once the top N were settled). */
+    public static final String PATH_COMPLETE = "complete";
+    /** The walk's bound arrived during the tally pass; it published a partial by its own bound. */
+    public static final String PATH_PARTIAL_AT_TALLY = "partial-at-tally";
+    /** The walk's bound arrived during the nearest pass; it published a partial by its own bound. */
+    public static final String PATH_PARTIAL_AT_NEAREST = "partial-at-nearest";
+    /** The handler expired the walk after it had published a partial (the await found no answer in time). */
+    public static final String PATH_PARTIAL_AT_EXPIRE = "partial-at-expire";
+    /** The handler expired the walk with no partial answer: the 503 (cut_off). */
+    public static final String PATH_CANCELLED = "cancelled";
+    /** The walk's scan finished its extent within the bound: complete answer (partial=false). */
+    public static final String OUTCOME_COMPLETE = "complete";
+    /** The walk's own bound cut its scan short: the answer it returned says partial=true (published at the bound). */
+    public static final String OUTCOME_PARTIAL = "partial";
+    /** The handler expired (cancelled) the walk at its await deadline. */
+    public static final String OUTCOME_CANCELLED = "cancelled";
+    /** The last fine batch was answered by the tick. */
+    public static final String WAIT_ANSWERED = "answered";
+    /** The last fine batch was still un-answered when the walk's fine-read deadline arrived (withdrawn). */
+    public static final String WAIT_BOUND = "bound";
+    /** The last fine batch was still un-answered when the handler expired the walk. */
+    public static final String WAIT_STALL = "stall";
+    /** The last fine batch was cancelled by the worker (never the handler's expire). */
+    public static final String WAIT_CANCELLED = "cancelled";
+    /** The nearest pass stopped because the top N kinds were settled (the next cell cannot enter the top). */
+    public static final String STOP_TOP = "top";
+    /** The nearest pass stopped at the walk's bound. */
+    public static final String STOP_BOUND = "bound";
+    /** The nearest pass stopped because the handler expired the walk. */
+    public static final String STOP_CANCELLED = "cancelled";
+
+    /** One key=value token of a trace end text ("ms=12 cells=400 ..."), or "?" when absent. */
+    public static String traceField(Object endText, String key) {
+        if (endText == null) return "?";
+        for (String tok : endText.toString().split(" ")) {
+            if (tok.startsWith(key + "=")) return tok.substring(key.length() + 1);
+        }
+        return "?";
+    }
+
     private static void run(SightWalk walk) {
         try {
             Answer answer = walk(walk);
@@ -328,11 +485,50 @@ public final class SightQuery {
         return dx * dx + dy * dy + dz * dz;
     }
 
+    /** Positions per occupied 8³ cell (8×8×8). */
+    static final int CELL_POSITIONS = 512;
+
+    /**
+     * Publish reserve: the walk's bound stops the fine reads this long before
+     * walk.boundAt (halved when less is left), leaving the worker time to
+     * publish its partial and complete its future before the handler's 450 ms
+     * deadline (400 ms bound + 50 ms grace).
+     */
+    static final long PUBLISH_RESERVE_NS = 20_000_000L;
+
+    /** One server tick (50 ms at 20 TPS): the route walk posts at most one cell per tick. */
+    static final long LOCKSTEP_TICK_NS = 50_000_000L;
+
+    /**
+     * Cells fine-read in one posted batch. 1 for a route walk ({@code boundMs > 0}):
+     * one 8³ cell is 512 positions, a few µs of reads on the drain path, so a
+     * tick answers it inside its 2 ms budget and the walk advances a cell per
+     * tick round trip (~9 cells in the route's 400 ms bound, nearest shell
+     * first). A multi-cell batch cut by the budget, or parked behind other
+     * fine work, can answer nothing for the whole bound (run-1 measurement).
+     * The synchronous {@link #run} (no bound) posts the 8-cell / 4,096-position
+     * batches the world-query read cap allows.
+     */
+    static int batchCells(long boundMs) {
+        return boundMs > 0 ? 1 : QueryEngine.FineTask.MAX_BATCH_POSITIONS / CELL_POSITIONS;
+    }
+
+    /**
+     * A bound-check ticker for {@link KindFineTask#awaitBatchUntil}: 1L once
+     * the walk's fine-read deadline (or its cancel) has arrived, else the
+     * next check time.
+     */
+    private static CoarseQuery.Ticker boundCheck(SightWalk walk, long fineDeadlineNs) {
+        return () -> walk.cancelling || walk.boundSpent() || walk.clock.nanoTime() >= fineDeadlineNs
+                ? 1L : Math.min(fineDeadlineNs, walk.clock.nanoTime() + 25_000_000L);
+    }
+
     private static Answer walk(SightWalk walk) {
         int r = clampRadius(walk.requestedRadius);
         int[] shells = shellSequence(r);
         int ox = walk.originX, oy = walk.originY, oz = walk.originZ;
         long t0 = walk.clock.nanoTime();
+        int top = Math.max(1, Math.min(MAX_TOP, walk.top));
 
         // Rough counts: the sum of the tallies of every walked cube, keyed by
         // kind. A cube is counted ONCE (a straddling cube listed by two shells
@@ -340,30 +536,29 @@ public final class SightQuery {
         Map<String, Long> counts = new TreeMap<>();
         Map<String, Kind> nearest = new HashMap<>();
         java.util.Set<WorldQueryStore.Key> counted = new java.util.HashSet<>();
+        java.util.Set<Long> seenCells = new java.util.HashSet<>();
+        java.util.List<CellRef> cells = new java.util.ArrayList<>();
         boolean partial = false;
         int prev = 0;
         int[] unloaded = {0};
 
         WorldQueryStore.MaskSnapshot snap = walk.store.maskSnapshot();
+
+        // Phase 1 — the tally pass: every shell to the radius (cheap, O(kinds)
+        // per cube; no fine reads). Counts cover the full walked extent, so the
+        // radius drives the answer. An unbuilt/unknown cube is counted as
+        // unknown (partial) and never stops the walk: an unknown cube in the
+        // near shell must not cut the walk off before the outer shells.
         shellLoop:
         for (int si = 0; si < shells.length; si++) {
-            if (walk.cancelled) { partial = true; break; }
-            if (walk.boundSpent()) {
-                partial = true;
-                publishIfProgress(walk, nearest, counts, r, oy, oz, t0, unloaded[0]);
-                break;
-            }
+            if (walk.cancelling || walk.boundSpent()) { partial = true; break; }
             int s = shells[si];
-            java.util.List<int[]> ring = ShellGeometry.ringCubeCoords(ox, oz, s, prev);
-            // Collect the occupied cells of this shell's cubes, in distance order.
-            java.util.List<CellRef> cells = new java.util.ArrayList<>();
-            boolean unknownInShell = false;
-            for (int[] c : ring) {
-                if (walk.cancelled || walk.boundSpent()) { partial = true; break; }
+            for (int[] c : ShellGeometry.ringCubeCoords(ox, oz, s, prev)) {
+                if (walk.cancelling || walk.boundSpent()) { partial = true; break shellLoop; }
                 CoarseCube cube = snap.anyCube(c[0], c[1], c[2]);
                 if (cube == null) {
                     // Not built / pending / unknown columns: unknown, never absence.
-                    unknownInShell = true;
+                    partial = true;
                     unloaded[0]++;
                     continue;
                 }
@@ -375,51 +570,164 @@ public final class SightQuery {
                 }
                 for (int cell : cube.presenceCellIndices()) {
                     int[] o = cube.cellOrigin(cell);
-                    // Keep only block columns inside the shell's block ring.
-                    cells.add(new CellRef(o[0], o[1], o[2]));
+                    CellRef cr = new CellRef(o[0], o[1], o[2]);
+                    // Keep only block columns inside the shell's block ring; a
+                    // straddling cube lists cells of an earlier shell too.
+                    if (cellInShellRing(cr, ox, oz, s, prev) && seenCells.add(cellKey(o[0], o[1], o[2]))) {
+                        cells.add(cr);
+                    }
                 }
-            }
-            if (partial) {
-                publishIfProgress(walk, nearest, counts, r, oy, oz, t0, unloaded[0]);
-                break;
-            }
-            cells.sort((a, b) -> cmpCell(a.x, a.y, a.z, b.x, b.y, b.z, ox, oy, oz));
-            // Nearest-first fine reads: still only the cells that are in this
-            // shell's block ring (a straddling cube lists cells of the inner
-            // shell too, which were already read by that shell — skip those by
-            // the shell filter below).
-            for (CellRef c : cells) {
-                if (walk.cancelled) { partial = true; break shellLoop; }
-                if (walk.boundSpent()) {
-                    partial = true;
-                    publishIfProgress(walk, nearest, counts, r, oy, oz, t0, unloaded[0]);
-                    break shellLoop;
-                }
-                // A cell whose 8³ footprint has no column within the ring of
-                // this shell belongs to an earlier shell: skip it (its cube
-                // straddles the border and this shell would re-read it).
-                if (!cellInShellRing(c, ox, oz, s, prev)) continue;
-                Map<String, Kind> hits = fineReadCell(walk, c, oy, oz);
-                if (hits == null) {
-                    partial = true;
-                    publishIfProgress(walk, nearest, counts, r, oy, oz, t0, unloaded[0]);
-                    break shellLoop;
-                }
-                for (Map.Entry<String, Kind> e : hits.entrySet()) {
-                    nearest.putIfAbsent(e.getKey(), e.getValue());
-                }
-            }
-            if (unknownInShell) partial = true;
-            // A partial answer after each finished shell (best so far).
-            if (partial) {
-                publishIfProgress(walk, nearest, counts, r, oy, oz, t0, unloaded[0]);
-                break;
             }
             prev = s;
         }
+        // The tally pass is done when the shell loop ran to the end (the
+        // radius is walked); stopping early inside the loop (bound or cancel)
+        // leaves it at 1. An unknown cube makes the answer partial, not the pass.
+        boolean tallyCut = walk.cancelling || walk.boundSpent();
+        walk.phase = tallyCut ? 1 : 2;
 
-        long ms = Math.max(1L, (walk.clock.nanoTime() - t0) / 1_000_000L);
-        return buildAnswer(nearest, counts, partial, walk.requestedRadius, r, ox, oy, oz, ms, walk.top, unloaded[0]);
+        // Phase 2 — the nearest pass: occupied cells of every shell in lower-
+        // bound distance order. A route walk fine-reads ONE 8³ cell (512
+        // positions) per posted batch; the synchronous walk reads a batch of
+        // batchCells(0) cells. The first confirmed hit of a kind in this
+        // order is its nearest; the pass stops once the top N kinds are
+        // settled (the next unread cell's lower bound exceeds the top-th
+        // nearest) or the extent is walked.
+        if (!tallyCut) {
+            cells.sort((a, b) -> cmpCell(a.x, a.y, a.z, b.x, b.y, b.z, ox, oy, oz));
+            walk.cellCount = cells.size();
+            long reserveNs = Math.min(PUBLISH_RESERVE_NS, Math.max(0L, walk.boundAt - walk.clock.nanoTime()) / 2);
+            long fineDeadlineNs = walk.boundMs > 0 ? walk.boundAt - reserveNs : Long.MAX_VALUE / 4;
+            boolean lockstep = batchCells(walk.boundMs) == 1;
+            int per = batchCells(walk.boundMs);
+            int i = 0;
+            int batches = 0;
+            String stop = "";
+            int stopCell = -1;
+            long waitStartNs = walk.clock.nanoTime();
+            while (i < cells.size()) {
+                if (walk.cancelling) { stop = STOP_CANCELLED; stopCell = i; partial = true; break; }
+                if (walk.boundSpent()) { stop = STOP_BOUND; stopCell = i; partial = true; break; }
+                if (nearest.size() >= top) {
+                    double nth = nthNearest(nearest, top);
+                    CellRef next = cells.get(i);
+                    if (Math.sqrt((double) CoarseQuery.minCellD2(next.x, next.z, ox, oz)) > nth) {
+                        stop = STOP_TOP;
+                        stopCell = i;
+                        break;
+                    }
+                }
+                // Lockstep: a route walk posts at most one cell per server tick.
+                // The first wait of a pass runs immediately (the tally pass may
+                // have taken longer than a tick); every later wait is measured
+                // from the previous wait's answer, so a slow tick never
+                // accumulates a queue of cells at the head of the queue.
+                if (lockstep && batches > 0) {
+                    long left = waitStartNs + LOCKSTEP_TICK_NS - walk.clock.nanoTime();
+                    if (left > 0L) {
+                        long sleep = Math.min(left, 5_000_000L);
+                        try { Thread.sleep(sleep / 1_000_000L, (int) (sleep % 1_000_000L)); }
+                        catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                        continue;
+                    }
+                }
+                int end = Math.min(cells.size(), i + per);
+                walk.nextLb = Math.sqrt((double) CoarseQuery.minCellD2(cells.get(i).x, cells.get(i).z, ox, oz));
+                Map<String, Kind> hits = fineReadCells(walk, cells.subList(i, end), oy, oz, fineDeadlineNs);
+                if (hits == null) {
+                    stop = walk.boundSpent() ? STOP_BOUND : STOP_CANCELLED;
+                    stopCell = i;
+                    partial = true;
+                    break;
+                }
+                waitStartNs = walk.clock.nanoTime();
+                batches++;
+                for (Map.Entry<String, Kind> e : hits.entrySet()) {
+                    Kind cur = nearest.get(e.getKey());
+                    if (cur == null || e.getValue().dist() < cur.dist()) nearest.put(e.getKey(), e.getValue());
+                }
+                i = end;
+            }
+            walk.stopCell = stopCell;
+            walk.batches = batches;
+            boolean spent = walk.boundSpent();
+            if ((spent || walk.cancelling) && !partial) partial = true;
+            walk.nextLbValue = stopCell >= 0 && stopCell < cells.size()
+                    ? String.format(java.util.Locale.ROOT, "%.1f", walk.nextLb) : "";
+            String next;
+            if (STOP_TOP.equals(stop)) next = "top-n";
+            else if (stopCell >= 0 && stopCell < cells.size()) next = walk.nextLbValue;
+            else next = "none";
+            Answer a = buildAnswer(nearest, counts, partial, walk.requestedRadius, r, ox, oy, oz,
+                    elapsedMs(walk, t0), walk.top, unloaded[0]);
+            // The end path: the walk's own bound vs the handler's cancel vs a
+            // complete answer.
+            if (walk.cancelling) walk.path = PATH_CANCELLED;
+            else if (partial) {
+                walk.path = PATH_PARTIAL_AT_NEAREST;
+                // The partial published at the walk's own bound (run 13
+                // §12h.3): when the handler's await runs out just before the
+                // future is completed, the handler still answers 200 with it.
+                walk.publishAtBound(a);
+            } else walk.path = PATH_COMPLETE;
+            return endTrace(walk, t0, a, counts, cells.size(), i, batches, unloaded[0], r, next, stop, stopCell);
+        }
+
+        // The tally pass was cut short (bound, cancel, or a partial without
+        // reaching the nearest pass): no fine read happened.
+        if (!partial) partial = true;
+        boolean cancelled = walk.cancelling;
+        Answer a = buildAnswer(nearest, counts, true, walk.requestedRadius, r, ox, oy, oz,
+                elapsedMs(walk, t0), walk.top, unloaded[0]);
+        publishIfProgress(walk, nearest, counts, r, oy, oz, t0, unloaded[0]);
+        if (!cancelled) walk.publishAtBound(a);
+        walk.path = cancelled ? PATH_CANCELLED : PATH_PARTIAL_AT_TALLY;
+        walk.stopCell = -1;
+        return endTrace(walk, t0, a, counts, cells.size(), 0, 0, unloaded[0], r, "none", cancelled ? STOP_CANCELLED : STOP_BOUND, -1);
+    }
+
+    private static long elapsedMs(SightWalk walk, long t0) {
+        return Math.max(1L, (walk.clock.nanoTime() - t0) / 1_000_000L);
+    }
+
+    /**
+     * Record the walk's end text and trace keys on the walk (when its answer
+     * completes) and return the answer. The path is already set by the caller;
+     * the outcome names whether the walk finished its extent, was cut short by
+     * its own bound (partial), or was expired by the handler (cancel).
+     */
+    private static Answer endTrace(SightWalk walk, long t0, Answer a, Map<String, Long> counts,
+                                   int cellsTotal, int cellsDone, int batches, int unloaded,
+                                   int radius, String next, String stop, int stopCell) {
+        long ms = elapsedMs(walk, t0);
+        String stopText = stop.isEmpty() ? "none" : stop;
+        walk.endText = "ms=" + ms + " radius=" + radius + " cells=" + cellsTotal + " done=" + cellsDone
+                + " batches=" + batches + " kinds=" + a.kinds().size() + " counts=" + counts.size()
+                + " unloaded=" + unloaded + " partial=" + a.partial() + " stop=" + stopText + "@" + stopCell
+                + " next=" + next;
+        String outcome = walk.cancelling ? OUTCOME_CANCELLED
+                : (a.partial() ? OUTCOME_PARTIAL : OUTCOME_COMPLETE);
+        Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put(TRACE_WALK_PATH, walk.path);
+        m.put(TRACE_WALK_OUTCOME, outcome);
+        m.put(TRACE_BATCH_WAIT, walk.waitOutcome.isEmpty() ? "none" : walk.waitOutcome);
+        m.put(TRACE_END, walk.endText);
+        return walk.finish(a, m);
+    }
+
+    /** The {@code k}-th smallest confirmed nearest distance (1-based k), or +inf when fewer. */
+    private static double nthNearest(Map<String, Kind> nearest, int k) {
+        double[] ds = new double[nearest.size()];
+        int n = 0;
+        for (Kind h : nearest.values()) ds[n++] = h.dist();
+        java.util.Arrays.sort(ds);
+        return n >= k ? ds[k - 1] : Double.POSITIVE_INFINITY;
+    }
+
+    /** A packed 8³-cell origin key for dedupe across straddling cubes. */
+    private static long cellKey(int x, int y, int z) {
+        return ((long) (x >> 3) & 0x1FFFFFL) << 42 | ((long) (y >> 3) & 0x1FFFFFL) << 21
+                | ((long) (z >> 3) & 0x1FFFFFL);
     }
 
     private static void publishIfProgress(SightWalk walk, Map<String, Kind> nearest,
@@ -442,42 +750,70 @@ public final class SightQuery {
     }
 
     /**
-     * The bounded fine read of one occupied 8³ cell: the kinds at its
-     * positions, returned as the nearest-of-each-kind hits (first hit in the
-     * cell's own scanning order) plus the kinds present. Returns null when the
-     * walk was cancelled or its bound arrived before the batch answered.
+     * The bounded fine read of a batch of occupied 8³ cells ({@link
+     * #batchCells(long)} of them; 1 on a route walk): their positions posted
+     * as one kind task, awaited until the tick answers it, the walk is
+     * cancelled, or the walk's own bound (less the publish reserve) arrives —
+     * then the task is cancelled and withdrawn and the drain drops a queued
+     * task already cancelled, so a withdrawn cell is never read. Returns the
+     * nearest position of each kind present in the batch (the first hit of
+     * each position is replaced by any closer one), or null when the walk was
+     * cancelled or its bound arrived first.
      */
-    private static Map<String, Kind> fineReadCell(SightWalk walk, CellRef c, int oy, int oz) {
-        // 8³ = 512 positions. Positions are read in a fixed order; the first
-        // position of a kind in the cell is not necessarily the cell's nearest
-        // to the origin, so a hit of a kind already seen in THIS cell at a
-        // closer distance replaces it.
-        int n = 8 * 8 * 8;
+    private static Map<String, Kind> fineReadCells(SightWalk walk, List<CellRef> cells, int oy, int oz,
+                                                   long fineDeadlineNs) {
+        int n = cells.size() * CELL_POSITIONS;
         int[] xs = new int[n], ys = new int[n], zs = new int[n];
         int k = 0;
-        for (int dx = 0; dx < 8; dx++) {
-            for (int dy = 0; dy < 8; dy++) {
-                for (int dz = 0; dz < 8; dz++) {
-                    xs[k] = c.x + dx;
-                    ys[k] = c.y + dy;
-                    zs[k] = c.z + dz;
-                    k++;
+        for (CellRef c : cells) {
+            for (int dx = 0; dx < 8; dx++) {
+                for (int dy = 0; dy < 8; dy++) {
+                    for (int dz = 0; dz < 8; dz++) {
+                        xs[k] = c.x + dx;
+                        ys[k] = c.y + dy;
+                        zs[k] = c.z + dz;
+                        k++;
+                    }
                 }
             }
         }
         KindFineTask task = new KindFineTask(walk.probe, xs, ys, zs);
+        walk.maxPostedPositions = Math.max(walk.maxPostedPositions, n);
+        if (walk.fineQueue == null) {
+            // The synchronous run (no tick hook): read the batch inline, no queue.
+            if (!task.runBatch(Long.MAX_VALUE)) throw new IllegalStateException("inline batch cut short");
+            walk.waitOutcome = WAIT_ANSWERED;
+            return batchHits(walk, task, xs, ys, zs, oy, oz);
+        }
         walk.currentFine = task;
         walk.fineQueue.post(task);
-        String[] kinds = task.awaitBatchUntil(walk.clock);
+        // The bound check (not the clock): a batch parked past the walk's
+        // bound returns null here, so the walk publishes its partial at its
+        // own bound instead of parking until the handler expires it (the 503
+        // class: run 1's sight send-back A was the await handed walk.clock).
+        String[] kinds = task.awaitBatchUntil(boundCheck(walk, fineDeadlineNs));
         if (kinds == null) {
             task.cancel();
             walk.fineQueue.withdraw(task);
             walk.currentFine = null;
+            walk.waitOutcome = task.boundExpired ? WAIT_BOUND
+                    : (walk.isCancelling() ? WAIT_STALL : WAIT_CANCELLED);
             return null;
         }
+        walk.waitOutcome = WAIT_ANSWERED;
         walk.currentFine = null;
+        return hitsFromKinds(walk, kinds, xs, ys, zs, oy, oz);
+    }
+
+    private static Map<String, Kind> batchHits(SightWalk walk, KindFineTask task, int[] xs, int[] ys, int[] zs,
+                                               int oy, int oz) {
+        return hitsFromKinds(walk, task.snapshotKinds(), xs, ys, zs, oy, oz);
+    }
+
+    private static Map<String, Kind> hitsFromKinds(SightWalk walk, String[] kinds, int[] xs, int[] ys, int[] zs,
+                                                   int oy, int oz) {
         Map<String, Kind> out = new HashMap<>();
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < kinds.length; i++) {
             String kind = kinds[i];
             if (kind == null || kind.isEmpty()) continue;
             double d = Math.sqrt(dist2(xs[i], ys[i], zs[i], walk.originX, oy, oz));
