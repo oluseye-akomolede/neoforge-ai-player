@@ -21,5 +21,5 @@ fix". No code in this change until the lead's code GO.
 - [x] 2.3 Mod: `POST /api/sight` handler + `SightJson` compact answer (≤ 8,192 B); 400 bad input; 200 partial before walk expiry; 503 only the world-query rule
 - [x] 2.4 Agent: `api.sight` client; world-state `sight(r=64)=kind xcount @ (x, y, z) d=Nm` line in place of `near_blocks(r=8)`; kind budget (8 kinds, ≤ 600 B); on failure/timeout/unusable shape one `sight=unavailable` line, plan proceeds (the l3 delta: sight line MUST NOT be derived from `api.blocks`)
 - [x] 2.5 Tests: failing-first — presence/tally build; sight finds grass/dirt/log nearest + count at 64/128; radius 64 → [32, 64] ceiling; `top` truncation; `partial` is explicit and a partial count is a lower bound; unloaded column never "absent"; no occupied cell confirmed → kind not listed; 400s; fallback line
-- [ ] 2.6 Measure on test: sight latency and answer bytes at radius 64/128; per-tick build/tick cost stays under the shared 2 ms budget; the island question answerable in the line
-- [ ] 2.7 Tick 2.1–2.6 after the reviewer PASS and the lead's measurement run
+- [x] 2.6 Measure on test: sight latency and answer bytes at radius 64/128; per-tick build/tick cost stays under the shared 2 ms budget; the island question answerable in the line
+- [x] 2.7 Tick 2.1–2.6 after the reviewer PASS and the lead's measurement run
