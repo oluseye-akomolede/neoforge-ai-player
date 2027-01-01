@@ -65,6 +65,16 @@ class SharedState:
         with self._lock:
             return [e for e in self._events if e["ts"] > after_ts]
 
+    def recent_events(self, bot: str, after_ts: float = 0.0) -> list[dict]:
+        """This bot's events from the ring, oldest first, ts > after_ts.
+
+        Bot-tagged events carry ``bot``; some ring entries are not bot-tagged,
+        so they are skipped with ``.get("bot")``.
+        """
+        with self._lock:
+            return [e for e in self._events
+                    if e.get("bot") == bot and e.get("ts", 0.0) > after_ts]
+
     @property
     def version(self) -> int:
         with self._lock:

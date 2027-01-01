@@ -19,6 +19,7 @@ compact JSON body stays under 16,384 bytes for 5 bots.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -31,6 +32,17 @@ MOBS_TOP_N = 5         # top few mob types by count in sees.mobs
 PLAYERS_TOP_N = 5      # server.players / sees.players name cap
 INVENTORY_TOP_N = 16   # inventory item cap
 TASK_CAP = 200         # task character cap
+
+# Command route (POST /api/glasses/command).
+COMMAND_BOUND_S = 3.0   # bounded wait on the planner send (< 5 s client timeout)
+COMMAND_TEXT_CAP = 300  # trimmed text max chars
+COMMAND_ENV_KEY = "GLASSES_COMMAND_KEY"
+
+# Plan detail block on a bot's status entry.
+PLAN_ACTIVE_S = 900.0   # a plan event keeps the plan block for 15 min
+PLAN_EVENTS_N = 3       # most recent plan events shown
+PLAN_TEXT_CAP = 300     # cap for every plan text (glasses screen width)
+PAYLOAD_MAX_BYTES = 24576  # compact UTF-8 body bound for 5 bots
 
 _app = None            # create_app() result (the glasses FastAPI app)
 _api_module = None     # the agent's `api` module
@@ -197,6 +209,171 @@ def _players_from(v):
     return None
 
 
+# ── plan detail helpers ──────────────────────────────────────────────────────
+
+# agent event type -> (glasses type or None when not listed)
+_PLAN_EVENT_KINDS = {
+    "l3_plan_dispatched", "l3_plan_created", "plan_created",
+    "l3_subtask_done", "step_done", "l3_plan_declined", "l3_plan_error",
+    "l3_plan_finalized", "plan_complete", "goal_done_by_script",
+}
+
+
+def _cut(text, cap=PLAN_TEXT_CAP):
+    """Cap text at `cap` chars, cutting on a word boundary, ellipsis inside.
+
+    Returns the text unchanged when it fits. Otherwise the last whole word
+    that fits in cap - 1 chars plus "…", so the whole string is at most cap.
+    Deterministic: same input, same output.
+    """
+    text = text or ""
+    if len(text) <= cap:
+        return text
+    room = cap - 1
+    head = text[:room]
+    # prefer the last space within the room so no word is cut mid-way
+    cut = head.rfind(" ")
+    if cut > 0:
+        head = head[:cut]
+    return head.rstrip() + "…"
+
+
+def _plan_event_for(e, done=0, total=0, has_created=False):
+    """One ring event -> {"type","text","ts"} or None when not a plan event.
+
+    done/total are the block's own numbers (l3_plan_finalized names them);
+    has_created says whether an l3_plan_created for this bot is in the ring,
+    which suppresses a redundant l3_plan_dispatched.
+    """
+    if not isinstance(e, dict):
+        return None
+    et = e.get("type")
+    if et not in _PLAN_EVENT_KINDS:
+        return None
+    txt = None
+    if et == "l3_plan_created":
+        task = e.get("task") or ""
+        n = len(e.get("subtasks") or [])
+        typ, txt = "started", f"Plan: {task} ({n} steps)"
+    elif et == "l3_plan_dispatched":
+        if has_created:
+            return None
+        typ, txt = "started", f"Started: {e.get('instruction') or ''}"
+    elif et == "plan_created":
+        instr = e.get("instruction") or ""
+        n = len(e.get("steps") or [])
+        typ, txt = "started", f"Plan: {instr} ({n} steps)"
+    elif et == "l3_subtask_done":
+        sid = e.get("subtask_id")
+        if e.get("ok"):
+            typ, txt = "step_done", f"Step {sid} done"
+        else:
+            typ, txt = "failed", f"Step {sid} failed: {e.get('error') or ''}"
+    elif et == "step_done":
+        typ, txt = "step_done", \
+            f"Step {e.get('progress') or ''} done: {e.get('completed') or ''}"
+    elif et == "l3_plan_declined":
+        typ, txt = "failed", \
+            f"Declined ({e.get('kind') or ''}): {e.get('reason') or ''}"
+    elif et == "l3_plan_error":
+        typ, txt = "failed", f"Error: {e.get('error') or ''}"
+    elif et == "l3_plan_finalized":
+        status = e.get("status") or ""
+        ok = status in ("complete", "cancelled")
+        typ = "finished" if ok else "failed"
+        txt = (f"Finished: {status} ({done}/{total} steps done)" if ok
+               else f"Failed: {status} ({done}/{total} steps done)")
+    elif et == "plan_complete":
+        typ, txt = "finished", \
+            f"Finished: complete ({e.get('steps')} steps done)"
+    elif et == "goal_done_by_script":
+        typ, txt = "finished", "Finished by script"
+    else:
+        return None
+    return {"type": typ, "text": _cut(txt, PLAN_TEXT_CAP), "ts": e.get("ts")}
+
+
+def _plan_events_for(name, events, now, done=0, total=0, has_created=False):
+    """This bot's plan events, newest first, within PLAN_ACTIVE_S."""
+    out = []
+    for e in reversed(list(events)):
+        if e.get("bot") != name:
+            continue
+        ts = e.get("ts")
+        if not isinstance(ts, (int, float)) or now - ts > PLAN_ACTIVE_S:
+            continue
+        pe = _plan_event_for(e, done=done, total=total,
+                             has_created=has_created)
+        if pe is None:
+            continue
+        out.append(pe)
+    return out
+
+
+def _l3_state(name, events, now):
+    """Derive (step, done, total) for a bot's latest L3 plan from the ring.
+
+    Done and total count from the latest l3_plan_created; step is the
+    description of the subtask most recently started by an l3_subtask_start
+    since that event ("" before any).
+    """
+    events = [e for e in events if e.get("bot") == name]
+    # slice from the latest l3_plan_created for this bot in the ring
+    slice_ = []
+    for e in reversed(events):
+        slice_.append(e)
+        if e.get("type") == "l3_plan_created":
+            break
+    created = None
+    step = ""
+    done = 0
+    for e in reversed(slice_):
+        et = e.get("type")
+        if et == "l3_plan_created":
+            created = e
+            continue
+        if et == "l3_subtask_start":
+            step = e.get("description") or ""
+        elif et == "l3_subtask_done" and e.get("ok"):
+            done += 1
+    total = len((created or {}).get("subtasks") or [])
+    return step, done, total
+
+
+def _bot_plan_block(bot_snap, events, now):
+    """Build the optional plan block for one bot, or None.
+
+    Present only when the bot is `busy` (active plan in the snapshot) or its
+    latest plan event (terminal or not) is younger than PLAN_ACTIVE_S.
+    """
+    snap = bot_snap or {}
+    name = snap.get("name")
+    plan = snap.get("plan") or {}
+    instr = plan.get("instruction") or ""
+    steps = plan.get("steps") or []
+    step_idx = plan.get("step_idx") or 0
+    busy = bool(instr or steps)
+    has_created = any(
+        e.get("bot") == name and e.get("type") == "l3_plan_created"
+        for e in events)
+    if isinstance(steps, list) and steps:
+        # classic planner: index into the snapshot's step list
+        total = len(steps)
+        done = step_idx if isinstance(step_idx, int) else 0
+        step_text = _cut(str(steps[done]), PLAN_TEXT_CAP) if 0 <= done < total \
+            else ""
+    else:
+        # L3: derive from the ring since the latest l3_plan_created
+        step_text, done, total = _l3_state(name, events, now)
+        step_text = _cut(step_text, PLAN_TEXT_CAP)
+    pevs = _plan_events_for(name, events, now, done=done, total=total,
+                            has_created=has_created)
+    if not busy and not pevs:
+        return None
+    return {"step": step_text, "done": done, "total": total,
+            "events": pevs[:PLAN_EVENTS_N]}
+
+
 def build_payload(api_mod, snap, now):
     """Assemble the glasses status body from a pushed snapshot + live reads.
 
@@ -206,7 +383,7 @@ def build_payload(api_mod, snap, now):
     """
     bots_snap = (snap or {}).get("bots") or {}
     names = sorted(bots_snap)
-
+    from .state import shared_state
     results = {}
 
     reads = []   # (key, fn)
@@ -301,7 +478,7 @@ def build_payload(api_mod, snap, now):
             inventory_ok_all = False
         if inv_ts is not None:
             inventory_ts.append(inv_ts)
-        bots_out.append({
+        entry = {
             "name": name,
             "state": state,
             "task": instr,
@@ -317,7 +494,14 @@ def build_payload(api_mod, snap, now):
             "inventory_ok": inv_ok,
             "inventory_ts": inv_ts,
             "view_text": "",
-        })
+        }
+        # Optional plan block: present only when a plan is active or its
+        # latest event is younger than PLAN_ACTIVE_S (never for an idle bot).
+        plan_block = _bot_plan_block(
+            b, shared_state.recent_events(name, 0.0), now)
+        if plan_block is not None:
+            entry["plan"] = plan_block
+        bots_out.append(entry)
 
     # age_s = call time - the older of the glance read time (status.at) and
     # the last successful inventory read time (the oldest bot inventory_ts).
@@ -360,8 +544,11 @@ def build_payload(api_mod, snap, now):
 # ── the listener app ─────────────────────────────────────────────────────────
 
 def create_app():
-    """Build the glasses FastAPI app: GET /api/glasses/status only."""
+    """Build the glasses FastAPI app: GET /api/glasses/status and the
+    authenticated POST /api/glasses/command (the voice command)."""
     global _app
+    import hmac
+    import json as _json
     from fastapi import FastAPI
     from fastapi.responses import JSONResponse
     from .state import shared_state
@@ -383,6 +570,103 @@ def create_app():
                 "inventory_ok": False,
             }
         return JSONResponse(payload)
+
+    def _deny(status_code, body):
+        return JSONResponse(body, status_code=status_code)
+
+    def _send(bot, text):
+        """Run system_chat then inject_chat in a worker thread, bounded."""
+        import threading as _th
+        box = {"ok": False}
+
+        def _run():
+            try:
+                api = _api_module
+                api.system_chat(bot, f"[glasses] {text}", "gold")
+                api.inject_chat(bot, "glasses", text)
+                box["ok"] = True
+            except Exception:
+                box["ok"] = False
+
+        t = _th.Thread(target=_run, name="glasses-command", daemon=True)
+        t.start()
+        t.join(max(0.0, COMMAND_BOUND_S))
+        return box["ok"] and not t.is_alive()
+
+    @app.post("/api/glasses/command")
+    async def glasses_command(request):
+        try:
+            # 1. config: an unset key fails closed, never an auth loop
+            key = os.environ.get(COMMAND_ENV_KEY) or ""
+            if not key:
+                return _deny(503, {"ok": False, "status": "not_configured"})
+            # 2. auth BEFORE the body is read (constant-time compare)
+            hdr = ""
+            try:
+                hdr = request.headers.get("Authorization") or \
+                    request.headers.get("authorization") or ""
+            except Exception:
+                hdr = ""
+            token = ""
+            if hdr[:7].lower() == "bearer ":
+                token = hdr[7:].strip()
+            if not token or not hmac.compare_digest(
+                    token.encode("utf-8"), key.encode("utf-8")):
+                return _deny(401, {"ok": False, "status": "unauthorized"})
+            # 3. body: an object with a string bot and text
+            try:
+                raw = await request.body()
+            except Exception:
+                return _deny(400, {"ok": False, "status": "bad_request",
+                                   "error": "unreadable body"})
+            try:
+                data = _json.loads(raw)
+            except Exception:
+                return _deny(400, {"ok": False, "status": "bad_request",
+                                   "error": "body is not json"})
+            if not isinstance(data, dict):
+                return _deny(400, {"ok": False, "status": "bad_request",
+                                   "error": "body must be a json object"})
+            bot = data.get("bot")
+            text = data.get("text")
+            if not isinstance(bot, str) or not bot:
+                return _deny(400, {"ok": False, "status": "bad_request",
+                                   "error": "missing bot"})
+            if not isinstance(text, str):
+                return _deny(400, {"ok": False, "status": "bad_request",
+                                   "error": "missing text"})
+            text = text.strip()
+            if not text:
+                return _deny(400, {"ok": False, "status": "bad_request",
+                                   "error": "empty text"})
+            if len(text) > COMMAND_TEXT_CAP:
+                return _deny(400, {"ok": False, "status": "bad_request",
+                                   "error": f"text exceeds "
+                                            f"{COMMAND_TEXT_CAP} characters"})
+            snap = shared_state.snapshot()
+            bots = (snap or {}).get("bots") or {}
+            if bot not in bots:
+                return _deny(400, {"ok": False, "status": "bad_request",
+                                   "error": f"unknown bot '{bot}'"})
+            # 4. the agent's api module must be connected
+            if _api_module is None:
+                return _deny(503, {"ok": False, "status": "agent_unavailable",
+                                   "detail": "send unconfirmed"})
+            if not _send(bot, text):
+                return _deny(503, {"ok": False, "status": "agent_unavailable",
+                                   "detail": "send unconfirmed"})
+            shared_state.push_event({
+                "type": "command_sent",
+                "bot": bot,
+                "message": text[:120],
+                "source": "glasses",
+            })
+            return JSONResponse({"ok": True, "status": "sent_to_planner",
+                                 "bot": bot})
+        except Exception:
+            # never raise into the server
+            return _deny(503, {"ok": False, "status": "agent_unavailable",
+                               "detail": "send unconfirmed"})
 
     @app.api_route("/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
     def not_found(rest: str):

@@ -59,11 +59,13 @@ def _bot(out, name="Bot"):
 class _Base(unittest.TestCase):
     def setUp(self):
         _clear_state()
+        shared_state._events.clear()
         glasses.reset_for_tests(_st._FakeApi())
         glasses._clock = lambda: NOW
 
     def tearDown(self):
         _clear_state()
+        shared_state._events.clear()
         glasses.reset_for_tests()
 
 
@@ -164,8 +166,12 @@ class PlanBlockTest(_Base):
             self.assertLessEqual(len(e["text"]), 300)
             if len(e["text"]) > 0:
                 self.assertTrue(e["text"].endswith("…") or len(e["text"]) < 300)
-        # ellipsis counts inside the 300: up to 299 chars of text + "…"
-        self.assertEqual(len(p["step"]), 300)
+        # ellipsis counts inside the 300: the cut text is at most 300,
+        # ending in "…" after a whole word (a word boundary can leave the
+        # string shorter than 300)
+        self.assertLessEqual(len(p["step"]), 300)
+        self.assertEqual(p["step"][-1], "…")
+        self.assertTrue(p["step"][:-1].endswith("d"))
         again = _payload()
         self.assertEqual(glasses_plan_json(out), glasses_plan_json(again))
 
@@ -333,7 +339,8 @@ class PlanNoModCallTest(_Base):
         _seed("Bot", plan={"instruction": "", "steps": [], "step_idx": 0})
         glasses._clock = lambda: 3000.0
         glasses.build_payload(api, shared_state.snapshot(), 3000.0)
-        before = len(api.calls)
+        first = sorted(api.calls)
+        n_first = len(api.calls)
         _seed("Bot", plan={"instruction": "x", "steps": ["a"], "step_idx": 0})
         shared_state.push_event({"bot": "Bot", "type": "plan_created",
                                  "ts": 2999.0, "instruction": "x",
@@ -342,7 +349,11 @@ class PlanNoModCallTest(_Base):
         glasses._clock = lambda: 3000.0
         out = glasses.build_payload(api, shared_state.snapshot(), 3000.0)
         self.assertIn("plan", out["bots"][0])
-        self.assertEqual(len(api.calls), before)
+        # the same reads as a payload without a plan block (cache was reset
+        # in between, so both builds read status+players exactly once)
+        second = sorted(api.calls[n_first:])
+        self.assertEqual(second, first)
+        self.assertEqual(set(second), {"status", "players"})
 
 
 if __name__ == "__main__":

@@ -24,6 +24,17 @@ spec:
           envFrom:
             - secretRef:
                 name: agent-config
+          env:
+            # Glasses voice command key (change glasses-voice-command): the
+            # Secret is created out of band in the agent's namespace; the
+            # value never appears in git. Optional so a missing Secret keeps
+            # the pod starting; the route then fails closed (503 not_configured).
+            - name: GLASSES_COMMAND_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: aibot-glasses-command
+                  key: GLASSES_COMMAND_KEY
+                  optional: true
           ports:
             - containerPort: 5000
               name: dashboard
