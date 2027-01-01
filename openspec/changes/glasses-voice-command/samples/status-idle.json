@@ -1,0 +1,40 @@
+{
+  "status_line": "server up, 0 player(s), 1 bot(s)",
+  "server": {
+    "up": true,
+    "players": []
+  },
+  "bots": [
+    {
+      "name": "alice",
+      "state": "idle",
+      "task": "",
+      "since": null,
+      "pos": {
+        "x": 12.5,
+        "y": 64.0,
+        "z": -30.2,
+        "dim": "minecraft:overworld"
+      },
+      "time_of_day": 6000,
+      "sees": {
+        "blocks": [],
+        "mobs": [],
+        "players": []
+      },
+      "inventory": [
+        {
+          "item": "minecraft:oak_log",
+          "count": 3
+        }
+      ],
+      "inventory_ok": true,
+      "inventory_ts": 1767261601.0,
+      "view_text": "idle",
+      "alerts": []
+    }
+  ],
+  "alerts": [],
+  "age_s": 0.4,
+  "inventory_ok": true
+}
