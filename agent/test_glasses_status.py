@@ -32,10 +32,13 @@ class _FakeResponse:
 
 
 class _FakeApp:
+    records_post_routes = True
+
     def __init__(self, title=""):
         self.title = title
         self.routes = []          # (path, methods, fn)
         self.get_routes = {}
+        self.post_routes = {}
 
     def get(self, path, **kw):
         def deco(fn):
@@ -46,6 +49,7 @@ class _FakeApp:
 
     def post(self, path, **kw):
         def deco(fn):
+            self.post_routes[path] = fn
             self.routes.append((path, ("POST",), fn))
             return fn
         return deco
@@ -120,7 +124,22 @@ def _install_stubs():
     sys.modules["uvicorn"] = uvicorn
 
 
-_install_stubs()
+def _glasses_stub_installed():
+    """True when a stub with the glasses route recorder is already loaded.
+
+    The glasses suites can share one interpreter (`unittest discover`, the
+    combined command). Whoever imports first installs the stub; a later suite
+    must not swap `sys.modules["fastapi"]` for its own class, or the app that
+    `glasses.create_app()` builds gets a stub without the route map the earlier
+    suite looks up.
+    """
+    fa = sys.modules.get("fastapi")
+    ns = getattr(fa, "__dict__", {})
+    return "FastAPI" in ns and getattr(fa.FastAPI, "records_post_routes", False)
+
+
+if not _glasses_stub_installed():
+    _install_stubs()
 
 from dashboard import glasses  # noqa: E402
 from dashboard.state import shared_state  # noqa: E402

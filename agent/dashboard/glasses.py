@@ -14,11 +14,13 @@ block list, pushed into the snapshot each tick.
 Payload bound: every variable-length list or string is capped (sees.mobs
 grouped by type [{type,count}] top 5, sees.blocks top 5, players top 5 names
 sorted, inventory top 16 items, task 200 chars, view_text 300 chars), so the
-compact JSON body stays under 16,384 bytes for 5 bots.
+compact JSON body stays under 24,576 bytes for 5 bots (the plan block adds
+`step` 300 chars and up to 3 event texts of 300 chars).
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
@@ -300,7 +302,7 @@ def _plan_events_for(name, events, now, done=0, total=0, has_created=False):
         if e.get("bot") != name:
             continue
         ts = e.get("ts")
-        if not isinstance(ts, (int, float)) or now - ts > PLAN_ACTIVE_S:
+        if not isinstance(ts, (int, float)) or now - ts >= PLAN_ACTIVE_S:
             continue
         pe = _plan_event_for(e, done=done, total=total,
                              has_created=has_created)
@@ -652,7 +654,7 @@ def create_app():
             if _api_module is None:
                 return _deny(503, {"ok": False, "status": "agent_unavailable",
                                    "detail": "send unconfirmed"})
-            if not _send(bot, text):
+            if not await asyncio.to_thread(_send, bot, text):
                 return _deny(503, {"ok": False, "status": "agent_unavailable",
                                    "detail": "send unconfirmed"})
             shared_state.push_event({

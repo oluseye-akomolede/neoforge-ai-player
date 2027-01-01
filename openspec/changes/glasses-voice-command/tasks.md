@@ -34,8 +34,10 @@ Spec-first change. Code sections are NOT started until the lead's code GO.
 - [x] 2.6 `deploy/agent-deployment.yaml`: env `GLASSES_COMMAND_KEY` from
       `secretKeyRef {name: aibot-glasses-command, key: GLASSES_COMMAND_KEY,
       optional: true}`
-- [x] 2.7 `agent/test_glasses_command.py` green; `test_glasses_status.py`
-      still green
+- [x] 2.7 `agent/test_glasses_command.py` green in one interpreter with the
+      other glasses suites: `cd agent && python3 -m unittest
+      test_glasses_command test_glasses_plan_detail test_glasses_status`
+      (78 tests, OK — shared fastapi stub keeps its route maps)
 
 ## 3. Plan detail (after code GO)
 
@@ -51,8 +53,8 @@ Spec-first change. Code sections are NOT started until the lead's code GO.
       from the L3 event set; deterministic
 - [x] 3.5 Size bound: `Response Size Is Bounded` raised to 24,576 B; crowded
       snapshot with max-length plan texts stays under it
-- [x] 3.6 Plan-block tests in `test_glasses_plan_detail.py` green; crowded
-      snapshot ≤ 24,576 B
+- [x] 3.6 `agent/test_glasses_plan_detail.py` green in that same combined
+      run; crowded snapshot ≤ 24,576 B
 
 ## 4. Ship (lead)
 
