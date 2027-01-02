@@ -87,3 +87,32 @@ FastAPI app in `agent/dashboard/glasses.py` grows one more named route next to
   6,900 B; total ≈ 16,100 B. Raised cap 24,576 leaves ~8.5 KB margin.
 - New crowded snapshot test seeds max-length plan texts (all `"` or `\`
   characters so escaping is worst-case) and asserts ≤ 24,576 bytes.
+
+## What the live re-measure did not prove (2027-01-02, TEST, `575125e`)
+
+- **Busy-bot plan block not observed live.** Every test bot is in script
+  mode (`SCRIPT_BOTS=Scout,Forge,Axiom,Mystic,Tiller`), so no bot was running
+  an L3 plan when the lead measured. The plan block's `step`/`done`/`total`
+  and its event list were proven by the unit and ASGI tests only; a live `GET
+  /api/glasses/status` for a busy bot is still unmeasured.
+- **An order sent through the glasses is not obeyed by a script-mode bot.**
+  Forge received the injected chat ("[Forge] [glasses] look around and tell
+  me what you see") and `inject_chat` returned OK, but 30+ s later Forge was
+  still idle and nothing in the agent log showed the order being consumed.
+  This is not a defect in this change; it is how the bots work today:
+  - The command lands as ordinary injected chat, which reaches the agent's
+    chat inbox and the planner path (`_maybe_plan`), the same as typing in
+    game chat.
+  - A bot in `SCRIPT_BOTS` is routed to the L3 plan path
+    (`planner.l3_path_enabled`). Its order goes to `_run_orchestrator`, which
+    drives `plan_orchestrator.execute_task`; it does not populate the classic
+    `_plan_steps`, so the script tick (`_run_script_tick`) is never held for
+    it and a static script never sees the order.
+  - A hand-written script receives only the world snapshot (health, position,
+    inventory, nearby blocks/mobs, task, events); it gets no chat input
+    (`agent/script_tick.py` `_build_snapshot`). A script reads player orders
+    only when the planner authored it for a goal it is working on.
+  - Prod runs the same five bots in script mode, so on today's bots a glasses
+    command is delivered but will not be acted on until a bot not in
+    `SCRIPT_BOTS` (or a script that reads orders) exists. That gap is for the
+    lead/owner to decide, not part of this change.
