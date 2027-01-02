@@ -148,11 +148,11 @@ as `test_agent_script_branch.py`:
 12. `test_a_failing_ack_chat_does_not_stop_the_order` (B3: the ack's
     try/except is load-bearing).
 
-The tests were run before the code change: 4 of the 7 were already green at
-HEAD (the hold/resume machinery, the replacing-owner rule and the no-order
-case already existed; those tests guard it from regressing). The 3 that
-failed on pre-change code each failed for its named reason: the ack helper
-did not exist, `SCRIPT_HOLD_MAX_S` did not exist, and the glasses order
+Of the 7 original tests (5 more were added in round 2, for 12 total), 4 were
+already green at HEAD (the hold/resume machinery, the replacing-owner rule and
+the no-order case already existed; those tests guard it from regressing). The 3
+that failed on pre-change code each failed for its named reason: the ack
+helper did not exist, `SCRIPT_HOLD_MAX_S` did not exist, and the glasses order
 produced no ack. The glasses test uses a plain task order, not "come here":
 "come here" is a nav shortcut (FOLLOW) taken by the `_maybe_plan` pre-scan,
 a different path that never reaches L3 acceptance.
