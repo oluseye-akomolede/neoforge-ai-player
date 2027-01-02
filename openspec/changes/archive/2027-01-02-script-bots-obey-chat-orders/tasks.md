@@ -61,5 +61,9 @@
       B3 ack try/except pinned by test 12. New suite 12 OK; with the script
       suites 362 OK; with the glasses suites 92 OK (rc 0); mutants: `>=` at
       the bound, gate off, try/except off each redden exactly their test.
-- [ ] 4.2 Lead measures: a real order to Forge from the glasses route, Forge
-      visibly acts, the routine resumes; prod after that
+- [x] 4.2 Lead measures: a real order to Forge from the glasses route, Forge
+      visibly acts, the routine resumes. Live PASS on test at bcb87d5 (07:23Z
+      01-02, lead row qitem-20270102072537-08a51f73): ack "Got it, glasses,
+      on it.", hold, L1 MINE dirt x3 COMPLETED items_collected=3, release,
+      Forge moved; glasses plan detail 1/1 finished shown live. Prod deploy
+      follows (lead, with glasses).
