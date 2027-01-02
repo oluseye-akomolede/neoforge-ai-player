@@ -37,7 +37,14 @@ Spec-first change. Code sections are NOT started until the lead's code GO.
 - [x] 2.7 `agent/test_glasses_command.py` green in one interpreter with the
       other glasses suites: `cd agent && python3 -m unittest
       test_glasses_command test_glasses_plan_detail test_glasses_status`
-      (78 tests, OK — shared fastapi stub keeps its route maps)
+      (shared fastapi stub keeps its route maps; 80 tests OK after the ASGI
+      fixture was added in 2.8). `test_glasses_command_asgi.py` is separate:
+      it needs the real fastapi/httpx stack and is skipped under the unit stub
+- [x] 2.8 Live-measure send-back: `POST /api/glasses/command` answered 422
+      (missing `Request` annotation). Handler is `async def
+      glasses_command(request: Request)`; `create_app()` re-resolves the
+      module-level `Request`; `agent/test_glasses_command_asgi.py` drives the
+      routes through a real ASGI TestClient (a missing annotation reddens it)
 
 ## 3. Plan detail (after code GO)
 

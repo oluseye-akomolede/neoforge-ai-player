@@ -8,13 +8,17 @@ This file records the choices behind the spec delta. Where it and
 FastAPI app in `agent/dashboard/glasses.py` grows one more named route next to
 `GET /api/glasses/status`; the catch-all stays 404.
 
-- Handler is a plain sync `def glasses_command(request: Request)` with an
-  async `await request.body()`? No — the route is sync like `glasses_status`
-  and parses `json.loads(request.body)` from the raw body; the only FastAPI
-  objects it touches are the request headers and body so a test can call it
-  with a minimal fake request. (Implementation may also take a `dict` body via
-  a FastAPI body param; the test calls the route function with a fake request
-  that has `.headers` and an awaitable `.body()`, so sync/async both work.)
+- Handler is `async def glasses_command(request: Request)`: it reads the raw
+  body with `await request.body()`, and the only FastAPI objects it touches are
+  the request headers and body, so a unit test can call it with a minimal fake
+  request. The `Request` annotation is load-bearing: FastAPI resolves it in the
+  handler's module globals, and a missing or unresolved `Request` becomes a
+  required query parameter, so every POST answers 422. `create_app()` therefore
+  re-resolves the module-level `Request` from the fastapi that is loaded, and
+  `agent/test_glasses_command_asgi.py` drives the routes through a real ASGI
+  client (TestClient) so a missing annotation cannot pass again.
+  Run it with the agent's real-stack venv:
+  `python -m unittest test_glasses_command_asgi`.
 - `COMMAND_BOUND_S = 3.0` (below the client's 5 s timeout).
 - Send path runs in a worker thread with a bounded join, the same pattern as
   the live reads: `threading.Thread(...).start()` then `join(remaining)`.

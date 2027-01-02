@@ -19,6 +19,7 @@ Run bounded:
 
 import asyncio
 import importlib
+import inspect
 import io
 import json
 import os
@@ -193,6 +194,15 @@ class _FakeRequest:
         return self._body
 
 
+# The handler is annotated `request: Request` so FastAPI injects the Request
+# object (an unannotated parameter is a required query parameter -> 422 over
+# real HTTP; live-measure send-back). Point the stub's `Request` at a real
+# class so the annotation resolves to something the fake request satisfies.
+_install_request = sys.modules["fastapi"].__dict__.get("Request")
+if not isinstance(_install_request, type):
+    sys.modules["fastapi"].Request = _FakeRequest
+
+
 def _call(app, req):
     """Call the POST /api/glasses/command handler (sync or async) directly."""
     fn = app.post_routes.get("/api/glasses/command")
@@ -254,6 +264,41 @@ class _Base(unittest.TestCase):
 
     def calls(self):
         return [(m, a) for (m, a) in self.api.calls]
+
+
+class RouteAnnotationsTest(_Base):
+    """Every glasses route handler parameter must carry a type annotation.
+
+    An unannotated parameter is a required QUERY parameter to FastAPI, so a
+    deployed `async def glasses_command(request)` answered 422 to every POST
+    while the unit tests (which call the function directly) all passed. This
+    needs no real fastapi (the stub registers the handler); the real-ASGI
+    suite (`test_glasses_command_asgi`) drives the same routes over HTTP and
+    checks the annotation resolves to fastapi.Request.
+    """
+
+    def test_glasses_route_surface(self):
+        self.assertIn("/api/glasses/command", self.app.post_routes)
+        self.assertIn("/api/glasses/status", self.app.get_routes)
+        paths = {p for p, _, _ in self.app.routes if p.startswith("/api/glasses/")}
+        self.assertEqual(paths, {"/api/glasses/command", "/api/glasses/status"})
+
+    def test_every_glasses_handler_parameter_is_annotated(self):
+        # a fresh app: the module-global _app may hold an earlier test's
+        # create_app result (a stub app from this suite, or another suite's)
+        glasses.reset_for_tests(self.api)
+        app = glasses.create_app()
+        checked = 0
+        for path, _, fn in app.routes:
+            if not path.startswith("/api/glasses/"):
+                continue
+            for name, p in inspect.signature(fn).parameters.items():
+                checked += 1
+                self.assertNotEqual(
+                    p.annotation, inspect.Parameter.empty,
+                    f"{path}: handler parameter '{name}' is unannotated; "
+                    f"FastAPI reads it as a required query parameter -> 422")
+        self.assertEqual(checked, 1, "expected one parameter per glasses route")
 
 
 # ── route surface ────────────────────────────────────────────────────────────

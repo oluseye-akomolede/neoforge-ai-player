@@ -21,7 +21,9 @@ compact JSON body stays under 24,576 bytes for 5 bots (the plan block adds
 from __future__ import annotations
 
 import asyncio
+import importlib
 import os
+import sys
 import threading
 import time
 
@@ -35,8 +37,7 @@ PLAYERS_TOP_N = 5      # server.players / sees.players name cap
 INVENTORY_TOP_N = 16   # inventory item cap
 TASK_CAP = 200         # task character cap
 
-# Command route (POST /api/glasses/command).
-COMMAND_BOUND_S = 3.0   # bounded wait on the planner send (< 5 s client timeout)
+COMMAND_BOUND_S = 3.0  # bounded wait on the planner send (< 5 s client timeout)
 COMMAND_TEXT_CAP = 300  # trimmed text max chars
 COMMAND_ENV_KEY = "GLASSES_COMMAND_KEY"
 
@@ -46,7 +47,35 @@ PLAN_EVENTS_N = 3       # most recent plan events shown
 PLAN_TEXT_CAP = 300     # cap for every plan text (glasses screen width)
 PAYLOAD_MAX_BYTES = 24576  # compact UTF-8 body bound for 5 bots
 
-_app = None            # create_app() result (the glasses FastAPI app)
+# Resolved against the real fastapi at every call, never captured at import
+# or create_app time. The handler's `request: Request` annotation is
+# evaluated by FastAPI in this module's globals; a unit-suite stub fastapi
+# leaves `None` (or a stub) in place, and the real app falls back to starlette.
+def _fastapi_attr(name):
+    try:
+        fa = importlib.import_module("fastapi")
+    except Exception:
+        return None
+    cls = getattr(fa, name, None)
+    return cls if isinstance(cls, type) else None
+
+
+def _response_cls():
+    """The response class of whichever fastapi is loaded now: the real
+    class's `JSONResponse` (starlette's) when running for real, or the
+    unit-suite stub's `fastapi.responses.JSONResponse`."""
+    try:
+        resp = importlib.import_module("fastapi.responses")
+    except Exception:
+        resp = None
+    cls = getattr(resp, "JSONResponse", None)
+    if isinstance(cls, type):
+        return cls
+    cls = getattr(sys.modules.get("starlette.responses"), "JSONResponse", None)
+    return cls if isinstance(cls, type) else None
+
+
+_app = None           # create_app() result (the glasses FastAPI app)
 _api_module = None     # the agent's `api` module
 _clock = time.time     # injectable for tests
 _monotonic = time.monotonic  # real-time deadline for the call bound
@@ -548,12 +577,19 @@ def build_payload(api_mod, snap, now):
 def create_app():
     """Build the glasses FastAPI app: GET /api/glasses/status and the
     authenticated POST /api/glasses/command (the voice command)."""
-    global _app
+    # All routing objects are imported in THIS frame: a unit-suite stub
+    # fastapi in sys.modules binds the closures to the stub's classes.
+    # Callers that need the real app take the return value, never _app.
     import hmac
     import json as _json
     from fastapi import FastAPI
-    from fastapi.responses import JSONResponse
     from .state import shared_state
+
+    # The handler's annotation is resolved by the real FastAPI in the MODULE
+    # globals (get_typed_signature), so `Request` must be a module-level name
+    # there: the real class once the real fastapi is the one that is loaded
+    # (a unit-suite stub fastapi has no Request class -> leave None).
+    globals()["Request"] = _fastapi_attr("Request")
 
     app = FastAPI(title="AI Bot Glasses Status")
 
@@ -571,10 +607,10 @@ def create_app():
                 "age_s": None,
                 "inventory_ok": False,
             }
-        return JSONResponse(payload)
+        return _response_cls()(payload)
 
     def _deny(status_code, body):
-        return JSONResponse(body, status_code=status_code)
+        return _response_cls()(body, status_code=status_code)
 
     def _send(bot, text):
         """Run system_chat then inject_chat in a worker thread, bounded."""
@@ -596,7 +632,13 @@ def create_app():
         return box["ok"] and not t.is_alive()
 
     @app.post("/api/glasses/command")
-    async def glasses_command(request):
+    async def glasses_command(request: Request):
+        # The annotation must resolve, in the *module* globals where the real
+        # FastAPI evaluates it (get_typed_signature), to starlette's Request
+        # class -- an unresolved string is read as a required query parameter
+        # and every POST answers 422 before this body runs (live-measure
+        # send-back, 2026-01-01). Every create_app() therefore re-resolves the
+        # module-level `Request` from whatever real fastapi is loaded then.
         try:
             # 1. config: an unset key fails closed, never an auth loop
             key = os.environ.get(COMMAND_ENV_KEY) or ""
@@ -663,8 +705,8 @@ def create_app():
                 "message": text[:120],
                 "source": "glasses",
             })
-            return JSONResponse({"ok": True, "status": "sent_to_planner",
-                                 "bot": bot})
+            return _response_cls()({"ok": True, "status": "sent_to_planner",
+                                    "bot": bot})
         except Exception:
             # never raise into the server
             return _deny(503, {"ok": False, "status": "agent_unavailable",
@@ -672,9 +714,8 @@ def create_app():
 
     @app.api_route("/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
     def not_found(rest: str):
-        return JSONResponse({"detail": "Not Found"}, status_code=404)
+        return _response_cls()({"detail": "Not Found"}, status_code=404)
 
-    _app = app
     return app
 
 
@@ -687,7 +728,9 @@ def start_glasses(port, api_mod, agent_mod=None):
     _started = True
     import uvicorn
 
+    global _app
     app = _app or create_app()
+    _app = app  # reused by a second start_glasses call
 
     def _run():
         uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
