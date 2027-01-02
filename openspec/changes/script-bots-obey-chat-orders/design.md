@@ -65,7 +65,12 @@ The one addition is a log line and a chat acknowledgement on acceptance, so
 "the order arrived and was taken" is visible in game chat and in the log:
 
 - `api.chat(bot, "<ack>")` once, after the hold is set and before the
-  orchestrator thread starts.
+  orchestrator thread starts. Only for a bot named in `SCRIPT_BOTS`
+  (`_is_script_bot`): under a deployment-wide `USE_L3_PLAN_LAYER` every bot
+  reaches this acceptance site, and a non-script bot's chat must gain no ack
+  line ("non-script bots are unchanged"). The chat call is wrapped so a
+  failing chat never stops the order: the hold stays and the thread still
+  starts.
 
 ## Decision: what happens to the script while the goal runs
 
@@ -103,10 +108,13 @@ On any terminal outcome of the owning goal:
 - a bound: a goal that never becomes terminal must not hold the script
   forever. The existing `SCRIPT_REPLAN_MAX` bounds re-plans, not wall time.
   This change adds `SCRIPT_HOLD_MAX_S` (default 600 s): when `_run_script_tick`
-  sees a hold older than the bound it logs and releases it with
-  `_end_script_hold` for the owning goal, and the script resumes. The
-  orchestrator thread is left running; it will be ignored by the
-  goal-id match when it tries to release a hold that is already gone.
+  sees a hold strictly older than the bound (age > `SCRIPT_HOLD_MAX_S`; at
+  exactly the bound it still holds) it logs and releases it with
+  `_end_script_hold` for the owning goal, and the script resumes. A hold with
+  no timestamp recorded (`_script_hold_ts` missing, zero or negative) counts
+  as not aged and is never released by the bound; a future timestamp clamps
+  to age zero. The orchestrator thread is left running; it will be ignored by
+  the goal-id match when it tries to release a hold that is already gone.
 
 The bound is a backstop, not the normal path: a 10-minute order that is still
 running is unusual, and the owner's experience of "the bot obeys, then
@@ -132,6 +140,13 @@ as `test_agent_script_branch.py`:
 5. `test_accepting_an_order_acknowledges_in_chat`.
 6. `test_stuck_goal_cannot_hold_the_script_forever`.
 7. `test_non_script_bot_is_unchanged`.
+8. `test_non_script_bot_orders_get_no_ack` (B2: the ack is script-bot only).
+9. `test_script_bot_ack_still_sent_when_flag_on` (B2: a named bot still acks
+   under `USE_L3_PLAN_LAYER`).
+10. `test_a_missing_or_negative_timestamp_never_releases_the_hold` (B1).
+11. `test_the_bound_is_strictly_longer_than_the_limit` (B1 boundary).
+12. `test_a_failing_ack_chat_does_not_stop_the_order` (B3: the ack's
+    try/except is load-bearing).
 
 The tests were run before the code change: 4 of the 7 were already green at
 HEAD (the hold/resume machinery, the replacing-owner rule and the no-order
@@ -145,3 +160,13 @@ a different path that never reaches L3 acceptance.
 A mutant run against the new code: remove the acknowledgement (glasses-order
 test red), remove the release-on-terminal path (3 tests red), remove the bound
 (stuck-goal test red). All three bite.
+
+Round 2 (spec + code review at 56fb4b6, CHANGES NEEDED, three blockers):
+B1 the bound's missing-timestamp rule and strict "longer than" boundary were
+not in the spec and the code used `>=` — now written into the delta and the
+code (`ts <= 0` is not aged, `age > bound` releases), with tests 10 and 11;
+B2 the ack now runs only for a bot named in `SCRIPT_BOTS` (`_is_script_bot`),
+with tests 8 and 9; B3 the ack's try/except is now pinned by test 12 (a
+raising `api.chat` must not stop the order). A second mutant check: `>=` back
+to `>`-less (bound at equality) reddens test 11, dropping the script-bot gate
+reddens test 8, and removing the try/except reddens test 12.

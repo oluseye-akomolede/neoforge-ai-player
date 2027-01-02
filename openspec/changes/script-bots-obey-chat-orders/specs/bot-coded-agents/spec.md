@@ -24,9 +24,14 @@ script's next tick resumes the routine.
 The chat input of `ScriptTick` is NOT changed by this requirement: a script is
 not given an orders field, and a script does not decide whether to yield.
 
-On accepting an order the bot MUST acknowledge it in game chat with one
-`api.chat` line before the planner run starts, so a glasses user hears that
-the order was taken.
+On accepting an order a script bot (one named in `SCRIPT_BOTS`) MUST
+acknowledge it in game chat with one `api.chat` line before the planner run
+starts, so a glasses user hears that the order was taken. A bot not in
+`SCRIPT_BOTS` posts no acknowledgement: under a deployment-wide
+`USE_L3_PLAN_LAYER` it still reaches the same acceptance site, and non-script
+bots are unchanged. A failing chat call MUST NOT stop the order: the
+acknowledgement never raises, the hold is still set, and the planner run
+still starts.
 
 #### Scenario: An order to a script bot is obeyed and the routine resumes
 - **GIVEN** a bot in `SCRIPT_BOTS` with a script bound and ticking
@@ -72,8 +77,32 @@ the order was taken.
   script resumes its routine
 - **AND** the bound is the backstop, not the normal path
 
+The bound is strictly "longer than": at exactly `SCRIPT_HOLD_MAX_S` the hold
+still holds, and it is released on the first tick whose age is greater than the
+bound. A hold with no timestamp recorded (`_script_hold_ts` missing, zero or
+negative) counts as not aged and MUST NOT be released by the bound; a
+timestamp in the future is likewise treated as age zero.
+
+#### Scenario: The bound releases only a hold strictly older than it
+- **GIVEN** a script bot whose hold's age is exactly `SCRIPT_HOLD_MAX_S`
+- **WHEN** the next script tick runs
+- **THEN** the hold still holds (`SCRIPT_HELD`) and the script does not
+  dispatch
+- **AND** on the first tick whose age is greater than the bound the hold is
+  released and the script resumes
+
+#### Scenario: A hold with no timestamp is never released by the bound
+- **GIVEN** a script bot with a hold whose timestamp is missing, zero or
+  negative
+- **WHEN** the next script tick runs
+- **THEN** the hold still holds (`SCRIPT_HELD`): an absent timestamp is never
+  read as an ancient hold
+
 #### Scenario: A non-script bot is unchanged
 - **GIVEN** a bot not in `SCRIPT_BOTS`
 - **WHEN** a player order arrives
 - **THEN** it is planned and run exactly as today, with no hold and no script
   tick involved
+- **AND** no order acknowledgement is posted in chat (the acknowledgement is a
+  script bot's), even when the deployment sets `USE_L3_PLAN_LAYER` and the bot
+  therefore reaches the same L3 acceptance site

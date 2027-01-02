@@ -53,5 +53,12 @@
 ## 4. Review and live check
 
 - [ ] 4.1 Hand the rev to the lead: build the agent image, deploy to test
+- [x] 4.0 Round-2 review fixes (reviewer CHANGES NEEDED at 56fb4b6):
+      B1 `tail` boundary and missing-timestamp rule written into the spec and
+      code (`age > SCRIPT_HOLD_MAX_S`, `ts <= 0` not aged) with tests 10-11;
+      B2 ack gated to `SCRIPT_BOTS` (`_is_script_bot`) with tests 8-9;
+      B3 ack try/except pinned by test 12. New suite 12 OK; with the script
+      suites 362 OK; with the glasses suites 92 OK (rc 0); mutants: `>=` at
+      the bound, gate off, try/except off each redden exactly their test.
 - [ ] 4.2 Lead measures: a real order to Forge from the glasses route, Forge
       visibly acts, the routine resumes; prod after that

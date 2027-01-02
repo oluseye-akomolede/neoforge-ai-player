@@ -423,6 +423,23 @@ def _l3_path_enabled(bot_name):
     return bool(USE_L3_PLAN_LAYER)
 
 
+def _is_script_bot(bot_name):
+    """Whether `bot_name` is named in `SCRIPT_BOTS` (read at call time).
+
+    This is the spec's definition of "a script bot" -- a bot named in
+    `SCRIPT_BOTS`, with a script bound. It is a NAME check only, matching
+    `planner.l3_path_enabled`'s own trim/lowercase rule: whether a script is
+    actually bound is `_get_script_tick`'s question and is not asked here.
+    Used to keep the order acknowledgement a script-bot behaviour: a
+    deployment with `USE_L3_PLAN_LAYER=true` routes every bot through L3, and
+    "non-script bots are unchanged" means their chat gains no ack line.
+    """
+    names = os.environ.get("SCRIPT_BOTS", "")
+    return (bot_name or "").strip().lower() in {
+        n.strip().lower() for n in (names or "").split(",") if n.strip()
+    }
+
+
 def _source_preview(source):
     """Head + tail of a script, newline-escaped, for ONE agent log line.
 
@@ -2541,8 +2558,18 @@ class BotRunner:
         One line, before the planner run starts, so a glasses user hears the
         order was received. Never raises: an ack is a courtesy, not part of
         the goal; a failing chat call must not stop the order from running.
+
+        Only a bot named in `SCRIPT_BOTS` acknowledges (`_is_script_bot`):
+        under a deployment-wide `USE_L3_PLAN_LAYER` every bot reaches the L3
+        acceptance site, and a non-script bot's chat must gain no ack line.
         """
         who = sender if sender and sender not in _all_runners else ""
+        if not _is_script_bot(self.name):
+            # Only a script bot acknowledges: under USE_L3_PLAN_LAYER every bot
+            # reaches this acceptance site, and "non-script bots are unchanged"
+            # means their chat gains no ack line (spec, "A non-script bot is
+            # unchanged"). Skipped before any chat call, so the guard is cheap.
+            return
         try:
             api.chat(self.name, "Got it, on it." if not who else f"Got it, {who}, on it.")
         except Exception as e:
@@ -4491,12 +4518,18 @@ Respond with ONLY a JSON array. Example:
                 # routine wins and the script resumes here. The owning goal's
                 # late release is then a goal-id no-op, and its orchestrator
                 # thread is left to finish on its own.
-                # A missing or zero timestamp means "not aged" (the hold was
-                # just taken, or a test set the dict directly): never let an
-                # absent timestamp read as an ancient hold and release it.
+                # A missing, zero or negative timestamp means "no timestamp
+                # recorded" -> the hold is not aged (it was just taken, or a
+                # test set the dict directly): never let an absent timestamp
+                # read as an ancient hold and release it. A timestamp in the
+                # future is treated the same way (age clamps at 0).
                 ts = getattr(self, "_script_hold_ts", 0.0) or 0.0
-                age = (time.time() - ts) if ts else 0.0
-                if age >= SCRIPT_HOLD_MAX_S:
+                if ts <= 0.0:
+                    age = 0.0
+                else:
+                    age = max(0.0, time.time() - ts)
+                # Strictly longer than the bound (spec wording), not at it.
+                if age > SCRIPT_HOLD_MAX_S:
                     print(f"[{self.name}/hold] goal {hold.get('goal_id')!r} held the "
                           f"script {age:.0f}s (bound {SCRIPT_HOLD_MAX_S}s); releasing "
                           f"the hold so the routine resumes")

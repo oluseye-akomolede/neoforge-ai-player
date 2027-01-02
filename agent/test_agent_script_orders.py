@@ -138,7 +138,8 @@ class ScriptOrderHoldTest(unittest.TestCase):
     def _accept_order(self, sender, text):
         """Drive the real L3 acceptance path of _maybe_plan for one message."""
         started = []
-        with mock.patch.object(self.agent_mod, "_l3_path_enabled", return_value=True), \
+        with mock.patch.dict(os.environ, {"SCRIPT_BOTS": "Forge"}, clear=False), \
+             mock.patch.object(self.agent_mod, "_l3_path_enabled", return_value=True), \
              mock.patch.object(self.agent_mod, "shared_state") as ss, \
              mock.patch.object(self.agent_mod, "api") as api, \
              mock.patch.object(self.agent_mod.threading, "Thread") as T:
@@ -164,7 +165,8 @@ class ScriptOrderHoldTest(unittest.TestCase):
 
     def test_accepting_an_order_acknowledges_in_chat(self):
         calls = []
-        with mock.patch.object(self.agent_mod.api, "chat",
+        with mock.patch.dict(os.environ, {"SCRIPT_BOTS": "Forge"}, clear=False), \
+             mock.patch.object(self.agent_mod.api, "chat",
                                side_effect=lambda *a: calls.append(a)):
             self.a._ack_player_order("alice", "come here")
         self.assertEqual(len(calls), 1, "one ack line per accepted order")
@@ -188,6 +190,65 @@ class ScriptOrderHoldTest(unittest.TestCase):
         self.a._script_tick = None
         self.assertFalse(self.a._run_script_tick())
         self.assertIsNone(self.a._script_hold)
+
+    def test_non_script_bot_orders_get_no_ack(self):
+        # B2: under USE_L3_PLAN_LAYER every bot reaches the acceptance site;
+        # "non-script bots are unchanged" means a bot not in SCRIPT_BOTS gains
+        # no ack chat line.
+        with mock.patch.dict(os.environ, {"SCRIPT_BOTS": "Mystic"}, clear=False), \
+             mock.patch.object(self.agent_mod.api, "chat") as chat:
+            self.a._ack_player_order("alice", "mine iron")
+        chat.assert_not_called()
+
+    def test_script_bot_ack_still_sent_when_flag_on(self):
+        # The other half of B2: a named bot still gets its ack when the flag
+        # lights up every bot.
+        with mock.patch.dict(os.environ, {"SCRIPT_BOTS": "forge"}, clear=False), \
+             mock.patch.object(self.agent_mod.api, "chat") as chat:
+            self.a._ack_player_order("alice", "mine iron")
+        self.assertEqual(chat.call_count, 1)
+
+    def test_a_missing_or_negative_timestamp_never_releases_the_hold(self):
+        # B1: a hold with no timestamp (0.0, or a negative value) is "not
+        # aged": it must never read as an ancient hold and be released.
+        for ts in (0.0, -5.0, None):
+            g = self.a._new_goal_id("alice", "mine iron")
+            self.a._begin_script_hold(g, "mine iron")
+            self.a._script_hold_ts = ts
+            self.assertIs(self.a._run_script_tick(), self.agent_mod.SCRIPT_HELD,
+                          f"hold with ts={ts!r} must not be released")
+            self.assertEqual(self.stub.calls, 0)
+
+    def test_the_bound_is_strictly_longer_than_the_limit(self):
+        # B1 boundary: at exactly SCRIPT_HOLD_MAX_S the hold still holds; one
+        # second past it the script resumes. A controlled clock, so the exact
+        # boundary is not disturbed by float subtraction between two now()s.
+        now = 1_000_000.0
+        g = self.a._new_goal_id("alice", "mine iron")
+        self.a._begin_script_hold(g, "mine iron")
+        with mock.patch.object(self.agent_mod.time, "time", return_value=now):
+            self.a._script_hold_ts = now - self.agent_mod.SCRIPT_HOLD_MAX_S
+            self.assertIs(self.a._run_script_tick(), self.agent_mod.SCRIPT_HELD,
+                          "the bound is 'longer than', not 'at'")
+            self.a._script_hold_ts = now - (self.agent_mod.SCRIPT_HOLD_MAX_S + 1)
+            self.assertTrue(self.a._run_script_tick())
+        self.assertEqual(self.stub.calls, 1)
+
+    def test_a_failing_ack_chat_does_not_stop_the_order(self):
+        # B3: the ack's try/except is load-bearing. api.chat raises -> the
+        # acceptance must not raise, the hold is set, and the orchestrator
+        # thread still starts.
+        with mock.patch.dict(os.environ, {"SCRIPT_BOTS": "Forge"}, clear=False), \
+             mock.patch.object(self.agent_mod, "_l3_path_enabled", return_value=True), \
+             mock.patch.object(self.agent_mod, "shared_state"), \
+             mock.patch.object(self.agent_mod, "api") as api, \
+             mock.patch.object(self.agent_mod.threading, "Thread") as T:
+            api.chat = mock.Mock(side_effect=RuntimeError("chat down"))
+            T.side_effect = lambda *a, **k: mock.Mock()
+            self.a._maybe_plan(["alice: mine some iron and bring it here"])
+        T.assert_called_once()
+        self.assertTrue(T.call_count == 1, "the orchestrator thread must still start")
+        self.assertIsNotNone(self.a._script_hold, "the hold must still be set")
 
 
 if __name__ == "__main__":
