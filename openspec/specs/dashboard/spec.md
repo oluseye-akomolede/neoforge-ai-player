@@ -171,14 +171,17 @@ When a bot is selected, the detail panel MUST show full inventory grid, nearby e
 
 The glasses endpoint MUST be served from a **second FastAPI app on its own
 listener** in the same process, bound to a separate port (5001), and MUST NOT
-be added to the dashboard app on port 5000. That listener MUST serve only
-`GET /api/glasses/status`: every other path MUST be 404, including every
-dashboard route.
+be added to the dashboard app on port 5000. That listener MUST serve exactly
+two named routes: `GET /api/glasses/status` (the feed) and
+`POST /api/glasses/command` (the command route, see "Glasses Command Route"
+— the only authenticated route on the glasses port). Every other path MUST be
+404, including every dashboard route.
 
-The glasses read carries **no token**: the feed is non-secret by spec and
+The glasses read carry **no token**: the feed is non-secret by spec and
 cluster NetworkPolicy is not relied on, so a read token was ruled not worth
 it in phase 1. The separation of listeners is what keeps the POST routes away
 from the bridge; the bridge reaches the ClusterIP and cluster DNS directly.
+The command route is the one exception, and it carries its own bearer key.
 
 Port 5000 and its ClusterIP Service are not changed. A separate ClusterIP
 Service (`aibot-glasses:5001`) fronts the glasses listener; adding it is a
@@ -197,6 +200,14 @@ manifest edit, applying it is the lead's.
 #### Scenario: The dashboard listener is untouched
 - **WHEN** the glasses listener is added
 - **THEN** port 5000 answers exactly as before, with no glasses route on it
+
+#### Scenario: Only the two glasses routes exist on port 5001
+- **WHEN** the glasses app's registered routes are inspected
+- **THEN** the named routes are `GET /api/glasses/status` and
+  `POST /api/glasses/command` (plus the 404 catch-all)
+- **AND** `POST /api/glasses/status`, `GET /api/glasses/command`,
+  `PUT`, `PATCH` or `DELETE` on `/api/glasses/command`, and every dashboard
+  path answer 404
 
 ### Requirement: Glasses Status Body
 
@@ -220,7 +231,9 @@ manifest edit, applying it is the lead's.
   inventory read succeeded), `inventory_ts` (epoch seconds of that bot's
   last successful tick read, `null` before one) — read from the pushed
   snapshot `shared_state.snapshot()["bots"][name]` (`inventory`,
-  `inventory_ok`, `inventory_ts`).
+  `inventory_ok`, `inventory_ts`), and — **only when the bot has a plan**
+  (see "Plan Detail On The Glasses Status Body") — `plan`, an object
+  `{step, done, total, events[]}`.
 - `alerts` — a list, empty in phase 1.
 - `age_s` — seconds since the bot data in this response was last read
   successfully: this call's time minus the older of the glance read time and
@@ -282,6 +295,13 @@ any tick success the older read time is the glance read time. The top-level
 `true` otherwise. A failed tick read is not cached as a value: the next tick
 reads again.
 
+The `plan` object MUST be present on a bot's entry **only when that bot has a
+plan to report** (see "Plan Detail On The Glasses Status Body"): a bot whose
+snapshot holds no active plan and that has no plan event younger than
+`PLAN_ACTIVE_S` (900 s) MUST NOT carry a `plan` key at all — its entry is
+exactly the entry described above. The `plan` object is additive: no field
+above changes shape or meaning when it is present.
+
 There MUST be no `actions[]` in phase 1 (actions go through the lead), and no
 `benchmark` field.
 
@@ -309,6 +329,13 @@ The response MUST NOT contain secrets, tokens, API keys or internal hostnames
 - **WHEN** the endpoint is called
 - **THEN** the serialised body contains no token, key or `.svc.cluster.local`
   string
+
+#### Scenario: A busy bot carries a plan block, an idle bot does not
+- **WHEN** one bot has an active plan and another has none and no recent plan
+  event
+- **THEN** the busy bot's entry has `plan: {step, done, total, events}`
+- **AND** the idle bot's entry has no `plan` key
+- **AND** every other field of both entries is as specified above
 
 #### Scenario: Inventory lists the bot's items, most first
 - **WHEN** a bot's pushed snapshot holds 64 cobblestone (one stack of 40 and
@@ -416,7 +443,9 @@ endpoint reuses the `api.inventory` value `_observe` already pushes into the
 dashboard snapshot each tick and MUST NOT add a new mod call for inventory
 (and MUST NOT use `effective_inventory`); the endpoint's own 30 s TTL applies
 to its live reads only (status and players). `shared_state`'s server snapshot
-MUST NOT be wired.
+MUST NOT be wired. The plan block (see "Plan Detail On The Glasses Status
+Body") MUST reuse the pushed snapshot's plan fields and the `shared_state`
+event ring; it MUST NOT add a mod call and MUST NOT add a new runner field.
 
 #### Scenario: Repeated refresh inside the TTL makes one read
 - **WHEN** the endpoint is called twice within the TTL for the same bot
@@ -450,12 +479,22 @@ MUST NOT be wired.
   last read it
 - **THEN** the endpoint serves the newest retained list, not a stale copy
 
+#### Scenario: The plan block adds no mod call
+- **WHEN** the endpoint assembles a busy bot's `plan` block
+- **THEN** every value comes from the pushed snapshot's plan fields and the
+  `shared_state` event ring
+- **AND** the mod call counts (`status`, `players`, `inventory`, `blocks`,
+  `entities`) are the same with and without a `plan` block
+
 ### Requirement: Response Size Is Bounded
 
 A glasses screen on a phone link polls this endpoint, so the whole response
 MUST stay small: the serialised JSON body (compact, UTF-8) MUST be at most
-16,384 bytes for 5 bots, and every list or string field MUST have a fixed
-cap so no snapshot can grow the body without bound.
+**24,576** bytes for 5 bots (it was 16,384 before the `plan` block was added;
+the crowded-snapshot worst case with the plan block is measured against that
+bound in the tests, see
+the proposal), and every list or string field MUST have a fixed cap so no
+snapshot can grow the body without bound.
 
 `sees.mobs` MUST be grouped by entity type with a count — `[{type, count}]`
 sorted count descending then type ascending, at most 5 entries — NOT the
@@ -467,10 +506,12 @@ descending then block id ascending. `sees.players` and
 `server.players` MUST be at most 5 names, sorted. `inventory` MUST be at most
 16 items (sorted count descending then item ascending, as above). `task` MUST
 be capped at 200 characters. `view_text` is capped at 300 (see "View Text
-Answers First"). `alerts` is a list that is empty in phase 1. No other
-variable-length list may appear in the payload beyond `bots[]` (one entry per
-running bot), `server.players`, and the three capped `sees` lists and the
-capped `inventory`.
+Answers First"). `alerts` is a list that is empty in phase 1. Each bot's
+`plan.step` MUST be capped at 300 characters, `plan.events` MUST hold at
+most 3 entries, and each `plan.events[].text` MUST be capped at 300
+characters. No other variable-length list may appear in the payload beyond
+`bots[]` (one entry per running bot), `server.players`, the three capped
+`sees` lists, the capped `inventory`, and the capped `plan.events` list.
 
 #### Scenario: Mobs are grouped by type with a count
 - **WHEN** the observe tick's entity list holds 50 zombies and 3 skeletons
@@ -480,13 +521,15 @@ capped `inventory`.
 
 #### Scenario: A crowded snapshot stays under the size bound
 - **WHEN** 5 bots each hold a snapshot with 60+ mobs (50 of one type), 200
-  retained blocks, 40 online players, a 40-item inventory and a 1000-char
-  task
-- **THEN** the compact JSON body is at most 16,384 bytes
+  retained blocks, 40 online players, a 40-item inventory, a 1000-char task
+  and three plan events with 300-char texts that need JSON escaping
+- **THEN** the compact JSON body is at most 24,576 bytes
 - **AND** `len(sees.mobs) <= 5`, `len(sees.blocks) <= 5`,
   `len(sees.players) <= 5`, `len(server.players) <= 5`,
   `len(inventory) <= 16`, `len(task) <= 200` and `len(view_text) <= 300`
   for every bot
+- **AND** `len(plan.step) <= 300`, `len(plan.events) <= 3` and
+  `len(plan.events[i].text) <= 300` for every bot that has a `plan`
 
 #### Scenario: Unbounded lists are capped, not truncated silently
 - **WHEN** a bot sees 40 distinct mob types or carries 40 distinct items
@@ -505,7 +548,12 @@ by the other exposed Services in these namespaces.
 That tailnet device MUST expose **only port 5001** of the glasses listener:
 the Service fronts only port 5001 (no port 5000), so the dashboard is not
 reachable through this device. The dashboard's own tailnet device (port 5000)
-is unchanged.
+is unchanged. The same device therefore carries the command route at
+`http://aibot-glasses:5001/api/glasses/command` (prod) and
+`http://aibot-glasses-test:5001/api/glasses/command` (test); the command
+route is authenticated with the bearer key (see "Glasses Command Route") and
+uses the same TLS-less channel as the feed; the bearer key is the guard, and
+the tailnet is the trust boundary the owner already uses for the feed.
 
 The tailnet hostnames MUST differ between prod and test
 (`aibot-glasses` for prod, `aibot-glasses-test` for test) and MUST NOT be the
@@ -513,10 +561,10 @@ dashboard's hostnames (`aibot-dashboard`, `aibot-dashboard-test`). The
 hostname annotation MUST be carried per namespace in the manifest so that
 applying one namespace's manifest cannot rename the other's device.
 
-The glasses app, its routes, its body and its timing are not changed by this
-exposure: the feed keeps serving only `GET /api/glasses/status` and returns
-404 for every other path, including every dashboard route. The feed carries
-no token (see "Glasses Listener Isolation").
+The glasses app's routes, body and timing are not changed by this exposure:
+the device serves exactly `GET /api/glasses/status` (tokenless feed) and
+`POST /api/glasses/command` (bearer-keyed command), and returns 404 for
+every other path, including every dashboard route.
 
 #### Scenario: The feed answers over the tailnet
 - **WHEN** `GET http://aibot-glasses:5001/api/glasses/status` (prod) or
@@ -530,6 +578,12 @@ no token (see "Glasses Listener Isolation").
   path is requested on port 5001 of the feed's tailnet device
 - **THEN** the answer is 404
 
+#### Scenario: The command route is reachable on the same device only with the key
+- **WHEN** `POST http://aibot-glasses:5001/api/glasses/command` is requested
+  from the tailnet without a valid `Authorization: Bearer` key
+- **THEN** the answer is 401 `unauthorized`, or 503 `not_configured` when no
+  key is configured on the agent
+
 #### Scenario: The dashboard is not reachable through this device
 - **WHEN** the exposed Service is inspected
 - **THEN** its only port is 5001 and port 5000 is not exposed on it
@@ -538,3 +592,220 @@ no token (see "Glasses Listener Isolation").
 - **WHEN** the prod and test `aibot-glasses` Services are inspected
 - **THEN** their `tailscale.com/hostname` annotations are `aibot-glasses` and
   `aibot-glasses-test`, neither of which is a dashboard hostname
+
+### Requirement: Glasses Command Route
+
+The glasses listener MUST accept `POST /api/glasses/command` on port 5001.
+The request body MUST be a JSON object `{"bot": "<name>", "text":
+"<command>"}`; additional fields MUST be ignored. `text` MUST be trimmed of
+leading and trailing whitespace and MUST be 1 to 300 characters after
+trimming. `bot` MUST be a non-empty string naming a bot present in the shared
+snapshot. The command MUST be routed through the same planner pipeline the
+dashboard command uses — `system_chat(bot, "[glasses] <text>", "gold")`
+followed by `inject_chat(bot, "glasses", text)` — with sender `glasses`, a
+non-bot sender the agent treats as an ordinary instruction for the addressed
+bot (L3 orchestrator when enabled for that bot, classic planner otherwise).
+The route MUST push the shared-state event `{type: "command_sent", bot,
+message: text[:120], source: "glasses"}` on success. It MUST NOT add a new
+mod endpoint and MUST NOT change the dashboard's `POST /api/command`.
+
+The route MUST be authenticated with a bearer key read from the environment
+variable `GLASSES_COMMAND_KEY`, supplied by the Kubernetes Secret
+`aibot-glasses-command`, key `GLASSES_COMMAND_KEY`, in the agent's namespace
+(`minecraft-test` for test, `minecraft` for prod), referenced in the agent
+Deployment with `valueFrom.secretKeyRef` and `optional: true`. The key value
+MUST NOT appear in git, logs, events, the status body, any response, or any
+queue message.
+
+**Order of checks and responses.**
+
+- With `GLASSES_COMMAND_KEY` unset or empty the route MUST answer 503
+  `{"ok": false, "status": "not_configured"}` — fail closed; it MUST NOT
+  answer 401 in that state.
+- Otherwise the `Authorization` header is checked **before the body is
+  read**: a missing, malformed or wrong `Bearer <key>` MUST answer 401
+  `{"ok": false, "status": "unauthorized"}`. The comparison MUST be
+  constant-time; the response MUST NOT echo the key.
+- A valid key with a body that is not a JSON object, a missing or unknown
+  `bot`, or a `text` that is empty after trimming or longer than 300
+  characters MUST answer 400 `{"ok": false, "status": "bad_request",
+  "error": "<short reason>"}`. The reason MUST NOT echo the key or the whole
+  command text.
+- When the agent is not connected (`_api_module is None`), or the send raises
+  or does not finish within `COMMAND_BOUND_S` (3.0 s, below the client's 5 s
+  timeout), the route MUST answer 503 `{"ok": false, "status":
+  "agent_unavailable", "detail": "send unconfirmed"}` (the command may still
+  land).
+- Success is 200 `{"ok": true, "status": "sent_to_planner", "bot": "<name>"}`.
+  A successful response means the text was handed to the planner pipeline,
+  not that a plan exists yet (planner acceptance is asynchronous, as for the
+  dashboard).
+- Any unexpected exception in the handler MUST be caught and answered 503
+  `agent_unavailable`; the handler MUST NOT raise into the web server.
+
+The response bodies are the samples in
+`openspec/changes/glasses-voice-command/samples/` (request
+`command-request.json`; responses `command-200.json`, `command-400.json`,
+`command-401.json`, `command-503-not-configured.json`,
+`command-503-agent-unavailable.json`; the status body with and without a
+plan block: `status-busy-plan.json`, `status-idle.json`).
+
+#### Scenario: A valid command reaches the planner as a glasses instruction
+- **WHEN** `GLASSES_COMMAND_KEY` is set and `POST /api/glasses/command` is
+  sent with `Authorization: Bearer <key>` and
+  `{"bot": "alice", "text": "  mine eight oak logs  "}`
+- **THEN** the answer is 200 `{"ok": true, "status": "sent_to_planner", "bot": "alice"}`
+- **AND** `system_chat` is called with `("alice", "[glasses] mine eight oak logs", "gold")`
+- **AND** `inject_chat` is called with `("alice", "glasses", "mine eight oak logs")`, after `system_chat`
+- **AND** the event ring gains `{"type": "command_sent", "bot": "alice", "message": "mine eight oak logs", "source": "glasses"}`
+
+#### Scenario: A wrong or missing key is rejected before the body is read
+- **WHEN** `GLASSES_COMMAND_KEY` is set and the request has no `Authorization`
+  header, a non-Bearer scheme, or a different key
+- **THEN** the answer is 401 `{"ok": false, "status": "unauthorized"}`
+- **AND** neither `system_chat` nor `inject_chat` is called, and no event is
+  pushed
+- **AND** the same 401 is answered even when the body is malformed
+
+#### Scenario: An unset key fails closed
+- **WHEN** `GLASSES_COMMAND_KEY` is unset or empty and any request is sent to
+  `POST /api/glasses/command`
+- **THEN** the answer is 503 `{"ok": false, "status": "not_configured"}`
+- **AND** it is not 401, and nothing is sent to the bot
+
+#### Scenario: Bad input is a 400 and nothing is sent
+- **WHEN** a validly authenticated request carries a non-object body, lacks
+  `bot` or `text`, names a bot not in the snapshot, has text that is empty or
+  whitespace only after trimming, or text longer than 300 characters after
+  trimming
+- **THEN** the answer is 400 `{"ok": false, "status": "bad_request", "error": "<short reason>"}`
+- **AND** neither `system_chat` nor `inject_chat` is called
+- **AND** a 300-character text (after trim) is accepted and sent; 301 is not
+
+#### Scenario: The agent is not connected
+- **WHEN** the key is valid but the agent api is not connected, the send
+  raises, or the send does not finish within `COMMAND_BOUND_S`
+- **THEN** the answer is 503 `{"ok": false, "status": "agent_unavailable", "detail": "send unconfirmed"}`
+- **AND** the handler returns without raising into the server within the bound
+
+#### Scenario: The key never appears in any output
+- **WHEN** the command route is called with a valid key and the response and
+  the event ring are inspected
+- **THEN** neither contains the key value
+- **AND** no log line written by the route contains the key value
+
+#### Scenario: The command route is not on the dashboard listener
+- **WHEN** the dashboard app (port 5000, `agent/dashboard/server.py`) is
+  inspected
+- **THEN** it registers no `/api/glasses/command` route
+- **AND** `POST /api/command` on port 5000 behaves exactly as before
+
+#### Scenario: The Secret is referenced by name only
+- **WHEN** `deploy/agent-deployment.yaml` is inspected
+- **THEN** the `agent` container has an env entry `GLASSES_COMMAND_KEY` from
+  `secretKeyRef` `{name: aibot-glasses-command, key: GLASSES_COMMAND_KEY,
+  optional: true}`
+- **AND** no secret value is present in any tracked file
+
+### Requirement: Plan Detail On The Glasses Status Body
+
+For a bot that has a plan to report, its entry in `GET /api/glasses/status`
+MUST carry a `plan` object:
+
+- `step` — the current step (short), at most 300 characters; for the classic
+  planner it is `plan.steps[plan.step_idx]`; for the L3 plan it is the
+  `description` of the subtask most recently started by an `l3_subtask_start`
+  event since the latest `l3_plan_created`; empty string before the first
+  `l3_subtask_start`.
+- `done` — the number of completed steps of this plan: `plan.step_idx` for
+  the classic planner; for the L3 plan the count of `l3_subtask_done` events
+  with `ok: true` since the latest `l3_plan_created`.
+- `total` — `len(plan.steps)` for the classic planner; the number of
+  `subtasks` in the latest `l3_plan_created` for the L3 plan (0 before that
+  event arrives).
+- `events` — at most 3 recent plan events for this bot, newest first, each
+  `{type, text, ts}` with `type` one of `started | step_done | failed |
+  finished`, `text` at most 300 characters, `ts` the event's own timestamp.
+
+The `plan` block MUST be present only when the bot is `busy` (a plan is
+active by the existing rule) or the bot's latest plan event is younger than
+`PLAN_ACTIVE_S` (900 s), whether that event is terminal (`finished`,
+`failed`) or not. A terminal event therefore lingers for the same 900 s
+window as a non-terminal one. A bot with no active plan and no plan event
+younger than that MUST have no `plan` key.
+
+The events are read from the `shared_state` event ring (last 200 events,
+each a dict carrying `type` and `ts`; bot-tagged events carry `bot`, and
+readers MUST use `.get("bot")` because some ring entries are not bot-tagged)
+through a read-only helper; no new mod call and no new runner bookkeeping is
+added. The mapping from agent event to glasses event is:
+
+| agent event | `type` | `text` |
+|---|---|---|
+| `l3_plan_dispatched` | `started` | `Started: <instruction>` (listed when no `l3_plan_created` for this bot is in the ring) |
+| `l3_plan_created` | `started` | `Plan: <task> (<n> steps)` |
+| `plan_created` | `started` | `Plan: <instruction> (<n> steps)` |
+| `l3_subtask_done` ok true | `step_done` | `Step <id> done` |
+| `l3_subtask_done` ok false | `failed` | `Step <id> failed: <error>` |
+| `step_done` | `step_done` | `Step <progress> done: <completed>` |
+| `l3_plan_declined` | `failed` | `Declined (<kind>): <reason>` |
+| `l3_plan_error` | `failed` | `Error: <error>` |
+| `l3_plan_finalized` | `finished` (status `complete` or `cancelled`) / `failed` (other) | `Finished: <status> (<done>/<total> steps done)` / `Failed: <status> (<done>/<total> steps done)` — `<done>` and `<total>` are the block's own `done` and `total` as defined above (the event carries only `status` and `subtask_count`) |
+| `plan_complete` | `finished` | `Finished: complete (<steps> steps done)` |
+| `goal_done_by_script` | `finished` | `Finished by script` |
+
+`l3_subtask_start` is not listed as an event of its own (the current step is
+`plan.step`). Texts longer than 300 characters MUST be cut on a word
+boundary and end with `…`; the ellipsis counts inside the 300, so the whole
+string is at most 300 characters including it. The same inputs MUST produce
+the same `plan` object on every call (deterministic order: `events` newest
+first).
+
+#### Scenario: A busy L3 bot shows its step, progress and recent events
+- **WHEN** a bot has pushed `l3_plan_created` (3 subtasks, ids 1..3),
+  `l3_subtask_start` (id 1), `l3_subtask_done` (id 1, ok true) and
+  `l3_subtask_start` (id 2), and its snapshot plan instruction is non-empty
+- **THEN** its entry has `plan.step` = subtask 2's description, `plan.done` = 1,
+  `plan.total` = 3
+- **AND** `plan.events` (newest first) is `step_done` "Step 1 done", then
+  `started` "Plan: <task> (3 steps)"
+- **AND** the classic `task` and `state: "busy"` fields are unchanged
+
+#### Scenario: A classic plan bot shows its current step and progress
+- **WHEN** a bot's snapshot plan is `{instruction: "Mine stone", steps:
+  ["MINE stone", "RETURN home"], step_idx: 1}` with a `step_done` event
+  `{completed: "MINE stone", progress: "1/2"}`
+- **THEN** `plan.step` is `"RETURN home"`, `plan.done` is 1, `plan.total` is 2
+- **AND** `plan.events[0]` is `{"type": "step_done", "text": "Step 1/2 done: MINE stone", "ts": ...}`
+
+#### Scenario: A finished plan lingers briefly, then the bot is idle
+- **WHEN** a bot's latest plan event is `l3_plan_finalized` with status
+  `complete` at time T
+- **THEN** at T + 60 s the entry still has a `plan` block whose newest event
+  is `finished` "Finished: complete (2/2 steps done)"
+- **AND** at T + 901 s the entry has no `plan` key
+
+#### Scenario: A failed plan is reported as failed
+- **WHEN** a bot's latest plan event is `l3_plan_error` or
+  `l3_plan_finalized` with status `failed`
+- **THEN** the newest `plan.events[i]` has `type: "failed"` and its text
+  names the error or the final status
+
+#### Scenario: Plan texts are capped at 300 characters
+- **WHEN** the instruction, subtask description or error is longer than 300
+  characters
+- **THEN** `plan.step` and every `plan.events[i].text` are at most 300
+  characters
+- **AND** a cut text ends with `…` and the same inputs give the same string
+
+#### Scenario: No plan events and no active plan means no plan key
+- **WHEN** a bot's snapshot has no plan instruction and no steps, and the
+  event ring holds no plan events for it (or only ones older than 900 s)
+- **THEN** the bot's entry has no `plan` key
+- **AND** the entry is byte-identical to the entry the status body produced
+  before this change
+
+#### Scenario: One bot's events never leak to another
+- **WHEN** two bots are running and only one has plan events in the ring
+- **THEN** only that bot's entry carries a `plan` block built from its own
+  events

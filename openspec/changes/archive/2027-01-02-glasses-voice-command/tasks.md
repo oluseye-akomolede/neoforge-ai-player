@@ -66,7 +66,10 @@ Spec-first change. Code sections are NOT started until the lead's code GO.
 ## 4. Ship (lead)
 
 - [x] 4.1 Reviewer PASS on the spec (this step) → lead code GO
-- [ ] 4.2 Code review PASS → lead creates Secret `aibot-glasses-command`
+- [x] 4.2 Code review PASS → lead creates Secret `aibot-glasses-command`
       (out of band), applies env, builds/deploys, measures a live glasses
       command and a busy-bot plan block
-- [ ] 4.3 Archive change (`openspec archive glasses-voice-command`)
+      (deployed at `575125e` after the 2026-01-01 POST-422 send-back; lead
+      live re-measure on TEST PASS, row `qitem-20270102062210-fc13bff9`)
+- [x] 4.3 Archive change (`openspec archive glasses-voice-command`)
+      (archived 2027-01-02 as `2027-01-02-glasses-voice-command`)
