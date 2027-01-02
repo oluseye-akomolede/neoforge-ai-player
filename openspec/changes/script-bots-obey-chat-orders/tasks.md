@@ -43,7 +43,8 @@
       `test_agent_script_orders` 7 OK; with `test_agent_script_branch`,
       `test_l3_script_path`, `test_script_planner_parity`,
       `test_script_report`, `test_script_mode_gate` -> 357 OK. Glasses suites
-      together -> 377 OK (rc 0, system python 3.12).
+      (command, plan-detail, status) plus `test_agent_script_orders` -> 87 OK
+      (rc 0, system python 3.12).
 - [x] 3.5 Mutants: remove the acknowledgement (glasses-order test red: ack
       count 0), remove the release-on-terminal path (`_end_script_hold` a
       no-op: 3 tests red), remove the bound (`if False`: stuck-goal test
