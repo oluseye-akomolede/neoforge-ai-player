@@ -301,8 +301,8 @@ class SamplesMatchContractTest(unittest.TestCase):
 
     def _sample(self, name):
         here = os.path.dirname(os.path.abspath(__file__))
-        path = os.path.join(here, "..", "openspec", "changes",
-                            "glasses-voice-command", "samples", name)
+        path = os.path.join(here, "..", "openspec", "changes", "archive",
+                            "2027-01-02-glasses-voice-command", "samples", name)
         with open(path, encoding="utf-8") as f:
             return json.load(f)
 

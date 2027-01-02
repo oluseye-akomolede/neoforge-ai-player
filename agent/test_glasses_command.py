@@ -429,8 +429,8 @@ class SuccessTest(_Base):
         self.assertEqual(self.calls()[1][1][2], text)
 
     def _sample(self, name):
-        d = os.path.join(_HERE, "..", "openspec", "changes",
-                         "glasses-voice-command", "samples")
+        d = os.path.join(_HERE, "..", "openspec", "changes", "archive",
+                         "2027-01-02-glasses-voice-command", "samples")
         with open(os.path.join(d, name), encoding="utf-8") as f:
             return json.load(f)
 
