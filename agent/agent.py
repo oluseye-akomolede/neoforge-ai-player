@@ -84,6 +84,16 @@ SCRIPT_LOG_CAP = 4096
 # bound above 1 would have changed nothing there).
 SCRIPT_REPLAN_MAX = 3
 
+# How long a goal may hold the running script before the script resumes on its
+# own (spec, "A Script Bot Obeys A Player Order, Then Resumes Its Routine" --
+# "A stuck goal cannot hold the script forever"). The hold normally ends when
+# the goal is terminal (done, failed, crashed, planner disabled). This is the
+# backstop for a goal that never becomes terminal: 10 minutes is longer than
+# any normal order and short enough that the owner's routine does not stay
+# paused; the orchestrator thread keeps running and its late release is a
+# no-op because the hold is already gone.
+SCRIPT_HOLD_MAX_S = 600
+
 # Nav shortcut phrases, module-level so the "is this a STOP?" question can be
 # asked and tested without driving the whole message loop. The distinction is
 # load-bearing: a stop supersedes the goal generation, while follow and goto
@@ -621,6 +631,9 @@ class BotRunner:
         # 9.8 exists to prevent). The counter makes every accepted goal id
         # distinct; the readable prefix stays for logs.
         self._script_hold_seq = 0
+        # When the current hold was taken (time.time()), for the
+        # SCRIPT_HOLD_MAX_S backstop in _run_script_tick.
+        self._script_hold_ts = 0.0
         # Task 2a.15: how many times the CURRENT goal has been re-submitted to
         # the planner after an all-refused script yield. Keyed by goal_id, so a
         # new goal starts from zero rather than inheriting a spent budget. The
@@ -1102,6 +1115,7 @@ class BotRunner:
                     # to the run, so the run releases exactly this hold on exit.
                     _goal_id = self._new_goal_id(sender, text)
                     self._begin_script_hold(_goal_id, text)
+                    self._ack_player_order(sender, text)
                     shared_state.push_event({"bot": self.name, "type": "l3_plan_dispatched", "instruction": text[:100]})
                     t = threading.Thread(
                         target=self._run_orchestrator,
@@ -1306,6 +1320,7 @@ class BotRunner:
                     # the same goal_id rides along so the run releases this hold.
                     _goal_id = self._new_goal_id(sender, text)
                     self._begin_script_hold(_goal_id, text)
+                    self._ack_player_order(sender, text)
                     shared_state.push_event({"bot": self.name, "type": "l3_plan_dispatched", "instruction": text[:100]})
                     t = threading.Thread(
                         target=self._run_orchestrator,
@@ -2499,6 +2514,7 @@ class BotRunner:
             "goal_id": goal_id,
             "goal_text": (goal_text or "")[:120],
         }
+        self._script_hold_ts = time.time()
         # A new goal ends the stop period: a "stop" halts a hand-written script
         # only until the bot is given work again, which is the spec's scenario
         # ("the next goal the bot accepts MUST let it dispatch again"). Cleared
@@ -2516,6 +2532,21 @@ class BotRunner:
         # The goal's own planner is the run that must proceed; a cancel latches
         # _orch_stop_pending before that planner publishes its Event, and the
         # planner honours it at start, killing the player's goal.
+
+    def _ack_player_order(self, sender: str, text: str) -> None:
+        """Say in chat that the player's order was taken (spec, "A Script Bot
+        Obeys A Player Order, Then Resumes Its Routine" -- "Accepting an order
+        is acknowledged in chat").
+
+        One line, before the planner run starts, so a glasses user hears the
+        order was received. Never raises: an ack is a courtesy, not part of
+        the goal; a failing chat call must not stop the order from running.
+        """
+        who = sender if sender and sender not in _all_runners else ""
+        try:
+            api.chat(self.name, "Got it, on it." if not who else f"Got it, {who}, on it.")
+        except Exception as e:
+            print(f"[{self.name}/hold] order ack failed: {e}")
 
     def _end_script_hold(self, goal_id: str) -> bool:
         """Release the hold, if `goal_id` names the owner. Returns True if it did.
@@ -2536,6 +2567,7 @@ class BotRunner:
         if hold.get("goal_id") != goal_id:
             return False
         self._script_hold = None
+        self._script_hold_ts = 0.0
         print(f"[{self.name}/hold] released {hold.get('goal_id')!r}; the script resumes")
         return True
 
@@ -2544,6 +2576,7 @@ class BotRunner:
         hold = getattr(self, "_script_hold", None)
         if hold:
             self._script_hold = None
+            self._script_hold_ts = 0.0
             print(f"[{self.name}/hold] cleared {hold.get('goal_id')!r} on reset")
 
     def _is_chat_message(self, text: str) -> bool:
@@ -4451,8 +4484,27 @@ Respond with ONLY a JSON array. Example:
             # and the goal proceeds; identity tells callers it was a hold.
             hold = getattr(self, "_script_hold", None)
             if hold:
-                print(f"[{self.name}/script] held by goal {hold.get('goal_id')!r}, not dispatching")
-                return SCRIPT_HELD
+                # Backstop (spec, "A Script Bot Obeys A Player Order, Then
+                # Resumes Its Routine"): a goal that never becomes terminal
+                # must not hold the script forever. Normal ends release the
+                # hold through _end_script_hold; past SCRIPT_HOLD_MAX_S the
+                # routine wins and the script resumes here. The owning goal's
+                # late release is then a goal-id no-op, and its orchestrator
+                # thread is left to finish on its own.
+                # A missing or zero timestamp means "not aged" (the hold was
+                # just taken, or a test set the dict directly): never let an
+                # absent timestamp read as an ancient hold and release it.
+                ts = getattr(self, "_script_hold_ts", 0.0) or 0.0
+                age = (time.time() - ts) if ts else 0.0
+                if age >= SCRIPT_HOLD_MAX_S:
+                    print(f"[{self.name}/hold] goal {hold.get('goal_id')!r} held the "
+                          f"script {age:.0f}s (bound {SCRIPT_HOLD_MAX_S}s); releasing "
+                          f"the hold so the routine resumes")
+                    self._end_script_hold(hold.get("goal_id"))
+                    # Fall through to the tick: the script resumes this pass.
+                else:
+                    print(f"[{self.name}/script] held by goal {hold.get('goal_id')!r}, not dispatching")
+                    return SCRIPT_HELD
             handled, actions, refusals, detail = st.tick()
             # Code-time metering (task 5.1): count THIS sent tick, one period.
             # Placed exactly here -- AFTER the hold early-return above, and at
